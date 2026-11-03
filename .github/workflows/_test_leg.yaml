@@ -141,7 +141,7 @@ jobs:
       #   1. the dispatch flow (skip_if_no_changes=false) always passes; the PR
       #      flow passes only when source files changed;
       #   2. this config's test_types set contains the requested test_type
-      #      (so test_type selects a subset of the matrix; regression = every
+      #      (so test_type selects a subset of the matrix; trunk = every
       #      config).
       - name: Decide whether to run
         id: gate

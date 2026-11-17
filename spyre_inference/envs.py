@@ -44,6 +44,7 @@ if TYPE_CHECKING:
     SPYRE_MOE_GATHERED_MAX_TOKENS: int = 8
     SPYRE_MOE_CHUNKS: int | None = None
     SPYRE_MOE_PREP_THREADS: int = 0
+    SPYRE_MOE_IMPL: str = "current"
     SPYRE_NUM_CPUS: int = 0
     SPYRE_PARALLEL_WARMUP_PRECOMPILE: int = 0
     SPYRE_UPDATE_THREAD_CONFIG: bool = True
@@ -136,6 +137,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # device at the same time during load. "0" (default) uses min(8, torch threads), this
     # worker's share of the CPU budget, at most 16; "1" prepares one layer after another.
     "SPYRE_MOE_PREP_THREADS": lambda: int(os.getenv("SPYRE_MOE_PREP_THREADS", "0")),
+    "SPYRE_MOE_IMPL": lambda: os.getenv("SPYRE_MOE_IMPL", "current"),
     # Forked processes compiling the warm-up buckets' graphs side by side; "0" (default)
     # compiles them in order. Capped at this rank's torch thread count. Each one takes about
     # 1 GB of host memory (torch-spyre's measurement).

@@ -506,6 +506,12 @@ class TorchSpyrePlatform(CpuPlatform):
                 while size < num_seqs:
                     sizes.add(size)
                     size *= 2
+                # A speculative verify step packs each decode batch's drafts beside it.
+                spec = vllm_config.speculative_config
+                if spec is not None and spec.use_gemma4_mtp():
+                    per_seq = 1 + spec.num_speculative_tokens
+                    decode_sizes = [n for n in sizes if n <= num_seqs]
+                    sizes |= {min(n * per_seq, max_capture_size) for n in decode_sizes}
                 compile_sizes = sorted(sizes)
                 vllm_config.compilation_config.compile_sizes = compile_sizes
 
@@ -522,6 +528,10 @@ class TorchSpyrePlatform(CpuPlatform):
         # Set here so no usage (test fixtures included) has to pass a dtype. Unconditional: it
         # replaces whatever the user asked for, bfloat16 included.
         vllm_config.model_config.dtype = torch.float16
+        # The drafter's config was built beside the target's, with the checkpoint dtype.
+        spec = vllm_config.speculative_config
+        if spec is not None and spec.use_gemma4_mtp():
+            spec.draft_model_config.dtype = torch.float16
 
         # The direct-to-device loader is the default; --load-format safetensors opts out.
         load_config = getattr(vllm_config, "load_config", None)
@@ -845,9 +855,10 @@ class TorchSpyrePlatform(CpuPlatform):
         than at their first, silently wrong, use."""
         parallel_config = vllm_config.parallel_config
         unsupported = {
-            "speculative decoding other than DFlash/XPress": (
+            "speculative decoding other than DFlash/XPress and Gemma-4 MTP": (
                 vllm_config.speculative_config is not None
                 and not vllm_config.speculative_config.use_dflash()
+                and not vllm_config.speculative_config.use_gemma4_mtp()
             ),
             # compute_logits_local bypasses the wrapper's H2D copy of the sampled rows.
             "batch-sharded sampling": bool(parallel_config.enable_batch_sharded_sampling),
@@ -1059,22 +1070,18 @@ class TorchSpyrePlatform(CpuPlatform):
         if vllm_config.cache_config.kv_sharing_fast_prefill:
             raise ValueError("Spyre does not support kv_sharing_fast_prefill.")
 
-        # Reject --load-format spyre (explicit, or the default) for configs the loader
-        # doesn't support, instead of failing later inside the loader. The head_dim /
-        # intermediate_size padding above has already run, so it is visible here.
-        load_config = getattr(vllm_config, "load_config", None)
-        if (
-            load_config is not None
-            and load_config.load_format == "spyre"
-            and not _spyre_loader_supported(vllm_config)
-        ):
-            raise ValueError(
-                "--load-format spyre is not supported for this configuration. "
-                "Supported: unquantized, dense, non-MoE, non-multimodal, generate-only, "
-                "non-transformers-backend models without head_dim / "
-                "intermediate_size padding or speculative decoding. "
-                "Use --load-format auto or --load-format safetensors instead."
-            )
+        spec = vllm_config.speculative_config
+        if spec is not None and spec.use_gemma4_mtp():
+            from spyre_inference.models.gemma4 import repair_head_dim_access
+
+            draft_hf_config = spec.draft_model_config.hf_config
+            draft_text_config = getattr(draft_hf_config, "text_config", draft_hf_config)
+            repair_head_dim_access(draft_text_config)
+            # Validated synchronously only; Spyre's blocking forward leaves async
+            # scheduling nothing to overlap.
+            if vllm_config.scheduler_config.async_scheduling:
+                logger.info("Disabling async scheduling for Gemma-4 MTP speculative decoding.")
+                vllm_config.scheduler_config.async_scheduling = False
 
         # torch-spyre's all_reduce is float16-only on both paths: eager SpyreCCLBackend
         # rejects bfloat16 outright, and the compiled `spyre.allreduce_plan` lowering has
@@ -1100,13 +1107,21 @@ class TorchSpyrePlatform(CpuPlatform):
         # ---- worker ----
         from spyre_inference.v1.worker.spyre import triton_gate
 
-        # Read fresh, not from envs' cache, so a value set after `import vllm` is caught.
-        runner = os.environ.get("SPYRE_MODEL_RUNNER", "")
-        if runner not in ("", "v2"):
-            raise ValueError(
-                f"SPYRE_MODEL_RUNNER={runner!r}: the V1 model runner was removed (#1245) and "
-                "Model Runner V2 is the only one; unset SPYRE_MODEL_RUNNER."
-            )
+        # Read fresh, not from the cache register() filled, so a value changed after
+        # `import vllm` is caught by the gate check below.
+        runner = envs.environment_variables["SPYRE_MODEL_RUNNER"]()
+        if runner not in ("v1", "v2"):
+            raise ValueError(f"SPYRE_MODEL_RUNNER={runner!r} is not v1 or v2.")
+        if (
+            runner == "v1"
+            and vllm_config.speculative_config is not None
+            and vllm_config.speculative_config.use_gemma4_mtp()
+        ):
+            raise ValueError("Spyre Gemma-4 MTP requires SPYRE_MODEL_RUNNER=v2")
+        # Every process, ahead of the V1 validation that follows this hook in __post_init__.
+        from spyre_inference.v1.spec_decode.config import allow_xpress_on_v1
+
+        allow_xpress_on_v1()
         mrv2_kernels = envs.environment_variables["SPYRE_MRV2_KERNELS"]()
         if mrv2_kernels not in ("host", "triton"):
             raise ValueError(f"SPYRE_MRV2_KERNELS={mrv2_kernels!r} is not host or triton.")

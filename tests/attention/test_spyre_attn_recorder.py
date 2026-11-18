@@ -169,6 +169,7 @@ def make_bucketer(
     kv_row=(16, 128),
 ):
     config = MagicMock()
+    config.speculative_config = None
     config.cache_config.block_size = BLOCK_SIZE
     config.model_config.max_model_len = max_model_len
     config.scheduler_config.max_num_batched_tokens = max_num_batched_tokens

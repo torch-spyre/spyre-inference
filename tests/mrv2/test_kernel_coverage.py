@@ -22,6 +22,61 @@ from spyre_inference.v1.worker.spyre import kernels
 
 from .kernels import parity_cases, spec_decode_cases  # noqa: F401  (registers cases)
 
+# Modules MRV2's runner reaches outside vllm/v1/worker/gpu.
+_OUTSIDE_GPU = ("utils", "mamba_utils")
+# The speculators Spyre builds on V2 (XPress over DFlash, and Gemma-4 MTP), plus the
+# shared verifier.
+_SPEC_DECODE = "gpu.spec_decode"
+_SPEC_DECODE_BOUND = tuple(
+    f"{_SPEC_DECODE}.{m}"
+    for m in (
+        "rejection_sampler",
+        "rejection_sampler_utils",
+        "acceptance_estimator",
+        "dflash.speculator",
+        "target_dependent_ar.speculator",
+        "xpress.kernels",
+    )
+)
+
+
+def _is_jit(decorator: ast.expr) -> bool:
+    target = decorator.func if isinstance(decorator, ast.Call) else decorator
+    return isinstance(target, ast.Attribute) and target.attr == "jit"
+
+
+def _launch_sites() -> set[str]:
+    root = Path(importlib.util.find_spec("vllm.v1.worker").origin).parent  # ty: ignore
+    files = [*(root / "gpu").rglob("*.py"), *(root / f"{m}.py" for m in _OUTSIDE_GPU)]
+    sources = {".".join(p.relative_to(root).with_suffix("").parts): p.read_text() for p in files}
+    # Parsing and walking dominate the runtime (the tests/mrv2 budget is 1s), so each module
+    # is parsed at most once and walked only if its text has a launch.
+    trees = {module: ast.parse(source) for module, source in sources.items() if "jit" in source}
+    # Only a module-level kernel is a global kernels.bind() can replace.
+    jitted = {
+        node.name
+        for tree in trees.values()
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef) and any(_is_jit(d) for d in node.decorator_list)
+    }
+    # Kernels can be launched from a module that imports them by name.
+    launch = re.compile(rf"\b(?:{'|'.join(map(re.escape, jitted))})\[")
+    launching = {
+        module
+        for module, source in sources.items()
+        if (not module.startswith(_SPEC_DECODE) or module in _SPEC_DECODE_BOUND)
+        and launch.search(source)
+    }
+    return {
+        f"{module}.{node.func.value.id}"
+        for module in launching
+        for node in ast.walk(trees.get(module) or ast.parse(sources[module]))
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Subscript)
+        and isinstance(node.func.value, ast.Name)
+        and node.func.value.id in jitted
+    }
+
 
 def test_every_launch_site_is_bound() -> None:
     bound = set(kernels.HOST_KERNELS) | set(kernels.UNSUPPORTED_KERNELS)

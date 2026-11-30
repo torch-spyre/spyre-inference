@@ -60,7 +60,12 @@ from spyre_inference.v1.attention.backends.spyre_attn import (
     SpyrePagedKVCache,
 )
 from spyre_inference.v1.worker import compile_guard
-from spyre_inference.v1.worker.encoder_dynamic import RectRange, range_for_batch, upload_declared
+from spyre_inference.v1.worker.encoder_dynamic import (
+    RectRange,
+    range_for_batch,
+    runs_static,
+    upload_declared,
+)
 from spyre_inference.v1.worker.spyre_shape_bucketer import (
     encoder_rectangle_for_batch,
     encoder_shape_tables,
@@ -403,11 +408,14 @@ def build_encoder_plan(
     batched: bool,
     ranges: Sequence[RectRange] = (),
     lengths: Sequence[int] = (),
+    body_rows: int | None = None,
 ) -> EncoderRectPlan | list[EncoderGroupPlan]:
     """Choose the path for this step and build what its kernels need.
 
     ``ranges`` (with the ladder ``lengths``) offers declared-width rectangles, tried
-    before ``rectangles``. Bidirectional only: the tiled layer has no causal mask.
+    before ``rectangles`` unless the batch ``runs_static``. A declared grid larger than
+    ``body_rows`` is refused: padding past the body costs more than the ragged path.
+    Bidirectional only: the tiled layer has no causal mask.
 
     Module-level and query-free so the runner can call it before the model runs: inside
     a traced region its D2H reads and H2D converts would become graph nodes.
@@ -433,9 +441,18 @@ def build_encoder_plan(
         members.append((start, query_len, min(int(seq_lens[seq_idx]), query_len)))
 
     max_len = max((m[1] for m in members), default=0)
-    if ranges and not causal and len(members) == attn_metadata.num_seqs:
+    # A dropped request shifts every later lane, and the pooler addresses rows by its
+    # own cumsum over all requests, so the grid would be misaligned rather than padded.
+    rect = (
+        encoder_rectangle_for_batch(len(members), max_len, rectangles)
+        if len(members) == attn_metadata.num_seqs
+        else None
+    )
+    # Only the two-wide rectangle itself: warmup compiles no other width of a ranged length.
+    static = rect is not None and len(members) == rect[1] and runs_static(*rect)
+    if ranges and not static and not causal and len(members) == attn_metadata.num_seqs:
         picked = range_for_batch(len(members), max_len, lengths, ranges)
-        if picked is not None:
+        if picked is not None and (body_rows is None or picked[0].extent * picked[1] <= body_rows):
             return declared_rect_plan(
                 picked[0],
                 picked[1],
@@ -444,13 +461,6 @@ def build_encoder_plan(
                 dtype=dtype,
                 device=device,
             )
-    # A dropped request shifts every later lane, and the pooler addresses rows by its
-    # own cumsum over all requests, so the grid would be misaligned rather than padded.
-    rect = (
-        encoder_rectangle_for_batch(len(members), max_len, rectangles)
-        if len(members) == attn_metadata.num_seqs
-        else None
-    )
     if rect is not None:
         extent, width = rect
         # Batch-pad lanes get one attendable key, not zero: an all-masked query row
@@ -570,6 +580,7 @@ def plan_encoder_step(
     forced_range: RectRange | None = None,
     ranges: Sequence[RectRange] = (),
     lengths: Sequence[int] = (),
+    body_rows: int | None = None,
 ) -> EncoderRectPlan | list[EncoderGroupPlan] | None:
     """Give each encoder metadata object its own plan, with its own causality; return the last."""
     plan = None
@@ -596,6 +607,7 @@ def plan_encoder_step(
                     batched=batched,
                     ranges=ranges,
                     lengths=lengths,
+                    body_rows=body_rows,
                 )
             encoder_md.encoder_plan = plan
         else:

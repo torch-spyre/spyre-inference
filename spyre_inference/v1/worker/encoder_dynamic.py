@@ -41,6 +41,14 @@ logger = init_logger(__name__)
 
 # Longest length that takes two sequences per trip when the setting is 0.
 _PAIRED_TRIP_MAX_LEN = 256
+# Lengths where two sequences ran faster as a static rectangle than as two loop trips
+# (bge-reranker-v2-m3).
+_STATIC_PAIR_LENGTHS = frozenset({1024, 4096})
+
+
+def runs_static(extent: int, num_seqs: int) -> bool:
+    """Whether this many sequences of ``extent`` keep a static rectangle."""
+    return num_seqs == 2 and extent in _STATIC_PAIR_LENGTHS
 
 
 @dataclass(frozen=True)
@@ -116,7 +124,8 @@ def _rect_ranges(
 
     The widest batch is ``min(max_num_seqs, budget // L)``: the scheduler cap, and the
     rows of the largest body. A length whose range would be a single size keeps a
-    static rectangle, since a declared range with ``min == max`` does not trace.
+    static rectangle, since a declared range with ``min == max`` does not trace. So does
+    one whose range would stop at a pair that ``runs_static``.
     ``seqs_per_trip`` 0 picks two for short lengths that stay a range with two, else one.
     """
     tables = _encoder_shape_tables(
@@ -130,7 +139,7 @@ def _rect_ranges(
             wanted = 2 if extent <= _PAIRED_TRIP_MAX_LEN and widest >= 4 else 1
         per_trip = min(_floor_pow2(wanted), _floor_pow2(widest))
         max_width = widest // per_trip * per_trip
-        if max_width > per_trip:
+        if max_width > per_trip and not runs_static(extent, max_width):
             ranges.append(RectRange(extent, per_trip, max_width))
     return tuple(ranges)
 

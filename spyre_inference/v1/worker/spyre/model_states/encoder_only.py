@@ -206,6 +206,7 @@ class SpyreEncoderOnlyModelState(SpyreModelStateMixin, EncoderOnlyModelState):
             forced_range=self._forced_range,
             ranges=() if self._force_ragged else self.dynamic_ranges,
             lengths=self._lengths,
+            body_rows=rows,
         )
         plan = None
         if attn_plan is not None:

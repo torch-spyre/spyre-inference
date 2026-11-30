@@ -50,6 +50,7 @@ from spyre_inference.v1.pool import select_rows
 from spyre_inference.v1.pool.encoder_grid import copy_declared_rows
 from spyre_inference.v1.pool.warmup import warm_pooler_row_widths
 from spyre_inference.v1.worker.compile_granularity import compile_granularity
+from spyre_inference.v1.worker.encoder_dynamic import runs_static
 from spyre_inference.v1.worker.spyre.model_wrapper import (
     _SpyreModelWrapper,
     warm_sample_row_gathers,
@@ -155,11 +156,12 @@ def _warm_encoder_inline_paths(runner: "SpyreModelRunnerV2", bodies: set[int]) -
     if not encoder_inline_active():
         return
     tables = encoder_shape_tables(runner.vllm_config)
-    # A length with a declared width range never takes a static rectangle: a batch too
-    # wide for the range is too wide for every static rectangle of that length too.
+    # A length with a declared width range takes a static rectangle only where
+    # runs_static: a batch too wide for the range is too wide for each of its rectangles.
     ranged = {rect.extent for rect in ranges}
     for extent, width in sorted(tables.rectangles, reverse=True):
-        if extent * width in bodies and extent not in ranged:
+        static = extent not in ranged or runs_static(extent, width)
+        if extent * width in bodies and static:
             with forced_plan(rect=(extent, width)):
                 _dummy_run(runner, extent * width, skip_attn=False)
     for body, groups in tables.tier_groups:

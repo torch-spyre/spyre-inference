@@ -91,11 +91,8 @@ class SpyreQwen3DSparkForCausalLM(SpyreDFlashQwen3ForCausalLM, Qwen3DSparkForCau
         self.model.markov_head.prepare_for_spyre()
 
     def propose_block(self, hidden_states, anchor_ids, num_reqs=None, sampler=None):
-        # Upstream's _sample_sequential over host tensors: a per-step Markov bias
-        # on the base logits, then greedy argmax or the seeded sampler, then the
-        # d2t map to target ids. prev always holds target ids; markov_w1 is
-        # indexed by target ids. The sampler draws only the real rows — padded
-        # rows have no request-state index and would corrupt the logits cache.
+        # Upstream's _sample_sequential: per-step Markov bias, then argmax or the
+        # seeded sampler, then the d2t map. prev and markov_w1 use target ids.
         batch = anchor_ids.numel()
         if num_reqs is None:
             num_reqs = batch

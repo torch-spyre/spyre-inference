@@ -103,7 +103,7 @@ def steps(monkeypatch: pytest.MonkeyPatch) -> list[str]:
         "fix_padded_model",
         "resolve_kv_scales",
         "move_model_to_spyre",
-        "apply_multimodal_patches",
+        "check_multimodal_towers",
     ):
         monkeypatch.setattr(load, name, record(name))
     monkeypatch.setattr(load, "get_model_architecture", lambda config: (None, "FakeModel"))
@@ -131,7 +131,7 @@ def test_the_loader_runs_the_shared_steps_and_returns_the_wrapper(steps) -> None
         "fix_padded_model",
         "resolve_kv_scales",
         "move_model_to_spyre",
-        "apply_multimodal_patches",
+        "check_multimodal_towers",
         "compile",
     ]
     assert isinstance(wrapper, _SpyreModelWrapper) and wrapper._model is model

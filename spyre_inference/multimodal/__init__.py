@@ -32,15 +32,10 @@ def _tower(model: torch.nn.Module, *names: str) -> torch.nn.Module | None:
     return None
 
 
-def apply_multimodal_patches(model: torch.nn.Module, device: torch.device) -> None:
-    """Apply every Spyre workaround the loaded model's vision path needs.
-
-    A no-op for text-only models. Call after weights are on the device but before
-    compile, which wraps modules in `OptimizedModule` and breaks traversal.
-    """
+def check_multimodal_towers(model: torch.nn.Module) -> None:
+    """Reject a vision tower that only runs on Spyre under its registered subclass."""
     from spyre_inference.models._vision_encoder import SpyreVisionEncoderMixin
 
-    # Adapted by their registered architecture subclass, not by patches.
     if isinstance(model, SpyreVisionEncoderMixin):
         return
 

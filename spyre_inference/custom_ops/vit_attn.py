@@ -24,8 +24,7 @@ uses (``multimodal/utils.py``). Only the padded keys are masked, plus, for packe
 images, the keys outside each image's ``cu_seqlens`` block.
 
 ``padded_sdpa`` is called directly rather than behind the opaque wrapper, so a
-``SpyreVisionEncoderMixin`` tower (Granite 4 Vision) traces attention into its
-per-budget block graph.
+``SpyreVisionEncoderMixin`` tower traces attention into its per-budget block graph.
 """
 
 from __future__ import annotations

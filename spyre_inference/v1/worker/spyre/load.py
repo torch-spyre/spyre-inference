@@ -41,7 +41,7 @@ from vllm.v1.worker.gpu.sample.prompt_logprob import CHUNK_SIZE as PROMPT_LOGPRO
 
 from spyre_inference.models import check_spyre_model
 from spyre_inference.moe import prepare_moe_layers_on_threads
-from spyre_inference.multimodal import apply_multimodal_patches
+from spyre_inference.multimodal import check_multimodal_towers
 from spyre_inference.v1.pool import configure_pooling_for_spyre
 from spyre_inference.v1.worker.compile_granularity import compile_for_spyre
 from spyre_inference.v1.worker.model_load import (
@@ -117,9 +117,7 @@ class _SpyreModelLoaderWrapper:
         )
         logger.info("Spyre-native layer weights moved to %s", runner.spyre_device)
 
-        # Patches instances/classes, so it runs after load and before compile wraps modules
-        # in OptimizedModule and breaks traversal.
-        apply_multimodal_patches(model, runner.spyre_device)
+        check_multimodal_towers(model)
         compiled = compile_for_spyre(model, vllm_config)
 
         bucketer = SpyreShapeBucketer.for_config(vllm_config)

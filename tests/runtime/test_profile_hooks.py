@@ -104,6 +104,21 @@ def test_the_worker_marks_the_boundaries_it_owns(tmp_path, monkeypatch, unconfig
     assert _phases(tmp_path) == ["weight_load", "profiled", "post"]
 
 
+def test_the_worker_closes_the_timeline_on_the_way_out(tmp_path, monkeypatch, unconfigured):
+    """Otherwise a run that is never profiled leaves its serving phase open-ended."""
+    monkeypatch.setattr(Worker, "load_model", lambda self, *a, **k: None)
+    monkeypatch.setattr(Worker, "shutdown", lambda self: None)
+    worker = SpyreWorkerV2.__new__(SpyreWorkerV2)
+    worker.vllm_config = _vllm_config(trace_dir=tmp_path)
+
+    worker.load_model()
+    profile_hooks.mark("ready")
+    worker.shutdown()
+
+    # Marks are boundaries, so every phase but the terminal one now has a duration.
+    assert _phases(tmp_path) == ["weight_load", "ready", "shutdown", "stopped"]
+
+
 def test_a_profile_that_cannot_start_is_not_marked(tmp_path, monkeypatch, unconfigured):
     """vLLM raises without a --profiler-config, and an unstarted profile is not a phase."""
 

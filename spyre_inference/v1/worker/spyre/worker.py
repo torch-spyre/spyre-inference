@@ -312,6 +312,13 @@ class SpyreWorkerV2(Worker):
         super().profile(is_start, *args, **kwargs)
         profile_hooks.mark("profiled" if is_start else "post")
 
+    def shutdown(self) -> None:
+        # Closes the serving phase, which a run that is never profiled would otherwise
+        # leave open, and then the teardown it brackets.
+        profile_hooks.mark("shutdown")
+        super().shutdown()
+        profile_hooks.mark("stopped")
+
     def compile_or_warm_up_model(self) -> CompilationTimes:
         profile_hooks.mark("compile_warmup")
         # FIXME: Work around for https://github.com/torch-spyre/torch-spyre/issues/1420

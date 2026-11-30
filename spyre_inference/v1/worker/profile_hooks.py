@@ -16,15 +16,21 @@
 
 vLLM already names every step in the trace: ``Worker.execute_model`` wraps each one
 in ``execute_context_<n>(<tokens>)_generation_<n>(<tokens>)``, which carries the
-prefill/decode split and the token counts. TTFT and ITL follow from that sequence --
-the first step with context tokens is the prompt, each one after it is a token -- so
+prefill/decode split and the token counts. TTFT and ITL follow from that sequence -- the
+first step with context tokens is the prompt, each one after it is a token -- but from
+the spacing between step starts, not from the boxes: the annotation wraps
+``execute_model``, which only queues the forward, and ``sample_tokens`` holds the device
+synchronization outside it. ``scripts/profile_report.py`` reads them back that way, so
 nothing here labels steps.
 
 What a trace does not say is what the process was doing before the first step. The
 Spyre worker marks the boundaries it owns (``weight_load``, ``compile_warmup``,
-``ready``, ``profiled``, ``post``) to ``<dir>/phases.<pid>.jsonl`` with wall-clock
-``t``, so several processes merge by time, and writes the engine's resolved limits to
-``<dir>/engine.<pid>.json``.
+``ready``, ``profiled``, ``post``, ``shutdown``, ``stopped``) to
+``<dir>/phases.<pid>.jsonl`` with wall-clock ``t``, so several processes merge by time,
+and writes the engine's resolved limits to ``<dir>/engine.<pid>.json``. Marks are
+boundaries, so each one closes the phase before it and the last is the timeline's end:
+the worker marks ``shutdown`` on the way out to close a serving phase that an unprofiled
+run would otherwise leave open.
 
 ``<dir>`` is the run's ``torch_profiler_dir``, so the sidecars land beside the trace
 they annotate; ``SPYRE_PROFILE_DIR`` overrides it, which also records a timeline for a

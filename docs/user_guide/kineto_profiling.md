@@ -309,6 +309,59 @@ The `cuda_time_total` column contains Spyre device time despite the
 name — a PyTorch legacy naming artefact. The `.replace("CUDA", "AIU")`
 call is a display fix.
 
+### 3.1 TTFT and ITL from a trace
+
+vLLM names every engine step in the trace it writes:
+`execute_context_1(512)_generation_0(0)` is a 512-token prompt step,
+`execute_context_0(0)_generation_1(1)` a decode step. Latencies can
+therefore be read back out of a finished trace, with nothing added to
+the run:
+
+```bash
+python scripts/profile_report.py logs/        # or one .pt.trace.json[.gz]
+python scripts/profile_report.py logs/ --json
+```
+
+```text
+engine pid 4242  max_num_batched_tokens=512  max_num_seqs=1  max_model_len=520
+phases pid 4242  weight_load 56.2s  compile_warmup 138.4s  ready 473.3s  shutdown 0.5s  stopped
+
+ step  label        kind    tokens  queue_ms  total_ms  tail_ms
+    1  prefill_0001 prefill    512     134.2     569.4    435.2
+    2  itl_0001     decode       1      52.1      89.3     37.2
+```
+
+Two properties of those step boxes are easy to get wrong, and are the
+reason the script exists rather than a note telling you to read the
+boxes:
+
+- **A step lasts until the next step starts, not until its own box
+  closes.** The annotation wraps `execute_model`, which only *queues*
+  the forward. `sample_tokens` runs after the box closes and holds the
+  device synchronization — `compute_logits` → `spyre_convert`, then
+  sampling — along with nearly every `host::synchronize` in the trace.
+  That is the `tail_ms` column above, and it dominated the prompt step
+  in the run shown. TTFT and ITL taken from box durations come out far
+  too low.
+- **The last box of a run is `execute_context_0(0)_generation_0(0)`.**
+  `EngineCore.step` runs while the finished request is still in the
+  batch, so the engine schedules one more step with nothing to do. It
+  is not a token — but its start is what times the final decode step,
+  so do not drop it before measuring.
+
+TTFT is reported only when the traced window opens on a prompt step,
+and steps carrying more than one request are reported without TTFT or
+ITL at all: the annotation sums over the batch, so step spacing cannot
+be attributed to a single request's tokens.
+
+The `engine.<pid>.json` and `phases.<pid>.jsonl` lines come from
+sidecars that `spyre_inference/v1/worker/profile_hooks.py` writes
+beside the trace, carrying the engine's resolved limits and the
+wall-clock boundaries of weight load, compile and warmup — none of
+which a trace of the serving window covers. Set `SPYRE_PROFILE_DIR` to
+write them for a run that is not being traced, or to send them
+somewhere other than `torch_profiler_dir`.
+
 ---
 
 ## 4. Known runtime issues (not profiler-specific)

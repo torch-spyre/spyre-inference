@@ -1,0 +1,201 @@
+# Copyright 2026 The Spyre-Inference Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Level-1 sleep mode for the Spyre worker.
+
+sleep() copies the weights to host memory and frees their device storage and the KV
+cache's. Every tensor object stays the same Python object, pointed at an empty storage, so
+the model, its compiled graphs and the attention layers keep their references. wake_up()
+allocates each storage again with its device layout and copies the weights back.
+"""
+
+import gc
+from collections.abc import Callable, Iterable, Iterator
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from typing import Any
+
+import torch
+
+
+def _tensors(value: Any, depth: int = 0) -> Iterator[torch.Tensor]:
+    if isinstance(value, torch.Tensor):
+        yield value
+    elif depth < 3 and isinstance(value, (list, tuple)):
+        for item in value:
+            yield from _tensors(item, depth + 1)
+    elif depth < 3 and isinstance(value, dict):
+        for item in value.values():
+            yield from _tensors(item, depth + 1)
+
+
+def _module_tensors(model: torch.nn.Module) -> Iterator[torch.Tensor]:
+    for module in model.modules():
+        yield from _tensors(list(module._parameters.values()))
+        yield from _tensors(list(module._buffers.values()))
+        yield from _tensors([v for k, v in vars(module).items() if not k.startswith("_")])
+
+
+def _layout(t: torch.Tensor) -> Any:
+    get = getattr(t, "device_tensor_layout", None)
+    return get() if get is not None else None
+
+
+def _storage_nbytes(size: torch.Size, dtype: torch.dtype, layout: Any) -> int:
+    if layout is None:
+        return size.numel() * dtype.itemsize
+    from torch_spyre._C import get_device_size_in_bytes
+
+    return get_device_size_in_bytes(layout)
+
+
+def _by_storage(tensors: Iterable[torch.Tensor], device: torch.device) -> dict[int, list]:
+    groups: dict[int, list[torch.Tensor]] = {}
+    seen: set[int] = set()
+    for t in tensors:
+        if t is None or t.device != device or id(t) in seen:
+            continue
+        seen.add(id(t))
+        try:
+            key = t.untyped_storage().data_ptr()
+        except RuntimeError:  # FakeTensor or FunctionalTensor: no storage
+            continue
+        if t.untyped_storage().nbytes():
+            groups.setdefault(key, []).append(t)
+    return groups
+
+
+@dataclass
+class _Storage:
+    dtype: torch.dtype
+    size: torch.Size
+    layout: Any
+    views: list[tuple]
+    base: torch.Tensor | None
+    host: torch.Tensor | None = None
+
+
+def _plan(tensors: list[torch.Tensor]) -> _Storage | None:
+    """One device storage to free, or None to keep it resident."""
+    nbytes = tensors[0].untyped_storage().nbytes()
+    base = next(
+        (
+            t
+            for t in tensors
+            if t.storage_offset() == 0
+            and t.is_contiguous()
+            and _storage_nbytes(t.size(), t.dtype, _layout(t)) == nbytes
+        ),
+        None,
+    )
+    # A holder outside Python (or not found) would keep the storage alive.
+    if (
+        base is None
+        or torch._C._storage_Use_Count(base.untyped_storage()._cdata) > len(tensors) + 1
+    ):
+        return None
+    views = [(t, t.storage_offset(), t.size(), t.stride(), _layout(t)) for t in tensors]
+    return _Storage(base.dtype, base.size(), _layout(base), views, base)
+
+
+def _free(entry: _Storage) -> None:
+    for t, *_ in entry.views:
+        t.set_(torch.empty(0, dtype=t.dtype, device=t.device).untyped_storage(), 0, (0,), (1,))
+    entry.base = None
+
+
+def _allocate(entry: _Storage, device: torch.device) -> torch.Tensor:
+    kwargs = {} if entry.layout is None else {"device_layout": entry.layout}
+    fresh = torch.empty(entry.size, dtype=entry.dtype, device=device, **kwargs)
+    return fresh.zero_() if entry.host is None else fresh.copy_(entry.host)
+
+
+def _rebind(entry: _Storage, fresh: torch.Tensor) -> None:
+    for t, offset, size, stride, layout in entry.views:
+        t.set_(fresh.untyped_storage(), offset, size, stride)
+        if layout is not None:
+            from torch_spyre._C import set_spyre_tensor_layout
+
+            set_spyre_tensor_layout(t, layout)
+    entry.host = None
+
+
+def _map(fn: Callable[[_Storage], Any], entries: list[_Storage], device: torch.device) -> list:
+    """fn over entries on up to 8 threads, each on its own stream, as the loader uploads."""
+    threads = min(8, torch.get_num_threads(), len(entries))
+    if device.type != "spyre" or threads <= 1:
+        return [fn(e) for e in entries]
+
+    def init() -> None:
+        torch.spyre.set_device(device.index)
+        torch.spyre.Stream(device).__enter__()
+
+    with ThreadPoolExecutor(threads, "spyre-sleep", initializer=init) as pool:
+        out = list(pool.map(fn, entries))
+    torch.spyre.synchronize()
+    return out
+
+
+class SleepMode:
+    """Weights to host and KV cache freed on sleep, both back on wake_up."""
+
+    def __init__(self, device: torch.device) -> None:
+        self.device = device
+        self._weights: list[_Storage] = []
+        self._kv_cache: list[_Storage] = []
+
+    def sleep(self, model: torch.nn.Module, kv_caches: Any) -> int:
+        """Free the device storage of the weights and the KV cache. Returns the bytes kept."""
+        kv = _by_storage(_tensors(kv_caches), self.device).keys()
+        weights = _by_storage(_module_tensors(model), self.device).keys() - kv
+        # Every Python tensor on these storages, also those held outside the model (compiled
+        # graphs, forward context); vLLM freezes gc after start-up, which hides them.
+        frozen = gc.get_freeze_count()
+        gc.unfreeze()
+        gc.collect()
+        objects = [o for o in gc.get_objects() if isinstance(o, torch.Tensor)]
+        if frozen:
+            gc.freeze()
+        found = _by_storage(objects, self.device)
+        del objects
+        kept = 0
+        with torch.inference_mode():
+            for keys, entries in ((weights, self._weights), (kv, self._kv_cache)):
+                for key in keys:
+                    tensors = found.get(key, [])
+                    entry = _plan(tensors) if tensors else None
+                    if entry is None:
+                        kept += tensors[0].untyped_storage().nbytes() if tensors else 0
+                    else:
+                        entries.append(entry)
+            hosts = _map(lambda e: e.base.to("cpu", copy=True), self._weights, self.device)
+            for entry, host in zip(self._weights, hosts):
+                entry.host = host
+            for entry in self._weights + self._kv_cache:
+                _free(entry)
+        return kept
+
+    def wake_up(self, tags: list[str] | None = None) -> None:
+        with torch.inference_mode():
+            if tags is None or "weights" in tags:
+                self._restore(self._weights)
+                self._weights = []
+            if tags is None or "kv_cache" in tags:
+                self._restore(self._kv_cache)
+                self._kv_cache = []
+
+    def _restore(self, entries: list[_Storage]) -> None:
+        fresh = _map(lambda e: _allocate(e, self.device), entries, self.device)
+        for entry, tensor in zip(entries, fresh):
+            _rebind(entry, tensor)

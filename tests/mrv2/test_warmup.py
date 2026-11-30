@@ -172,6 +172,49 @@ def test_a_pooling_warmup_warms_the_row_widths_on_the_recompacted_output(monkeyp
     assert len(warmed) == 2 and warmed[0] is hidden and warmed[1] is packed
 
 
+@pytest.mark.parametrize("declared", [False, True])
+def test_body_dummies_plan_ragged_only_with_declared_widths(monkeypatch, declared) -> None:
+    ragged = []
+
+    @contextlib.contextmanager
+    def forced_plan(rect=None, ragged=False):
+        state.ragged = ragged
+        yield
+        state.ragged = False
+
+    state = SimpleNamespace(
+        ragged=False,
+        forced_plan=forced_plan,
+        dynamic_ranges=("range",) if declared else (),
+    )
+    runner = _runner(pooling=True, buckets=(2048,))
+    runner.model_state = state
+    runner.pooling_runner = object()
+    runner.spyre_kv_caches = {}
+    runner.compilation_config = SimpleNamespace(static_forward_context=None)
+    runner.spyre_device = "cpu"
+    runner.supports_mm_inputs = False
+    runner.model_config.enforce_eager = False
+    monkeypatch.setattr(warmup, "allocate_staging_buffers", lambda *a: None)
+    monkeypatch.setattr(
+        warmup, "_set_spyre_compilation_settings", lambda c: contextlib.nullcontext()
+    )
+    monkeypatch.setattr(
+        warmup, "_dummy_run", lambda r, n, skip: (ragged.append(state.ragged), None)
+    )
+    for name in (
+        "_warm_pooling",
+        "_warm_encoder_inline_paths",
+        "_warm_multimodal",
+        "_record_vision_graphs",
+    ):
+        monkeypatch.setattr(warmup, name, lambda *a: None)
+
+    warmup.run(runner)
+
+    assert ragged == [declared]
+
+
 def _mm_runner(*, pooling=False, encoder_only=False, mm=True):
     wrapper = SimpleNamespace(embedded=[], encoded=[])
     wrapper.embed_input_ids = lambda ids, *a, **kw: wrapper.embedded.append(ids.shape[0])

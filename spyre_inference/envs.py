@@ -34,7 +34,7 @@ if TYPE_CHECKING:
     SPYRE_ATTN_PROFILING: bool = False
     SPYRE_ATTN_QUERY_BUCKETS: str | None = None
     SPYRE_ENCODER_DYNAMIC_WIDTH: bool = False
-    SPYRE_ENCODER_SEQS_PER_TRIP: int = 1
+    SPYRE_ENCODER_SEQS_PER_TRIP: int = 0
     SPYRE_ATTN_NUM_SEQS_BUCKETS: str | None = None
     SPYRE_ATTN_MAX_CORES: int = 0
     SPYRE_JAGGED_DECODE: bool = True
@@ -92,9 +92,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # model; anything else keeps the per-rectangle graphs. Off by default (#1525).
     "SPYRE_ENCODER_DYNAMIC_WIDTH": lambda: bool(int(os.getenv("SPYRE_ENCODER_DYNAMIC_WIDTH", "0"))),
     # Sequences per trip of the tiled encoder loop under SPYRE_ENCODER_DYNAMIC_WIDTH. A
-    # batch width rounds up to a multiple of it. "1" (default) pads least; more makes
-    # each trip's matmuls wider. Rounded down to a power of two.
-    "SPYRE_ENCODER_SEQS_PER_TRIP": lambda: int(os.getenv("SPYRE_ENCODER_SEQS_PER_TRIP", "1")),
+    # batch width rounds up to a multiple of it. "1" pads least; more makes each trip's
+    # matmuls wider. Rounded down to a power of two. "0" (default) picks by length: two
+    # up to 256 tokens where the widest batch is at least four, else one.
+    "SPYRE_ENCODER_SEQS_PER_TRIP": lambda: int(os.getenv("SPYRE_ENCODER_SEQS_PER_TRIP", "0")),
     # Comma-separated num_seqs buckets for the batched decode kernel, unset uses the
     # default buckets of powers of two from 1 up to max_num_seqs.
     "SPYRE_ATTN_NUM_SEQS_BUCKETS": lambda: os.getenv("SPYRE_ATTN_NUM_SEQS_BUCKETS"),

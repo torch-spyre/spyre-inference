@@ -39,6 +39,9 @@ from spyre_inference.v1.worker.spyre_shape_bucketer import _encoder_shape_tables
 
 logger = init_logger(__name__)
 
+# Longest length that takes two sequences per trip when the setting is 0.
+_PAIRED_TRIP_MAX_LEN = 256
+
 
 @dataclass(frozen=True)
 class RectRange:
@@ -114,6 +117,7 @@ def _rect_ranges(
     The widest batch is ``min(max_num_seqs, budget // L)``: the scheduler cap, and the
     rows of the largest body. A length whose range would be a single size keeps a
     static rectangle, since a declared range with ``min == max`` does not trace.
+    ``seqs_per_trip`` 0 picks two for short lengths that stay a range with two, else one.
     """
     tables = _encoder_shape_tables(
         max_model_len, max_num_batched_tokens, max_num_seqs, query_buckets_override
@@ -121,7 +125,10 @@ def _rect_ranges(
     ranges = []
     for extent in tables.lengths:
         widest = min(max_num_seqs, tables.budget // extent)
-        per_trip = min(_floor_pow2(max(1, seqs_per_trip)), _floor_pow2(widest))
+        wanted = seqs_per_trip
+        if wanted < 1:
+            wanted = 2 if extent <= _PAIRED_TRIP_MAX_LEN and widest >= 4 else 1
+        per_trip = min(_floor_pow2(wanted), _floor_pow2(widest))
         max_width = widest // per_trip * per_trip
         if max_width > per_trip:
             ranges.append(RectRange(extent, per_trip, max_width))

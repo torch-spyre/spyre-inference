@@ -25,7 +25,7 @@ already-bucketed token counts itself.
 """
 
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast
 
@@ -50,7 +50,6 @@ from spyre_inference.v1.pool import select_rows
 from spyre_inference.v1.pool.encoder_grid import copy_declared_rows
 from spyre_inference.v1.pool.warmup import warm_pooler_row_widths
 from spyre_inference.v1.worker.compile_granularity import compile_granularity
-from spyre_inference.v1.worker.encoder_dynamic import is_declared
 from spyre_inference.v1.worker.spyre.model_wrapper import (
     _SpyreModelWrapper,
     warm_sample_row_gathers,
@@ -122,10 +121,6 @@ def _dummy_run(runner: "SpyreModelRunnerV2", num_tokens: int, skip_attn: bool):
 
 def _warm_pooling(runner: "SpyreModelRunnerV2", hidden_states: torch.Tensor) -> None:
     assert runner.pooling_runner is not None
-    if is_declared(hidden_states):
-        # The body dummy landed on a declared-width rectangle.
-        _warm_declared_pooling(runner, hidden_states)
-        return
     runner.pooling_runner.dummy_pooler_run(hidden_states)
     if not runner.pooling_on_spyre:
         return
@@ -200,7 +195,7 @@ def _warm_declared_widths(runner: "SpyreModelRunnerV2", forced_plan, rect) -> No
         if i and counters["unique_graphs"] != graphs:
             logger.warning(
                 "Encoder length %d compiled again at width %d of its declared range %s; "
-                "set TORCH_SPYRE_RECOMPILE_CHECK=error to see the guard.",
+                "set TORCH_LOGS=recompiles to see the guard.",
                 rect.extent,
                 width,
                 rect.declaration(),
@@ -350,10 +345,16 @@ def run(runner: "SpyreModelRunnerV2") -> None:
     )
     with _set_spyre_compilation_settings(runner.vllm_config), torch.inference_mode():
         widest = None
+        # With declared widths, serving takes no static rectangle of those lengths, but
+        # _dummy_run hides the model's ``spyre_dynamic_width`` and would plan one. Ragged
+        # compiles a graph that is needed anyway and still gives the pooler a plain body.
+        state = getattr(runner, "model_state", None)
+        ranged = bool(getattr(state, "dynamic_ranges", ()))
         for call in calls:
-            hidden_states, sample_hidden_states = _dummy_run(
-                runner, call.num_tokens, call.skip_attn
-            )
+            with state.forced_plan(ragged=True) if ranged else nullcontext():
+                hidden_states, sample_hidden_states = _dummy_run(
+                    runner, call.num_tokens, call.skip_attn
+                )
             if runner.pooling_runner is not None:
                 _warm_pooling(runner, hidden_states)
                 continue

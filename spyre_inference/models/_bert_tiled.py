@@ -20,9 +20,10 @@ row tiles, each layer in trips of ``S`` sequences, attention within the trip. We
 in as loop operands, as in every other ``for_each_tile`` body here. Off such a step
 (ragged, or a length with a static rectangle) each module runs its upstream forward.
 
-The loops spell layer norm as fp32 arithmetic (``_layer_norm_kernel``): torch-spyre rejects
-``F.layer_norm`` inside a ``for_each_tile`` loop, where its element-arrangement exemption,
-keyed on the op name, sees ``while_loop``.
+The loops spell layer norm as arithmetic: torch-spyre rejects ``F.layer_norm`` inside a
+``for_each_tile`` loop, where its element-arrangement exemption, keyed on the op name, sees
+``while_loop``. Mean and variance are fp32 (``_layer_norm_kernel``); weight and bias apply in
+fp16, which is far faster on the card than carrying them in fp32.
 """
 
 from __future__ import annotations
@@ -136,10 +137,10 @@ class SpyreTiledBertLayer(BertLayer):
                 head_dim,
             ).reshape(-1, heads * head_dim)
             x = spyre_linear_t(attn, aw, ab, pad_rows=pad1) + h
-            x = _layer_norm_kernel(x, n1w, n1b, ln1.eps)
+            x = _layer_norm_kernel(x, None, None, ln1.eps) * n1w + n1b
             y = act(spyre_linear_t(x, iw, ib, pad_rows=pad2))
             y = spyre_linear_t(y, ow, ob, pad_rows=pad3) + x
-            return _layer_norm_kernel(y, n2w, n2b, ln2.eps)
+            return _layer_norm_kernel(y, None, None, ln2.eps) * n2w + n2b
 
         weights = (
             proj.q_weight_t,
@@ -199,7 +200,7 @@ def tiled_embedding(
     tile = min(rect.granule, _EMBED_TILE_ROWS)
 
     def norm(e, lw, lb):
-        return _layer_norm_kernel(e, lw, lb, ln.eps)
+        return _layer_norm_kernel(e, None, None, ln.eps) * lw + lb
 
     if token_type_ids is None:
 

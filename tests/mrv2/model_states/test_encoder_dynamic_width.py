@@ -91,6 +91,20 @@ def test_two_sequences_per_trip():
     assert ranges[0].declaration() == {"min": 128, "max": 256, "granularity": 128}
 
 
+@pytest.mark.parametrize(
+    ("max_num_seqs", "want"),
+    [
+        (4, {64: 2, 128: 2, 256: 2, 512: 1, 1024: 1, 2048: 1, 4096: 1}),
+        # Two per trip would leave one size, so these stay ranges at one.
+        (2, {64: 1, 128: 1, 256: 1, 512: 1, 1024: 1, 2048: 1, 4096: 1}),
+    ],
+)
+def test_sequences_per_trip_by_length(max_num_seqs, want):
+    max_model_len, budget, _, buckets = _BGE
+    ranges = _rect_ranges(max_model_len, budget, max_num_seqs, buckets, 0)
+    assert {r.extent: r.seqs_per_trip for r in ranges} == want
+
+
 def test_range_declaration_at_one_sequence_per_trip():
     rect = RectRange(1024, 1, 4)
     assert rect.widths() == [1, 2, 3, 4]
@@ -178,12 +192,17 @@ def test_a_batch_static_rectangles_miss_gets_a_declared_width():
     assert grid.row_mask is plan.row_mask
 
 
-def test_width_rounds_to_the_batch_not_the_body():
+@pytest.mark.parametrize(
+    ("lens", "extent", "width"),
+    # Three sequences: one per trip at 1024, rounded up to two trips of two at 128.
+    [([600, 590, 580], 1024, 3), ([100, 90, 80], 128, 4)],
+)
+def test_width_rounds_to_the_batch_not_the_body(lens, extent, width):
     state = _state()
-    _step(state, make_input_batch([100, 90, 80], num_tokens_after_padding=2048))
-    assert state.encoder_plan.grid == (128, 3, [100, 90, 80])
-    # Batch-pad lanes only up to the width: none here.
-    assert state.encoder_plan.attn_plan.row_mask.shape == (3 * 128, 1)
+    _step(state, make_input_batch(lens, num_tokens_after_padding=4096))
+    assert state.encoder_plan.grid == (extent, width, lens)
+    # Batch-pad lanes only up to the width.
+    assert state.encoder_plan.attn_plan.row_mask.shape == (width * extent, 1)
 
 
 def test_a_model_without_the_tiled_encoder_keeps_static_rectangles():
@@ -210,10 +229,10 @@ def test_a_length_without_a_range_keeps_its_static_rectangle():
 
 def test_forced_declared_width():
     state = _state()
-    with state.forced_plan(rect=(128, 3)):
-        _step(state, make_input_batch([128] * 3, num_tokens_after_padding=384))
-    assert state.encoder_plan.grid == (128, 3, [128] * 3)
-    assert state.encoder_plan.rect_range.extent == 128
+    with state.forced_plan(rect=(512, 3)):
+        _step(state, make_input_batch([512] * 3, num_tokens_after_padding=1536))
+    assert state.encoder_plan.grid == (512, 3, [512] * 3)
+    assert state.encoder_plan.rect_range.extent == 512
     with pytest.raises(ValueError, match="not a declared"), state.forced_plan(rect=(128, 5)):
         pass
 

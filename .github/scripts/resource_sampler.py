@@ -79,19 +79,24 @@ def _read_cgroup_cpu_usec(root: Path) -> int:
 
 
 def _read_cgroup_mem_mb(root: Path) -> float:
-    # working_set = memory.current - memory.stat[inactive_file]
-    v2_current = root / "memory.current"
-    if v2_current.exists():
-        current = int(v2_current.read_text().strip())
-        inactive_file = 0
-        v2_stat = root / "memory.stat"
-        if v2_stat.exists():
-            for line in v2_stat.read_text().splitlines():
-                if line.startswith("inactive_file "):
-                    inactive_file = int(line.split()[1])
-                    break
-        return max(0, current - inactive_file) / 1e6
-    raise OSError(f"memory.current not found under {root}")
+    """Anon and tmpfs memory of the cgroup in MB: what its processes hold, page cache excluded.
+
+    Not the cadvisor working set (memory.current less inactive_file), which keeps *active* page
+    cache: a run that had just read the weights carried that as one floor under all of its tests.
+    """
+    v2_stat = root / "memory.stat"
+    if not v2_stat.exists():
+        raise OSError(f"memory.stat not found under {root}")
+    held, anon_seen = 0, False
+    for line in v2_stat.read_text().splitlines():
+        # shmem as well as anon: the TP workers talk over /dev/shm, which no page cache drop frees.
+        key, _, value = line.partition(" ")
+        if key in ("anon", "shmem"):
+            held += int(value)
+            anon_seen = anon_seen or key == "anon"
+    if not anon_seen:
+        raise OSError(f"anon not found in {v2_stat}")
+    return held / 1e6
 
 
 class ContainerSampler:
@@ -161,7 +166,8 @@ class ContainerSampler:
         prefix = f"{phase}_" if phase else ""
         return {
             f"{prefix}host_cpu_pct_total": _stats(self._cpu_samples),
-            f"{prefix}host_mem_mb": _stats(self._mem_samples),
+            # Renamed off host_mem_mb with the definition: the two are not one series.
+            f"{prefix}host_mem_anon_mb": _stats(self._mem_samples),
         }
 
 

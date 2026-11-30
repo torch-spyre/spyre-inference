@@ -741,13 +741,13 @@ def test_sampler_summary_is_mean_peak_p99(monkeypatch):
     sampler = _sampler(monkeypatch, cpu=[10.0, 20.0, 30.0], mem=[100.0, 200.0, 300.0])
     assert sampler.summary() == {
         "host_cpu_pct_total": {"mean": 20.0, "peak": 30.0, "p99": 30.0},
-        "host_mem_mb": {"mean": 200.0, "peak": 300.0, "p99": 300.0},
+        "host_mem_anon_mb": {"mean": 200.0, "peak": 300.0, "p99": 300.0},
     }
 
 
 def test_sampler_summary_prefixes_the_phase(monkeypatch):
     summary = _sampler(monkeypatch, cpu=[1.0], mem=[2.0]).summary(phase="compile")
-    assert set(summary) == {"compile_host_cpu_pct_total", "compile_host_mem_mb"}
+    assert set(summary) == {"compile_host_cpu_pct_total", "compile_host_mem_anon_mb"}
 
 
 def test_sampler_summary_is_empty_without_samples(monkeypatch):
@@ -776,7 +776,7 @@ def test_write_resource_metrics_writes_one_flat_record_per_stat(tmp_path):
 
 
 def test_write_resource_metrics_omits_an_empty_model(tmp_path):
-    resource_sampler.write_resource_metrics("t", tmp_path, {"host_mem_mb": {"mean": 1.5}})
+    resource_sampler.write_resource_metrics("t", tmp_path, {"host_mem_anon_mb": {"mean": 1.5}})
     (record,) = [
         json.loads(line) for line in (tmp_path / "t.host_resources.json").read_text().splitlines()
     ]
@@ -853,9 +853,31 @@ def test_cgroup_root_of_this_process_has_the_files_the_sampler_reads():
     root = resource_sampler._cgroup_root()
     if not (root / "cpu.stat").exists():
         pytest.skip("no cgroup v2 accounting on this host")
-    assert (root / "memory.current").exists()
+    assert (root / "memory.stat").exists()
     resource_sampler._read_cgroup_cpu_usec(root)
     resource_sampler._read_cgroup_mem_mb(root)
+
+
+_MEM_STAT = "anon 2000000\nfile 90000000000\nactive_file 80000000000\nshmem 1000000\n"
+
+
+def test_read_cgroup_mem_charges_anon_and_shmem_but_no_page_cache(tmp_path):
+    (tmp_path / "memory.stat").write_text(_MEM_STAT)
+    (tmp_path / "memory.current").write_text("90003000000\n")
+    # 3 MB held, under 90 GB of cache the old working set would have counted as this test's own.
+    assert resource_sampler._read_cgroup_mem_mb(tmp_path) == 3.0
+
+
+@pytest.mark.parametrize("stat", ["file 10\n", ""])
+def test_read_cgroup_mem_refuses_a_stat_without_anon(tmp_path, stat):
+    (tmp_path / "memory.stat").write_text(stat)
+    with pytest.raises(OSError, match="anon not found"):
+        resource_sampler._read_cgroup_mem_mb(tmp_path)
+
+
+def test_read_cgroup_mem_needs_memory_stat(tmp_path):
+    with pytest.raises(OSError, match="memory.stat not found"):
+        resource_sampler._read_cgroup_mem_mb(tmp_path)
 
 
 def test_make_sampler_degrades_to_a_noop_without_cgroup_metrics(monkeypatch):

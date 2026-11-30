@@ -211,10 +211,11 @@ export SPYRE_ATTN_NUM_SEQS_BUCKETS=1,4,8      # default: powers of two up to --m
 Warmup records one per-sequence kernel per query bucket and one batched-decode kernel per
 num-sequences bucket.
 
-Above 32 decode sequences the batched kernel puts two entries on each of the card's 32
-cores, and a decode step takes almost twice as long (Gemma-4 26B-A4B, 33 users against 32).
-`SPYRE_DECODE_SPLIT=32` runs such a batch as consecutive groups of 32 through the
-grouped dispatch (needs `SPYRE_JAGGED_DECODE=1`, the default). It is off by default.
+Above 32 decode sequences a per-bucket batched kernel puts two entries on each of the card's
+32 cores, and a decode step takes almost twice as long (Gemma-4 26B-A4B, 33 users against
+32). `SPYRE_DECODE_SPLIT=32` runs such a batch as consecutive groups of 32 through the
+grouped dispatch (needs `SPYRE_JAGGED_DECODE=1`, the default), each group on the kernels its
+size picks, the shared-slot kernels below included. It is off by default.
 
 ### One per-sequence kernel for every page count
 
@@ -248,6 +249,40 @@ compiles one batched kernel per num-sequences bucket. A num-sequences bucket who
 `--max-model-len` fits in one chunk, or any bucket under the conditions above, pads every
 batch to the page count of `--max-model-len` instead. A sliding-window layer pads its
 batches to their power-of-two page count, capped at the pages a one-token window touches.
+
+#### One batched decode kernel for every batch size
+
+Batched decode of up to 64 sequences (or up to `--max-num-seqs`, if that is lower) does not
+compile kernels per num-sequences bucket.
+
+Each chunk of these kernels reads 64 pages, two per core. Each of these reads is a *block
+slot*. A layer group whose per-card KV heads times head size is too wide for two pages per
+core (for example 16 KV heads of 128 at TP1) reads 32, one per core, and serves up to 32
+sequences. So does a KV cache of 64 pages or fewer, since a chunk must not gather the whole
+cache; a cache of 32 pages or fewer runs the per-bucket kernels below instead. The per-bucket kernels above give every sequence the same number of block slots, 32
+divided by the bucket. These kernels share their block slots by length instead, at every step:
+a long sequence gets many, a short one gets few. So a batch runs only as many chunks as all
+its pages need together, not as many as its longest sequence needs.
+
+For example, take one sequence of 235 pages and four of 5 pages. The kernel for the bucket of
+8 sequences gives each sequence 4 block slots, so the batch runs 59 chunks, most of them
+reading nothing but padding. Shared by length over 32 block slots, the long sequence gets 27
+and each short one gets 1, and the batch runs 9 chunks; over 64, it runs 5.
+
+Warmup compiles a single such kernel for all batch sizes up to 64, instead of one per
+num-sequences bucket. It runs every chunk count, from a batch that fits in a single chunk up to
+every sequence at `--max-model-len`.
+
+Every launch of that kernel prepares data on the host for every chunk in its range, so a long
+range costs every call. `SPYRE_ATTN_SHARED_SLOT_MAX_CHUNKS`, 32 by default, caps the range at
+that many chunks; a range that `--max-model-len` and `--max-num-seqs` keep shorter stays as it
+is. A batch that needs more chunks than the cap runs as several calls, whether or not
+`SPYRE_JAGGED_DECODE` is set. A cap below what one sequence at `--max-model-len` needs is raised
+to that, since no call can split a sequence. `0` or below turns the cap off, so the range
+reaches what every sequence at `--max-model-len` needs and a batch never splits.
+
+Batches of more than 64 sequences keep their per-bucket kernels, and sliding-window layers keep
+their KV buckets. These kernels need the same torch-spyre as the dynamic chunk count above.
 
 ## KV cache size
 

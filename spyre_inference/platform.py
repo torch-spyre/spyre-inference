@@ -161,55 +161,18 @@ def _host_machine() -> str:
 _MOE_EXPERT_ATTRS = ("num_experts", "num_local_experts", "n_routed_experts")
 
 
-def _hf_config_has_moe(text_config) -> bool:
-    """Return True when the HF text config describes a MoE model.
-
-    A missing attribute or a value of 0 / 1 is treated as a dense model.
-    """
-    if text_config is None:
-        return False
-    for attr in _MOE_EXPERT_ATTRS:
-        val = getattr(text_config, attr, None)
-        if val is not None and int(val) > 1:
-            return True
-    return False
-
-
-def _padding_active(vllm_config) -> bool:
-    """True when head_dim / intermediate_size padding was applied to the text config.
-
-    Padded models stay on the stock loader: the pad passes wrap
-    ``get_all_weights`` and need full, unsharded, host-resident tensors,
-    which the direct-to-device path does not provide:
-      - TP=1: it yields Spyre-resident tensors, so the pad runs as eager Spyre copies
-        that the backend cannot lower ("no offset-free alternative stick dim for
-        mutation target").
-      - TP>1: shard-on-read slices the tensor before the pad wrapper sees it, so the
-        wrapper's width checks no longer match and the TP narrowing then fails.
-    """
-    model_config = getattr(vllm_config, "model_config", None)
-    text_cfg = getattr(model_config, "hf_text_config", None)
-    return (
-        getattr(text_cfg, "_spyre_orig_head_dim", None) is not None
-        or getattr(text_cfg, "_spyre_orig_intermediate_size", None) is not None
-    )
-
-
 def _spyre_loader_supported(vllm_config) -> bool:
     """Return True when SpyreModelLoader is safe to use for this config.
 
-    Allow-list: only runner_type="generate", unquantized, dense, non-MoE,
-    non-transformers-backend models are supported. Any config outside that set
-    stays on the stock loader until explicitly validated.
+    Allow-list: only runner_type="generate", unquantized, non-transformers-backend models
+    are supported. Any config outside that set stays on the stock loader until explicitly
+    validated.
+
     Excluded:
       - runner_type != "generate": pooling and any future runner types are
         excluded; their host-residency needs are not yet covered (torch-spyre#2971).
       - quantized: FP8 and other quant schemes have their own weight layout logic.
       - transformers backend: uses a different model class hierarchy.
-      - padded head_dim / intermediate_size: the pad passes need the
-        full tensor on the host, but the direct path yields Spyre-resident (TP1)
-        or pre-sharded (TP>1) tensors. Those configs stay on the stock loader.
-      - MoE: dma_moe_expert_weight_to_spyre requires a CPU source tensor.
       - speculative decoding: the draft model is loaded with the target's load_config,
         and drafters such as XPress run host-side ops in load_weights that expect
         host tensors.
@@ -217,6 +180,12 @@ def _spyre_loader_supported(vllm_config) -> bool:
     Supported, and worth knowing about when touching the loader:
       - TP > 1: linear weights are sharded on read (see
         ``model_loader._iter_tp_sharded_weights``).
+      - padded head_dim / intermediate_size: the pad passes need the full tensor on the
+        host, so the loader reads the tensors they rewrite through its host handle, skips
+        shard-on-read for them, and lets vLLM narrow the padded tensor
+        (``model_loader._is_host_loaded``).
+      - MoE: the expert stacks need host-side relayout, so the loader reads them on the host
+        and relays them out per layer (``moe_stream``).
       - multimodal: the language backbone streams direct-to-device; vision-tower and
         projector parameters stay host-loaded (see ``_get_host_loaded_param_names``).
     """
@@ -229,14 +198,9 @@ def _spyre_loader_supported(vllm_config) -> bool:
         return False
     if getattr(vllm_config, "speculative_config", None) is not None:
         return False
-    if (
+    return not (
         hasattr(model_config, "using_transformers_backend")
         and model_config.using_transformers_backend()
-    ):
-        return False
-    return not (
-        _hf_config_has_moe(getattr(model_config, "hf_text_config", None))
-        or _padding_active(vllm_config)
     )
 
 
@@ -528,17 +492,9 @@ class TorchSpyrePlatform(CpuPlatform):
             load_config is not None
             and load_config.load_format == "auto"
             and _host_machine() in _SPYRE_LOADER_DEFAULT_MACHINES
+            and _spyre_loader_supported(vllm_config)
         ):
-            # Padding is normally applied in check_and_update_config, after this hook, so the
-            # gate would not see it. The passes are idempotent: run them first so padded
-            # models stay on the stock loader.
-            from spyre_inference.models.gemma4 import repair_head_dim_access
-
-            repair_head_dim_access(vllm_config.model_config.hf_config)
-            cls._maybe_pad_head_dim(vllm_config)
-            cls._maybe_pad_intermediate_size(vllm_config)
-            if _spyre_loader_supported(vllm_config):
-                load_config.load_format = "spyre"
+            load_config.load_format = "spyre"
 
     @classmethod
     def _apply_pooling_shape_defaults(cls, vllm_config: VllmConfig) -> None:
@@ -1042,8 +998,7 @@ class TorchSpyrePlatform(CpuPlatform):
             raise ValueError("Spyre does not support kv_sharing_fast_prefill.")
 
         # Reject --load-format spyre (explicit, or the POWER default) for configs the loader
-        # doesn't support, instead of failing later inside the loader. The head_dim /
-        # intermediate_size padding above has already run, so it is visible here.
+        # doesn't support, instead of failing later inside the loader.
         load_config = getattr(vllm_config, "load_config", None)
         if (
             load_config is not None
@@ -1052,9 +1007,8 @@ class TorchSpyrePlatform(CpuPlatform):
         ):
             raise ValueError(
                 "--load-format spyre is not supported for this configuration. "
-                "Supported: unquantized, dense, non-MoE, generate-only, "
-                "non-transformers-backend models without head_dim / "
-                "intermediate_size padding or speculative decoding. "
+                "Supported: unquantized, generate-only, "
+                "non-transformers-backend models without speculative decoding. "
                 "Use --load-format auto or --load-format safetensors instead."
             )
 

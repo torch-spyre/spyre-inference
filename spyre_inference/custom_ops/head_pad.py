@@ -178,6 +178,36 @@ def _pad_weight(
     return w
 
 
+# Every name suffix ``_pad_weight`` can rewrite. Keep in sync with it:
+# tests/runtime/test_pad_host_tensors.py fails if they drift apart.
+_PADDED_SUFFIXES = (
+    "qkv_proj.weight",
+    "qkv_proj.bias",
+    "q_proj.weight",
+    "q_proj.bias",
+    "k_proj.weight",
+    "k_proj.bias",
+    "v_proj.weight",
+    "v_proj.bias",
+    "o_proj.weight",
+    "q_norm.weight",
+    "k_norm.weight",
+    "attention.self.query.weight",
+    "attention.self.query.bias",
+    "attention.self.key.weight",
+    "attention.self.key.bias",
+    "attention.self.value.weight",
+    "attention.self.value.bias",
+    "attention.output.dense.weight",
+)
+
+
+def pads_weight(name: str, text_prefix: str | None = None) -> bool:
+    """True when ``_pad_weight`` may transform this checkpoint tensor (name-level only,
+    so it can over-include, which is safe: the tensor is merely read on the host)."""
+    return is_text_weight(name, text_prefix) and name.endswith(_PADDED_SUFFIXES)
+
+
 _SHIM_ATTR = "_spyre_head_dim"
 
 
@@ -333,6 +363,14 @@ def install_head_pad_weight_loader(model_loader, hf_config, model_config=None) -
     text_prefix = text_weight_prefix(model_config)
     if text_prefix is not None:
         logger.debug("Composite model detected; head padding restricted to prefix %r.", text_prefix)
+
+    # Padding needs the full, unsharded tensor on the host: a loader that streams straight
+    # to the device (SpyreModelLoader) reads these tensors through its host handle instead,
+    # so the pad runs on the CPU and TP narrowing happens afterwards.
+    model_loader.host_tensor_predicates = [
+        *getattr(model_loader, "host_tensor_predicates", ()),
+        lambda name: pads_weight(name, text_prefix),
+    ]
 
     original_get_all_weights = model_loader.get_all_weights
 

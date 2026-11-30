@@ -150,9 +150,16 @@ def force_text_backbone(engine_args: EngineArgs, hf_config: PretrainedConfig | N
 
 
 def _fold_gemma4_expert_scale(
-    down_weight: torch.Tensor, experts: slice, scale: torch.Tensor
+    down_weight: torch.Tensor, experts: slice, router: nn.Module
 ) -> torch.Tensor:
-    """Fold Gemma's output scale into a chunk ``experts`` of the source down stack."""
+    """Fold Gemma's output scale into a chunk ``experts`` of the source down stack.
+
+    The scale is read off ``router`` here, not captured when the recipe is configured: a
+    loader may replace parameters after the model is built (``SpyreModelLoader`` swaps
+    non-host ones for device tensors), so an earlier reference would be the init-time
+    ``ones`` and the checkpoint's scale would be silently ignored.
+    """
+    scale = cast(Gemma4Router, router).per_expert_scale
     return down_weight * scale[experts].detach().to(down_weight.dtype).view(-1, 1, 1)
 
 
@@ -164,15 +171,16 @@ def configure_gemma4_moe_layers(layers: Iterable[nn.Module]) -> int:
         experts = getattr(decoder, "experts", None)
         if experts is None:
             continue
+        router = cast(Gemma4Router, decoder.router)
+        # The recipe reads it on the host while folding the down stack, so SpyreModelLoader
+        # must not swap it for a placeholder (see ``_get_host_loaded_param_names``).
+        router.per_expert_scale.spyre_keep_on_host = True  # ty: ignore[invalid-assignment]
         configure_spyre_moe_layer(
             experts.routed_experts,
             SpyreMoERecipe(
                 activation="gelu_tanh",
                 routing="full_softmax",
-                prepare_down_weight=partial(
-                    _fold_gemma4_expert_scale,
-                    scale=cast(Gemma4Router, decoder.router).per_expert_scale,
-                ),
+                prepare_down_weight=partial(_fold_gemma4_expert_scale, router=router),
                 # At 1,024 tokens four experts per trip are slower than one (TP 4 shapes).
                 expert_group=4,
                 expert_group_tokens=(128, 512),

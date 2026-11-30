@@ -233,20 +233,21 @@ def test_moe_recipe_reads_the_decoder_experts_and_router_scale(monkeypatch):
     layer has `experts = None`. A rename must not silently skip the recipe."""
     calls = []
     monkeypatch.setattr(gemma4, "configure_spyre_moe_layer", lambda *a: calls.append(a))
-    scale = torch.tensor([2.0, 3.0])
-    moe = SimpleNamespace(
-        experts=SimpleNamespace(routed_experts="routed"),
-        router=SimpleNamespace(per_expert_scale=scale),
-    )
+    scale = torch.nn.Parameter(torch.tensor([2.0, 3.0]), requires_grad=False)
+    router = torch.nn.Module()
+    router.per_expert_scale = scale
+    moe = SimpleNamespace(experts=SimpleNamespace(routed_experts="routed"), router=router)
 
     assert configure_gemma4_moe_layers([moe, SimpleNamespace(experts=None)]) == 1
     ((routed, recipe),) = calls
     assert routed == "routed"
+    # The recipe reads the scale on the host while folding, so the loader must keep it there.
+    assert scale.spyre_keep_on_host is True
     folded = recipe.prepare_down_weight(torch.ones(2, 1, 1), slice(0, 2))
-    torch.testing.assert_close(folded.flatten(), scale)
+    torch.testing.assert_close(folded.flatten(), scale.detach())
     # Per chunk: a slice of the stack sees the scale of its own experts.
     torch.testing.assert_close(
-        recipe.prepare_down_weight(torch.ones(1, 1, 1), slice(1, 2)).flatten(), scale[1:]
+        recipe.prepare_down_weight(torch.ones(1, 1, 1), slice(1, 2)).flatten(), scale.detach()[1:]
     )
     assert recipe.expert_group == 4
     assert recipe.expert_group_tokens == (128, 512)

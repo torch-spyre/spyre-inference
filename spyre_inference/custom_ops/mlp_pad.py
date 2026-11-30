@@ -144,6 +144,25 @@ def _pad_weight(
     return w
 
 
+# Every name suffix ``_pad_weight`` can rewrite. Keep in sync with it:
+# tests/runtime/test_pad_host_tensors.py fails if they drift apart.
+_PADDED_SUFFIXES = (
+    "gate_up_proj.weight",
+    "gate_up_proj.bias",
+    "gate_proj.weight",
+    "gate_proj.bias",
+    "up_proj.weight",
+    "up_proj.bias",
+    "down_proj.weight",
+)
+
+
+def pads_weight(name: str, text_prefix: str | None = None) -> bool:
+    """True when ``_pad_weight`` may transform this checkpoint tensor (name-level only,
+    so it can over-include, which is safe: the tensor is merely read on the host)."""
+    return is_text_weight(name, text_prefix) and name.endswith(_PADDED_SUFFIXES)
+
+
 def install_mlp_pad_weight_loader(model_loader, hf_config, model_config=None) -> None:
     """Wrap ``model_loader.get_all_weights`` to zero-pad the MLP tensors to ``padded``.
 
@@ -170,6 +189,14 @@ def install_mlp_pad_weight_loader(model_loader, hf_config, model_config=None) ->
     padded = hf_config.intermediate_size
     multipliers = width_multipliers(hf_config)
     text_prefix = text_weight_prefix(model_config)
+
+    # Padding needs the full, unsharded tensor on the host: a loader that streams straight
+    # to the device (SpyreModelLoader) reads these tensors through its host handle instead,
+    # so the pad runs on the CPU and TP narrowing happens afterwards.
+    model_loader.host_tensor_predicates = [
+        *getattr(model_loader, "host_tensor_predicates", ()),
+        lambda name: pads_weight(name, text_prefix),
+    ]
 
     original_get_all_weights = model_loader.get_all_weights
 

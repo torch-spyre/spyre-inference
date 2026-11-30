@@ -184,7 +184,6 @@ def test_spyre_loader_supported_accepts_tp_and_multimodal(kwargs):
         ({"runner_type": "unknown_future_runner"}, "unknown runner type"),
         ({"quantization": "fp8"}, "quantized"),
         ({"transformers_backend": True}, "transformers backend"),
-        ({"moe": True}, "MoE"),
     ],
 )
 def test_spyre_loader_supported_rejects_unsupported(kwargs, description):
@@ -192,14 +191,19 @@ def test_spyre_loader_supported_rejects_unsupported(kwargs, description):
     assert not _spyre_loader_supported(_make_ns(**kwargs)), description
 
 
+def test_spyre_loader_supported_accepts_moe():
+    """MoE configs are supported: expert stacks stream per layer (``moe_stream``)."""
+    assert _spyre_loader_supported(_make_ns(moe=True))
+
+
 def test_platform_load_format_stays_auto_transformers_backend(on_power):
     """load_format stays 'auto' for the transformers backend."""
     assert _make_vllm_config(transformers_backend=True).load_config.load_format == "auto"
 
 
-def test_platform_load_format_stays_auto_moe(on_power):
-    """load_format stays 'auto' for MoE models."""
-    assert _make_vllm_config(moe=True).load_config.load_format == "auto"
+def test_platform_defaults_load_format_to_spyre_moe(on_power):
+    """MoE models take the spyre loader by default on POWER."""
+    assert _make_vllm_config(moe=True).load_config.load_format == "spyre"
 
 
 def test_explicit_spyre_load_format_rejected_for_unsupported_config():
@@ -236,6 +240,18 @@ def test_get_host_loaded_param_names(tp_group):
     assert "dense.weight" not in host_names
 
 
+def test_get_host_loaded_param_names_keeps_marked_params_on_host():
+    """A recipe that reads a parameter on the host marks it ``spyre_keep_on_host``."""
+    model = nn.Module()
+    model.router = nn.Module()
+    model.router.per_expert_scale = nn.Parameter(torch.ones(4))
+    model.router.per_expert_scale.spyre_keep_on_host = True
+    model.dense = nn.Linear(2, 2)
+    host_names = _get_host_loaded_param_names(model)
+    assert "router.per_expert_scale" in host_names
+    assert "dense.weight" not in host_names
+
+
 def test_check_all_weights_loaded_passes_when_complete():
     model = nn.Sequential(nn.Linear(2, 2))
     _check_all_weights_loaded(model, {"0.weight", "0.bias"})
@@ -255,37 +271,35 @@ def test_check_all_weights_loaded_skips_untracked_models():
 
 
 @pytest.mark.parametrize("attr", ["_spyre_orig_head_dim", "_spyre_orig_intermediate_size"])
-def test_spyre_loader_supported_rejects_padded(attr):
+def test_spyre_loader_supported_accepts_padded(attr):
+    """Padding no longer pins a model to the stock loader: the loader reads the tensors the
+    pad passes rewrite on the host (``host_tensor_predicates``)."""
     ns = _make_ns()
     ns.model_config.hf_text_config = SimpleNamespace(**{attr: 16})
-    assert not _spyre_loader_supported(ns)
-
-
-def test_spyre_loader_supported_accepts_unpadded_text_config():
-    ns = _make_ns()
-    ns.model_config.hf_text_config = SimpleNamespace()
     assert _spyre_loader_supported(ns)
 
 
-def test_gate_sees_padding_applied_by_the_hook(monkeypatch, on_power):
-    """The hook must pad before gating, since check_and_update_config runs later."""
+@pytest.mark.parametrize("attr", ["_spyre_orig_head_dim", "_spyre_orig_intermediate_size"])
+def test_spyre_loader_supported_accepts_padded_moe(attr):
+    ns = _make_ns(moe=True)
+    setattr(ns.model_config.hf_text_config, attr, 16)
+    assert _spyre_loader_supported(ns)
+
+
+def test_padded_config_takes_the_power_default(on_power):
+    """A padded dense model gets ``spyre`` by default on POWER, as an unpadded one does."""
     vllm_config = _make_vllm_config()
     vllm_config.load_config.load_format = "auto"
-
-    def fake_pad(cls, config):
-        config.model_config.hf_text_config._spyre_orig_head_dim = 16
-
-    monkeypatch.setattr(TorchSpyrePlatform, "_maybe_pad_head_dim", classmethod(fake_pad))
+    vllm_config.model_config.hf_text_config._spyre_orig_intermediate_size = 160
     TorchSpyrePlatform.apply_config_platform_defaults(vllm_config)
-    assert vllm_config.load_config.load_format == "auto"
+    assert vllm_config.load_config.load_format == "spyre"
 
 
-def test_explicit_spyre_load_format_rejected_for_padded_config():
+def test_explicit_spyre_load_format_accepts_padded_config():
     vllm_config = _make_vllm_config()
     vllm_config.model_config.hf_text_config._spyre_orig_intermediate_size = 160
     vllm_config.load_config.load_format = "spyre"
-    with pytest.raises(ValueError, match="--load-format spyre is not supported"):
-        TorchSpyrePlatform.check_and_update_config(vllm_config)
+    TorchSpyrePlatform.check_and_update_config(vllm_config)
 
 
 class _FakeMultimodal(nn.Module):

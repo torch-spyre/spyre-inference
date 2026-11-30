@@ -72,7 +72,32 @@ CASES = {
             "batch": (PROMPTS, [48, 40, 24, 32, 36, 28, 20, 16]),
         },
     ),
+    # The CI shape: cheap, but still exercises the TP4-only paths (the
+    # sharded-vocabulary gather and the TP-scaled batch cap).
     "gemma4_tp4": dict(
+        target="google/gemma-4-26B-A4B-it",
+        target_revision="4d7ae4984b7db7de8f8457170b3f1a419ee76d52",
+        draft="makora-ai/gemma4-26b-a4b-dspark",
+        draft_revision="e6f739231e892fe4512c470136490d5441ffe62f",
+        engine=dict(
+            max_model_len=2048,
+            max_num_seqs=8,
+            max_num_batched_tokens=56,
+            compilation_config={"compile_sizes": [1, 7, 14, 28, 56]},
+            tensor_parallel_size=4,
+            gemma4_text_backbone=True,
+        ),
+        env={"SPYRE_ATTN_QUERY_BUCKETS": "1,7,14,28,56"},
+        batches={
+            "batch": (PROMPTS, [48, 40, 24, 32, 36, 28, 20, 16]),
+            # A long prompt in the largest KV bucket.
+            "very_long": ([_number_list(390)], [16]),
+        },
+    ),
+    # The 32k production shape; run explicitly with SPYRE_E2E_TP4_PRODUCTION=1
+    # (the 150-minute CI leg budget cannot fit two 26B engines at 32k).
+    "gemma4_tp4_production": dict(
+        production=True,
         target="google/gemma-4-26B-A4B-it",
         target_revision="4d7ae4984b7db7de8f8457170b3f1a419ee76d52",
         draft="makora-ai/gemma4-26b-a4b-dspark",
@@ -91,8 +116,8 @@ CASES = {
         },
         batches={
             "batch": (PROMPTS, [48, 40, 24, 32, 36, 28, 20, 16]),
-            # A prompt near the context cap, where drafting must stop cleanly.
-            "very_long": ([_number_list(6500)], [16]),
+            # A long prompt in the largest KV bucket.
+            "very_long": ([_number_list(5400)], [16]),
         },
     ),
 }
@@ -129,6 +154,7 @@ def _engine_outputs(case_name: str, speculative: bool) -> dict:
         params = [SamplingParams(temperature=0.0, max_tokens=n, ignore_eos=True) for n in limits]
         results = llm.generate(prompts, params)
         outputs[name] = [list(r.outputs[0].token_ids) for r in results]
+        outputs[name + "_prompt_len"] = [len(r.prompt_token_ids) for r in results]
     metrics = {m.name: getattr(m, "value", None) for m in llm.get_metrics()}
     outputs["drafted"] = metrics.get("vllm:spec_decode_num_draft_tokens")
     outputs["accepted"] = metrics.get("vllm:spec_decode_num_accepted_tokens")
@@ -152,7 +178,6 @@ def _both_engines(case_name: str) -> dict:
 def _generate(case_name: str) -> dict:
     env = {
         **os.environ,
-        "SPYRE_ATTN_KV_LAYOUT": "head_major",
         "SPYRE_COMPILE_GUARD": "error",
         "VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS": "36000",
         **CASES[case_name]["env"],
@@ -169,18 +194,29 @@ def _generate(case_name: str) -> dict:
     return json.loads(lines[-1].removeprefix("RESULT "))
 
 
+def _case_params():
+    """Multi-card cases carry the 4-card mark so the dedicated spyre_pf_x4 CI
+    job collects them; the 1-card quality shards collect them and skip on
+    device count. Production-shaped cases run only when asked for explicitly."""
+    params = []
+    for name, case in CASES.items():
+        marks = []
+        if "tensor_parallel_size" in case["engine"]:
+            marks.append(pytest.mark.distributed_tp4)
+        if case.get("production"):
+            marks.append(
+                pytest.mark.skipif(
+                    not os.environ.get("SPYRE_E2E_TP4_PRODUCTION"),
+                    reason="production shape; set SPYRE_E2E_TP4_PRODUCTION=1 "
+                    "(CI runs the slim TP4 case)",
+                )
+            )
+        params.append(pytest.param(name, marks=marks) if marks else name)
+    return params
+
+
 @pytest.mark.timeout(7200)
-# Multi-card cases carry the 4-card mark so the dedicated spyre_pf_x4 CI job
-# collects them; the 1-card quality shards collect them and skip on device count.
-@pytest.mark.parametrize(
-    "case_name",
-    [
-        pytest.param(name, marks=pytest.mark.distributed_tp4)
-        if "tensor_parallel_size" in CASES[name]["engine"]
-        else name
-        for name in CASES
-    ],
-)
+@pytest.mark.parametrize("case_name", _case_params())
 def test_dspark_on_v2_matches_the_target_alone(case_name):
     from spyre_testing_plugin.pytest_plugin import spyre_device_count, spyre_hardware_present
 
@@ -193,6 +229,12 @@ def test_dspark_on_v2_matches_the_target_alone(case_name):
     for name in CASES[case_name]["batches"]:
         assert speculative[name] == reference[name], name
     assert speculative["drafted"] and speculative["accepted"] > 0, speculative
+    if "very_long" in CASES[case_name]["batches"]:
+        # Tokenizer drift must fail here with counts, not as a rejected
+        # request inside the engine.
+        prompt_len = speculative["very_long_prompt_len"][0]
+        cap = CASES[case_name]["engine"]["max_model_len"]
+        assert cap // 2 <= prompt_len <= cap - 100, prompt_len
 
 
 if __name__ == "__main__":

@@ -89,7 +89,11 @@ def _host_side_sharing_comparison():
             return True
         if draft is None or target is None:
             return False
-        return torch.equal(draft.weight, convert(target.weight, device="cpu"))
+        # Device fp16 is stored as DL16, so a host copy of a device tensor is
+        # rounded; round the draft's copy the same way or identical weights
+        # compare unequal and the shared table is duplicated on device.
+        host_draft = convert(convert(draft.weight, device="spyre"), device="cpu")
+        return torch.equal(host_draft, convert(target.weight, device="cpu"))
 
     eagle_utils._should_share = host_side  # ty: ignore[invalid-assignment]
     try:

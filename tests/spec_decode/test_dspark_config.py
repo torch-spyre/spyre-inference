@@ -200,19 +200,25 @@ def test_dspark_accepts_tensor_parallelism_and_probabilistic_sampling(config):
     validate_dspark_config(config)
 
 
+@pytest.mark.parametrize("tp", [2, 8])
+def test_tensor_parallelism_is_restricted_to_the_run_shapes(config, tp):
+    config.parallel_config.tensor_parallel_size = tp
+    with pytest.raises(ValueError, match="tensor_parallel_size 1 or 4"):
+        validate_dspark_config(config)
+
+
 @pytest.mark.parametrize(
     "tp,seqs,accepted",
     [
         (1, MAX_DRAFT_BATCH_PER_RANK, True),
         (1, MAX_DRAFT_BATCH_PER_RANK + 1, False),
-        (2, MAX_DRAFT_BATCH_PER_RANK * 2, True),
         (4, MAX_DRAFT_BATCH_PER_RANK * 4, True),
         (4, MAX_DRAFT_BATCH_PER_RANK * 4 + 1, False),
     ],
 )
 def test_the_batch_cap_grows_with_tensor_parallelism(config, tp, seqs, accepted):
-    # TP replicates the batch on every rank; the cap tracks the validated
-    # shapes: 8 requests at TP1, 32 at the TP4 production shape.
+    # TP replicates the batch on every rank; the cap tracks the run shapes:
+    # 8 requests at TP1, 32 at TP4.
     config.parallel_config.tensor_parallel_size = tp
     config.scheduler_config.max_num_seqs = seqs
     config.scheduler_config.max_num_batched_tokens = 7 * seqs

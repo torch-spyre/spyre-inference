@@ -18,7 +18,7 @@ import pytest
 import torch
 
 from spyre_inference.v1.spec_decode.config import (
-    MAX_DRAFT_BATCH_PER_RANK,
+    MAX_DFLASH_BATCH_SIZE,
     normalize_speculative_config,
     validate_dflash_config,
 )
@@ -119,7 +119,7 @@ def config():
     )
 
 
-@pytest.mark.parametrize("batch", [1, 2, 3, 4, 5, 6, 7, 8])
+@pytest.mark.parametrize("batch", [1, 2, 3, 4])
 def test_published_contract_is_accepted(config, batch):
     config.scheduler_config.max_num_seqs = batch
     config.scheduler_config.max_num_batched_tokens = 16 * batch
@@ -280,7 +280,7 @@ def test_incompatible_checkpoint_or_serving_configuration_fails_early(config, in
     elif invalid == "prefix_cache":
         config.cache_config.enable_prefix_caching = True
     elif invalid == "batch":
-        config.scheduler_config.max_num_seqs = MAX_DRAFT_BATCH_PER_RANK + 1
+        config.scheduler_config.max_num_seqs = MAX_DFLASH_BATCH_SIZE + 1
     elif invalid == "tp":
         config.parallel_config.tensor_parallel_size = 2
     elif invalid == "sampling":
@@ -299,7 +299,7 @@ def test_incompatible_checkpoint_or_serving_configuration_fails_early(config, in
 
 @pytest.mark.parametrize(
     "batch,budget",
-    [(1, 15), (2, 16), (2, 31), (3, 47), (4, 63), (8, 127)],
+    [(1, 15), (2, 16), (2, 31), (3, 47), (4, 63)],
 )
 def test_draft_batch_requires_enough_token_capacity(config, batch, budget):
     config.scheduler_config.max_num_seqs = batch
@@ -308,7 +308,7 @@ def test_draft_batch_requires_enough_token_capacity(config, batch, budget):
         validate_dflash_config(config)
 
 
-@pytest.mark.parametrize("batch,budget", [(1, 16), (2, 32), (3, 48), (4, 64), (8, 128)])
+@pytest.mark.parametrize("batch,budget", [(1, 16), (2, 32), (3, 48), (4, 64)])
 def test_the_token_budget_covers_every_verified_row(config, batch, budget):
     config.scheduler_config.max_num_seqs = batch
     config.scheduler_config.max_num_batched_tokens = budget

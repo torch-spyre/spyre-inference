@@ -5,10 +5,10 @@ the target model verify the proposals. The experimental Spyre integration loads
 published XPress checkpoints directly for Qwen3-8B and Gemma 4 26B A4B;
 checkpoint conversion is not required.
 
-Supported configuration: compiled FP16, unquantized weights, TP=1, PP=1, up to eight
+Supported configuration: compiled FP16, unquantized weights, TP=1, PP=1, up to four
 active requests, and prefix caching disabled. The checkpoint fixes the block at one anchor plus 15 proposals.
-The eight-request cap is the shared draft-family limit; the largest XPress
-batches validated on Spyre so far are four.
+The four-request cap reflects the batches validated on Spyre so far. Larger
+batches require additional device validation before raising this limit.
 
 ## Run Qwen3-8B
 
@@ -34,16 +34,15 @@ three together. A full
 verification round needs at least 16 budgeted tokens, one per verified row;
 the adapter rejects a smaller budget.
 
-For up to eight concurrent requests, set `--max-num-seqs 8`,
+For up to four concurrent requests, set `--max-num-seqs 4`,
 `--max-num-batched-tokens 128`, and
 `--compilation-config '{"compile_sizes": [1, 16, 32, 64, 128]}'`.
 Set `SPYRE_ATTN_QUERY_BUCKETS=1,16,64,128` for this token budget.
 Set `SPYRE_MAX_NUM_PARTIAL_PREFILLS=4` to allow four partial prefills.
-The draft body uses batches of 1, 2, 4 or 8; other active counts pad up.
+The draft body uses batches of 1, 2, or 4; three active requests pad to four.
 Each request retains its own accepted context, page table, and output limit.
 
-The batch-four PR test uses these settings at `--max-num-seqs 4`. Trunk CI
-additionally covers default
+The batch-four PR test uses these settings. Trunk CI additionally covers default
 attention buckets, compilation sizes and the default single partial prefill.
 
 | Maximum requests | Minimum token budget |
@@ -52,7 +51,6 @@ attention buckets, compilation sizes and the default single partial prefill.
 | 2 | 32 |
 | 3 | 48 |
 | 4 | 64 |
-| 8 | 128 |
 
 ## Run Gemma 4 26B A4B
 

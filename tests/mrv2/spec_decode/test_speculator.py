@@ -282,37 +282,49 @@ def test_dspark_resolves_through_the_spyre_dflash_overrides():
 
 def test_dspark_loads_with_a_host_side_sharing_comparison(monkeypatch):
     """The only load_draft_model override: the target's embedding is already on
-    Spyre when upstream compares it with the draft's host copy, so the wrapper
-    routes the target weight through convert to the host for torch.equal."""
+    Spyre when upstream compares it with the draft's host copy. Device fp16 is
+    stored as DL16, so a host copy of a device tensor comes back rounded; the
+    comparison must round the draft's copy the same way or identical weights
+    compare unequal and the shared table is duplicated on device."""
     import torch.nn as nn
     from vllm.v1.worker.gpu.spec_decode.eagle import utils as eagle_utils
 
     from spyre_inference.v1.worker.spyre import dspark as dspark_module
 
-    converted = []
-    monkeypatch.setattr(
-        dspark_module, "convert", lambda tensor, device=None: converted.append(device) or tensor
-    )
-    equal_args = []
-    monkeypatch.setattr(
-        dspark_module.torch, "equal", lambda a, b: equal_args.append((a, b)) or True
-    )
+    on_device = set()
+
+    def fake_convert(tensor, device=None, dtype=None):
+        if device == "spyre":
+            on_device.add(tensor.data_ptr())
+            return tensor
+        if tensor.data_ptr() in on_device:
+            # A device->host copy is DL16-rounded; quantize to a 6-bit fraction.
+            return (torch.round(tensor.float() * 64) / 64).half()
+        return tensor
+
+    monkeypatch.setattr(dspark_module, "convert", fake_convert)
 
     class Owner(nn.Module):
         def __init__(self, weight):
             super().__init__()
             self.weight = nn.Parameter(weight)
 
-    draft, target = Owner(torch.zeros(2, 2)), Owner(torch.ones(2, 2))
+    torch.manual_seed(0)
+    weight = (torch.randn(64, 32) * 0.5).half()
+    draft, target = Owner(weight.clone()), Owner(weight.clone())
     draft.has_own_embed_tokens = True
+    fake_convert(target.weight, device="spyre")  # the loader placed the target
 
     original = eagle_utils._should_share
     with dspark_module._host_side_sharing_comparison():
         assert eagle_utils._should_share is not original
+        # Identical weights share despite the lossy device round trip.
         assert eagle_utils._should_share(draft, "has_own_embed_tokens", draft, target)
     assert eagle_utils._should_share is original
-    assert converted == ["cpu"]
-    assert equal_args == [(draft.weight, target.weight)]
+
+    draft.weight.data += 0.5
+    with dspark_module._host_side_sharing_comparison():
+        assert not eagle_utils._should_share(draft, "has_own_embed_tokens", draft, target)
     # Without the flag, sharing is unconditional and nothing is compared.
     draft.has_own_embed_tokens = False
     assert eagle_utils._should_share(draft, "has_own_embed_tokens", draft, target)

@@ -14,6 +14,7 @@
 
 import torch
 
+MAX_DFLASH_BATCH_SIZE = 4
 MAX_DRAFT_BATCH_PER_RANK = 8
 
 
@@ -24,8 +25,10 @@ def normalize_speculative_config(engine_args) -> None:
     method = spec.get("method")
     if method is None:
         model = str(spec.get("model", "")).lower()
-        # Match vLLM's name-based detection before it applies cache defaults.
-        if "dflash" in model and "eagle-" not in model and "eagle3" not in model:
+        # vLLM's own detection checks the EAGLE names first; leave those to it.
+        if "eagle-" in model or "eagle3" in model:
+            return
+        if "dflash" in model:
             method = "dflash"
         elif "dspark" in model:
             method = "dspark"
@@ -51,13 +54,8 @@ def _validate_serving_constraints(config, spec, name: str) -> None:
         or spec.draft_model_config.quantization is not None
     ):
         raise ValueError(f"{name} currently requires unquantized target and draft weights")
-    # TP replicates the request batch on every rank; the cap grows with TP
-    # because 8 requests at TP1 and 32 at TP4 are the shapes validated on Spyre.
-    max_seqs = MAX_DRAFT_BATCH_PER_RANK * parallel.tensor_parallel_size
-    if parallel.pipeline_parallel_size != 1 or (
-        not 1 <= config.scheduler_config.max_num_seqs <= max_seqs
-    ):
-        raise ValueError(f"{name} currently requires PP=1 and max_num_seqs<={max_seqs}")
+    if parallel.pipeline_parallel_size != 1:
+        raise ValueError(f"{name} currently requires PP=1")
     if config.cache_config.enable_prefix_caching:
         raise ValueError(
             f"Disable prefix caching for {name}: draft context needs every target state"
@@ -93,6 +91,10 @@ def validate_dflash_config(config) -> None:
         )
     if config.parallel_config.tensor_parallel_size != 1:
         raise ValueError("Spyre DFlash/XPress currently requires TP=1")
+    if not 1 <= config.scheduler_config.max_num_seqs <= MAX_DFLASH_BATCH_SIZE:
+        raise ValueError(
+            f"Spyre DFlash/XPress currently requires max_num_seqs<={MAX_DFLASH_BATCH_SIZE}"
+        )
     _validate_serving_constraints(config, spec, "Spyre DFlash/XPress")
     if spec.draft_sample_method != "greedy":
         raise ValueError("Spyre DFlash/XPress currently uses greedy proposals")
@@ -159,7 +161,14 @@ def validate_dspark_config(config) -> None:
             f"Unsupported Spyre DSpark draft architecture: "
             f"{spec.draft_model_config.architecture}. Supported: Qwen3DSparkModel"
         )
+    if config.parallel_config.tensor_parallel_size not in (1, 4):
+        raise ValueError("Spyre DSpark currently requires tensor_parallel_size 1 or 4")
     _validate_serving_constraints(config, spec, "Spyre DSpark")
+    # TP replicates the request batch on every rank; the cap grows with TP:
+    # 8 requests at TP1, 32 at TP4.
+    max_seqs = MAX_DRAFT_BATCH_PER_RANK * config.parallel_config.tensor_parallel_size
+    if not 1 <= config.scheduler_config.max_num_seqs <= max_seqs:
+        raise ValueError(f"Spyre DSpark currently requires max_num_seqs<={max_seqs}")
     target = config.model_config.hf_text_config
     if draft.hidden_size != target.hidden_size or draft.vocab_size != target.vocab_size:
         raise ValueError("The draft must share the target hidden size and full input vocabulary")

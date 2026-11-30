@@ -22,6 +22,7 @@ import importlib.util
 import json
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -95,6 +96,86 @@ def test_server_startup_is_recorded(tmp_path):
     assert d["clock"] == "monotonic"
 
 
+# ── merging profile_hooks' per-process phase boundaries ──
+
+
+def _marks(*rows):
+    return "".join(json.dumps({"t": t, "phase": p, "pid": i}) + "\n" for t, p, i in rows)
+
+
+def _phases_of(results_dir, name="t"):
+    return json.loads((Path(results_dir) / name / "phases.json").read_text())["phases"]
+
+
+def _dur(phase):
+    return round(phase["t_end"] - phase["t_start"], 3)
+
+
+def test_worker_boundaries_become_spans_beside_the_harness_ones(tmp_path):
+    rec = _rec(tmp_path)
+    rec.mark("load")
+    rec.profile_dir.mkdir(parents=True)
+    t0 = time.time()
+    (rec.profile_dir / "phases.7.jsonl").write_text(
+        _marks(
+            (t0, "weight_load", 7),
+            (t0 + 2, "compile_warmup", 7),
+            (t0 + 5, "ready", 7),
+        )
+    )
+    rec.write()
+    phases = _phases_of(tmp_path)
+    worker = {p["name"]: p for p in phases if p["source"] == "worker"}
+    assert [p["name"] for p in phases if p["source"] == "harness"] == ["load"]
+    # The wall -> monotonic shift is one subtraction, so a span keeps its duration.
+    assert _dur(worker["weight_load"]) == 2.0
+    assert _dur(worker["compile_warmup"]) == 3.0
+    assert worker["ready"]["t_end"] is None, "nobody closed the last phase"
+
+
+def test_a_phase_runs_from_the_first_rank_in_to_the_last_rank_out(tmp_path):
+    rec = _rec(tmp_path)
+    rec.profile_dir.mkdir(parents=True)
+    t0 = time.time()
+    (rec.profile_dir / "phases.1.jsonl").write_text(
+        _marks((t0, "weight_load", 1), (t0 + 2, "ready", 1))
+    )
+    (rec.profile_dir / "phases.2.jsonl").write_text(
+        _marks((t0 + 1, "weight_load", 2), (t0 + 6, "ready", 2))
+    )
+    rec.write()
+    wl = next(p for p in _phases_of(tmp_path) if p["name"] == "weight_load")
+    assert _dur(wl) == 6.0, "the slowest rank bounds the phase"
+
+
+def test_malformed_worker_marks_are_skipped_not_raised(tmp_path):
+    rec = _rec(tmp_path)
+    rec.profile_dir.mkdir(parents=True)
+    t0 = time.time()
+    (rec.profile_dir / "phases.3.jsonl").write_text(
+        "not json\n"
+        + json.dumps({"t": float("inf"), "phase": "infinite"})
+        + "\n"
+        + json.dumps({"t": t0, "phase": ""})
+        + "\n"
+        + json.dumps({"t": None, "phase": "no_time"})
+        + "\n"
+        + _marks((t0, "weight_load", 3), (t0 + 1, "ready", 3))
+    )
+    rec.write()
+    assert {p["name"] for p in _phases_of(tmp_path) if p["source"] == "worker"} == {
+        "weight_load",
+        "ready",
+    }
+
+
+def test_no_worker_files_leaves_the_harness_phases_alone(tmp_path):
+    rec = _rec(tmp_path)
+    rec.mark("load")
+    rec.write()
+    assert [p["name"] for p in _phases_of(tmp_path)] == ["load"]
+
+
 # ── the child's environment ──
 
 
@@ -148,6 +229,7 @@ def test_knobs_leave_out_what_does_not_steer_the_stack(tmp_path):
         "SPYRE_DEVICES": "0",
         bench_support.COMPILE_SUMMARY_VAR: str(tmp_path / "t" / "compile"),
         bench_support.TIMING_VAR: "1",
+        bench_support.PROFILE_DIR_VAR: str(tmp_path / "t" / "profile"),
     }
 
 

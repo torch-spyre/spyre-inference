@@ -18,7 +18,7 @@ Per test, under ``<results-dir>/<test_name>/`` -- a subdirectory, so the ingest'
 top-level ``*.json`` glob never sees these and no result row changes:
 
     env.json             what machine, which cards, which knobs, which image
-    phases.json          how long each phase of the run took
+    phases.json          how long each phase of the run took, harness and worker
     compile_summary.json the per-process torch-spyre summaries, merged
 
 Every writer swallows its own errors: a missing record must never fail a
@@ -34,6 +34,7 @@ import functools
 import glob
 import json
 import logging
+import math
 import os
 import platform
 import re
@@ -56,6 +57,8 @@ COMPILE_SUMMARY_VAR = "TORCH_SPYRE_COMPILE_SUMMARY_DIR"
 # Its total_s and passes come from the frontend timing recorder, which that
 # variable alone does not switch on.
 TIMING_VAR = "TORCH_SPYRE_TIMING"
+# profile_hooks writes phases.<pid>.jsonl and engine.<pid>.json into this directory.
+PROFILE_DIR_VAR = "SPYRE_PROFILE_DIR"
 
 
 def _read(path: str, field: str, missing: dict) -> str | None:
@@ -225,9 +228,10 @@ class Recorder:
         self._phases: list[dict] = []
         self._server_startup_sec: float | None = None
         self.compile_dir = self.dir / "compile"
+        self.profile_dir = self.dir / "profile"
 
     def child_env(self, env: dict) -> None:
-        """Point the benchmarked process at this test's compile-summary directory, in place.
+        """Point the benchmarked process at this test's sidecar directories, in place.
 
         setdefault, not assignment: an operator who exported either variable meant it.
 
@@ -237,6 +241,7 @@ class Recorder:
         """
         env.setdefault(COMPILE_SUMMARY_VAR, str(self.compile_dir))
         env.setdefault(TIMING_VAR, "1")
+        env.setdefault(PROFILE_DIR_VAR, str(self.profile_dir))
         self._child_env = env
 
     def mark(self, name: str | None) -> None:
@@ -269,18 +274,64 @@ class Recorder:
             merged["n_processes"] = len(files)
             _write_json(self.dir / "compile_summary.json", merged)
 
+    def _worker_phases(self, wall_offset: float) -> list[dict]:
+        """The workers' own boundaries as spans on this recorder's monotonic clock.
+
+        profile_hooks appends one wall-clock transition per line, one file per TP
+        worker. Consecutive transitions bound a phase; across workers a phase runs
+        from the first rank to enter it to the last to leave, which is the span the
+        wall clock saw. A phase nobody closed keeps t_end None, as an open harness
+        phase does.
+        """
+        bounds: dict[str, list] = {}
+        files = sorted(self.profile_dir.glob("phases.*.jsonl"))
+        for f in files:
+            try:
+                lines = f.read_text().splitlines()
+            except OSError:
+                continue
+            marks = []
+            for line in lines:
+                try:
+                    m = json.loads(line)
+                except ValueError:
+                    continue
+                t, phase = m.get("t"), m.get("phase")
+                num = isinstance(t, (int, float)) and not isinstance(t, bool)
+                if num and math.isfinite(t) and isinstance(phase, str) and phase:
+                    marks.append((float(t) - wall_offset, phase))
+            marks.sort(key=lambda m: m[0])
+            for i, (start, phase) in enumerate(marks):
+                end = marks[i + 1][0] if i + 1 < len(marks) else None
+                # The envelope across ranks, not one rank's view; a closed end wins.
+                lo, hi = bounds.get(phase, [start, end])
+                if end is not None and (hi is None or end > hi):
+                    hi = end
+                bounds[phase] = [min(lo, start), hi]
+        out = [
+            {"name": n, "t_start": lo, "t_end": hi, "source": "worker"}
+            for n, (lo, hi) in bounds.items()
+        ]
+        out.sort(key=lambda p: p["t_start"])
+        if files:
+            log.info("Merged worker phases from %d process(es)", len(files))
+        return out
+
     def write(self) -> None:
         """Write env, phases and the merged compile summary; never raises."""
         self.mark(None)
         try:
             _write_json(self.dir / "env.json", {**self._env, "knobs": _knobs(self._child_env)})
+            offset = time.time() - time.monotonic()
+            harness = [{**p, "source": "harness"} for p in self._phases]
             _write_json(
                 self.dir / "phases.json",
                 {
-                    "phases": self._phases,
+                    # One list, one clock; `source` says which spans nest inside which.
+                    "phases": harness + self._worker_phases(offset),
                     "server_startup_sec": self._server_startup_sec,
                     "clock": "monotonic",
-                    "wall_offset_s": time.time() - time.monotonic(),
+                    "wall_offset_s": offset,
                 },
             )
             self._write_compile_summary()

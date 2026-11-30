@@ -233,6 +233,33 @@ def test_knobs_leave_out_what_does_not_steer_the_stack(tmp_path):
     }
 
 
+def test_knobs_leave_out_the_services_kubernetes_injects(tmp_path):
+    """Half a pod's SPYRE_/VLLM_ variables are Service addresses, and cluster IPs are not knobs."""
+    rec = _rec(tmp_path)
+    rec.child_env(
+        {
+            "SPYRE_GRAFANA_SERVICE_HOST": "172.30.9.129",
+            "SPYRE_GRAFANA_SERVICE_PORT": "3000",
+            "SPYRE_GRAFANA_SERVICE_PORT_SERVICE": "3000",
+            "SPYRE_GRAFANA_PORT": "tcp://172.30.9.129:3000",
+            "SPYRE_GRAFANA_PORT_3000_TCP": "tcp://172.30.9.129:3000",
+            "SPYRE_GRAFANA_PORT_3000_TCP_ADDR": "172.30.9.129",
+            "SPYRE_GRAFANA_PORT_3000_TCP_PORT": "3000",
+            "SPYRE_GRAFANA_PORT_3000_TCP_PROTO": "tcp",
+            "VLLM_BENCH_SPYRE_SVC_SERVICE_PORT_HTTP": "3000",
+            # Kept: a port a run chose is a knob, unlike a Service address it was handed.
+            "VLLM_PORT": "8000",
+            "SPYRE_DEVICES": "0",
+        }
+    )
+    rec.write()
+    knobs = _knobs_of(tmp_path)
+    assert {k for k in knobs if "172.30" in knobs[k]} == set()
+    assert knobs["VLLM_PORT"] == "8000"
+    assert knobs["SPYRE_DEVICES"] == "0"
+    assert [k for k in knobs if "GRAFANA" in k or "_SVC_" in k] == []
+
+
 # ── merging torch-spyre's per-process summaries ──
 
 

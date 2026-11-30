@@ -155,13 +155,25 @@ def _cards_on_host() -> int:
     return sum(_spyre_class(d) is not None for d in glob.glob(f"{PCI_DEVICES}/*"))
 
 
+# Kubernetes injects these per Service in the namespace (SPYRE_GRAFANA_SERVICE_HOST,
+# VLLM_BENCH_SPYRE_SVC_PORT_3000_TCP_ADDR): they pass the prefix filter and hold cluster IPs.
+_SERVICE_VAR = re.compile(r"_SERVICE_(HOST|PORT)(_[A-Z0-9_]+)?$|_PORT_\d+_(TCP|UDP)(_[A-Z]+)?$")
+
+
 def _knobs(env) -> dict[str, str]:
     """The variables that change what the stack does, out of the env a benchmark will run with."""
     prefixes = (
         "AIU", "SPYRE_", "TORCH_SPYRE", "TORCH_SENDNN", "VLLM_", "FLEX_", "DXP_", "LX_",
         "SENLIB", "OMP_", "DT", "TORCHINDUCTOR",
     )  # fmt: skip
-    return {k: v for k, v in sorted(env.items()) if k == "SENCORES" or k.startswith(prefixes)}
+    return {
+        k: v
+        for k, v in sorted(env.items())
+        if (k == "SENCORES" or k.startswith(prefixes))
+        and not _SERVICE_VAR.search(k)
+        # The bare FOO_PORT form by its value, so a real VLLM_PORT=8000 is still a knob.
+        and not (k.endswith("_PORT") and str(v).startswith(("tcp://", "udp://")))
+    }
 
 
 @functools.cache

@@ -534,6 +534,10 @@ class TestSharedSlotDecode:
     def _declarable(self, monkeypatch):
         from torch_spyre._inductor import config as ts_config
 
+        # The derived range, without the default chunk cap; TestSharedSlotChunkCap covers it.
+        monkeypatch.setenv("SPYRE_ATTN_SHARED_SLOT_MAX_CHUNKS", "0")
+        envs.clear_env_cache()
+
         # Restores the limits the bucketer sets. Not monkeypatch: its undo deletes a
         # config-module entry, hiding it for later tests.
         with ts_config.patch(min_reserved_dim_size=8, max_buckets=32):
@@ -649,6 +653,10 @@ class TestSharedSlotWidth:
     def _declarable(self, monkeypatch):
         from torch_spyre._inductor import config as ts_config
 
+        # The derived range, without the default chunk cap; TestSharedSlotChunkCap covers it.
+        monkeypatch.setenv("SPYRE_ATTN_SHARED_SLOT_MAX_CHUNKS", "0")
+        envs.clear_env_cache()
+
         with ts_config.patch(min_reserved_dim_size=8, max_buckets=32):
             yield
 
@@ -718,7 +726,9 @@ class TestSharedSlotChunkCap:
 
     @staticmethod
     def _bucketer(monkeypatch, cap):
-        if cap is not None:
+        if cap is None:
+            monkeypatch.delenv("SPYRE_ATTN_SHARED_SLOT_MAX_CHUNKS", raising=False)
+        else:
             monkeypatch.setenv("SPYRE_ATTN_SHARED_SLOT_MAX_CHUNKS", str(cap))
         envs.clear_env_cache()
         # 512 pages; 32 sequences of 2 block slots each need 256 chunks at max_model_len.
@@ -728,8 +738,16 @@ class TestSharedSlotChunkCap:
             kv_row=NARROW_KV_ROW,
         )
 
-    def test_unset_derives_the_range_from_max_model_len_and_max_num_seqs(self, monkeypatch):
+    def test_unset_caps_the_range_at_32(self, monkeypatch):
         b = self._bucketer(monkeypatch, None)
+        assert b.shared_slot_chunk_range == {"min": 1, "max": 32, "granularity": 1}
+        assert b.splits_shared_slot_calls
+
+    @pytest.mark.parametrize("cap", [0, -1])
+    def test_0_or_below_derives_the_range_from_max_model_len_and_max_num_seqs(
+        self, monkeypatch, cap
+    ):
+        b = self._bucketer(monkeypatch, cap)
         assert b.shared_slot_chunk_range == {"min": 1, "max": 256, "granularity": 1}
         assert not b.splits_shared_slot_calls
 
@@ -749,12 +767,9 @@ class TestSharedSlotChunkCap:
         assert {len(g) for g in groups} == {cap // 8}
         assert all(b.shared_slot_plan([blocks[i] for i in g]).num_chunks <= cap for g in groups)
 
-    def test_a_cap_above_the_derived_range_is_kept(self, monkeypatch):
-        from torch_spyre._inductor import config as ts_config
-
+    def test_a_cap_above_the_derived_range_leaves_it(self, monkeypatch):
         b = self._bucketer(monkeypatch, 1000)
-        assert b.shared_slot_chunk_range["max"] == 1000
-        assert ts_config.max_buckets >= 1000
+        assert b.shared_slot_chunk_range["max"] == 256
         assert not b.splits_shared_slot_calls
 
     def test_a_cap_below_one_sequence_is_raised_to_it(self, monkeypatch):
@@ -762,10 +777,6 @@ class TestSharedSlotChunkCap:
         b = self._bucketer(monkeypatch, 4)
         assert b.shared_slot_chunk_range["max"] == 8
         assert b.shared_slot_plan([512]) is not None
-
-    def test_a_negative_cap_is_rejected(self, monkeypatch):
-        with pytest.raises(ValueError, match="SPYRE_ATTN_SHARED_SLOT_MAX_CHUNKS"):
-            self._bucketer(monkeypatch, -1)
 
     def test_per_bucket_chunk_ranges_cover_only_the_batch_sizes_above_it(self, monkeypatch):
         envs.clear_env_cache()

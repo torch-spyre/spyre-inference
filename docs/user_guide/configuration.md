@@ -268,12 +268,12 @@ num-sequences bucket. It runs every chunk count, from a batch that fits in a sin
 every sequence at `--max-model-len`.
 
 Every launch of that kernel prepares data on the host for every chunk in its range, so a long
-range costs every call. `SPYRE_ATTN_SHARED_SLOT_MAX_CHUNKS` caps the range at a fixed chunk
-count, for example 32 or 64, instead of deriving it from `--max-model-len` and
-`--max-num-seqs`. A batch that needs more chunks then runs as several calls, whether or not
-`SPYRE_JAGGED_DECODE` is set. A value below what one sequence at `--max-model-len` needs is
-raised to that, since no call can split a sequence. Unset or `0`, the default, keeps the
-derived range.
+range costs every call. `SPYRE_ATTN_SHARED_SLOT_MAX_CHUNKS`, 32 by default, caps the range at
+that many chunks; a range that `--max-model-len` and `--max-num-seqs` keep shorter stays as it
+is. A batch that needs more chunks than the cap runs as several calls, whether or not
+`SPYRE_JAGGED_DECODE` is set. A cap below what one sequence at `--max-model-len` needs is raised
+to that, since no call can split a sequence. `0` or below turns the cap off, so the range
+reaches what every sequence at `--max-model-len` needs and a batch never splits.
 
 Batches of more than 64 sequences keep their per-bucket kernels, and sliding-window layers keep
 their KV buckets. These kernels need the same torch-spyre as the dynamic chunk count above.

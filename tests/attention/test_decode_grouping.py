@@ -238,8 +238,15 @@ def test_shared_slot_call_keeps_a_jagged_batch_that_fits_its_slots(shared_slot_c
     assert md.decode_groups is None
 
 
-def test_shared_slot_grouping_splits_one_long_sequence_from_many_short(shared_slot_config):
-    """1 x 256 + 31 x 8 blocks: one block slot each over 256 chunks together; 8 + 8 apart."""
+def test_shared_slot_grouping_splits_one_long_sequence_from_many_short(
+    shared_slot_config, monkeypatch
+):
+    """Without a chunk cap, 1 x 256 + 31 x 8 blocks take one block slot each over 256 chunks
+    together, one call; jagged grouping runs them 8 + 8 apart."""
+    from spyre_inference import envs
+
+    monkeypatch.setenv("SPYRE_ATTN_SHARED_SLOT_MAX_CHUNKS", "0")
+    envs.clear_env_cache()
     md = _build([256 * BLOCK] + [8 * BLOCK] * 31)
     assert md.padded_batch_blocks == 256 * 32
     assert _members(md) == [[0], list(range(1, 32))]
@@ -270,8 +277,13 @@ def test_a_shared_slot_batch_past_the_chunk_cap_splits_into_calls_that_fit(
 
 
 def test_jagged_grouping_off_keeps_one_shared_slot_call(shared_slot_config, monkeypatch):
-    """With ``SPYRE_JAGGED_DECODE=0`` the batch above runs as its one call of 256 chunks."""
+    """With ``SPYRE_JAGGED_DECODE=0`` and no chunk cap the batch above runs as its one call of
+    256 chunks."""
+    from spyre_inference import envs
+
+    monkeypatch.setenv("SPYRE_ATTN_SHARED_SLOT_MAX_CHUNKS", "0")
     monkeypatch.setenv("SPYRE_JAGGED_DECODE", "0")
+    envs.clear_env_cache()
     md = _build([256 * BLOCK] + [8 * BLOCK] * 31)
     assert md.decode_groups is None
     assert md.padded_batch_blocks == 256 * 32

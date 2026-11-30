@@ -302,20 +302,17 @@ def _shared_slot_chunk_range(
 ) -> DynamicRange | None:
     """The chunk counts the dynamic shared-slot kernel runs: from one chunk up to what
     ``num_seqs`` sequences of ``page_range["max"]`` pages need, so one kernel serves every
-    such batch, or up to ``cap`` (``SPYRE_ATTN_SHARED_SLOT_MAX_CHUNKS``) when set. A batch
-    past the cap runs as several calls. A sequence cannot be split across calls, so the cap
-    is raised to what one sequence of ``page_range["max"]`` pages needs, if it is below.
+    such batch, but at most ``cap`` (``SPYRE_ATTN_SHARED_SLOT_MAX_CHUNKS``) when it is
+    positive. A batch past the cap runs as several calls. A sequence cannot be split across
+    calls, so the cap is raised to what one sequence of ``page_range["max"]`` pages needs,
+    if it is below.
 
     None, and logged, when the range would hold one count; batched decode then keeps one
     kernel per num_seqs bucket.
     """
-    from torch_spyre._inductor import config as ts_config
-
-    if cap < 0:
-        raise ValueError(f"SPYRE_ATTN_SHARED_SLOT_MAX_CHUNKS must be 0 or more, got {cap}")
     min_chunks = 1
     max_chunks = -(-page_range["max"] // (slots // num_seqs))
-    if cap:
+    if 0 < cap < max_chunks:
         one_seq = -(-page_range["max"] // slots)
         if cap < one_seq:
             logger.warning_once(
@@ -326,7 +323,6 @@ def _shared_slot_chunk_range(
                 one_seq,
             )
         max_chunks = max(cap, one_seq)
-        ts_config.max_buckets = max(ts_config.max_buckets, max_chunks)
     if not min_chunks < max_chunks:
         logger.info_once(
             "No shared-slot batched decode: %d sequences of %d pages fit in %d chunks, not "

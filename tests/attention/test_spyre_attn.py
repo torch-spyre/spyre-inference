@@ -1251,31 +1251,33 @@ def test_batched_decode_chunking_covers_every_block(
             slot_mapping=slot_mapping,
         )
 
-        assert md.blocks_per_chunk is not None, (
+        # A batch past SPYRE_ATTN_SHARED_SLOT_MAX_CHUNKS runs as grouped calls, which
+        # together hold every sequence and each cover their own the same way.
+        calls = [md] if md.decode_groups is None else md.decode_groups
+        assert md.decode_groups is not None or md.blocks_per_chunk is not None, (
             f"batched decode declined num_seqs={num_seqs}, which it should accept"
         )
-        bpc = md.blocks_per_chunk
-        padded = md.padded_batch_blocks
-        assert padded is not None
-        assert padded % bpc == 0, (
-            f"max_num_seqs={max_num_seqs} max_model_len={max_model_len} "
-            f"num_seqs={num_seqs}: {padded} blocks is not a multiple of "
-            f"blocks_per_chunk={bpc}"
-        )
-        assert padded >= max_blocks, (
-            f"max_num_seqs={max_num_seqs} max_model_len={max_model_len} "
-            f"num_seqs={num_seqs}: chunks cover {padded} of {max_blocks} blocks"
-        )
-        # The mask carries the same axis, so a mismatch here is the reshape that
-        # would have raised inside build(). Its KV axis is materialized.
-        assert md.mask_by_chunk_cpu is not None
-        assert md.mask_by_chunk_cpu.shape == (
-            padded,
-            md.padded_num_seqs,
-            num_kv_heads,
-            1,
-            block_size,
-        )
+        if md.decode_groups is not None:
+            rows = sorted(r for g in md.decode_groups for r in g.rows_cpu.tolist())
+            assert rows == list(range(num_seqs))
+        for call in calls:
+            bpc = call.blocks_per_chunk
+            padded = call.padded_batch_blocks
+            assert bpc is not None and padded is not None
+            assert padded % bpc == 0, (
+                f"max_num_seqs={max_num_seqs} max_model_len={max_model_len} "
+                f"num_seqs={num_seqs}: {padded} blocks is not a multiple of "
+                f"blocks_per_chunk={bpc}"
+            )
+            assert padded >= max_blocks, (
+                f"max_num_seqs={max_num_seqs} max_model_len={max_model_len} "
+                f"num_seqs={num_seqs}: chunks cover {padded} of {max_blocks} blocks"
+            )
+            # The mask carries the same axis, so a mismatch here is the reshape that
+            # would have raised inside build(). Its KV axis is materialized.
+            mask = call.mask_by_chunk_cpu
+            assert mask is not None
+            assert mask.shape == (padded, call.padded_num_seqs, num_kv_heads, 1, block_size)
 
 
 def test_batched_decode_mask_follows_the_layers_num_kv_heads(

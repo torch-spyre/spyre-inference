@@ -1786,7 +1786,7 @@ class SpyreAttentionImpl(AttentionImpl[SpyreAttentionMetadata]):
             # Each grouped dispatch writes its batch here before the scatter into
             # out_staging; same shape and layout, so it matches the recorded variants. A
             # shared-slot chunk cap splits calls too.
-            if envs.SPYRE_JAGGED_DECODE or envs.SPYRE_ATTN_SHARED_SLOT_MAX_CHUNKS:
+            if envs.SPYRE_JAGGED_DECODE or envs.SPYRE_ATTN_SHARED_SLOT_MAX_CHUNKS > 0:
                 self._group_staging = convert(
                     torch.zeros(shape, dtype=self.model_dtype), device, device_layout=layout
                 )

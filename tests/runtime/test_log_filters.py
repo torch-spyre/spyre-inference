@@ -36,8 +36,10 @@ def _string_constants(module_name: str) -> set[str]:
 
 @pytest.mark.parametrize("entry", FILTERS, ids=lambda e: e.template[:40])
 def test_template_still_logged_by_vllm(entry):
-    assert entry.template in _string_constants(entry.logger), (
-        f"{entry.logger} no longer logs {entry.template!r}: vLLM reworded or removed it. "
+    importlib.import_module(entry.logger)
+    source = entry.source or entry.logger
+    assert entry.template in _string_constants(source), (
+        f"{source} no longer logs {entry.template!r}: vLLM reworded or removed it. "
         "Update the entry in spyre_inference/log_filters.py and its row in "
         "docs/contributing/vllm-upgrade-procedure.md (Step 2b)."
     )
@@ -52,7 +54,7 @@ class _Collect(logging.Handler):
         self.messages.append(record.getMessage())
 
 
-_CAST = FILTERS[0].template
+_CAST = next(e.template for e in FILTERS if e.template.startswith("Attempted"))
 _TRITON = next(e.template for e in FILTERS if e.template.startswith("Triton"))
 
 

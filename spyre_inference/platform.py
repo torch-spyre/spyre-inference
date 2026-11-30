@@ -406,7 +406,7 @@ class TorchSpyrePlatform(CpuPlatform):
             "    ${red}▀▀▄▄▄${r}   ${orange}█▄▄▄█▀${r}  ${yellow}▀▄ ▄▀${r}  ${green}█▄▄▄█▀${r}  ${blue}█▄▄▄${r}     ${w}█  █ █  █  █▄▄▄  █▄▄▄   █▄▄▄█▀ █▄▄▄   █ █  █  █      █▄▄▄${r}\n" # noqa: E501
             "         ${red}█${r}  ${orange}█${r}        ${yellow}▀█▀${r}   ${green}█ ▀█▄${r}   ${blue}█${r}        ${w}█  █  █ █  █     █      █ ▀█▄  █      █  █ █  █      █${r}\n" # noqa: E501
             "    ${red}▀▄▄▄█▀${r}  ${orange}█${r}         ${yellow}█${r}    ${green}█   ▀█${r}  ${blue}█▄▄▄▄${r}    ${w}█  █   ▀█  █     █▄▄▄▄  █   ▀█ █▄▄▄▄  █   ▀█  ▀█▄▄█▀ █▄▄▄▄${r}\n" # noqa: E501
-            "\n    version ${w}%s${r}    model ${w}%s${r}\n"
+            "\n    version ${w}%s${r}    vllm ${w}%s${r}    model ${w}%s${r}\n"
         )
         # yapf: enable
         colors = {
@@ -427,7 +427,7 @@ class TorchSpyrePlatform(CpuPlatform):
 
         model_name = vllm_config.model_config.model if vllm_config.model_config else "N/A"
 
-        print(message % (version, model_name), flush=True)
+        print(message % (version, importlib.metadata.version("vllm"), model_name), flush=True)
 
     @classmethod
     def apply_config_platform_defaults(cls, vllm_config: VllmConfig) -> None:

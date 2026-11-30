@@ -28,6 +28,8 @@ class LogFilter:
     template: str
     # Drops every record of the template when None.
     drop: Callable[[logging.LogRecord], bool] | None = None
+    # The module whose source holds the template, when the logger is passed in from elsewhere.
+    source: str | None = None
 
 
 def _platform_cast(record: logging.LogRecord) -> bool:
@@ -46,7 +48,18 @@ def _triton_unused(record: logging.LogRecord) -> bool:
     return envs.environment_variables["SPYRE_MRV2_KERNELS"]() != "triton"
 
 
+# Our banner names the vLLM version; register() sets VLLM_DISABLE_LOG_LOGO, so vLLM's
+# logo is this one line.
+_VLLM_VERSION_LINE = "vLLM server version %s, serving model %s"
+
 FILTERS: tuple[LogFilter, ...] = (
+    *(
+        LogFilter(launcher, _VLLM_VERSION_LINE, source="vllm.entrypoints.common.startup")
+        for launcher in (
+            "vllm.entrypoints.launchers.launcher",
+            "vllm.entrypoints.launchers.grpc_server",
+        )
+    ),
     LogFilter(
         "vllm.model_executor.models.utils",
         "Attempted to load weight %s with dtype %s into parameter with dtype %s",

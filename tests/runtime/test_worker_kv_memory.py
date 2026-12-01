@@ -26,13 +26,14 @@ import pytest
 import torch
 from vllm.config import VllmConfig
 from vllm.utils.mem_utils import MemorySnapshot
+from vllm.v1.core.kv_cache_planning import check_enough_kv_cache_memory
 from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec, SlidingWindowSpec
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 from vllm.v1.worker.utils import request_memory
 
 from spyre_inference.v1.worker.spyre import model_runner
 from spyre_inference.v1.worker.spyre.model_runner import SpyreModelRunnerV2
-from spyre_inference.v1.worker.spyre.worker import SpyreWorkerV2
+from spyre_inference.v1.worker.spyre.worker import SpyreWorkerV2, _kv_block_layout
 
 GiB = 1 << 30
 TOTAL = 96 * GiB
@@ -286,3 +287,66 @@ def test_sizing_allocates_the_staging_buffers_and_runs_no_forward(monkeypatch):
 
     assert worker.determine_available_memory() > 0
     assert staged == [({}, torch.device("cpu"))]
+
+
+def _tiny_sliding_window_layers() -> dict:
+    """yujiepan/mistral-tiny-random: 2 sliding-window layers, head_dim 2, window 4096."""
+    return {
+        f"layers.{i}.attn": SlidingWindowSpec(
+            block_size=64,
+            num_kv_heads=2,
+            head_size=2,
+            dtype=torch.float16,
+            sliding_window=4096,
+        )
+        for i in range(2)
+    }
+
+
+def test_a_tiny_sliding_window_model_passes_admission(monkeypatch):
+    """Issue #598: a model whose KV need rounds to 0.0 GiB still admits one request.
+
+    The platform used to pin num_gpu_blocks_override to 2 blocks for this model
+    while vLLM's sliding-window accounting needs 3 per request, so startup died
+    with "0.0 GiB KV cache is needed, which is larger than the available KV
+    cache memory (0.0 GiB)". Sizing from measured device memory leaves the
+    whole card, so upstream's admission check passes.
+    """
+    specs = _tiny_sliding_window_layers()
+    worker = _worker(
+        monkeypatch,
+        free_after_load=60 * GiB,
+        max_num_seqs=2,
+        max_model_len=128,
+        kv_cache_spec=specs,
+    )
+
+    # vLLM's admission check: raises ValueError if one max-len request cannot fit.
+    check_enough_kv_cache_memory(worker.vllm_config, specs, worker.determine_available_memory())
+
+
+def test_the_old_two_block_override_fails_fast_with_the_short_side_named(monkeypatch):
+    """The 2-block override the platform used to pin for this model (issue #598).
+
+    The worker must fail before vLLM's admission check, which reports the same
+    shortage as "0.0 GiB KV cache is needed, which is larger than the available
+    KV cache memory (0.0 GiB)" and hides which side is short.
+    """
+    specs = _tiny_sliding_window_layers()
+    worker = _worker(
+        monkeypatch,
+        free_after_load=60 * GiB,
+        max_num_seqs=2,
+        max_model_len=128,
+        kv_cache_spec=specs,
+    )
+    worker.cache_config.num_gpu_blocks_override = 2
+
+    with pytest.raises(ValueError, match="num_gpu_blocks_override to at least"):
+        worker.determine_available_memory()
+
+    # Upstream on its own still reports the confusing 0.0 GiB error for that
+    # override: 2 blocks at the pool size, less the block it reserves.
+    pool_bytes, _, _ = _kv_block_layout(worker.vllm_config, specs)
+    with pytest.raises(ValueError, match=r"0\.0 GiB KV cache is needed"):
+        check_enough_kv_cache_memory(worker.vllm_config, specs, 2 * pool_bytes)

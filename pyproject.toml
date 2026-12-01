@@ -181,7 +181,7 @@ vllm = [
   # Built from source with VLLM_TARGET_DEVICE=empty (no C kernels).
   { git = "https://github.com/vllm-project/vllm", rev = "v0.33.0" },
 ]
-torch-spyre = { git = "https://github.com/torch-spyre/torch-spyre", rev = "10d8413e8343d7e64841797de36ea6eab3db0588" }
+torch-spyre = { git = "https://github.com/torch-spyre/torch-spyre", rev = "8eb1de8cdc7a2c1360e1ef8f544bdf95b8463343" }
 torch = [
   # Power has no prebuilt wheels on the pytorch-cpu index; build from source at the
   # tag matching the runtime pin. Everything else keeps the fast CPU-wheel path.

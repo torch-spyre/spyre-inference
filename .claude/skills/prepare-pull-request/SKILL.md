@@ -78,7 +78,7 @@ it to the user instead.
 List them:
 
 ```bash
-git diff origin/main...HEAD -U0 -- 'tests/*.py' |
+git diff origin/main...HEAD -U0 -- '*.py' |
   awk '/^\+\+\+ /{f=$2} /^\+[^+]/{ if ($0 ~ /def test_|parametrize|pytest\.param\(/) print f": "$0 }'
 ```
 

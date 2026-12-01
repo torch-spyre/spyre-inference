@@ -72,10 +72,8 @@ local_scheme   = "_versioning:ci_local_scheme"
 [tool.uv]
 default-groups = ["dev"]
 
-# The uv versions every environment may run; uv refuses any other at run time.
-# A range, so builds on a newer 0.13.x patch keep working. setup-uv installs the
-# newest 0.13.x it finds in the astral-sh/versions manifest (#1695).
-required-version = ">=0.13.7,<0.14"
+# uv refuses to run outside this range; setup-uv installs the newest release in it.
+required-version = ">=0.13.7,<=0.13.10"
 
 # Rebuild the csrc/ extension when its sources change, not just the metadata files.
 cache-keys = [

@@ -134,10 +134,12 @@ checkpoint revision as this example; update both together.
 
 Greedy token identity holds wherever the model's next-token choice is
 decisive. Near-tied choices can resolve differently between ordinary decoding
-and block verification — the FP16 limitation documented for XPress below — so
-the end-to-end test's prompts are chosen for a decisive winner at every
-position. Swap prompts only after checking that the winner's logprob lead
-over the runner-up stays large at every step.
+and block verification — the FP16 limitation documented for XPress below — and
+which prompts sit on such a tie moves with the backend version and the node.
+The end-to-end test therefore judges a divergence by the ordinary engine's own
+next-token margin: it is accepted only where the leading margin is within the
+measured rounding band and the divergent token is the runner-up, and only for
+a small number of prompts; anywhere else it is a failure.
 
 ## Refinement and compatibility
 

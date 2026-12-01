@@ -160,9 +160,9 @@ def _warm_encoder_inline_paths(runner: "SpyreModelRunnerV2", bodies: set[int]) -
     # runs_static: a batch too wide for the range is too wide for each of its rectangles.
     ranged = {rect.extent for rect in ranges}
     for extent, width in sorted(tables.rectangles, reverse=True):
-        static = extent not in ranged or runs_static(extent, width)
-        if extent * width in bodies and static:
-            with forced_plan(rect=(extent, width)):
+        takes_static = extent not in ranged or runs_static(extent, width)
+        if extent * width in bodies and takes_static:
+            with forced_plan(rect=(extent, width), static=True):
                 _dummy_run(runner, extent * width, skip_attn=False)
     for body, groups in tables.tier_groups:
         if groups and body in bodies:

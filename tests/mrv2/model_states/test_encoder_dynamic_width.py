@@ -40,6 +40,7 @@ from spyre_inference.v1.worker.encoder_dynamic import (
     for_each_row_tile,
     range_for_batch,
 )
+from spyre_inference.v1.worker.spyre import warmup
 from spyre_inference.v1.worker.spyre.model_states.encoder_only import (
     SpyreEncoderOnlyModelState,
 )
@@ -206,6 +207,31 @@ def test_batches_that_skip_the_declared_widths(lens, rows, grid):
     plan = state.encoder_plan
     assert plan.rect_range is None
     assert (plan.grid and plan.grid[:2]) == grid
+
+
+def test_warmup_plans_every_static_rectangle_a_request_takes(monkeypatch):
+    state = _state()
+    warmed = set()
+
+    def dummy_run(runner, num_tokens, skip_attn):
+        _step(state, make_input_batch([1], num_tokens_after_padding=num_tokens))
+        plan = state.encoder_plan
+        if plan.grid is not None and plan.rect_range is None:
+            warmed.add(plan.grid[:2])
+
+    monkeypatch.setattr(warmup, "encoder_shape_tables", lambda config: _encoder_shape_tables(*_BGE))
+    monkeypatch.setattr(warmup, "encoder_inline_active", lambda: True)
+    monkeypatch.setattr(warmup, "_dummy_run", dummy_run)
+    monkeypatch.setattr(warmup, "_warm_declared_widths", lambda *a: None)
+    runner = SimpleNamespace(model_state=state, vllm_config=None, supports_mm_inputs=False)
+    warmup._warm_encoder_inline_paths(runner, {2048, 4096, 8192})
+
+    served = set()
+    for lens, rows in (([900, 10], 2048), ([3500, 3000], 8192), ([3000], 4096), ([5000], 8192)):
+        _step(state, make_input_batch(lens, num_tokens_after_padding=rows))
+        assert state.encoder_plan.rect_range is None
+        served.add(state.encoder_plan.grid[:2])
+    assert served == warmed == {(1024, 2), (4096, 2), (4096, 1), (8192, 1)}
 
 
 @pytest.mark.parametrize(

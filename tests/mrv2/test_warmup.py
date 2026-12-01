@@ -255,7 +255,7 @@ def test_a_pooling_encoder_warms_no_text_embedding() -> None:
 def test_a_pooling_encoder_traces_its_rectangles_multimodal_or_not(monkeypatch, mm) -> None:
     forced = []
 
-    def forced_plan(rect=None, ragged=False):
+    def forced_plan(rect=None, ragged=False, static=False):
         forced.append((rect, ragged))
         return contextlib.nullcontext()
 

@@ -118,16 +118,20 @@ class SpyreEncoderOnlyModelState(SpyreModelStateMixin, EncoderOnlyModelState):
 
     @contextmanager
     def forced_plan(
-        self, rect: tuple[int, int] | None = None, ragged: bool = False
+        self, rect: tuple[int, int] | None = None, ragged: bool = False, static: bool = False
     ) -> Generator[None]:
         """Warmup only: plan every step inside as ``rect``, a declared ``(extent, width)``
-        rectangle (static, or a width in one of ``dynamic_ranges``), or as ragged,
-        whatever the dummy batch's own shape."""
+        rectangle, or as ragged, whatever the dummy batch's own shape. A width in one of
+        ``dynamic_ranges`` runs declared unless ``static``."""
         forced_range = None
         if rect is not None:
             extent, width = rect
             forced_range = next(
-                (r for r in self.dynamic_ranges if r.extent == extent and width in r.widths()),
+                (
+                    r
+                    for r in self.dynamic_ranges
+                    if not static and r.extent == extent and width in r.widths()
+                ),
                 None,
             )
             if forced_range is None and rect not in self._rectangles:

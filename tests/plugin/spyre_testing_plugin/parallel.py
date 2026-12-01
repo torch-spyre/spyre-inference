@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 # Copyright 2026 The Spyre-Inference Authors.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -22,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import getpass
+import json
 import os
 import re
 import shutil
@@ -36,22 +36,10 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
-CARD_SCOPE_ENV = "SPYRE_TEST_CARD_SCOPE"  # read by spyre_testing_plugin.vfio_reaper
-WORKER_ENV = "SPYRE_PARALLEL_WORKER"  # tells the Makefile's AIU_SETUP_CMD not to re-run setup
+from spyre_testing_plugin.sharding import COLLECT_REPORT_ENV
+from spyre_testing_plugin.vfio_reaper import CARD_SCOPE_ENV
 
-# Sharded families whose unsharded target runs the same marker expression without the
-# shard flags (tests/test_run_tests_parallel.py checks that against the Makefile).
-FAMILIES = {
-    "test-smoke-shard": "test-smoke",
-    "test-quality-shard": "test-quality",
-    "test-attention-shard": "test-attention",
-    "test-upstream-shard": "test-upstream",
-    "test-distributed-shard": "test-distributed",
-    "test-probes-shard": "test-probes",
-}
-_SHARD_RE = re.compile(r"^(test-[a-z-]+-shard)-\d+$")
-# A node id: a path, then "::". Excludes "::error::" style CI annotations.
-_NODE_ID_RE = re.compile(r"^[^\s:]\S*::\S")
+WORKER_ENV = "SPYRE_PARALLEL_WORKER"  # tells the Makefile's AIU_SETUP_CMD not to re-run setup
 
 
 def log(msg: str) -> None:
@@ -153,7 +141,9 @@ def _link_or_copy(src: str, dst: str) -> None:
     if os.path.lexists(dst):
         return  # already seeded; the card's own entry wins
     try:
-        os.link(src, dst)  # caches write through rename, so a shared inode is not modified
+        # Inductor replaces cache files by rename. The in-place writers (the Spyre kernel
+        # cache's kernel-name log, vLLM's AOT index) are not used by the tests.
+        os.link(src, dst)
     except OSError:
         shutil.copy2(src, dst)
 
@@ -190,18 +180,6 @@ def job_env(base: dict[str, str], cards: list[str]) -> dict[str, str]:
     return env
 
 
-def parse_collected(output: str) -> list[str]:
-    # Stop at the warnings summary: it lists `path::Name` locations that are not tests.
-    ids = []
-    for line in output.splitlines():
-        line = line.strip()
-        if line.startswith("==="):
-            break
-        if _NODE_ID_RE.match(line):
-            ids.append(line)
-    return ids
-
-
 def junit_key(node_id: str) -> tuple[str, str]:
     """(classname, name) that pytest's junitxml writes for a node id (mangle_test_address)."""
     path, bracket, params = node_id.partition("[")
@@ -211,48 +189,49 @@ def junit_key(node_id: str) -> tuple[str, str]:
     return ".".join(names[:-1]), names[-1]
 
 
-def shard_family(target: str) -> str | None:
-    m = _SHARD_RE.match(target)
-    return FAMILIES.get(m.group(1)) if m else None
-
-
-def check_collection(collected: dict[str, list[str]], families: dict[str, list[str]]) -> list[str]:
-    """`families` maps each unsharded target to its shard targets."""
+def check_collection(reports: dict[str, dict]) -> list[str]:
+    """Errors for an empty or duplicated collection, and for a sharded suite whose shards
+    (all of them in this run) disagree on the selection, overlap or miss a test of it.
+    `reports` maps each target to its collection report (sharding.pytest_collection_finish)."""
     errors = []
-    for target, ids in collected.items():
+    suites: dict[tuple[str, int], list[str]] = {}
+    for target, report in reports.items():
+        ids = report["collected"]
         if not ids:
             errors.append(f"{target}: collected 0 test IDs")
         dupes = [i for i, n in Counter(ids).items() if n > 1]
         if dupes:
             errors.append(f"{target}: {len(dupes)} test ID(s) collected twice")
-    for family, shards in families.items():
+        if report.get("shard"):
+            shard = report["shard"]
+            suites.setdefault((shard["suite"], shard["num_shards"]), []).append(target)
+    for (suite, num_shards), targets in suites.items():
+        shard_ids = sorted(reports[t]["shard"]["shard_id"] for t in targets)
+        if shard_ids != list(range(num_shards)):
+            continue  # a subset of the suite's shards: nothing to add up
+        selections = {tuple(reports[t]["shard"]["selection"]) for t in targets}
+        if len(selections) > 1:
+            errors.append(f"{suite}: shards computed different selections")
+            continue
+        selection = set(selections.pop())
         owner: dict[str, str] = {}
-        for shard in shards:
-            for node in collected.get(shard, []):
-                if node in owner and owner[node] != shard:
-                    errors.append(f"{node}: in both {owner[node]} and {shard}")
-                owner.setdefault(node, shard)
-        want = set(collected.get(family, []))
-        missing = want - owner.keys()
-        extra = owner.keys() - want
+        for t in targets:
+            for node in selection.intersection(reports[t]["collected"]):
+                if node in owner:
+                    errors.append(f"{node}: in both {owner[node]} and {t}")
+                owner[node] = t
+        missing = selection - owner.keys()
         if missing:
-            errors.append(
-                f"{family}: {len(missing)} test(s) in no shard, e.g. {sorted(missing)[0]}"
-            )
-        if extra:
-            errors.append(
-                f"{family}: {len(extra)} shard test(s) not in the unsharded run, "
-                f"e.g. {sorted(extra)[0]}"
-            )
+            errors.append(f"{suite}: {len(missing)} test(s) in no shard, e.g. {sorted(missing)[0]}")
     return errors
 
 
-def cross_target_overlap(collected: dict[str, list[str]], targets: list[str]) -> list[str]:
+def cross_target_overlap(reports: dict[str, dict], targets: list[str]) -> list[str]:
     # Not an error: CI and the serial run also run these twice.
     owner: dict[str, str] = {}
     notes = []
     for t in targets:
-        for node in collected[t]:
+        for node in reports[t]["collected"]:
             if node in owner and owner[node] != t:
                 notes.append(f"{node}: in both {owner[node]} and {t}")
             owner.setdefault(node, t)
@@ -293,17 +272,22 @@ class Result:
     cards: list[str] = field(default_factory=list)
 
 
-def collect(make: list[str], target: str, env: dict[str, str]) -> list[str]:
+def collect(make: list[str], target: str, env: dict[str, str], report_dir: Path) -> dict:
+    report = report_dir / f"{target}.json"
+    report.unlink(missing_ok=True)
     cmd = [*make, target, "PYTEST_ARGS=--collect-only -q -p no:cacheprovider", "JUNIT_XML="]
-    proc = subprocess.run(cmd, env=env, capture_output=True, text=True)  # noqa: S603
-    ids = parse_collected(proc.stdout)
-    # pytest exits 5 on an empty collection, which make turns into 2; check_collection
-    # reports that case as a parity error.
-    empty = not ids and re.search(r"no tests (ran|collected)|collected 0 items", proc.stdout)
-    if proc.returncode != 0 and not empty:
-        tail = "\n".join((proc.stdout + proc.stderr).splitlines()[-20:])
+    proc = subprocess.run(  # noqa: S603
+        cmd, env={**env, COLLECT_REPORT_ENV: str(report)}, capture_output=True, text=True
+    )
+    tail = "\n".join((proc.stdout + proc.stderr).splitlines()[-20:])
+    if not report.is_file():
+        raise RuntimeError(f"collecting {target} wrote no report (rc={proc.returncode}):\n{tail}")
+    data = json.loads(report.read_text())
+    # An empty collection exits pytest 5, which make turns into 2; check_collection
+    # reports that case as a parity error. Any other failure is a collection error.
+    if proc.returncode != 0 and data["collected"]:
         raise RuntimeError(f"collecting {target} failed (rc={proc.returncode}):\n{tail}")
-    return ids
+    return data
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -331,41 +315,35 @@ def main(argv: list[str] | None = None) -> int:
     log(f"{len(args.targets)} target(s) across {len(devices)} card(s): {','.join(devices)}")
 
     # Upstream goes first, alone: a cold run clones vLLM into a shared cache.
-    # A family is checked only when all its shards run here.
-    families: dict[str, list[str]] = {}
-    for t in needs_all:
-        fam = shard_family(t)
-        if fam:
-            families.setdefault(fam, []).append(t)
-    families = {f: s for f, s in families.items() if set(s) <= set(args.targets)}
-    to_collect = list(dict.fromkeys([*families, *args.targets]))
-    to_collect.sort(key=lambda t: not t.startswith("test-upstream"))
+    to_collect = sorted(args.targets, key=lambda t: not t.startswith("test-upstream"))
     base_env = dict(os.environ)
     base_env[WORKER_ENV] = "1"
     if "MAKEFLAGS" in base_env:
         base_env["MAKEFLAGS"] = _drop_jobserver(base_env["MAKEFLAGS"])
+    report_dir = args.results_dir / "parallel-collect"
+    report_dir.mkdir(parents=True, exist_ok=True)
     start = time.monotonic()
-    collected: dict[str, list[str]] = {}
+    reports: dict[str, dict] = {}
     try:
-        collected[to_collect[0]] = collect(make, to_collect[0], base_env)
+        reports[to_collect[0]] = collect(make, to_collect[0], base_env, report_dir)
         with ThreadPoolExecutor(max_workers=len(devices)) as ex:
-            futures = {t: ex.submit(collect, make, t, base_env) for t in to_collect[1:]}
+            futures = {t: ex.submit(collect, make, t, base_env, report_dir) for t in to_collect[1:]}
             for t, fut in futures.items():
-                collected[t] = fut.result()
+                reports[t] = fut.result()
     except RuntimeError as e:
         log(f"ERROR: {e}")
         return 2
-    errors = check_collection(collected, families)
-    total = sum(len(collected[t]) for t in args.targets)
+    errors = check_collection(reports)
+    total = sum(len(reports[t]["collected"]) for t in args.targets)
     log(f"collected {total} test(s) in {time.monotonic() - start:.0f}s")
     for t in args.targets:
-        log(f"  {t}: {len(collected[t])} test(s), {needs[t]} card(s)")
+        log(f"  {t}: {len(reports[t]['collected'])} test(s), {needs[t]} card(s)")
     if errors:
         for e in errors:
             log(f"ERROR: {e}")
         log("parity guard failed; not running the tests")
         return 3
-    overlap = cross_target_overlap(collected, args.targets)
+    overlap = cross_target_overlap(reports, args.targets)
     if overlap:
         log(f"note: {len(overlap)} test(s) run by two targets (as in CI), e.g. {overlap[0]}")
 
@@ -402,7 +380,7 @@ def main(argv: list[str] | None = None) -> int:
         results = list(ex.map(run, run_order(args.targets, needs)))
     wall = time.monotonic() - start
 
-    errors = check_results({t: collected[t] for t in args.targets}, junit)
+    errors = check_results({t: reports[t]["collected"] for t in args.targets}, junit)
     failed = [r for r in results if r.rc != 0]
     log(f"wall time {wall:.0f}s; sum of shard times {sum(r.seconds for r in results):.0f}s")
     for r in failed:

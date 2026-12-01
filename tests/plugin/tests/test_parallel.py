@@ -12,12 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""CPU-only tests for `make tests PARALLEL=...` (scripts/run_tests_parallel.py)."""
+"""CPU-only tests for `make tests PARALLEL=...` (spyre_testing_plugin/parallel.py)."""
 
-import importlib.util
 import json
 import os
-import re
 import shutil
 import subprocess
 import sys
@@ -28,18 +26,18 @@ from pathlib import Path
 
 import pytest
 import yaml
+from spyre_testing_plugin import parallel as rtp
+from spyre_testing_plugin import vfio_reaper
+from spyre_testing_plugin.sharding import COLLECT_REPORT_ENV
 
-_REPO = Path(__file__).resolve().parents[1]
-_SCRIPT = _REPO / "scripts" / "run_tests_parallel.py"
+_PLUGIN = Path(__file__).resolve().parents[1]
+_REPO = _PLUGIN.parents[1]
 _MATRIX = _REPO / ".github" / "workflows" / "_test_matrix.yaml"
-_spec = importlib.util.spec_from_file_location("run_tests_parallel", _SCRIPT)
-rtp = importlib.util.module_from_spec(_spec)
-sys.modules[_spec.name] = rtp  # @dataclass looks its module up here
-_spec.loader.exec_module(rtp)
 
 # Under CI's `make test-smoke-shard-N`, make exports its command-line vars (PYTEST_ARGS with
 # the shard flags) to the environment, where a nested make's `?=` picks them up.
 _CLEAN_MAKE_ENV = {k: os.environ[k] for k in ("PATH", "HOME") if k in os.environ}
+_PYTHONPATH = {"PYTHONPATH": os.pathsep.join([str(_PLUGIN), os.environ.get("PYTHONPATH", "")])}
 
 
 def _make_targets() -> list[str]:
@@ -149,7 +147,7 @@ def test_job_env_pins_cards_and_scopes_the_reaper():
     assert env["SPYRE_DEVICES"] == "2,3"
     assert env["AIU_WORLD_SIZE"] == "2"
     assert env["SPYRE_PARALLEL_WORKER"] == "1"
-    assert env["SPYRE_TEST_CARD_SCOPE"].startswith("cards-2-3-")
+    assert env[vfio_reaper.CARD_SCOPE_ENV].startswith("cards-2-3-")
     assert env["TORCHINDUCTOR_CACHE_DIR"].endswith("__card_2")
     assert env["VLLM_CACHE_ROOT"].endswith("__card_2")
 
@@ -182,28 +180,6 @@ def test_run_order_widest_first():
     assert rtp.run_order(list(needs), needs) == ["b", "c", "a", "d"]
 
 
-def test_parse_collected_skips_annotations_and_summary():
-    out = textwrap.dedent(
-        """\
-        Running tests for TEST_TYPE=regression MARK_OVERRIDE=...
-        ::error::not a test id
-        tests/a.py::test_x[1]
-        tests/a.py::TestK::test_y
-        ../../.cache/vllm-upstream-tests/worktree-abc/tests/v1/t.py::test_z
-
-        ===== warnings summary =====
-        tests/b.py::TestHasInit
-          PytestCollectionWarning: cannot collect test class 'TestHasInit'
-        3 tests collected in 1.2s
-        """
-    )
-    assert rtp.parse_collected(out) == [
-        "tests/a.py::test_x[1]",
-        "tests/a.py::TestK::test_y",
-        "../../.cache/vllm-upstream-tests/worktree-abc/tests/v1/t.py::test_z",
-    ]
-
-
 def test_junit_key_matches_pytest_junitxml():
     assert rtp.junit_key("tests/e2e/test_a.py::TestK::test_x[a::b/c.py]") == (
         "tests.e2e.test_a.TestK",
@@ -212,70 +188,103 @@ def test_junit_key_matches_pytest_junitxml():
     assert rtp.junit_key("tests/test_b.py::test_y") == ("tests.test_b", "test_y")
 
 
-def test_shard_family():
-    assert rtp.shard_family("test-smoke-shard-10") == "test-smoke"
-    assert rtp.shard_family("test-distributed-shard-0") == "test-distributed"
-    assert rtp.shard_family("test-encoder-attention") is None
-    # No unsharded twin with the same marker expression: never checked as a family.
-    assert rtp.shard_family("test-e2e-smoke-shard-0") is None
+# ---------------------------------------------------------------------------
+# Collection report (sharding.pytest_collection_finish) and the parity guard
+# ---------------------------------------------------------------------------
+
+_COLLECTION_CONFTEST = """\
+from spyre_testing_plugin import sharding
 
 
-def _leaf_pytest(target: str) -> str:
-    out = subprocess.run(
-        ["make", "-n", "--no-print-directory", target, "JUNIT_XML="],
-        cwd=_REPO,
-        env=_CLEAN_MAKE_ENV,
+def pytest_addoption(parser):
+    sharding.add_shard_options(parser)
+
+
+def pytest_configure(config):
+    config.pluginmanager.register(sharding, "spyre-sharding")
+"""
+
+
+def _collect_report(project: Path, *args: str) -> dict:
+    report = project / f"report{'-'.join(args)}.json"
+    subprocess.run(
+        [sys.executable, "-m", "pytest", "--collect-only", "-q", "-p", "no:cacheprovider", *args],
+        cwd=project,
+        env={**os.environ, **_PYTHONPATH, COLLECT_REPORT_ENV: str(report)},
         capture_output=True,
-        text=True,
-        check=True,
-    ).stdout
-    (line,) = [ln for ln in out.splitlines() if " pytest " in ln]
-    return line[line.index(" pytest ") :]
+        check=False,
+    )
+    return json.loads(report.read_text())
 
 
-@pytest.mark.skipif(shutil.which("make") is None, reason="needs make")
-@pytest.mark.parametrize("prefix", sorted(rtp.FAMILIES))
-def test_family_unsharded_target_selects_the_same_tests(prefix):
-    # The parity guard compares a family's shards with its unsharded target.
-    sharded = re.sub(r"--[a-z-]+-shards?(-id)?=\d+ ?", "", _leaf_pytest(f"{prefix}-0"))
-    assert " ".join(sharded.split()) == " ".join(_leaf_pytest(rtp.FAMILIES[prefix]).split())
+def test_collection_report_from_a_real_sharded_collection(tmp_path):
+    (tmp_path / "conftest.py").write_text(_COLLECTION_CONFTEST)
+    (tmp_path / "test_x.py").write_text("\n".join(f"def test_{i}():\n    pass\n" for i in range(7)))
+    reports = {
+        f"test-smoke-shard-{i}": _collect_report(
+            tmp_path, "--smoke-shards", "3", "--smoke-shard-id", str(i)
+        )
+        for i in range(3)
+    }
+    for i, r in enumerate(reports.values()):
+        assert r["shard"]["suite"] == "smoke"
+        assert (r["shard"]["num_shards"], r["shard"]["shard_id"]) == (3, i)
+        assert len(r["shard"]["selection"]) == 7
+    assert sorted(sum((r["collected"] for r in reports.values()), [])) == sorted(
+        f"test_x.py::test_{i}" for i in range(7)
+    )
+    assert rtp.check_collection(reports) == []
+    # Without shard flags there is no partition to report.
+    assert _collect_report(tmp_path)["shard"] is None
 
 
-_FAMILY = {"test-smoke": ["test-smoke-shard-0", "test-smoke-shard-1"]}
+def _shard(suite, n, i, selection):
+    return {"suite": suite, "num_shards": n, "shard_id": i, "selection": selection}
+
+
+def _reports(*slices, selection=("a", "b", "c")):
+    n = len(slices)
+    return {
+        f"test-smoke-shard-{i}": {"collected": list(s), "shard": _shard("smoke", n, i, selection)}
+        for i, s in enumerate(slices)
+    }
 
 
 def test_check_collection_ok():
-    collected = {
-        "test-smoke": ["a", "b", "c"],
-        "test-smoke-shard-0": ["a", "c"],
-        "test-smoke-shard-1": ["b"],
-    }
-    assert rtp.check_collection(collected, _FAMILY) == []
+    assert rtp.check_collection(_reports(["a", "c"], ["b"])) == []
 
 
 def test_check_collection_flags_a_dropped_test():
-    collected = {
-        "test-smoke": ["a", "b", "c"],
-        "test-smoke-shard-0": ["a"],
-        "test-smoke-shard-1": ["b"],
-    }
-    assert rtp.check_collection(collected, _FAMILY) == ["test-smoke: 1 test(s) in no shard, e.g. c"]
+    assert rtp.check_collection(_reports(["a"], ["b"])) == ["smoke: 1 test(s) in no shard, e.g. c"]
 
 
 def test_check_collection_flags_an_empty_shard():
-    collected = {"test-smoke": ["a"], "test-smoke-shard-0": ["a"], "test-smoke-shard-1": []}
-    assert rtp.check_collection(collected, _FAMILY) == ["test-smoke-shard-1: collected 0 test IDs"]
+    assert rtp.check_collection(_reports(["a", "b", "c"], [])) == [
+        "test-smoke-shard-1: collected 0 test IDs"
+    ]
 
 
 def test_check_collection_flags_a_test_in_two_shards():
-    collected = {
-        "test-smoke": ["a", "b"],
-        "test-smoke-shard-0": ["a", "b"],
-        "test-smoke-shard-1": ["b"],
-    }
-    assert rtp.check_collection(collected, _FAMILY) == [
+    assert rtp.check_collection(_reports(["a", "b"], ["b", "c"])) == [
         "b: in both test-smoke-shard-0 and test-smoke-shard-1"
     ]
+
+
+def test_check_collection_flags_shards_that_disagree_on_the_selection():
+    reports = _reports(["a", "c"], ["b"])
+    reports["test-smoke-shard-1"]["shard"]["selection"] = ["a", "b"]
+    assert rtp.check_collection(reports) == ["smoke: shards computed different selections"]
+
+
+def test_check_collection_ignores_tests_the_suite_does_not_shard():
+    # `select`-rejected items stay in every shard (sharding._apply_shard).
+    assert rtp.check_collection(_reports(["a", "c", "x"], ["b", "x"])) == []
+
+
+def test_check_collection_skips_a_subset_of_a_suites_shards():
+    reports = _reports(["a"], ["b"], ["c"])
+    del reports["test-smoke-shard-2"]
+    assert rtp.check_collection(reports) == []
 
 
 def _junit(path: Path, keys: list[tuple[str, str]]) -> Path:
@@ -300,23 +309,27 @@ def test_check_results(tmp_path):
 
 
 def test_cross_target_overlap_is_reported():
-    collected = {"x": ["tests/t.py::a"], "y": ["tests/t.py::a", "tests/t.py::b"]}
-    assert rtp.cross_target_overlap(collected, ["x", "y"]) == ["tests/t.py::a: in both x and y"]
+    reports = {"x": {"collected": ["t::a"]}, "y": {"collected": ["t::a", "t::b"]}}
+    assert rtp.cross_target_overlap(reports, ["x", "y"]) == ["t::a: in both x and y"]
 
+
+# ---------------------------------------------------------------------------
+# End to end, with a fake `make` that stands in for pytest
+# ---------------------------------------------------------------------------
 
 _FAKE_MAKE = textwrap.dedent(
     """\
     #!/usr/bin/env python3
-    # argv: target, then VAR=value pairs. Emits collection output or writes JUnit.
+    # argv: target, then VAR=value pairs. Writes the collection report, or JUnit.
     import json, os, sys, time
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
     target, kv = args[0], dict(a.split("=", 1) for a in args[1:] if "=" in a)
     plan = json.load(open(os.environ["FAKE_PLAN"]))
-    ids = plan["run" if "JUNIT_XML" in kv and kv["JUNIT_XML"] else "collect"].get(
-        target, plan["collect"][target])
     if "--collect-only" in kv.get("PYTEST_ARGS", ""):
-        print("\\n".join(ids) if ids else "no tests ran in 0.01s")
-        sys.exit(0 if ids else 2)  # make exits 2 when pytest exits 5
+        report = plan["collect"][target]
+        json.dump(report, open(os.environ["SPYRE_COLLECT_REPORT"], "w"))
+        sys.exit(0 if report["collected"] else 2)  # make exits 2 when pytest exits 5
+    ids = plan["run"].get(target, plan["collect"][target]["collected"])
     with open(os.environ["FAKE_LOG"], "a") as f:
         f.write(json.dumps({"t": target, "cards": os.environ["SPYRE_DEVICES"],
                             "start": time.time()}) + "\\n")
@@ -328,6 +341,24 @@ _FAKE_MAKE = textwrap.dedent(
         f.write(json.dumps({"t": target, "end": time.time()}) + "\\n")
     """
 )
+
+
+def _ids(*names):
+    return [f"tests/t.py::{n}" for n in names]
+
+
+def _suite(suite, prefix, *slices):
+    selection = sorted(sum(slices, []))
+    return {
+        f"{prefix}-{i}": {"collected": s, "shard": _shard(suite, len(slices), i, selection)}
+        for i, s in enumerate(slices)
+    }
+
+
+_COLLECT = {
+    **_suite("smoke", "test-smoke-shard", _ids("s1", "s3"), _ids("s2"), _ids("s4")),
+    **_suite("dist", "test-distributed-shard", _ids("d1"), _ids("d2")),
+}
 
 
 def _fake_run(tmp_path, collect, run=None, cards="auto", world="4"):
@@ -345,14 +376,20 @@ def _fake_run(tmp_path, collect, run=None, cards="auto", world="4"):
         yaml.safe_dump({"jobs": {"test": {"strategy": {"matrix": {"include": include}}}}})
     )
     log = tmp_path / "log.jsonl"
-    env = {**os.environ, "FAKE_PLAN": str(plan), "FAKE_LOG": str(log), "AIU_WORLD_SIZE": world}
+    env = {
+        **os.environ,
+        **_PYTHONPATH,
+        "FAKE_PLAN": str(plan),
+        "FAKE_LOG": str(log),
+        "AIU_WORLD_SIZE": world,
+    }
     env.pop("SPYRE_DEVICES", None)
     env.pop("PCIDEVICE_IBM_COM_AIU_PF", None)
-    targets = [t for t in collect if "shard" in t]
     proc = subprocess.run(
         [
             sys.executable,
-            str(_SCRIPT),
+            "-m",
+            "spyre_testing_plugin.parallel",
             "--make",
             str(make),
             "--cards",
@@ -361,7 +398,7 @@ def _fake_run(tmp_path, collect, run=None, cards="auto", world="4"):
             str(matrix),
             "--results-dir",
             str(tmp_path / "out"),
-            *targets,
+            *collect,
         ],
         env=env,
         capture_output=True,
@@ -370,28 +407,13 @@ def _fake_run(tmp_path, collect, run=None, cards="auto", world="4"):
     return proc, log
 
 
-def _ids(*names):
-    return [f"tests/t.py::{n}" for n in names]
-
-
-_COLLECT = {
-    "test-smoke": _ids("s1", "s2", "s3", "s4"),
-    "test-smoke-shard-0": _ids("s1", "s3"),
-    "test-smoke-shard-1": _ids("s2"),
-    "test-smoke-shard-2": _ids("s4"),
-    "test-distributed": _ids("d1", "d2"),
-    "test-distributed-shard-0": _ids("d1"),
-    "test-distributed-shard-1": _ids("d2"),
-}
-
-
 def test_end_to_end_runs_every_shard_on_its_own_cards(tmp_path):
     proc, log = _fake_run(tmp_path, _COLLECT)
     assert proc.returncode == 0, proc.stdout + proc.stderr
     events = [json.loads(line) for line in log.read_text().splitlines()]
     starts = {e["t"]: e for e in events if "start" in e}
     ends = {e["t"]: e["end"] for e in events if "end" in e}
-    assert set(starts) == {t for t in _COLLECT if "shard" in t}
+    assert set(starts) == set(_COLLECT)
     assert len(starts["test-distributed-shard-0"]["cards"].split(",")) == 2
     # Jobs that overlapped in time never shared a card.
     for a in starts:
@@ -404,15 +426,16 @@ def test_end_to_end_runs_every_shard_on_its_own_cards(tmp_path):
 
 
 def test_end_to_end_stops_when_a_shard_drops_a_test(tmp_path):
-    collect = {**_COLLECT, "test-smoke-shard-2": []}
+    collect = json.loads(json.dumps(_COLLECT))
+    collect["test-smoke-shard-2"]["collected"] = []
     proc, log = _fake_run(tmp_path, collect)
     assert proc.returncode == 3
     assert "test-smoke-shard-2: collected 0 test IDs" in proc.stdout
-    assert "test-smoke: 1 test(s) in no shard, e.g. tests/t.py::s4" in proc.stdout
+    assert "smoke: 1 test(s) in no shard, e.g. tests/t.py::s4" in proc.stdout
     assert not log.exists()  # nothing ran
 
 
-def test_end_to_end_subset_of_a_family_skips_the_family_check(tmp_path):
+def test_end_to_end_subset_of_a_suite_skips_the_suite_check(tmp_path):
     collect = {k: v for k, v in _COLLECT.items() if k != "test-smoke-shard-2"}
     proc, _ = _fake_run(tmp_path, collect)
     assert proc.returncode == 0, proc.stdout + proc.stderr
@@ -430,27 +453,43 @@ def test_end_to_end_refuses_more_cards_than_the_host_has(tmp_path):
     assert "PARALLEL=8 but only 4 card(s) detected" in proc.stdout
 
 
-@pytest.mark.skipif(not Path("/proc/self/environ").exists(), reason="needs /proc")
-def test_reaper_scope_matches_only_its_own_shard():
-    from spyre_testing_plugin import vfio_reaper
+# ---------------------------------------------------------------------------
+# The VFIO reaper only spares holders of another shard's cards
+# ---------------------------------------------------------------------------
 
-    env = {**os.environ, vfio_reaper.CARD_SCOPE_ENV: "cards-1-42"}
+
+def test_scope_cards():
+    assert vfio_reaper._scope_cards("cards-0-1-4242") == {"0", "1"}
+    assert vfio_reaper._scope_cards("cards-3-77") == {"3"}
+
+
+def _holder(scope: str | None) -> subprocess.Popen:
+    env = dict(os.environ)
+    env.pop(vfio_reaper.CARD_SCOPE_ENV, None)
+    if scope:
+        env[vfio_reaper.CARD_SCOPE_ENV] = scope
     child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], env=env)
+    time.sleep(0.2)  # let the child exec, so /proc/<pid>/environ is its own
+    return child
+
+
+@pytest.mark.skipif(not Path("/proc/self/environ").exists(), reason="needs /proc")
+@pytest.mark.parametrize(
+    ("holder", "mine", "reapable"),
+    [
+        ("cards-1-42", "cards-1-42", True),  # this shard's own worker
+        ("cards-1-42", "cards-2-42", False),  # a live shard on another card
+        ("cards-0-1-2-3-7", "cards-0-42", True),  # a TP4 leftover on our card
+        ("cards-1-7", "cards-1-42", True),  # an earlier run's orphan on our card
+        ("cards-2-3-42", "cards-0-1-42", False),  # disjoint card sets
+        (None, "cards-1-42", True),  # no scope: an earlier serial run's orphan
+        ("cards-1-42", None, True),  # serial run: every holder
+    ],
+)
+def test_reaper_scope(holder, mine, reapable):
+    child = _holder(holder)
     try:
-        time.sleep(0.2)  # let the child exec, so /proc/<pid>/environ is its own
-        assert vfio_reaper._in_card_scope(child.pid, "cards-1-42")
-        assert not vfio_reaper._in_card_scope(child.pid, "cards-2-42")
-        assert not vfio_reaper._in_card_scope(child.pid, "cards-1")
-        assert vfio_reaper._in_card_scope(child.pid, None)  # serial run: every holder
+        assert vfio_reaper._in_card_scope(child.pid, mine) is reapable
     finally:
         child.kill()
         child.wait()
-    # An orphan with no scope (from an earlier serial or crashed run) stays reapable.
-    env.pop(vfio_reaper.CARD_SCOPE_ENV)
-    orphan = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], env=env)
-    try:
-        time.sleep(0.2)
-        assert vfio_reaper._in_card_scope(orphan.pid, "cards-1-42")
-    finally:
-        orphan.kill()
-        orphan.wait()

@@ -417,11 +417,12 @@ tests-multi-card: ## Run the multi-card marker combos (distributed shards/upstre
 	+$(call RUN_TARGETS_SERIALLY,$(MULTI_CARD_TARGETS))
 
 # PARALLEL=auto|N runs the same targets at once, each on its own cards, with the card count
-# CI gives it (scripts/run_tests_parallel.py). It checks collection parity first.
+# CI gives it (spyre_testing_plugin/parallel.py). It checks collection parity first.
+# `python -m`, not the spyre-run-tests-parallel script, so a venv synced before it existed works.
 PARALLEL ?=
 tests-parallel: ## Run SINGLE_CARD_TARGETS + MULTI_CARD_TARGETS at once across this host's cards (PARALLEL=auto|N).
 	$(AIU_SETUP_CMD); \
-	uv run --active --no-sync python scripts/run_tests_parallel.py \
+	uv run --active --no-sync python -m spyre_testing_plugin.parallel \
 	  --cards "$(or $(PARALLEL),auto)" --results-dir "$(RESULTS_DIR)" \
 	  $(SINGLE_CARD_TARGETS) $(MULTI_CARD_TARGETS)
 

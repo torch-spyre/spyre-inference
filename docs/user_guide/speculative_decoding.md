@@ -111,7 +111,6 @@ TP4):
 
 ```bash
 export SPYRE_ATTN_QUERY_BUCKETS=1,7,14,28,56,112,224
-export SPYRE_ATTN_KV_BUCKETS=128,1024,4096,16384,32768
 uv run --no-sync vllm serve google/gemma-4-26B-A4B-it \
   --revision 4d7ae4984b7db7de8f8457170b3f1a419ee76d52 \
   --tokenizer-revision 4d7ae4984b7db7de8f8457170b3f1a419ee76d52 \

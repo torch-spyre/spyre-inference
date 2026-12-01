@@ -69,10 +69,7 @@ CASES = {
             compilation_config={"compile_sizes": [1, 7, 14, 28, 56, 128]},
             gemma4_text_backbone=True,
         ),
-        env={
-            "SPYRE_ATTN_QUERY_BUCKETS": "1,7,14,28,56,128",
-            "SPYRE_ATTN_KV_BUCKETS": "128,256,8192",
-        },
+        env={"SPYRE_ATTN_QUERY_BUCKETS": "1,7,14,28,56,128"},
         batches={
             # Different lengths, so the active draft batch shrinks through 8, 4, 2 and 1.
             "batch": (PROMPTS, [48, 40, 24, 32, 36, 28, 20, 16]),
@@ -116,10 +113,7 @@ CASES = {
             tensor_parallel_size=4,
             gemma4_text_backbone=True,
         ),
-        env={
-            "SPYRE_ATTN_QUERY_BUCKETS": "1,7,14,28,56,112,224",
-            "SPYRE_ATTN_KV_BUCKETS": "128,1024,4096,16384,32768",
-        },
+        env={"SPYRE_ATTN_QUERY_BUCKETS": "1,7,14,28,56,112,224"},
         batches={
             "batch": (PROMPTS, [48, 40, 24, 32, 36, 28, 20, 16]),
             # A long prompt in the largest KV bucket.

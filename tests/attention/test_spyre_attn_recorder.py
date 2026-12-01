@@ -436,7 +436,7 @@ class TestRecordGraphs:
                     continue
                 padded_query_len = bucketer.find_query_bucket(query_len)
                 num_blocks = bucketer._round_up(
-                    (kv_len + BLOCK_SIZE - 1) // BLOCK_SIZE, bucketer.num_blocks_buckets
+                    (kv_len + BLOCK_SIZE - 1) // BLOCK_SIZE, bucketer.blocks_buckets(query_len > 1)
                 )
                 assert padded_query_len is not None and num_blocks is not None
                 if num_blocks > NUM_PAGES:
@@ -614,7 +614,7 @@ class TestRecordGraphs:
             )
             assert metadata.padded_num_blocks is not None
             num_blocks = metadata.padded_num_blocks[0]
-            assert num_blocks in bucketer.num_blocks_buckets, (
+            assert num_blocks in bucketer.blocks_buckets(), (
                 f"kv_len={kv_len} produced an unrecorded block count {num_blocks}"
             )
             _dispatch(impl, builder, kv_cache, num_blocks, metadata.aligned_query_lens[0])

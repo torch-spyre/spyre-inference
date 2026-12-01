@@ -522,11 +522,10 @@ class SpyreAttnBucketer:
     def query_buckets(self) -> list[int]:
         return self._query_buckets
 
-    @property
-    def num_blocks_buckets(self) -> list[int]:
-        """The num_blocks buckets of a prefill sequence (query width > 1). Under a sliding
-        window a decode sequence's are lower (``find_blocks_bucket``)."""
-        return self._prefill_blocks_buckets
+    def blocks_buckets(self, prefill: bool = False) -> list[int]:
+        """The num_blocks buckets of a decode sequence, or of a prefill sequence (query width
+        > 1). They differ only under a sliding window, which lets a prefill walk more pages."""
+        return self._prefill_blocks_buckets if prefill else self._decode_blocks_buckets
 
     @property
     def num_seqs_buckets(self) -> list[int]:
@@ -539,10 +538,8 @@ class SpyreAttnBucketer:
         return self._round_up(num_seqs, self._num_seqs_buckets)
 
     def find_blocks_bucket(self, num_blocks: int, prefill: bool = False) -> int | None:
-        """``num_blocks`` rounded up onto a decode sequence's buckets, or a prefill
-        sequence's (query width > 1), which a sliding window lets walk more pages."""
-        buckets = self._prefill_blocks_buckets if prefill else self._decode_blocks_buckets
-        return self._round_up(num_blocks, buckets)
+        """``num_blocks`` rounded up onto ``blocks_buckets(prefill)``."""
+        return self._round_up(num_blocks, self.blocks_buckets(prefill))
 
     @property
     def page_range(self) -> DynamicRange | None:
@@ -570,7 +567,7 @@ class SpyreAttnBucketer:
 
     def batched_blocks_buckets(self, num_seqs_bucket: int) -> list[int]:
         """The num_blocks buckets batched decode records and dispatches onto at this batch size."""
-        return self._decode_blocks_buckets
+        return self.blocks_buckets()
 
     def find_batched_blocks_bucket(self, num_blocks: int, num_seqs_bucket: int) -> int | None:
         return self._round_up(num_blocks, self.batched_blocks_buckets(num_seqs_bucket))
@@ -687,9 +684,7 @@ class SpyreAttnBucketer:
         """
         out: list[SpyreAttnBucket] = []
         for padded_query_len in sorted(self._query_buckets, reverse=True):
-            prefill = padded_query_len > 1
-            buckets = self._prefill_blocks_buckets if prefill else self._decode_blocks_buckets
-            num_blocks = buckets[-1]
+            num_blocks = self.blocks_buckets(prefill=padded_query_len > 1)[-1]
             if self.min_real_query_len(padded_query_len) > num_blocks * self.block_size:
                 continue
             out.append(SpyreAttnBucket(num_blocks=num_blocks, padded_query_len=padded_query_len))

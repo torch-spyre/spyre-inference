@@ -80,13 +80,13 @@ class TestBuckets:
 
     def test_buckets_include_non_power_of_two_limit(self):
         b = SpyreAttnBucketer(make_config(max_model_len=3000, max_num_batched_tokens=100))
-        assert b.num_blocks_buckets == [-(-3000 // BLOCK_SIZE)]
+        assert b.blocks_buckets() == [-(-3000 // BLOCK_SIZE)]
         assert b.query_buckets == [1, 100]
 
     def test_largest_bucket_is_always_the_limit(self):
         for limit in (1, 2, 3, 64, 100, 4096, 32768):
             b = SpyreAttnBucketer(make_config(max_model_len=limit, max_num_batched_tokens=limit))
-            assert b.num_blocks_buckets == [-(-limit // BLOCK_SIZE)]
+            assert b.blocks_buckets() == [-(-limit // BLOCK_SIZE)]
             assert b.query_buckets[-1] == limit
 
     def test_buckets_have_no_duplicates(self):
@@ -208,12 +208,12 @@ class TestVariants:
         """The whole point of recording: no runtime batch may miss the cache.
 
         Drives the two lookups production uses -- find_query_bucket, and
-        _round_up onto num_blocks_buckets (what _pad_num_blocks calls)."""
+        _round_up onto blocks_buckets (what _pad_num_blocks calls)."""
         if query_len > kv_len:
             pytest.skip("a sequence cannot have more new tokens than total KV")
         padded_query_len = bucketer.find_query_bucket(query_len)
         num_blocks = bucketer._round_up(
-            (kv_len + BLOCK_SIZE - 1) // BLOCK_SIZE, bucketer.num_blocks_buckets
+            (kv_len + BLOCK_SIZE - 1) // BLOCK_SIZE, bucketer.blocks_buckets(query_len > 1)
         )
         assert padded_query_len is not None and num_blocks is not None
         sizes = {(v.num_blocks, v.padded_query_len) for v in bucketer.variants()}
@@ -307,7 +307,7 @@ class TestBatchedDecodeVariants:
 
     def test_covers_the_full_num_seqs_by_num_blocks_grid(self, enabled):
         assert {(v.num_seqs, v.num_blocks) for v in enabled.batched_decode_variants()} == {
-            (s, n) for n in enabled.num_blocks_buckets for s in enabled.num_seqs_buckets
+            (s, n) for n in enabled.blocks_buckets() for s in enabled.num_seqs_buckets
         }
 
     def test_no_duplicates(self, enabled):
@@ -362,7 +362,7 @@ class TestDeclaredPages:
             make_config(max_model_len=2048), declare_pages=True, kv_row=NARROW_KV_ROW
         )
         variants = b.variants()
-        assert {v.num_blocks for v in variants} == {b.num_blocks_buckets[-1]}
+        assert {v.num_blocks for v in variants} == {b.blocks_buckets()[-1]}
         assert [v.padded_query_len for v in variants] == sorted(b.query_buckets, reverse=True)
 
     def test_page_range_spans_one_page_to_max_model_len(self):
@@ -480,7 +480,7 @@ class TestDynamicChunks:
         )
         variants = [v for v in b.batched_decode_variants() if v.num_seqs == 1]
         assert not any(v.dynamic_chunks for v in variants)
-        assert {v.num_blocks for v in variants} == set(b.num_blocks_buckets)
+        assert {v.num_blocks for v in variants} == set(b.blocks_buckets())
         assert any(v.dynamic_chunks for v in b.batched_decode_variants() if v.num_seqs == 2)
 
     def test_without_a_page_range_batched_decode_keeps_the_buckets(self):
@@ -873,6 +873,7 @@ class TestSlidingWindowPages:
         widest query's."""
         b = SpyreAttnBucketer(make_config(), sliding_window=128)
         assert b.page_range is None and b.prefill_page_range is None
+        assert (b.blocks_buckets(), b.blocks_buckets(prefill=True)) == ([3], [11])
         assert (b.find_blocks_bucket(1), b.find_blocks_bucket(1, prefill=True)) == (3, 11)
         assert b.find_blocks_bucket(4) is None
         assert [(v.padded_query_len, v.num_blocks) for v in b.variants()] == [(512, 11), (1, 3)]

@@ -203,7 +203,7 @@ def _run_spyre_attn_test(
     # The bucketer must see this test's block_size, not the fixture default.
     bucketer_config = get_current_vllm_config()
     bucketer_config.cache_config.block_size = block_size
-    buckets = SpyreAttnBucketer(bucketer_config).num_blocks_buckets
+    buckets = SpyreAttnBucketer(bucketer_config).blocks_buckets()
     padded_width = SpyreAttnBucketer._round_up(max_num_blocks_per_seq, buckets)
     if padded_width is not None:
         max_num_blocks_per_seq = max(max_num_blocks_per_seq, padded_width)
@@ -1633,7 +1633,7 @@ def _num_blocks_buckets(block_size: int = 64) -> list[int]:
 
     vllm_config = get_current_vllm_config()
     vllm_config.cache_config.block_size = block_size
-    return SpyreAttnBucketer(vllm_config).num_blocks_buckets
+    return SpyreAttnBucketer(vllm_config).blocks_buckets()
 
 
 @pytest.mark.parametrize("kv_len", [65, 256, 300, 1025])

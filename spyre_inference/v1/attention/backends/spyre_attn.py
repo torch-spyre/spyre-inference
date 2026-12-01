@@ -682,7 +682,7 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
             largest = page_range["max"]
         else:
             padded = bucketer.find_blocks_bucket(num_blocks, prefill)
-            largest = bucketer.num_blocks_buckets[-1]
+            largest = bucketer.blocks_buckets(prefill)[-1]
         # The buckets and the page range cover ceil(max_model_len / block_size), or under a
         # sliding window the pages it touches, and the scheduler bounds seq_lens by
         # max_model_len. Encoder-only builds, whose profiling seq_lens come from the token
@@ -1092,6 +1092,10 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
                     # exp(finfo.min - max) == 0.
                     num_padded = window_pages or self._pad_num_blocks(
                         len(active_bs), aligned_query_lens[s] > 1
+                    )
+                    assert len(active_bs) <= num_padded, (
+                        f"{len(active_bs)} active blocks exceed the {num_padded} they pad to "
+                        f"(kv_len={kv_len_s}, query_len={query_len_s})"
                     )
                     if len(active_bs) < num_padded:
                         masked_tile = self._get_masked_tile(aligned_query_lens[s])

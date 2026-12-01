@@ -307,6 +307,7 @@ class TorchSpyrePlatform(CpuPlatform):
     _vision_token_limits: ClassVar[dict[str, int]] = {}
     # Modalities whose encoder passes are spread over steps (SPYRE_VISION_BLOCKS_PER_STEP).
     _sliced_modalities: ClassVar[tuple[str, ...]] = ()
+    _sliced_pixels_key: ClassVar[str] = "pixel_values"
 
     @classmethod
     def check_max_model_len(cls, max_model_len: int) -> int:
@@ -954,17 +955,24 @@ class TorchSpyrePlatform(CpuPlatform):
             return
         from vllm.exceptions import VLLMValidationError
 
-        for modality in cls._sliced_modalities:
-            # ``None`` is a processor-cache hit, checked when it was first sent.
-            for item in processed_inputs["mm_kwargs"].get(modality, ()):
+        # As an encoder cache consumer, vLLM accepts embeddings for every modality, or none.
+        for modality, items in (
+            processed_inputs["mm_kwargs"].items() if cls._sliced_modalities else ()
+        ):
+            sliced = modality in cls._sliced_modalities
+            for item in items:
+                # ``None`` is a processor-cache hit, checked when it was first sent.
                 if item is None:
                     continue
-                # Pixtral's processor names them ``images``.
-                pixels = item.get("pixel_values") or item.get("images")
-                if pixels is None or pixels.data is None:
+                if sliced:
+                    pixels = item.get(cls._sliced_pixels_key)
+                    rejected = pixels is None or pixels.data is None
+                else:
+                    rejected = f"{modality}_embeds" in item
+                if rejected:
                     raise VLLMValidationError(
                         f"With SPYRE_VISION_BLOCKS_PER_STEP set, an {modality} must come as "
-                        "pixels, not as pre-computed embeddings.",
+                        "raw input, not as pre-computed embeddings.",
                         parameter=modality,
                     )
 
@@ -1201,6 +1209,7 @@ class TorchSpyrePlatform(CpuPlatform):
         cls._sliced_modalities = slicing.modalities if slicing is not None else ()
         if slicing is None:
             return
+        cls._sliced_pixels_key = slicing.pixels_key
         # As a consumer, vLLM also lets requests carry pre-computed embeddings or none at
         # all; validate_request turns those away.
         vllm_config.ec_transfer_config = ECTransferConfig(

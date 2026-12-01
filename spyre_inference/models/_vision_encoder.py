@@ -213,6 +213,8 @@ class SpyreVisionEncoderMixin:
 
     # Modalities run through the compiled graphs; any other goes to upstream's embed_multimodal.
     vision_modalities: ClassVar[tuple[str, ...]] = ("image",)
+    # The mm_kwargs key vision_inputs reads an item's pixels from.
+    vision_pixels_key: ClassVar[str] = "pixel_values"
     # Hidden states passed to vision_project: 0 is vision_embed's output, i is layer i's,
     # negative indices count from the last layer.
     vision_taps: ClassVar[tuple[int, ...]] = ()

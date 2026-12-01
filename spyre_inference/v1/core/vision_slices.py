@@ -89,6 +89,7 @@ class VisionSlicing:
     # from the config changes only how evenly the pass is spread.
     steps: int
     modalities: tuple[str, ...]
+    pixels_key: str = "pixel_values"
 
 
 def vision_slicing(vllm_config: VllmConfig) -> VisionSlicing | None:
@@ -157,7 +158,9 @@ def vision_slicing(vllm_config: VllmConfig) -> VisionSlicing | None:
         depth,
         steps,
     )
-    return VisionSlicing(blocks, steps, tuple(model_cls.vision_modalities))
+    return VisionSlicing(
+        blocks, steps, tuple(model_cls.vision_modalities), model_cls.vision_pixels_key
+    )
 
 
 @dataclass
@@ -183,7 +186,10 @@ class SpyreVisionSliceConnector(ECConnectorBase):
         assert vllm_config.ec_transfer_config is not None
         extra = vllm_config.ec_transfer_config.ec_connector_extra_config
         self._slicing = VisionSlicing(
-            extra["blocks_per_step"], extra["steps"], tuple(extra["modalities"])
+            extra["blocks_per_step"],
+            extra["steps"],
+            tuple(extra["modalities"]),
+            extra.get("pixels_key", "pixel_values"),
         )
         # Scheduler side. By mm_hash, in the order they run.
         self._scheduler: Scheduler | None = None

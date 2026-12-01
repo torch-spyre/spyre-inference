@@ -44,7 +44,8 @@ class TorchSpyreScheduler(Scheduler):
 
     def reset_encoder_cache(self) -> None:
         super().reset_encoder_cache()
-        # Upstream doesn't tell the connector, whose passes ran on the old weights.
+        # Upstream doesn't tell the connector, whose passes ran on the old weights. vLLM main
+        # calls ec_connector.reset() here itself (not in v0.34); drop this at that bump.
         if isinstance(self.ec_connector, SpyreVisionSliceConnector):
             self.ec_connector.reset()
 

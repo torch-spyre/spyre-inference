@@ -2654,9 +2654,7 @@ prefills don't pad up to the larger one:</p>
 </span><span id="__span-6-3"><a id="__codelineno-6-3" name="__codelineno-6-3" href="#__codelineno-6-3"></a><span class="w">    </span>--limit-mm-per-prompt<span class="w"> </span><span class="s1">'{"image": 0, "video": 0, "audio": 0}'</span>
 </span></code></pre></div>
 <p>Warmup takes longer, and for prompts under a few thousand tokens it gains little; decode
-can get slightly slower. The example serves text only: a larger token budget also raises
-the number of image-batch widths the vision tower is warmed at, which can run out of
-device memory (#1302). At a long <code>--max-model-len</code>, a 2048-token bucket can push the
+can get slightly slower. At a long <code>--max-model-len</code>, a 2048-token bucket can push the
 largest attention variants past torch-spyre's 60 s backend compile limit at warmup, so
 they are left to compile on first use (torch-spyre#5250 makes that limit configurable).</p>
 <p><strong>Attention (query length and batch size).</strong> Set the buckets as comma-separated lists.

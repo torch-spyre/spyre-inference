@@ -2885,28 +2885,15 @@ are bucketed independently: the packed <code>num_tokens</code> for the block gra
 hybrid Mamba+attention stacks that mix layer classes in one list. A <code>ModuleList</code> of bare
 <code>Attention</code> layers (Zamba2's shared <code>dpa_list</code>) is skipped: it is not a block stack. So is any list under a vision tower
 (<code>vision_encoder</code>, <code>vision_tower</code>, <code>vision_model</code>, <code>visual</code>), which stays eager unless
-marked (below) or compiled per encoder budget (see <a href="#vision-encoders">Vision encoders</a>). Models whose
+compiled per encoder budget (see <a href="#vision-encoders">Vision encoders</a>). Models whose
 attention is not a vLLM <code>Attention</code> — MLA (DeepSeek, Kimi) — match nothing and fall back to a
 whole-model graph.</p>
-<p>A vision tower opts in. A block cannot assemble a constant
-on the host: a CPU-resident buffer has no device layout, and layout propagation rejects
-the graph. So a tower qualifies only once its block body builds nothing there: a
-load-time constant such as a rope permutation becomes a non-persistent buffer on the
-layer, lifted as a graph input, and a per-image one such as the attention mask is built
-once in the encoder forward and passed to each layer as an argument. A multimodal patch
-that has done that marks the layers with <code>mark_blocks_compilable</code> (<code>multimodal/utils.py</code>),
-and they are discovered like any other block stack; every other tower stays eager. No
-registered model marks its tower any more: CLIP's (<code>models/clip.py</code>) runs on the vision
-encoder mixin below, and <code>multimodal/clip.py</code> is left until its removal. Marked tower
-blocks compile beside the decoder blocks but never stand in for them, so a model with no
-decoder blocks still falls back to the whole-model graph. Warmup runs a marked tower at
-every image-batch width up to <code>mm_max_items_per_batch</code>, for pooling and generative models
-alike, and the compile guard watches its blocks like the decoder's: a tower compile after
-warmup is a shape warmup missed. A tower whose per-image shape varies beyond the batch
-width (a patch budget, an aspect ratio) has to make that shape enumerable before it is
-marked. Gemma 4's tower is not marked: <code>SpyreGemma4ForConditionalGeneration</code>
-(<code>models/gemma4_mm.py</code>) runs it on the vision encoder mixin below, compiled per token
-budget, and rejects video. Upstream's doubling covers the engine's <code>max_soft_tokens</code>. Larger
+<p>A vision tower is never compiled as a block stack. A block cannot assemble a constant on
+the host: a CPU-resident buffer has no device layout, and layout propagation rejects the
+graph. A tower compiles only on the vision encoder mixin below, per token budget, which
+builds its per-image constants once per encoder call and hands them to the blocks as
+graph inputs. CLIP's tower (<code>models/clip.py</code>) runs there, and so does Gemma 4's:
+<code>SpyreGemma4ForConditionalGeneration</code> (<code>models/gemma4_mm.py</code>) rejects video. Upstream's doubling covers the engine's <code>max_soft_tokens</code>. Larger
 per-request sizes get budgets only when listed in <code>encoder_cudagraph_token_budgets</code> (see
 <a href="../user_guide/configuration.html#gemma-4-per-request-image-sizes">per-request image sizes</a>);
 <code>TorchSpyrePlatform.validate_request</code> rejects an image above the largest budget at the

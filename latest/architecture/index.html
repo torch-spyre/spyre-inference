@@ -3300,8 +3300,9 @@ exactly the extents a request can be assigned):</p>
 <ol>
 <li><strong>Rectangular path</strong> — one rectangle per length, <code>B = R / L</code>, so a rectangle is exactly the
    body buffer. The runner pads each sequence to <code>L</code> and the batch to <code>B</code> in <code>_preprocess</code>
-   (host-side integer tensors for <code>input_ids</code>; multimodal <code>inputs_embeds</code> are copied to
-   CPU, padded there and copied back), so Q/K/V <em>are</em> the grid: <code>_encoder_rect_kernel</code>
+   (host-side integer tensors for <code>input_ids</code>; a multimodal pooling model's <code>inputs_embeds</code>,
+   CLIP's, are gathered onto the grid on the device with a host-built index, in MRV2's
+   <code>prepare_inputs_embeds</code>), so Q/K/V <em>are</em> the grid: <code>_encoder_rect_kernel</code>
    reshapes, runs one <code>F.scaled_dot_product_attention</code>, and stores — no data movement
    inside the layer. For packed-order pooling, <code>unpad_encoder_grid</code> compacts the grid
    at a fixed row count so the gather does not specialise per token total. Homogeneous

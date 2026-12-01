@@ -283,10 +283,8 @@ class SpyreSplitQKVMixin:
         super().__init__(vllm_config=vllm_config, prefix=prefix, **kwargs)  # ty: ignore[unknown-argument]
         from spyre_inference.v1.worker.encoder_dynamic import dynamic_width_requested
 
-        # The tiled layer has no head-group variant, so declared widths go without them.
         self.spyre_dynamic_width_requested = dynamic_width_requested(vllm_config)
-        if not self.spyre_dynamic_width_requested:
-            _plan_head_groups(cast(nn.Module, self), vllm_config)
+        _plan_head_groups(cast(nn.Module, self), vllm_config)
 
     def process_weights_after_loading(self) -> None:
         split_bert_qkv(cast(nn.Module, self))

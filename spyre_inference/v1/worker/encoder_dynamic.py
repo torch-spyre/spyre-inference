@@ -35,7 +35,11 @@ from vllm.logger import init_logger
 
 from spyre_inference import envs
 from spyre_inference.custom_ops.utils import convert
-from spyre_inference.v1.worker.spyre_shape_bucketer import _encoder_shape_tables, _floor_pow2
+from spyre_inference.v1.worker.spyre_shape_bucketer import (
+    POOLING_FAST_BODY_ROWS,
+    _encoder_shape_tables,
+    _floor_pow2,
+)
 
 logger = init_logger(__name__)
 
@@ -44,6 +48,9 @@ _PAIRED_TRIP_MAX_LEN = 256
 # Lengths where two sequences ran faster as a static rectangle than as two loop trips
 # (bge-reranker-v2-m3).
 _STATIC_PAIR_LENGTHS = frozenset({1024, 4096})
+# Up to this length, batches that can fill the fast body keep the static rectangle: loop
+# trips were slower there (granite-embedding-125m and 278m at 512 tokens).
+_STATIC_FULL_BODY_MAX_LEN = 512
 
 
 def runs_static(extent: int, num_seqs: int) -> bool:
@@ -90,8 +97,11 @@ def dynamic_width_requested(vllm_config: VllmConfig) -> bool:
     if not envs.SPYRE_ENCODER_DYNAMIC_WIDTH:
         return False
     model_config = vllm_config.model_config
+    pooler_config = getattr(model_config, "pooler_config", None)
+    # Any other sequence pooling copies the whole declared output through the host.
     return (
         getattr(model_config, "runner_type", None) == "pooling"
+        and getattr(pooler_config, "seq_pooling_type", None) == "CLS"
         and not model_config.enforce_eager
         and vllm_config.compilation_config.mode is CompilationMode.STOCK_TORCH_COMPILE
         and vllm_config.parallel_config.tensor_parallel_size == 1
@@ -125,7 +135,8 @@ def _rect_ranges(
     The widest batch is ``min(max_num_seqs, budget // L)``: the scheduler cap, and the
     rows of the largest body. A length whose range would be a single size keeps a
     static rectangle, since a declared range with ``min == max`` does not trace. So does
-    one whose range would stop at a pair that ``runs_static``.
+    one whose range would stop at a pair that ``runs_static``, and a short length whose
+    widest batch fills the fast body.
     ``seqs_per_trip`` 0 picks two for short lengths that stay a range with two, else one.
     """
     tables = _encoder_shape_tables(
@@ -139,7 +150,10 @@ def _rect_ranges(
             wanted = 2 if extent <= _PAIRED_TRIP_MAX_LEN and widest >= 4 else 1
         per_trip = min(_floor_pow2(wanted), _floor_pow2(widest))
         max_width = widest // per_trip * per_trip
-        if max_width > per_trip and not runs_static(extent, max_width):
+        fills_body = (
+            extent <= _STATIC_FULL_BODY_MAX_LEN and extent * max_width >= POOLING_FAST_BODY_ROWS
+        )
+        if max_width > per_trip and not fills_body and not runs_static(extent, max_width):
             ranges.append(RectRange(extent, per_trip, max_width))
     return tuple(ranges)
 

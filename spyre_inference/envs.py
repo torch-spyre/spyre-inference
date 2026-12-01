@@ -88,8 +88,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "SPYRE_ATTN_QUERY_BUCKETS": lambda: os.getenv("SPYRE_ATTN_QUERY_BUCKETS"),
     # When "1", a BERT-family pooling encoder compiles one block graph per sequence length,
     # with the batch width a torch-spyre declared range, instead of one graph per
-    # (length, batch width) rectangle. Needs compiled mode, TP1 and a split-QKV BERT/RoBERTa
-    # model; anything else keeps the per-rectangle graphs. Off by default (#1525).
+    # (length, batch width) rectangle. Needs compiled mode, TP1, CLS pooling and a split-QKV
+    # BERT/RoBERTa model; anything else keeps the per-rectangle graphs. Off by default
+    # (#1525).
     "SPYRE_ENCODER_DYNAMIC_WIDTH": lambda: bool(int(os.getenv("SPYRE_ENCODER_DYNAMIC_WIDTH", "0"))),
     # Sequences per trip of the tiled encoder loop under SPYRE_ENCODER_DYNAMIC_WIDTH. A
     # batch width rounds up to a multiple of it. "1" pads least; more makes each trip's

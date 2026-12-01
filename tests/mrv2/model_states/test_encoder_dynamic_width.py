@@ -70,14 +70,13 @@ def test_one_graph_per_length_for_bge_reranker():
         (64, 4),
         (128, 4),
         (256, 4),
-        (512, 4),
         (1024, 4),
         (2048, 4),
     ]
-    # 4096 (at most a pair) and 8192 (one sequence) stay static, as does the 1024 pair:
-    # 6 ranges + 4 = 10 graphs, against 12 static rectangles today.
+    # 512 (four fill the fast body), 4096 (at most a pair) and 8192 (one sequence) stay
+    # static, as does the 1024 pair: 5 ranges + 5 = 10 graphs, against 12 today.
     static = {extent for extent, _ in _encoder_shape_tables(*_BGE).rectangles}
-    assert static - {r.extent for r in ranges} == {4096, 8192}
+    assert static - {r.extent for r in ranges} == {512, 4096, 8192}
     assert len(_encoder_shape_tables(*_BGE).rectangles) == 12
 
 
@@ -85,7 +84,7 @@ def test_two_sequences_per_trip():
     ranges = _rect_ranges(*_BGE, 3)  # rounded down to 2
     assert {r.seqs_per_trip for r in ranges} == {2}
     # 4096 is at most 2 wide, so it goes static too.
-    assert [r.extent for r in ranges] == [64, 128, 256, 512, 1024, 2048]
+    assert [r.extent for r in ranges] == [64, 128, 256, 1024, 2048]
     assert ranges[0].widths() == [2, 4]
     assert ranges[0].width_for(3) == 4
     assert ranges[0].declaration() == {"min": 128, "max": 256, "granularity": 128}
@@ -94,7 +93,7 @@ def test_two_sequences_per_trip():
 @pytest.mark.parametrize(
     ("max_num_seqs", "want"),
     [
-        (4, {64: 2, 128: 2, 256: 2, 512: 1, 1024: 1, 2048: 1}),
+        (4, {64: 2, 128: 2, 256: 2, 1024: 1, 2048: 1}),
         # Two per trip would leave one size, so these stay ranges at one.
         (2, {64: 1, 128: 1, 256: 1, 512: 1, 2048: 1}),
     ],
@@ -141,6 +140,7 @@ def _bge_config(**overrides):
     config = make_config(max_model_len=8192, max_num_seqs=4, max_num_batched_tokens=8192)
     config.model_config.runner_type = "pooling"
     config.model_config.enforce_eager = False
+    config.model_config.pooler_config = SimpleNamespace(seq_pooling_type="CLS")
     config.parallel_config = SimpleNamespace(tensor_parallel_size=1)
     for key, value in overrides.items():
         setattr(config.model_config, key, value)
@@ -168,6 +168,8 @@ def test_ranges_need_the_flag_and_a_pooling_compile(monkeypatch):
     assert encoder_rect_ranges(_bge_config())  # ty: ignore[invalid-argument-type]
     eager = _bge_config(enforce_eager=True)
     assert not encoder_rect_ranges(eager)  # ty: ignore[invalid-argument-type]
+    mean = _bge_config(pooler_config=SimpleNamespace(seq_pooling_type="MEAN"))
+    assert not encoder_rect_ranges(mean)  # ty: ignore[invalid-argument-type]
     monkeypatch.setenv("SPYRE_ENCODER_DYNAMIC_WIDTH", "0")
     envs.clear_env_cache()
     assert not encoder_rect_ranges(_bge_config())  # ty: ignore[invalid-argument-type]
@@ -194,6 +196,9 @@ def test_a_batch_static_rectangles_miss_gets_a_declared_width():
 @pytest.mark.parametrize(
     ("lens", "rows", "grid"),
     [
+        # Any batch at 512 keeps today's rectangle, which four sequences fill.
+        ([500], 2048, (512, 4)),
+        ([500, 10], 2048, (512, 4)),
         # A pair at 1024 or 4096 keeps its static rectangle.
         ([900, 10], 2048, (1024, 2)),
         ([3500, 3000], 8192, (4096, 2)),
@@ -227,11 +232,12 @@ def test_warmup_plans_every_static_rectangle_a_request_takes(monkeypatch):
     warmup._warm_encoder_inline_paths(runner, {2048, 4096, 8192})
 
     served = set()
-    for lens, rows in (([900, 10], 2048), ([3500, 3000], 8192), ([3000], 4096), ([5000], 8192)):
+    batches = (([500], 2048), ([900, 10], 2048), ([3500, 3000], 8192), ([3000], 4096))
+    for lens, rows in (*batches, ([5000], 8192)):
         _step(state, make_input_batch(lens, num_tokens_after_padding=rows))
         assert state.encoder_plan.rect_range is None
         served.add(state.encoder_plan.grid[:2])
-    assert served == warmed == {(1024, 2), (4096, 2), (4096, 1), (8192, 1)}
+    assert served == warmed == {(512, 4), (1024, 2), (4096, 2), (4096, 1), (8192, 1)}
 
 
 @pytest.mark.parametrize(
@@ -283,10 +289,10 @@ def test_a_length_without_a_range_keeps_its_static_rectangle():
 
 def test_forced_declared_width():
     state = _state()
-    with state.forced_plan(rect=(512, 3)):
-        _step(state, make_input_batch([512] * 3, num_tokens_after_padding=1536))
-    assert state.encoder_plan.grid == (512, 3, [512] * 3)
-    assert state.encoder_plan.rect_range.extent == 512
+    with state.forced_plan(rect=(1024, 3)):
+        _step(state, make_input_batch([1024] * 3, num_tokens_after_padding=3072))
+    assert state.encoder_plan.grid == (1024, 3, [1024] * 3)
+    assert state.encoder_plan.rect_range.extent == 1024
     with pytest.raises(ValueError, match="not a declared"), state.forced_plan(rect=(128, 5)):
         pass
 

@@ -93,7 +93,7 @@ def _randomize(module: nn.Module, seed: int) -> None:
 
 
 @torch.no_grad()
-def _layer() -> BertLayer:
+def _layer(group_rects: frozenset = frozenset()) -> BertLayer:
     with set_default_torch_dtype(torch.float32):
         layer = BertLayer(_CONFIG)
     _randomize(layer, 0)
@@ -101,18 +101,20 @@ def _layer() -> BertLayer:
         method = getattr(module, "quant_method", None)
         if method is not None and hasattr(module, "weight"):
             method.process_weights_after_loading(module)
+    layer.attention.spyre_group_rects = group_rects
     split_bert_qkv(nn.Sequential(layer))
     return layer
 
 
 @torch.no_grad()
+@pytest.mark.parametrize("grouped", [False, True], ids=["one_group", "head_groups"])
 @pytest.mark.parametrize(
     ("seqs_per_trip", "lens"),
     [(1, [64]), (1, [64, 10, 1]), (2, [64, 33]), (2, [5, 64, 64, 17])],
     ids=["one", "three_ragged", "trip_of_two", "two_trips"],
 )
 def test_tiled_layer_matches_the_grid_layer(
-    default_vllm_config, tp_group, monkeypatch, seqs_per_trip, lens
+    default_vllm_config, tp_group, monkeypatch, seqs_per_trip, lens, grouped
 ):
     trips = []
     real = bert_tiled.for_each_row_tile
@@ -122,7 +124,9 @@ def test_tiled_layer_matches_the_grid_layer(
         return real(body, operands, dims, tile_size)
 
     monkeypatch.setattr(bert_tiled, "for_each_row_tile", counting)
-    layer = _layer()
+    # A model with head groups on a static rectangle runs declared steps tiled too.
+    layer = _layer(frozenset({(4, EXTENT)}) if grouped else frozenset())
+    assert hasattr(layer.attention.self.qkv_proj, "q_weight_t_1") is grouped
     rect = RectRange(EXTENT, seqs_per_trip, max_width=4)
     width = rect.width_for(len(lens))
     kv_lens = lens + [1] * (width - len(lens))

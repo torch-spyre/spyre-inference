@@ -30,9 +30,9 @@ record is written once a design is decided.
 
 ## Consequences
 
-The reasons behind the design have a home that agents and reviewers are pointed at, and the hive review swarm checks
-pull requests against it. Writing a record adds a small cost to the few changes that need one, and someone has to
-judge what counts; the criteria in `AGENTS.md` are drawn tightly, because most of this repo's pull requests (model
+The reasons behind the design have a home that agents and reviewers are pointed at, and the hive (the repo's
+automated pull request reviewers) checks pull requests against it. Writing a record adds a small cost to the few
+changes that need one, and someone has to judge what counts; the criteria in `AGENTS.md` are drawn tightly, because most of this repo's pull requests (model
 enablement, perf work, bumps) need none, and a log that records them turns into a changelog that nobody reads.
 
 Records 0002 to 0010 were written after the fact, from the code at

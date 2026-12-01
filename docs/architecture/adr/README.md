@@ -7,8 +7,8 @@ format Michael Nygard describes in
 
 A record keeps the *why*: the forces that made a decision, the alternatives that lost, and what the decision costs.
 The *how* lives in the [plugin overview](../index.md), which links the record each of its sections rests on.
-Forward-looking designs that are still being argued are RFCs, in [`rfcs/`](../rfcs/upstream-connector-port.md):
-an RFC proposes, a record says what was decided.
+Forward-looking designs that are still being argued are RFCs in `docs/architecture/rfcs/`, such as
+[the KV connector port](../rfcs/upstream-connector-port.md): an RFC proposes, a record says what was decided.
 
 - Files are `NNNN-short-title.md`, numbered in order. Numbers are never reused.
 - A record is never deleted or rewritten once accepted. To change a decision, write a new record and mark the old one

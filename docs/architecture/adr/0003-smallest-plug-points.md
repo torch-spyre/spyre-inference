@@ -22,9 +22,10 @@ We will change vLLM's behaviour through the smallest plug point that holds the c
 file or a whole class to edit it. In order of preference: replace a custom op with an out-of-tree implementation;
 register a model subclass that overrides only what differs; add a mixin that overrides one hook; implement a platform
 hook. When vLLM has no hook, we override the smallest method that contains the change and defer the rest to the
-parent. Verbatim copies of upstream code are allowed only in the plugin's vendored locations, with the upstream
-source commit and the reason the pinned vLLM lacks it, and are re-synced on every bump. An upstream pull request that
-would add a missing hook is a follow-up, never a reason to wait. The hive review checks this on every pull request
+parent; where there is no class to subclass either, patching the upstream module at startup is the last resort.
+Verbatim copies of upstream code, kept unedited, are allowed only in the plugin's vendored folders (`_vendored/` and
+`csrc/`), with the upstream source commit and the reason the pinned vLLM lacks it, and are re-synced on every bump. An upstream pull request that
+would add a missing hook is a follow-up, never a reason to wait. The hive's automated pull request review checks this on every pull request
 ([#1659](https://github.com/torch-spyre/spyre-inference/pull/1659)).
 
 ## Consequences

@@ -35,6 +35,6 @@ suite doubles as a map of what the stack can do today, and an issue to cite when
 
 Probes need real cards, some need two, so they say nothing on a CPU-only host. A flipped probe still has to be acted
 on by someone, and the job it fails in is easy to ignore. The practice is applied unevenly: when this record was
-written, many of the torch-spyre issues cited in code comments had no probe, and a probe named in `AGENTS.md` had
-already flipped. Code review is where a workaround without a probe gets caught. Because a probe already tracks it, a
+written, many of the torch-spyre issues cited in code comments had no probe, and docs that name a probe go stale when
+it flips. Code review is where a workaround without a probe gets caught. Because a probe already tracks it, a
 new workaround needs no record of its own.

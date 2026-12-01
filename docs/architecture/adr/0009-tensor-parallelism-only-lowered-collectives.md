@@ -36,12 +36,15 @@ closed).
 
 ## Consequences
 
+Separate engines, each on its own cards and its own communication world, are separate deployments and are not
+affected; what is ruled out is parallelism inside one engine other than TP.
+
 Collectives run on the card, inside the same program as the matmuls around them, with no host round trip per layer.
 A configuration the plugin can't run correctly fails at startup instead of producing wrong tokens.
 
 A model has to fit across the cards of one TP group: there are no data-parallel replicas and no pipeline stages.
-Sequence-parallel paths that need reduce-scatter are closed. bfloat16 runs on one card only (no serving run reaches
-this today, because the platform serves in fp16). Correctness rests on torch-spyre's whole-world behaviour: if it
+Sequence-parallel paths that need reduce-scatter are closed. bfloat16 runs on one card only; the platform serves in
+fp16 today, so this matters only once that changes. Correctness rests on torch-spyre's whole-world behaviour: if it
 starts honouring process groups, data and pipeline parallelism become possible and this record should be superseded.
 Every new collective shape is a hardware risk worth a probe ([0010](0010-torch-spyre-gaps-tracked-by-probes.md)),
 as the rank-2 gather faults showed ([#1167](https://github.com/torch-spyre/spyre-inference/pull/1167),

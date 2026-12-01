@@ -1,7 +1,6 @@
 # 7. Host-side sampling in plugin-built native kernels that match upstream's draws
 
-Status: Accepted. The extension was optional when the plugin first built it, and became required when the plugin
-moved to MRV2 (below).
+Status: Accepted
 
 ## Context
 
@@ -17,7 +16,7 @@ vocabulary and high concurrency that was a large share of each decode step
 ([#1111](https://github.com/torch-spyre/spyre-inference/pull/1111)). MRV2's sampler is worse off: its draw and its
 filters are Triton kernels with no PyTorch path at all.
 
-Any solution has to sample exactly from the distribution, tail included, keep seeded requests reproducible, run on
+Any solution has to sample from the distribution upstream's sampler draws from, tail included, keep seeded requests reproducible, run on
 x86, POWER and s390x, and add no user-facing flags.
 
 ## Decision
@@ -27,9 +26,10 @@ backend and its MRV2 kernels. Where upstream defines the draw, the kernels match
 tokens through the plugin as through upstream's sampler
 ([#1594](https://github.com/torch-spyre/spyre-inference/pull/1594)). Top-k and top-p are the one place the plugin
 departs from MRV2: instead of a full sort it runs vLLM's CPU filters, exact for top-k and top-k with top-p, and
-approximate at the boundary for top-p alone ([#1604](https://github.com/torch-spyre/spyre-inference/pull/1604)).
+approximate at the boundary for top-p alone, which is what vLLM's own CPU platform accepts for the same reason: a full
+sort of a large vocabulary costs more than the few boundary tokens are worth ([#1604](https://github.com/torch-spyre/spyre-inference/pull/1604)).
 
-The extension is required. When the plugin first built it, under its own runner, it was optional: a failed build or
+The extension is required. This reverses the first form of the decision: when the plugin first built it, under its own runner, it was optional: a failed build or
 import fell back to PyTorch with the same distribution, as reviewers of
 [#1111](https://github.com/torch-spyre/spyre-inference/pull/1111) asked. Under MRV2 the same extension carries the
 host ops that replace every Triton kernel the runner launches, which have no PyTorch fallback, so the worker refuses to

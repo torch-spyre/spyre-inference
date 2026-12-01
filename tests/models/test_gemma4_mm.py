@@ -599,12 +599,27 @@ def test_only_the_spyre_model_may_carry_the_tower():
     from spyre_inference import multimodal
 
     config = _tower_config(num_layers=1)
-    multimodal.apply_multimodal_patches(_spyre_model(config), torch.device("cpu"))
+    multimodal.check_multimodal_towers(_spyre_model(config))
 
     other = nn.Module()
     other.vision_tower = _stock_modules(config)[0]
     with pytest.raises(NotImplementedError, match="Gemma4ForConditionalGeneration"):
-        multimodal.apply_multimodal_patches(other, torch.device("cpu"))
+        multimodal.check_multimodal_towers(other)
+
+
+def test_a_stage_missing_stock_tower_is_not_rejected():
+    """With image and video at 0 (EmbeddingGemma2, DiffusionGemma), vLLM builds the tower on
+    meta behind a `StageMissingLayer`; a text-only run must not hit the rejection."""
+    from vllm.model_executor.models.utils import StageMissingLayer
+
+    from spyre_inference import multimodal
+
+    class Gemma4VisionModel(nn.Module):
+        pass
+
+    model = nn.Module()
+    model.vision_tower = StageMissingLayer("vision_tower", Gemma4VisionModel())
+    multimodal.check_multimodal_towers(model)
 
 
 @pytest.mark.parametrize("padded_to", [None, PADDED_HEAD_DIM + 128])

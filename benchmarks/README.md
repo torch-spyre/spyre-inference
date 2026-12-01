@@ -1,70 +1,113 @@
 # Benchmark catalog
 
-**This directory is generated. Do not edit it by hand.**
+This directory runs the Spyre vLLM benchmarks through the [`spyre-bench`][engine] engine: you name a
+set (`smoke`, `perf-core`) instead of a command line full of filters, and each result is tied to the
+stored series it belongs to.
 
-`vllm-benchmarks/benchmarks/spyre/*.yaml` is the single source of truth for the benchmarks. This
-catalog is derived from it by `tools/generate_catalog.py`, and exists only to give the
-[`spyre-bench`][engine] engine the shape it needs in order to add what those files cannot express:
+**The YAML here is generated.** `vllm-benchmarks/benchmarks/spyre/*.yaml` is the source of truth;
+`make bench-generate` turns those configs into this catalog. Edit the config, never the catalog.
 
-- **what runs tonight** — a named `Selection` (`smoke`, `nightly-f1`, `perf-core`, `weekly-full`)
-  instead of a command line full of `MODELS=`/`TPS=` filters;
-- **which stored series a case belongs to** — an `identity` block reproducing the id the ClickHouse
-  ingest already derives, so a trend line survives a refactor;
-- **reuse, cost and verdicts** — a tier and a card count the planner can act on.
-
-## Adding or changing a benchmark
-
-Edit the config in `vllm-benchmarks/`, then regenerate:
+## Install
 
 ```bash
-make bench-generate     # rewrite this directory from the configs
-make bench-validate     # schemas, references and cross-resource rules
-make bench-check-ids    # identity blocks vs the ingest's own derivation
+uv pip install 'spyre-bench @ git+https://github.com/torch-spyre/torch-spyre@main#subdirectory=extensions/spyre-bench'
+
+# Must print a path. It is the shared catalog of models, datasets and card counts
+# that this one refers to; without it every reference dangles.
+spyre-bench catalogs --path llm
 ```
 
-The only field a config needs beyond what it already had is `tier:` (`sanity`, `core` or
-`extended`), which is what the Selections select on. Everything else is derived:
+## Run
+
+No hardware needed:
+
+```bash
+make bench-list                  # every case and Selection, with the names the flags below take
+make bench-explain CASE=<name>   # one case, every reference resolved
+make bench-validate              # schemas, references, cross-resource rules
+```
+
+On a Spyre pod:
+
+```bash
+make bench-smoke                            # one short case on the small model
+make bench-run BENCH_SELECTION=perf-core    # a named set
+make bench-run BENCH_CASES=<name>           # one or two cases by name
+make bench-collect                          # gather the result JSON for the ingest
+```
+
+| Selection | What it runs |
+|---|---|
+| `smoke` | one short case, one repeat, never ingested |
+| `nightly-f1` | decoder suite, tier `core` and below |
+| `perf-core` | every suite, tier `core` and below |
+| `weekly-full` | every declared case |
+
+## Add a benchmark
+
+**1. Add an entry to the config for the kind of benchmark you want**, under
+`vllm-benchmarks/benchmarks/spyre/`:
+
+| File | Runs |
+|---|---|
+| `latency-tests.yaml` | `vllm bench latency` |
+| `throughput-tests.yaml` | `vllm bench throughput` |
+| `serve-tests.yaml` | `vllm bench serve` |
+| `multimodal-serve-tests.yaml` | `vllm bench serve`, images and text |
+
+**2. Give it a `test_name:` and a `tier:`** — `sanity`, `core` or `extended`. The tier is the only
+field the catalog adds; the Selections above pick on it. Everything else is ordinary benchmark
+config — in a file with a `defaults:` block, your entry only spells out what differs:
+
+```yaml
+- test_name: serve_granite33-8b_tp1_cics
+  tier: core
+  server_parameters:
+    model: ibm-granite/granite-3.3-8b-instruct
+    tensor-parallel-size: 1
+    max-model-len: 8192
+  parameters:
+    dataset-path: ${SPYRE_CICS_DATASET}
+```
+
+**3. Generate the catalog from it and check it:**
+
+```bash
+make bench-generate      # writes benchmarks/<suite>/<name>.yaml, updates systems.yaml
+make bench-validate
+make bench-check-ids     # each case's identity vs the ingest's own derivation
+```
+
+**4. Commit the config and the generated files together.** CI runs `make bench-check-catalog`,
+which fails if this directory is stale against the configs.
+
+An entry is left out — with the reason printed, not silently — if it has no `tier:`, if its dataset
+is not in the shared catalog, or if it sets `num-prompts: -1` ("replay every record"), which no
+executor can express.
+
+## What the generator derives
+
+You do not restate any of this in the catalog:
 
 | Derived | From |
 |---|---|
-| model, precision | the hub id in the config, looked up against the engine's shared catalog; an FP8 repo is `fp8` |
-| tensor parallelism | the config's own `tensor-parallel-size`, via `run_vllm_benchmarks.py._config_tp` |
+| model, precision | the hub id in the config; an FP8 repo is `fp8` |
+| tensor parallelism | the config's own `tensor-parallel-size` |
 | suite | the endpoint — completions → `decoder`, embeddings/rerank → `pooling`, chat → `multimodal` |
 | endpoint, requests, concurrency, shapes | the config's `parameters` |
-| dataset | the config's `dataset-path` variable, resolved through `.github/cache_config/artifactory_datasets.yaml` to the file a shared Asset declares |
-| identity | the test name, parsed by `spyre_clickhouse_ingest.vllm`'s own code |
+| dataset | the config's `dataset-path` variable |
+| identity | the test name, parsed by the ingest's own code |
 
-`make bench-check-catalog` fails if this directory is stale against the configs, and runs on every
-PR — so the generated files cannot drift from their source.
+## Two things to know
 
-## Nothing here runs a benchmark
+**Names are load-bearing.** The ingest builds a stored result's id from `test_name`: the first
+`_`-separated token is the run mode, and the `tp<N>_in<N>_out<N>` tokens are hashed. Renaming a test
+starts a new trend line instead of continuing the old one. `make bench-check-ids` recomputes every
+id with the ingest's own parser and fails on any difference.
 
-`.github/scripts/run_vllm_benchmarks.py` is still the only executor. Every generated case invokes
-it through one Make target:
-
-```yaml
-command: [make, bench-case, "CASE={case}", "BENCH_TYPES=serve", "RESULTS_DIR={raw_dir}"]
-```
-
-So the runner's path is written down in exactly one place (`mk/bench.mk`), not in twenty files.
-
-## Case names are load-bearing
-
-The ingest derives a stored benchmark's id from its **name**: `run_mode` is the first
-`_`-separated token, and the `tp<N>_in<N>_out<N>` tokens are hashed as discriminators
-(`spyre_clickhouse_ingest.vllm.parse_input_shapes`). Renaming a test in `vllm-benchmarks/` starts a
-new trend line instead of continuing the old one. `make bench-check-ids` recomputes every id with
-the ingest's own parser and fails on any difference, so this is checked rather than hoped about.
-
-Names here are lowercase because the engine requires it, while two configs spell a model
-`granite8B`. That is safe: the ingest lowercases before hashing (`identity.DerivedId.norm`), so both
-spellings are the same stored benchmark, and `--tests` matches case-insensitively like `--models`.
-
-## Known gap
-
-`serve_ministral3-14b_tp2_mm_vision` is not generated. Its config sets `num-prompts: -1` ("replay
-every record"), and no engine executor can express that — `closed` needs `requests` or `duration`,
-`batch` needs `requests`. Give the config a request count and it will be picked up; the generator
-reports the skip rather than omitting it silently.
+**Nothing here runs a benchmark.** `.github/scripts/run_vllm_benchmarks.py` is still the only
+executor and `make perf-tests` still works unchanged. Every case reaches the runner through one
+target, `make bench-case`, so its path is written down once (`mk/bench.mk`) rather than in twenty
+files.
 
 [engine]: https://github.com/torch-spyre/torch-spyre/tree/main/extensions/spyre-bench

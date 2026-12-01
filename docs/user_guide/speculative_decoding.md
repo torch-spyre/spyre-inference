@@ -34,7 +34,7 @@ three together. A full
 verification round needs at least 16 budgeted tokens, one per verified row;
 the adapter rejects a smaller budget.
 
-For up to four concurrent requests, set `--max-num-seqs 4`,
+For four concurrent requests, set `--max-num-seqs 4`,
 `--max-num-batched-tokens 128`, and
 `--compilation-config '{"compile_sizes": [1, 16, 32, 64, 128]}'`.
 Set `SPYRE_ATTN_QUERY_BUCKETS=1,16,64,128` for this token budget.

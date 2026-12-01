@@ -39,7 +39,7 @@ class _Pool:
         self.submitted = self.ok = self.failed = self.time_limited = 0
 
 
-def _runner(monkeypatch, *, cold, workers="3", helper=True, time_limited=0):
+def _runner(monkeypatch, *, cold, workers="3", time_limited=0, failed=0):
     monkeypatch.setenv("SPYRE_PARALLEL_WARMUP_PRECOMPILE", workers)
     envs.clear_env_cache()
     pools, checks, resets, in_pool = [], [], [], []
@@ -55,7 +55,8 @@ def _runner(monkeypatch, *, cold, workers="3", helper=True, time_limited=0):
             yield pool
         finally:
             in_pool.pop()
-        pool.ok = pool.submitted
+        pool.ok = pool.submitted - failed
+        pool.failed = failed
         pool.time_limited = time_limited
 
     def second_pass_check(expected):
@@ -64,13 +65,10 @@ def _runner(monkeypatch, *, cold, workers="3", helper=True, time_limited=0):
         checks.append(check)
         return check
 
-    if helper:
-        module = types.SimpleNamespace(
-            fork_inner_compiles=fork_inner_compiles, SecondPassCheck=second_pass_check
-        )
-        monkeypatch.setitem(sys.modules, "torch_spyre._inductor.parallel_precompile", module)
-    else:
-        monkeypatch.setitem(sys.modules, "torch_spyre._inductor.parallel_precompile", None)
+    module = types.SimpleNamespace(
+        fork_inner_compiles=fork_inner_compiles, SecondPassCheck=second_pass_check
+    )
+    monkeypatch.setitem(sys.modules, "torch_spyre._inductor.parallel_precompile", module)
     monkeypatch.setattr(torch._dynamo, "reset", lambda: resets.append(True))
     from spyre_inference import moe
 
@@ -125,14 +123,17 @@ def test_off_by_default(monkeypatch):
     assert [s for _, s in runs] == [512, 16, 4, 1]
 
 
-def test_a_torch_spyre_without_the_helper_warns_and_compiles_in_order(monkeypatch, caplog):
-    runner, runs, pools, _, resets = _runner(monkeypatch, cold=True, helper=False)
-    with caplog.at_level("WARNING"):
+@pytest.mark.parametrize(
+    "patch", [{"force_disable_caches": True}, {"fx_graph_cache": False}], ids=["off", "no_fx"]
+)
+def test_a_disabled_fx_graph_cache_keeps_the_workers_off(monkeypatch, caplog, patch):
+    runner, runs, pools, _, resets = _runner(monkeypatch, cold=True)
+    with torch._inductor.config.patch(patch), caplog.at_level("INFO"):
         runner.warming_up_model()
 
     assert pools == [] and resets == []
     assert [s for _, s in runs] == [512, 16, 4, 1]
-    assert any("fork_inner_compiles" in r.message for r in caplog.records)
+    assert any("FX graph cache disabled" in r.message for r in caplog.records)
 
 
 def test_caching_precompile_keeps_the_workers_off(monkeypatch, caplog):
@@ -143,6 +144,15 @@ def test_caching_precompile_keeps_the_workers_off(monkeypatch, caplog):
     assert pools == [] and resets == []
     assert [s for _, s in runs] == [512, 16, 4, 1]
     assert any("TORCH_CACHING_PRECOMPILE" in r.message for r in caplog.records)
+
+
+def test_workers_that_fail_are_reported(monkeypatch, caplog):
+    runner, _, _, checks, _ = _runner(monkeypatch, cold=True, failed=4)
+    with caplog.at_level("WARNING"):
+        runner.warming_up_model()
+
+    assert any("4 of 4 graphs failed in the workers" in r.message for r in caplog.records)
+    assert checks[0].expected == 0
 
 
 def test_solves_that_stop_at_the_time_limit_are_reported(monkeypatch, caplog):

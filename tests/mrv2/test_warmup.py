@@ -453,7 +453,7 @@ def _parallel_runner(monkeypatch, *, cold, max_reqs=2, chunk=8):
     @contextlib.contextmanager
     def fork_inner_compiles(n, timeout_s, placeholders):
         assert placeholders is True
-        pool = SimpleNamespace(submitted=0, ok=0, failed=0, workers=n)
+        pool = SimpleNamespace(submitted=0, ok=0, failed=0, time_limited=0, workers=n)
         pools.append(pool)
         in_pool.append(True)
         try:
@@ -530,3 +530,23 @@ def test_run_on_warm_caches_stops_the_pool_pass_after_the_first_bucket(monkeypat
     one_pass = [8, 1, "logits=8", "rows=2", "rows=1"]
     assert runs == [("pool", 8)] + [("loop", s) for s in one_pass]  # no MoE warm-up either
     assert resets == [] and checks == []  # the first bucket's real graphs stay
+
+
+def test_run_finishes_the_second_pass_check_before_the_paths_the_pool_skips(monkeypatch) -> None:
+    runner, runs, pools, checks, resets = _parallel_runner(monkeypatch, cold=True)
+    seen = []
+    monkeypatch.setattr(warmup, "_warm_multimodal", lambda *args: seen.append(checks[0].finished))
+
+    warmup.run(runner)
+
+    assert seen == [True]  # the vision graphs do not count as the pool's misses
+
+
+def test_run_with_enforce_eager_starts_no_workers(monkeypatch) -> None:
+    runner, runs, pools, checks, resets = _parallel_runner(monkeypatch, cold=True)
+    runner.model_config.enforce_eager = True
+
+    warmup.run(runner)
+
+    assert pools == [] and checks == [] and resets == []
+    assert all(where == "loop" for where, _ in runs)

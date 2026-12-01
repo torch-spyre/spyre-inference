@@ -23,7 +23,6 @@ buckets, and this module owns the pool, its guards and the accounting.
 
 from __future__ import annotations
 
-import inspect
 import os
 import time
 from collections.abc import Callable
@@ -73,21 +72,14 @@ def precompile_in_workers(
     MoE op), and the stand-in graphs are forgotten. Returns the check to ``finish()``
     after the normal pass, or ``None`` when the workers did not run.
     """
-    try:
-        from torch_spyre._inductor.parallel_precompile import (  # ty: ignore[unresolved-import]
-            SecondPassCheck,
-            fork_inner_compiles,
-        )
-    except ImportError:
-        logger.warning(
-            "SPYRE_PARALLEL_WARMUP_PRECOMPILE needs a torch-spyre with fork_inner_compiles "
-            "(torch-spyre/torch-spyre#6262); compiling the buckets one after another."
-        )
-        return None
-    if "placeholders" not in inspect.signature(fork_inner_compiles).parameters:
-        logger.warning(
-            "SPYRE_PARALLEL_WARMUP_PRECOMPILE needs fork_inner_compiles(placeholders=True); "
-            "compiling the buckets one after another."
+    from torch._inductor import config as inductor_config
+    from torch_spyre._inductor.parallel_precompile import SecondPassCheck, fork_inner_compiles
+
+    if inductor_config.force_disable_caches or not inductor_config.fx_graph_cache:
+        logger.info(
+            "SPYRE_PARALLEL_WARMUP_PRECOMPILE stays off with the FX graph cache disabled: "
+            "the second pass could not reuse the workers' compiles; compiling the buckets "
+            "one after another."
         )
         return None
     if torch._dynamo.config.caching_precompile:
@@ -100,10 +92,7 @@ def precompile_in_workers(
     t0 = time.time()
     # At TP > 1 every rank precompiles, so stay within this rank's CPU share.
     workers = max(1, min(envs.SPYRE_PARALLEL_WARMUP_PRECOMPILE, torch.get_num_threads()))
-    # The keyword lands with torch-spyre#6533 (checked by the signature test above); a dict
-    # keeps the call type-checkable against a torch-spyre that predates it.
-    options = {"placeholders": True}
-    with fork_inner_compiles(workers, timeout_s=1800.0, **options) as pool:
+    with fork_inner_compiles(workers, timeout_s=1800.0, placeholders=True) as pool:
         warm = trace(pool)
         if not warm:
             warm_regions()
@@ -118,10 +107,22 @@ def precompile_in_workers(
         else f"{pool.submitted} graphs compiled in {workers} workers ({pool.failed} failed)",
         time.time() - t0,
     )
+    if warm:
+        return None
+    if pool.failed:
+        # A compile that raised also logs torch-spyre's own warning; a worker that died
+        # without one (the OOM killer, a signal) shows up only here.
+        logger.warning(
+            "Parallel warm-up precompile: %d of %d graphs failed in the workers; the normal "
+            "pass compiles them one after another. Each worker needs about 1 GB of host "
+            "memory, so fewer workers may help.",
+            pool.failed,
+            pool.submitted,
+        )
     # A solve that stops at its time limit keeps the best plan found so far, and the FX
-    # graph cache keeps that plan (a torch-spyre before #6533 does not count them).
-    time_limited = getattr(pool, "time_limited", 0)
-    if not warm and time_limited:
+    # graph cache keeps that plan.
+    time_limited = pool.time_limited
+    if time_limited:
         logger.warning(
             "Parallel warm-up precompile: %d of %d graphs stopped LX planning at its time "
             "limit, so their kernels may be slower. Fewer workers or a larger "
@@ -129,6 +130,4 @@ def precompile_in_workers(
             time_limited,
             pool.submitted,
         )
-    if warm or not pool.submitted:
-        return None
     return SecondPassCheck(expected=pool.ok)

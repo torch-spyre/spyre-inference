@@ -343,7 +343,11 @@ def run(runner: "SpyreModelRunnerV2") -> None:
     )
     check = None
     with _set_spyre_compilation_settings(runner.vllm_config), torch.inference_mode():
-        if envs.SPYRE_PARALLEL_WARMUP_PRECOMPILE > 0 and runner.pooling_runner is None:
+        if (
+            envs.SPYRE_PARALLEL_WARMUP_PRECOMPILE > 0
+            and runner.pooling_runner is None
+            and not runner.model_config.enforce_eager  # nothing for the workers to compile
+        ):
             check = _precompile_in_workers(runner, calls, row_widths)
         widest = None
         for call in calls:
@@ -358,16 +362,17 @@ def run(runner: "SpyreModelRunnerV2") -> None:
             )
             if widest is None:
                 widest = sample_hidden_states
+        if widest is not None:
+            _warm_logits_widths(runner, widest)
+        if check is not None:
+            # Before the paths the pool pass does not trace, so its counts are the pool's.
+            check.finish()
         if isinstance(runner.speculator, SpyreDFlashSpeculator):
             runner.speculator.warm_draft_batches()
         if runner.pooling_runner is not None and not runner.model_config.enforce_eager:
             _warm_encoder_inline_paths(runner, {c.num_tokens for c in calls})
         if not runner.model_config.enforce_eager:
             _warm_multimodal(runner, [c.num_tokens for c in calls])
-        if widest is not None:
-            _warm_logits_widths(runner, widest)
-        if check is not None:
-            check.finish()
         # The bench tooling (vllm-bench-serve's collect.py) parses this line.
         logger.info("Warmup complete in %.3fs for %d buckets.", time.time() - t0, len(calls))
         if runner.spyre_kv_caches:

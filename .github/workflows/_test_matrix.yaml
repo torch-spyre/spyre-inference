@@ -146,6 +146,9 @@ on:
       # and selected configs fail if their required trace remains absent.
       ARTIFACTORY_DATA_PATH:
         required: false
+      # Datasets-specific root; falls back to ARTIFACTORY_DATA_PATH when unset.
+      ARTIFACTORY_DATASETS_PATH:
+        required: false
       # ClickHouse connection for the perf job's benchmark ingest (schema-v2 only). The login is
       # CLICKHOUSE_V2_USER / _PASSWORD; CLICKHOUSE_V2_HOST / _PORT are optional and fall back
       # to CLICKHOUSE_HOST / _PORT. A run without a host skips ingest.
@@ -393,7 +396,7 @@ jobs:
 
       - name: Set up uv
         if: ${{ steps.gate.outputs.run == 'true' }}
-        uses: astral-sh/setup-uv@fac544c07dec837d0ccb6301d7b5580bf5edae39 # v8.2.0
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           enable-cache: false
 
@@ -1220,6 +1223,7 @@ jobs:
       SPYRE_BENCH_DATA_DIR: /storage-1/spyre-inference/.cache/artifacts
       ARTIFACTORY_BASE_URL: ${{ secrets.ARTIFACTORY_BASE_URL }}
       ARTIFACTORY_DATA_PATH: ${{ secrets.ARTIFACTORY_DATA_PATH }}
+      ARTIFACTORY_DATASETS_PATH: ${{ secrets.ARTIFACTORY_DATASETS_PATH }}
       ARTIFACTORY_TOKEN: ${{ secrets.ARTIFACTORY_TOKEN }}
     steps:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
@@ -1237,7 +1241,7 @@ jobs:
       # Binary only; the cache is shipped from /storage-1 by the uv-nfs-cache
       # steps. See .github/scripts/nfs_uv_cache.py.
       - name: Set up uv
-        uses: astral-sh/setup-uv@fac544c07dec837d0ccb6301d7b5580bf5edae39 # v8.2.0
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           enable-cache: false
 

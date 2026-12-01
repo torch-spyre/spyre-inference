@@ -27,7 +27,7 @@ already-bucketed token counts itself.
 import time
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
 from vllm.config import CompilationMode, VllmConfig
@@ -350,7 +350,7 @@ def run(runner: "SpyreModelRunnerV2") -> None:
         # With declared widths, serving takes no static rectangle of those lengths, but
         # _dummy_run hides the model's ``spyre_dynamic_width`` and would plan one. Ragged
         # compiles a graph that is needed anyway and still gives the pooler a plain body.
-        state = getattr(runner, "model_state", None)
+        state = cast(Any, getattr(runner, "model_state", None))
         ranged = bool(getattr(state, "dynamic_ranges", ()))
         for call in calls:
             with state.forced_plan(ragged=True) if ranged else nullcontext():

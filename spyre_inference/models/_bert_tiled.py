@@ -28,7 +28,7 @@ fp16, which is far faster on the card than carrying them in fp32.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import torch
 import torch.nn as nn
@@ -99,7 +99,7 @@ def _layer_refusal(layer: nn.Module) -> str | None:
 
 
 def _pads(dense: nn.Module) -> bool:
-    return bool(dense.quant_method._pad_short_rows(dense))
+    return cast(SpyreUnquantizedLinearMethod, dense.quant_method)._pad_short_rows(dense)
 
 
 class SpyreTiledBertLayer(BertLayer):
@@ -142,23 +142,26 @@ class SpyreTiledBertLayer(BertLayer):
             y = spyre_linear_t(y, ow, ob, pad_rows=pad3) + x
             return _layer_norm_kernel(y, None, None, ln2.eps) * n2w + n2b
 
-        weights = (
-            proj.q_weight_t,
-            proj.q_bias,
-            proj.k_weight_t,
-            proj.k_bias,
-            proj.v_weight_t,
-            proj.v_bias,
-            out1.dense.weight,
-            out1.dense.bias,
-            ln1.weight,
-            ln1.bias,
-            inter.dense.weight,
-            inter.dense.bias,
-            out2.dense.weight,
-            out2.dense.bias,
-            ln2.weight,
-            ln2.bias,
+        weights = cast(
+            "tuple[torch.Tensor, ...]",
+            (
+                proj.q_weight_t,
+                proj.q_bias,
+                proj.k_weight_t,
+                proj.k_bias,
+                proj.v_weight_t,
+                proj.v_bias,
+                out1.dense.weight,
+                out1.dense.bias,
+                ln1.weight,
+                ln1.bias,
+                inter.dense.weight,
+                inter.dense.bias,
+                out2.dense.weight,
+                out2.dense.bias,
+                ln2.weight,
+                ln2.bias,
+            ),
         )
         return for_each_row_tile(
             body,

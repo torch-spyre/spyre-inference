@@ -84,3 +84,22 @@ perspectives:
       runner, or a marker that no Makefile test target selects, means CI never runs the
       test. A test that fails or skips here, a test CI would never run, or device code no
       test exercises on the card, is changes_requested. Cite the node ID and the job
+
+  - name: architecture-decisions
+    focus: >-
+      whether the PR is consistent with the architecture decision records in
+      docs/architecture/adr/ and with the rules for them in the "Architecture decision
+      records" section of AGENTS.md. Read the records whose area the diff touches (the
+      index is docs/architecture/adr/README.md). Flag three things. First, a change that
+      reverses or contradicts an Accepted record without a new record that supersedes it:
+      quote the record's Decision sentence and the diff lines that go against it; this is
+      changes_requested. Second, a change that passes both tests in AGENTS.md (it is
+      architectural, and it is a real choice that will be revisited) but adds no record and
+      doesn't say in its body why it needs none: name the decision it makes. Third, a record
+      the PR adds or edits that it doesn't need (the change is on AGENTS.md's never list,
+      the PR adds a second record, or it should update a Proposed record it follows up), or
+      that describes implementation instead of a decision: file, class or function names
+      that aren't the contract, follow-ups, test inventories, version numbers, or sentences
+      a rewrite of the code would make false. Also flag an Accepted record whose Decision
+      the PR edits in place. When the PR body says it is unsure whether a record is needed,
+      give a verdict with the reason. Don't ask for a record for anything on the never list

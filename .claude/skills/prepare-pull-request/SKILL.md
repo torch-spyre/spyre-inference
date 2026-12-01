@@ -162,6 +162,9 @@ Fill the repo template and keep the whole thing **under ~150 words**:
 - **Description** — 1-3 plain-English sentences: what was wrong, what this does. Name the
   root cause if it is not obvious from the diff. No sub-headings, no bullet list restating
   the diff, no account of how the debugging went.
+- **ADR** — check the change against the two tests in AGENTS.md's "Architecture decision
+  records": link the record it adds or supersedes; when unsure whether it needs one, say so
+  in one line and let the reviewers decide. Otherwise say nothing.
 - **Related Issues** — `Closes #123`, or drop the section.
 - **Test Plan** — the commands run and whether they passed, one line each.
 - **Checklist** — tick honestly; leave CI unticked until it is green.

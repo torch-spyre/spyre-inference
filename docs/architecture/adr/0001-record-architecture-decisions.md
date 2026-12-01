@@ -35,7 +35,7 @@ automated pull request reviewers) checks pull requests against it. Writing a rec
 changes that need one, and someone has to judge what counts; the criteria in `AGENTS.md` are drawn tightly, because most of this repo's pull requests (model
 enablement, perf work, bumps) need none, and a log that records them turns into a changelog that nobody reads.
 
-Records 0002 to 0010 were written after the fact, from the code at
+Records 0002 to 0009 were written after the fact, from the code at
 [`a7f244d`](https://github.com/torch-spyre/spyre-inference/tree/a7f244d92985052900cf7a1556dcf90071855887) and the
 pull requests each one cites, so their context is reconstructed, not remembered. They are marked Accepted because the
 team made each decision in the pull requests they cite. Record 0007 started as the host-sampling record proposed in

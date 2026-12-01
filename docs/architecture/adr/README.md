@@ -32,4 +32,3 @@ Start a new record from [template.md](template.md).
 | [0007](0007-host-side-sampling-in-native-kernels.md) | Host-side sampling in plugin-built native kernels that match upstream's draws | Accepted |
 | [0008](0008-one-pytorch-native-paged-attention-backend.md) | One PyTorch-native paged-attention backend, with head-major pages | Accepted |
 | [0009](0009-tensor-parallelism-only-lowered-collectives.md) | Tensor parallelism only, through functional collectives lowered in the graph | Accepted |
-| [0010](0010-torch-spyre-gaps-tracked-by-probes.md) | Work around torch-spyre gaps locally, each tracked by a strict-xfail probe | Accepted |

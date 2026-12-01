@@ -46,8 +46,7 @@ A model has to fit across the cards of one TP group: there are no data-parallel 
 Sequence-parallel paths that need reduce-scatter are closed. bfloat16 runs on one card only; the platform serves in
 fp16 today, so this matters only once that changes. Correctness rests on torch-spyre's whole-world behaviour: if it
 starts honouring process groups, data and pipeline parallelism become possible and this record should be superseded.
-Every new collective shape is a hardware risk worth a probe ([0010](0010-torch-spyre-gaps-tracked-by-probes.md)),
-as the rank-2 gather faults showed ([#1167](https://github.com/torch-spyre/spyre-inference/pull/1167),
+Every new collective shape is a hardware risk worth a probe of its own, as the rank-2 gather faults showed ([#1167](https://github.com/torch-spyre/spyre-inference/pull/1167),
 [#1448](https://github.com/torch-spyre/spyre-inference/pull/1448)).
 
 See also [0005](0005-compiled-by-default-one-graph-per-block.md): the collectives are on the card only inside a

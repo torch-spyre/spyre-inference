@@ -41,8 +41,7 @@ needs comes from the layout itself.
 The write pays for it: one token's heads land a block apart, and the store has to work around the gather and index
 limits above (one index per KV head, a materialized source), which makes it the most fragile code in the backend. A
 store bug can pass short-prompt tests and corrupt long prefills. Attention is always compiled on Spyre, even in an
-eager run, because its gather fails eagerly; a probe tracks when that changes
-([0010](0010-torch-spyre-gaps-tracked-by-probes.md)). ALiBi, unused by the target models, was removed
+eager run, because its gather fails eagerly; a probe tracks when that changes. ALiBi, unused by the target models, was removed
 ([#1461](https://github.com/torch-spyre/spyre-inference/pull/1461)), and each attention feature a new model needs
 (sliding windows, shared KV, encoder attention, FP8 KV) has to be built into this one backend.
 

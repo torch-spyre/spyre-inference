@@ -305,6 +305,9 @@ class TorchSpyrePlatform(CpuPlatform):
 
     # Largest item a request may carry per vision modality, in tokens.
     _vision_token_limits: ClassVar[dict[str, int]] = {}
+    # Modalities whose encoder passes are spread over steps (SPYRE_VISION_BLOCKS_PER_STEP).
+    _sliced_modalities: ClassVar[tuple[str, ...]] = ()
+    _sliced_pixels_key: ClassVar[str] = "pixel_values"
 
     @classmethod
     def check_max_model_len(cls, max_model_len: int) -> int:
@@ -958,6 +961,27 @@ class TorchSpyrePlatform(CpuPlatform):
             return
         from vllm.exceptions import VLLMValidationError
 
+        # As an encoder cache consumer, vLLM accepts embeddings for every modality, or none.
+        for modality, items in (
+            processed_inputs["mm_kwargs"].items() if cls._sliced_modalities else ()
+        ):
+            sliced = modality in cls._sliced_modalities
+            for item in items:
+                # ``None`` is a processor-cache hit, checked when it was first sent.
+                if item is None:
+                    continue
+                if sliced:
+                    pixels = item.get(cls._sliced_pixels_key)
+                    rejected = pixels is None or pixels.data is None
+                else:
+                    rejected = f"{modality}_embeds" in item
+                if rejected:
+                    raise VLLMValidationError(
+                        f"With SPYRE_VISION_BLOCKS_PER_STEP set, an {modality} must come as "
+                        "raw input, not as pre-computed embeddings.",
+                        parameter=modality,
+                    )
+
         for modality, limit in cls._vision_token_limits.items():
             for placeholder in processed_inputs["mm_placeholders"].get(modality, ()):
                 tokens = placeholder.get_num_embeds()
@@ -1167,6 +1191,30 @@ class TorchSpyrePlatform(CpuPlatform):
 
         if vllm_config.model_config is not None:
             cls._set_vision_token_limit(vllm_config)
+            cls._install_vision_slicing(vllm_config)
+
+    @classmethod
+    def _install_vision_slicing(cls, vllm_config: VllmConfig) -> None:
+        """Install the connector that spreads encoder passes (SPYRE_VISION_BLOCKS_PER_STEP)."""
+        from dataclasses import asdict
+
+        from vllm.config import ECTransferConfig
+
+        from spyre_inference.v1.core.vision_slices import SpyreVisionSliceConnector, vision_slicing
+
+        slicing = vision_slicing(vllm_config)
+        cls._sliced_modalities = slicing.modalities if slicing is not None else ()
+        if slicing is None:
+            return
+        cls._sliced_pixels_key = slicing.pixels_key
+        # As a consumer, vLLM also lets requests carry pre-computed embeddings or none at
+        # all; validate_request turns those away.
+        vllm_config.ec_transfer_config = ECTransferConfig(
+            ec_connector=SpyreVisionSliceConnector.__name__,
+            ec_connector_module_path=SpyreVisionSliceConnector.__module__,
+            ec_role="ec_consumer",
+            ec_connector_extra_config={**asdict(slicing), "modalities": list(slicing.modalities)},
+        )
 
     @staticmethod
     def _is_pooling_model(vllm_config: VllmConfig) -> bool:

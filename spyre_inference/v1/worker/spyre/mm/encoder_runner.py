@@ -48,8 +48,12 @@ class SpyreEncoderRunner(EncoderRunner):
         **kwargs: Any,
     ) -> None:
         super().__init__(model, max_num_tokens, hidden_size, encoder_cache, dtype, device, **kwargs)
-        self.inputs_embeds = torch.zeros(
-            max_num_tokens, hidden_size, dtype=dtype, device=spyre_device
-        )
+        # An inference tensor, like every block output under warmup's and serving's
+        # inference_mode: a normal tensor's extra ADInplaceOrView key fails the dispatch-key
+        # guard of the block graphs layer 0 shares with the rest, compiling a third variant.
+        with torch.inference_mode():
+            self.inputs_embeds = torch.zeros(
+                max_num_tokens, hidden_size, dtype=dtype, device=spyre_device
+            )
         # Bypasses _SpyreModelWrapper.__setattr__, which forwards to the model.
         object.__setattr__(model, "_inputs_embeds_buffer", self.inputs_embeds)

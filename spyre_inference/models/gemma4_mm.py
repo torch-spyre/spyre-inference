@@ -19,6 +19,7 @@ The text decoder and the startup hooks are in ``gemma4.py``.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 
@@ -417,6 +418,8 @@ def _images(mm_kwargs: dict[str, Any]) -> list[tuple[torch.Tensor, torch.Tensor]
 
 class SpyreGemma4ForConditionalGeneration(SpyreVisionEncoderMixin, Gemma4ForConditionalGeneration):
     vision_max_items_per_call = SEGMENT_ITEMS
+    # Upstream caps items per call at largest // smallest budget, 1 with the budget range below.
+    vision_items_limited_by_tokens = True
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         # Transformers builds the tower at vision_config.dtype (bf16), and bf16 + fp16 in a graph
@@ -519,6 +522,18 @@ class SpyreGemma4ForConditionalGeneration(SpyreVisionEncoderMixin, Gemma4ForCond
     @property
     def vision_pack_tokens(self) -> int:
         return self.max_tokens_per_item
+
+    def get_encoder_cudagraph_budget_range(self, vllm_config: VllmConfig) -> tuple[int, int]:
+        """From a square image's token count, not one patch group.
+
+        The processor resizes every image, up or down, to the largest aspect-preserving size
+        within ``max_soft_tokens``, so no image comes out below about half of it (one token row
+        at 70:1 for 280) and a square one at ``isqrt(max_soft_tokens) ** 2`` (256). Smaller
+        budgets would only be compiled; a request with a smaller ``max_soft_tokens`` of its own
+        pads up to this one.
+        """
+        _, largest = super().get_encoder_cudagraph_budget_range(vllm_config)
+        return math.isqrt(largest) ** 2, largest
 
     def postprocess_encoder_output(
         self,

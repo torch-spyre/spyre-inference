@@ -124,6 +124,20 @@ def _raise_dynamo_recompile_limits() -> None:
 _raise_dynamo_recompile_limits()
 
 
+def _disable_custom_op_aliasing_check() -> None:
+    # AOTAutograd runs the first call of every compiled graph under a TorchDispatchMode
+    # that checks custom ops for aliased outputs. Inside it every key above the backend is
+    # excluded, so a region compiled from that call (the MoE region in the first block
+    # call of each layer kind) records guards no ordinary call matches, and compiles twice
+    # per bucket. The check only warns outside CI.
+    import torch._functorch.config
+
+    torch._functorch.config.check_custom_op_aliasing = False  # ty: ignore[invalid-assignment]
+
+
+_disable_custom_op_aliasing_check()
+
+
 def _maybe_uniproc(parallel_config, requested_backend) -> None:
     """Keep the single worker inside EngineCore (the uni executor) at world_size 1.
 

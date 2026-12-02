@@ -49,6 +49,11 @@ def test_the_staging_buffer_lives_on_the_spyre_device() -> None:
     assert runner.inputs_embeds.dtype == torch.float16
 
 
+def test_the_staging_buffer_is_an_inference_tensor() -> None:
+    """Like the block outputs that feed every other layer, so layer 0 shares their graph."""
+    assert _runner(_wrapper()).inputs_embeds.is_inference()
+
+
 def test_the_wrapper_stages_into_the_runners_buffer() -> None:
     """The wrapper's own buffer, not a forwarded attribute on the model."""
     wrapper = _wrapper()
@@ -72,7 +77,8 @@ def test_upstreams_copy_into_the_buffer_is_a_self_copy(monkeypatch) -> None:
     object.__setattr__(wrapper, "_shape_bucketer", bucketer)
 
     ids, is_mm = torch.zeros(10, dtype=torch.int32), torch.zeros(10, dtype=torch.bool)
-    out = runner.get_inputs_embeds(ids, [], is_mm)
+    with torch.inference_mode():  # as serving: the buffer is an inference tensor
+        out = runner.get_inputs_embeds(ids, [], is_mm)
 
     assert out.data_ptr() == runner.inputs_embeds.data_ptr()
     assert torch.equal(runner.inputs_embeds[:10], torch.ones(10, _HIDDEN, dtype=torch.float16))

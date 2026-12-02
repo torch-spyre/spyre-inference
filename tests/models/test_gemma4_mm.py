@@ -268,12 +268,25 @@ def _manager(model, budgets=()):
 
 @pytest.mark.parametrize(
     ("budgets", "larger"),
-    [((), []), ((64, 128, 256, 280, 576), [576]), ((64, 128, 256, 280, 576, 1152), [576, 1152])],
+    [((64, 128, 256, 280, 576), [576]), ((64, 128, 256, 280, 576, 1152), [576, 1152])],
 )
 def test_user_budgets_round_up_to_whole_patch_groups(budgets, larger):
     model = _spyre_model(_tower_config(num_layers=1))
     model.max_tokens_per_item = 280
     assert _manager(model, budgets).token_budgets == [64, 128, 256, 320, *larger]
+
+
+@pytest.mark.parametrize(("max_soft_tokens", "expected"), [(280, [256, 320]), (70, [64, 128])])
+def test_default_budgets_start_at_a_square_image(max_soft_tokens, expected):
+    """Every image comes out within about half of ``max_soft_tokens``: budgets below a square
+    image's count would never replay."""
+    from spyre_inference.models._vision_encoder import SEGMENT_ITEMS
+
+    model = _spyre_model(_tower_config(num_layers=1))
+    model.max_tokens_per_item = max_soft_tokens
+    manager = _manager(model)
+    assert manager.token_budgets == expected
+    assert manager.max_batch_size == SEGMENT_ITEMS
 
 
 def test_every_max_soft_tokens_has_a_budget_once_opted_in():
@@ -295,7 +308,7 @@ def test_a_large_image_runs_alone_and_the_small_ones_pack():
     config = _tower_config(num_layers=1)
     config.position_embedding_size = 64  # room for the 42x42 grid
     model = _spyre_model(config)
-    model.max_tokens_per_item = 192  # three items per call, packed up to 192 tokens
+    model.max_tokens_per_item = 192  # items packed up to 192 tokens per call
     manager = _manager(model, (64, 128, 192, 280))
     assert manager.token_budgets == [64, 128, 192, 320]
     for budget in (64, 320):

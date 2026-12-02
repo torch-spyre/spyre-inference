@@ -73,6 +73,7 @@ from spyre_inference.v1.attention.spyre_attn_bucketer import (
     SpyreAttnBatchedDecodeBucket,
     SpyreAttnBucket,
     SpyreAttnBucketer,
+    calls_cost,
 )
 from spyre_inference.v1.worker import compile_guard
 
@@ -1465,12 +1466,14 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
         active_block_indices: list | None,
         attention_mask_stacks: list[torch.Tensor],
     ) -> "list[BatchedDecodeGroup] | None":
-        """The decode sequences in groups of one batched call each. None for a single group,
-        or when a group has no kernel.
+        """The decode sequences grouped into batched calls, one list of indices per call. None
+        when one call runs them all, or when a group has no kernel.
 
-        A batch the shared-slot kernels take is split by trips (``shared_slot_call_groups``)
-        or by block count (``_bucket_groups``), whichever runs fewer chunks plus
-        ``_GROUP_DISPATCH_CHUNKS`` per call. A wider one goes by block count.
+        For a batch the shared-slot kernels take (at most ``shared_slot_seqs`` sequences), two
+        groupings are compared: by power-of-two page count (``_bucket_groups``) and the split
+        ``shared_slot_call_groups`` finds. The one with fewer chunks wins, counting
+        ``_GROUP_DISPATCH_CHUNKS`` for each call, and on a tie the power-of-two grouping. A
+        larger batch is grouped by page count.
         """
         bucketer = self._attn_bucketer
 
@@ -1482,22 +1485,20 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
             return None if plan is None else plan.num_chunks
 
         if len(decode_blocks) <= (bucketer.shared_slot_seqs or 0):
+            # min() keeps the first of equal costs, so a tie keeps the power-of-two grouping.
             candidates = [
                 g
                 for g in (
-                    bucketer.shared_slot_call_groups(decode_blocks, _GROUP_DISPATCH_CHUNKS),
                     self._bucket_groups(decode_blocks, group_plan, chunks),
+                    bucketer.shared_slot_call_groups(decode_blocks, _GROUP_DISPATCH_CHUNKS),
                 )
                 if g is not None
             ]
             if not candidates:
                 return None
-
-            def cost(calls: list[list[int]]) -> int:
-                total = _GROUP_DISPATCH_CHUNKS * len(calls)
-                return total + sum(chunks(call) or 0 for call in calls)
-
-            groups = min(candidates, key=cost)
+            groups = min(
+                candidates, key=lambda calls: calls_cost(calls, chunks, _GROUP_DISPATCH_CHUNKS)
+            )
         else:
             groups = self._bucket_groups(decode_blocks, group_plan, chunks)
             if groups is None:

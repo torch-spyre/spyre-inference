@@ -761,7 +761,7 @@ class TestSharedSlotChunkCap:
         assert (variant.num_blocks, variant.num_chunks) == (2 * cap, cap)
         blocks = [512] * 32
         assert b.shared_slot_plan(blocks) is None
-        groups = b.shared_slot_call_groups(blocks)
+        groups = b.shared_slot_call_groups(blocks, 0)
         assert sorted(i for g in groups for i in g) == list(range(32))
         # A call covers cap * 64 pages: cap // 8 sequences of 512.
         assert {len(g) for g in groups} == {cap // 8}

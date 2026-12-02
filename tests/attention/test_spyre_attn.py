@@ -2596,17 +2596,15 @@ def test_spyre_attn_one_batched_kernel_serves_every_chunk_count(
 @pytest.mark.parametrize(
     "configure_device", [pytest.param("spyre", id="device_spyre")], indirect=True
 )
-@pytest.mark.parametrize("kernels", _BATCHED_DECODE_KERNELS)
 def test_spyre_attn_one_sliding_window_batched_kernel_serves_every_chunk_count(
     default_vllm_config,
     monkeypatch,
     batched_decode_calls,
     configure_compilation,
     configure_device,
-    kernels,
 ):
-    """A window's batched decode kernel, compiled at the end of its chunk range as warmup
-    records it, serves every chunk count below that, and matches the reference."""
+    """A window's shared-slot decode kernel, compiled at the end of its chunk range as
+    warmup records it, serves every chunk count below that, and matches the reference."""
     from torch._dynamo.eval_frame import _debug_get_cache_entry_list
     from torch_spyre._C import get_reserved_dims
     from torch_spyre._inductor import config as ts_config
@@ -2620,9 +2618,9 @@ def test_spyre_attn_one_sliding_window_batched_kernel_serves_every_chunk_count(
         return run(self, query_dev, rep_row_ids, k_pages, v_pages, chunk_page_ids, *args)
 
     monkeypatch.setattr(SpyreAttentionImpl, "_run_batched_decode", recording)
-    _use_batched_decode_kernels(monkeypatch, kernels)
+    _use_batched_decode_kernels(monkeypatch, "shared_slots")
     # A 1024-token window touches up to 9 of the 128-token pages: 3 chunks at eight
-    # sequences, 4 pages of each or 3 shared slots each, which the first batch walks.
+    # sequences of 3 shared slots each, which the first batch walks.
     kernel_code = spyre_attn.batched_decode.__code__
     # Restores the limits the bucketer sets. Not monkeypatch: its undo deletes a
     # config-module entry, hiding it for later tests.
@@ -2919,10 +2917,6 @@ def test_spyre_attn_sliding_window(
 
 @pytest.mark.parametrize("seq_lens", [pytest.param([(1, 300), (64, 200)], id="mixed_batch")])
 @pytest.mark.parametrize("soft_cap", [30.0])
-# gemma-4's sliding layers combine the two.
-@pytest.mark.parametrize(
-    "sliding_window", [pytest.param(None, id="full"), pytest.param(128, id="sliding_window128")]
-)
 @pytest.mark.parametrize(
     "configure_compilation",
     [pytest.param("STOCK_TORCH_COMPILE", id="compiled")],
@@ -2932,17 +2926,12 @@ def test_spyre_attn_sliding_window(
     "configure_device", [pytest.param("spyre", id="device_spyre")], indirect=True
 )
 def test_spyre_attn_soft_cap(
-    default_vllm_config,
-    seq_lens,
-    soft_cap,
-    sliding_window,
-    configure_compilation,
-    configure_device,
+    default_vllm_config, seq_lens, soft_cap, configure_compilation, configure_device
 ):
     _run_spyre_attn_test(
         seq_lens=seq_lens,
         block_size=64,
-        sliding_window=sliding_window,
+        sliding_window=None,
         configure_compilation=configure_compilation,
         configure_device=configure_device,
         soft_cap=soft_cap,

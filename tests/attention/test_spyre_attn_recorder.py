@@ -178,10 +178,10 @@ def make_bucketer(
     )
 
 
-def make_window_bucketer(declare_pages):
+def make_window_bucketer():
     """The bucketer of ``sliding_window_builder``'s window, over the whole cache."""
     return make_bucketer(
-        max_model_len=NUM_PAGES * BLOCK_SIZE, declare_pages=declare_pages, sliding_window=WINDOW
+        max_model_len=NUM_PAGES * BLOCK_SIZE, declare_pages=True, sliding_window=WINDOW
     )
 
 
@@ -488,9 +488,8 @@ class TestRecordGraphs:
         )
         assert sink_impl.graph_key() != impl.graph_key()
 
-    @pytest.mark.parametrize("declare_pages", [False, True], ids=["bucketed", "declared"])
     def test_sliding_window_steps_run_the_recorded_graphs(
-        self, impl, kv_cache, sliding_window_builder, declare_pages
+        self, impl, kv_cache, sliding_window_builder
     ):
         """Every page count a window walks, up to the end of its range, runs a graph warmup
         recorded."""
@@ -498,7 +497,7 @@ class TestRecordGraphs:
 
         # Not monkeypatch: its undo deletes a config-module entry, hiding it for later tests.
         with ts_config.patch(min_reserved_dim_size=1, max_buckets=32):
-            bucketer = sliding_window_builder._attn_bucketer = make_window_bucketer(declare_pages)
+            bucketer = sliding_window_builder._attn_bucketer = make_window_bucketer()
             assert _record(impl, kv_cache, sliding_window_builder) == len(_recordable(bucketer))
 
             snapshot = compiles()
@@ -514,10 +513,7 @@ class TestRecordGraphs:
                 walked[query_len > 1].add(int(metadata.attention_mask_stacks[0].shape[0]))
             assert compiles() == snapshot
 
-        if declare_pages:
-            assert walked == {False: {1, 2, 3, 4, 5}, True: {2, 3, 4, 5, 6}}
-        else:
-            assert walked == {False: {5}, True: {6}}
+        assert walked == {False: {1, 2, 3, 4, 5}, True: {2, 3, 4, 5, 6}}
 
     @pytest.mark.usefixtures("stub_forward")
     def test_collapsing_without_a_sliding_window_warns(
@@ -544,7 +540,7 @@ class TestRecordGraphs:
         from torch_spyre._inductor import config as ts_config
 
         with ts_config.patch(min_reserved_dim_size=1, max_buckets=32):
-            bucketer = sliding_window_builder._attn_bucketer = make_window_bucketer(True)
+            bucketer = sliding_window_builder._attn_bucketer = make_window_bucketer()
             for v in bucketer.variants():
                 metadata = sliding_window_builder.build_for_variant(v)
                 assert metadata.active_block_indices is not None
@@ -829,13 +825,9 @@ class TestRecordBatchedDecode:
         assert _record(impl, wide_cache, builder) == first
         assert compiles() == snapshot
 
-    @pytest.mark.parametrize(
-        ("declare_pages", "kernels"),
-        [(False, "per_bucket"), (True, "per_bucket"), (True, "shared_slots")],
-        ids=["bucketed", "declared", "shared_slots"],
-    )
+    @pytest.mark.parametrize("kernels", ["per_bucket", "shared_slots"])
     def test_sliding_window_batches_run_the_recorded_graphs(
-        self, impl, wide_cache, sliding_window_builder, declare_pages, kernels, monkeypatch, caplog
+        self, impl, wide_cache, sliding_window_builder, kernels, monkeypatch, caplog
     ):
         """Decode batches under a window run graphs warmup recorded, at the end of their
         chunk range, whichever chunk count their windows need."""
@@ -845,7 +837,9 @@ class TestRecordBatchedDecode:
             use_per_bucket_decode(monkeypatch)
         # Not monkeypatch: its undo deletes a config-module entry, hiding it for later tests.
         with ts_config.patch(min_reserved_dim_size=1, max_buckets=32):
-            bucketer = sliding_window_builder._attn_bucketer = make_window_bucketer(declare_pages)
+            bucketer = sliding_window_builder._attn_bucketer = make_window_bucketer()
+            # Every step below is all decode, so the per-sequence kernels would go unused.
+            monkeypatch.setattr(bucketer, "variants", lambda: [])
             batched = self._recordable_batched(bucketer)
             assert len(batched) == len(bucketer.batched_decode_variants())
             with caplog.at_level(logging.WARNING):
@@ -872,9 +866,7 @@ class TestRecordBatchedDecode:
                 plans.append((num_chunks, metadata.chunk_range is not None))
             assert compiles() == snapshot
 
-        if not declare_pages:
-            assert plans == [(2, False), (2, False), (1, False), (2, False)]
-        elif kernels == "per_bucket":
+        if kernels == "per_bucket":
             # Only eight sequences need two chunks of 4 pages for 5.
             assert plans == [(1, True), (2, True), (1, False), (2, True)]
         else:

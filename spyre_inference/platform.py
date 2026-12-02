@@ -202,10 +202,10 @@ def _spyre_loader_supported(vllm_config) -> bool:
     non-multimodal, non-transformers-backend models are supported. Any config
     outside that set stays on the stock loader until explicitly validated.
     Excluded:
-      - multimodal, including language_model_only runs: Pixtral-architecture checkpoints
-        lose their vision projector, and consolidated-only snapshots fail to load
-        (#1886). ``model_loader._get_host_loaded_param_names`` keeps the tower and
-        projector handling for when this is re-enabled.
+      - multimodal, including language_model_only runs, until the path is validated:
+        Pixtral-architecture checkpoints lose their vision projector (#1886).
+        ``model_loader._get_host_loaded_param_names`` keeps the tower and projector
+        handling for when this is re-enabled.
       - runner_type != "generate": pooling and any future runner types are
         excluded; their host-residency needs are not yet covered (torch-spyre#2971).
       - quantized: FP8 and other quant schemes have their own weight layout logic.

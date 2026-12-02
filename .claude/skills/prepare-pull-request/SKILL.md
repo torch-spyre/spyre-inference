@@ -79,8 +79,11 @@ List them:
 
 ```bash
 git diff origin/main...HEAD -U0 -- '*.py' |
-  awk '/^\+\+\+ /{f=$2} /^\+[^+]/{ if ($0 ~ /def test_|parametrize|pytest\.param\(/) print f": "$0 }'
+  awk '/^\+\+\+ /{f=substr($2,3)} /^\+[^+]/{ if ($0 ~ /def test_|parametrize|pytest\.param\(/) print f": "substr($0,2) }'
 ```
+
+It finds new functions and decorators only: a case added inside an existing parametrize
+list shows up only in the diff of the test files.
 
 For each test, ask: would it fail on a plausible bug in the code this branch adds? If
 yes, keep it. Delete it when it is one of:

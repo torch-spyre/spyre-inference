@@ -15,82 +15,112 @@
 """Device greedy argmax, checked on CPU against ``torch.argmax``.
 
 The card path is the same function. It matches once torch-spyre #5845 runs
-``argmax`` on the device with PyTorch tie and NaN rules.
+``argmax`` on the device with PyTorch tie and NaN rules. Eligibility is checked
+against fakes shaped like the MRV2 sampler state.
 """
 
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
 import torch
-from vllm.v1.sample.logits_processor import LogitsProcessors
-from vllm.v1.sample.logits_processor.builtin import (
-    LogitBiasLogitsProcessor,
-    MinTokensLogitsProcessor,
-)
-from vllm.v1.sample.metadata import SamplingMetadata
 
 from spyre_inference.v1.sample import device_greedy as dg
 
 VOCAB = 128
 PADDED = 192
+MAX_REQS = 8
 
 
-def _meta(rows: int, *, greedy: bool) -> SamplingMetadata:
-    return SamplingMetadata(
-        temperature=torch.zeros(rows) if greedy else torch.full((rows,), 0.8),
-        all_greedy=greedy,
-        all_random=not greedy,
-        top_p=None,
-        top_k=None,
-        generators={},
-        max_num_logprobs=None,
-        no_penalties=True,
-        prompt_token_ids=None,
-        frequency_penalties=torch.zeros(rows),
-        presence_penalties=torch.zeros(rows),
-        repetition_penalties=torch.ones(rows),
-        output_token_ids=[[] for _ in range(rows)],
-        allowed_token_ids_mask=None,
-        bad_words_token_ids={},
-        logitsprocs=LogitsProcessors(),
-        # The runner always passes one (often empty) list per request.
-        spec_token_ids=[[] for _ in range(rows)],
+def _runner(
+    *,
+    temperature: tuple[float, ...] = (0.0, 0.0, 0.0),
+    ready: bool = True,
+    tp: int = 1,
+    pp: int = 1,
+    speculator: object | None = None,
+    batch_sharder: object | None = None,
+    needs_processing: tuple[int, ...] = (),
+    logprobs_dims: tuple[int, int] | None = None,
+    has_needs_attr: bool = True,
+) -> SimpleNamespace:
+    temps = np.zeros(MAX_REQS, dtype=np.float32)
+    temps[: len(temperature)] = temperature
+    needs = np.zeros(MAX_REQS, dtype=bool)
+    needs[list(needs_processing)] = True
+    sampler = SimpleNamespace(
+        sampling_states=SimpleNamespace(temperature=SimpleNamespace(np=temps)),
+        get_logprobs_dims=lambda idx: logprobs_dims,
+    )
+    if has_needs_attr:
+        sampler.needs_logits_processing = needs
+    return SimpleNamespace(
+        device_greedy_ready=ready,
+        vllm_config=SimpleNamespace(
+            parallel_config=SimpleNamespace(tensor_parallel_size=tp, pipeline_parallel_size=pp)
+        ),
+        speculator=speculator,
+        batch_sharder=batch_sharder,
+        sampler=sampler,
     )
 
 
-def test_greedy_batch_is_eligible() -> None:
-    assert dg.batch_is_device_greedy(_meta(4, greedy=True), has_structured_output=False)
-    assert not dg.batch_is_device_greedy(_meta(4, greedy=False), has_structured_output=False)
-    assert not dg.batch_is_device_greedy(_meta(4, greedy=True), has_structured_output=True)
+def _batch(idx: tuple[int, ...] = (0, 1, 2), structured: bool = False) -> SimpleNamespace:
+    return SimpleNamespace(
+        num_reqs=len(idx),
+        idx_mapping_np=np.array(idx),
+        has_structured_output_reqs=structured,
+    )
 
 
-def test_penalties_logprobs_and_masks_stay_on_the_host() -> None:
-    meta = _meta(2, greedy=True)
-    meta.no_penalties = False
-    assert not dg.batch_is_device_greedy(meta, False)
-    meta = _meta(2, greedy=True)
-    meta.max_num_logprobs = 0
-    assert not dg.batch_is_device_greedy(meta, False)
-    meta = _meta(2, greedy=True)
-    meta.allowed_token_ids_mask = torch.ones(2, VOCAB, dtype=torch.bool)
-    assert not dg.batch_is_device_greedy(meta, False)
-    meta = _meta(2, greedy=True)
-    meta.bad_words_token_ids = {0: [[1, 2]]}
-    assert not dg.batch_is_device_greedy(meta, False)
-    meta = _meta(2, greedy=True)
-    meta.spec_token_ids = [[7]]
-    assert not dg.batch_is_device_greedy(meta, False)
+def test_all_greedy_batch_is_eligible() -> None:
+    assert dg.eligible(_runner(), _batch(), None)
 
 
-def test_idle_builtin_logitsprocs_do_not_block_the_device() -> None:
-    cpu = torch.device("cpu")
-    bias = LogitBiasLogitsProcessor(None, cpu, False)
-    min_tokens = MinTokensLogitsProcessor(None, cpu, False)
-    meta = _meta(2, greedy=True)
-    meta.logitsprocs = LogitsProcessors([bias, min_tokens])
-    assert dg.batch_is_device_greedy(meta, False)
-    bias.biases = {0: {3: 1.0}}
-    assert not dg.batch_is_device_greedy(meta, False)
-    bias.biases = {}
-    min_tokens.min_toks = {0: (4, [], {2}, False)}
-    assert not dg.batch_is_device_greedy(meta, False)
+def test_random_or_mixed_batch_stays_on_the_host() -> None:
+    assert not dg.eligible(_runner(temperature=(0.8, 0.8, 0.8)), _batch(), None)
+    assert not dg.eligible(_runner(temperature=(0.0, 0.7, 0.0)), _batch(), None)
+
+
+def test_only_the_requests_in_the_step_are_read() -> None:
+    runner = _runner(temperature=(0.0, 0.0, 0.0, 0.9), needs_processing=(3,))
+    assert dg.eligible(runner, _batch((0, 1, 2)), None)
+    assert not dg.eligible(runner, _batch((0, 3)), None)
+
+
+def test_not_armed_or_empty_step_stays_on_the_host() -> None:
+    assert not dg.eligible(_runner(ready=False), _batch(), None)
+    assert not dg.eligible(_runner(), _batch(()), None)
+
+
+@pytest.mark.parametrize(
+    "runner_kwargs",
+    [
+        {"tp": 2},
+        {"pp": 2},
+        {"speculator": object()},
+        {"batch_sharder": object()},
+    ],
+)
+def test_runner_features_that_read_the_logits_stay_on_the_host(runner_kwargs: dict) -> None:
+    assert not dg.eligible(_runner(**runner_kwargs), _batch(), None)
+
+
+def test_structured_output_stays_on_the_host() -> None:
+    assert not dg.eligible(_runner(), _batch(), grammar_output=object())
+    assert not dg.eligible(_runner(), _batch(structured=True), None)
+
+
+def test_penalties_logit_bias_and_bad_words_stay_on_the_host() -> None:
+    assert not dg.eligible(_runner(needs_processing=(1,)), _batch(), None)
+
+
+def test_logprobs_stay_on_the_host() -> None:
+    assert not dg.eligible(_runner(logprobs_dims=(5, 0)), _batch(), None)
+
+
+def test_a_sampler_without_the_processing_flag_fails_closed() -> None:
+    assert not dg.eligible(_runner(has_needs_attr=False), _batch(), None)
 
 
 def test_argmax_matches_cpu_including_ties_and_nan() -> None:
@@ -116,14 +146,6 @@ def test_padding_columns_cannot_win() -> None:
     got = dg.greedy_token_ids(logits, mask)
     assert got[0] == logits[0, :VOCAB].argmax()
     assert int(got.max()) < VOCAB
-
-
-def test_sampler_output_is_one_int32_id_per_row() -> None:
-    out = dg.sampler_output(torch.tensor([3, 11, 0]))
-    assert out.sampled_token_ids.dtype == torch.int32
-    assert out.sampled_token_ids.shape == (3, 1)
-    assert out.logprobs_tensors is None
-    assert torch.equal(out.sampled_token_ids.flatten(), torch.tensor([3, 11, 0], dtype=torch.int32))
 
 
 def test_sampling_context_restores() -> None:

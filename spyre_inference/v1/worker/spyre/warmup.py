@@ -12,8 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""MRV2: V2 warmup driver (vllm/v1/worker/gpu_worker.py:Worker.compile_or_warm_up_model,
-TorchSpyreModelRunner.warming_up_model).
+"""MRV2: V2 warmup driver (vllm/v1/worker/gpu_worker.py:Worker.compile_or_warm_up_model).
 
 Decoder dummies skip attention and publish null KV slots; pooling dummies keep
 attention on; a separate pass then records attention over attn_groups and runs the
@@ -26,15 +25,15 @@ already-bucketed token counts itself.
 """
 
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast
 
 import torch
-from vllm.config import CompilationMode
+from vllm.config import CompilationMode, VllmConfig
 from vllm.logger import init_logger
 from vllm.model_executor.models.interfaces_base import VllmModelForPooling
 from vllm.multimodal.encoder_budget import MultiModalBudget
-from vllm.multimodal.utils import group_and_batch_mm_kwargs
 
 from spyre_inference import envs
 from spyre_inference.models._vision_encoder import SpyreVisionEncoderMixin
@@ -47,13 +46,14 @@ from spyre_inference.v1.attention.backends.spyre_encoder_attn import encoder_inl
 from spyre_inference.v1.attention.warmup import record_attention_graphs
 from spyre_inference.v1.pool import select_rows
 from spyre_inference.v1.pool.warmup import warm_pooler_row_widths
-from spyre_inference.v1.worker.spyre.spec_decode import SpyreDFlashSpeculator
-from spyre_inference.v1.worker.spyre_encoder_graph import SpyreEncoderGraphManager
-from spyre_inference.v1.worker.spyre_model_runner import (  # shared with V1; moves at the flip
-    _set_spyre_compilation_settings,
+from spyre_inference.v1.sample import device_greedy
+from spyre_inference.v1.worker.compile_granularity import compile_granularity
+from spyre_inference.v1.worker.spyre.model_wrapper import (
     _SpyreModelWrapper,
     warm_sample_row_gathers,
 )
+from spyre_inference.v1.worker.spyre.spec_decode import SpyreDFlashSpeculator
+from spyre_inference.v1.worker.spyre_encoder_graph import SpyreEncoderGraphManager
 from spyre_inference.v1.worker.spyre_shape_bucketer import (
     SpyreShapeBucketer,
     encoder_shape_tables,
@@ -147,9 +147,7 @@ def _warm_encoder_inline_paths(runner: "SpyreModelRunnerV2", bodies: set[int]) -
     if forced_plan is None or not encoder_inline_active():
         return
     tables = encoder_shape_tables(runner.vllm_config)
-    # A multimodal encoder's body arrives as inputs_embeds, so it always plans ragged.
-    rectangles = [] if runner.supports_mm_inputs else tables.rectangles
-    for extent, width in sorted(rectangles, reverse=True):
+    for extent, width in sorted(tables.rectangles, reverse=True):
         if extent * width in bodies:
             with forced_plan(rect=(extent, width)):
                 _dummy_run(runner, extent * width, skip_attn=False)
@@ -159,15 +157,24 @@ def _warm_encoder_inline_paths(runner: "SpyreModelRunnerV2", bodies: set[int]) -
                 _dummy_run(runner, body, skip_attn=False)
 
 
+def _warm_encoder_embed_gather(runner: "SpyreModelRunnerV2", bodies: set[int]) -> None:
+    """prepare_inputs_embeds' grid gather, which no dummy run reaches."""
+    if not runner.supports_mm_inputs:
+        return
+    rects = {
+        extent * width for extent, width in encoder_shape_tables(runner.vllm_config).rectangles
+    }
+    buffer = runner.model_state.encoder_runner.inputs_embeds
+    for rows in sorted(rects & bodies):
+        buffer[:rows].copy_(select_rows(buffer[:rows], torch.zeros(rows, dtype=torch.int64)))
+
+
 def _warm_multimodal(runner: "SpyreModelRunnerV2", sizes: list[int]) -> None:
-    """The input embedding at every body size, and the encoder at every batch width
-    (V1's _warmup_input_embedding / _warmup_multimodal_encoder).
+    """The input embedding at every body size.
 
     A dummy run hands the model the staging buffer instead of producing it through
-    embed_input_ids, and no dummy run reaches the encoder. A generative model's tower is
-    enumerated only when its blocks are compiled, and only for images: an eager tower
-    compiles per op on first use, which the guard expects, and a video or audio item
-    expands to a count the request sets.
+    embed_input_ids. No tower runs here: an eager one compiles per op on first use, a
+    SpyreVisionEncoderMixin one per budget in _record_vision_graphs.
     """
     if not runner.supports_mm_inputs:
         return
@@ -179,22 +186,11 @@ def _warm_multimodal(runner: "SpyreModelRunnerV2", sizes: list[int]) -> None:
         for n in sizes:
             # int32 to match upstream's input_ids buffer; 0 is an id every vocab holds.
             wrapper.embed_input_ids(torch.zeros(n, dtype=torch.int32))
-    if not runner.is_pooling_model and not runner.compiled_tower_blocks:
-        return
-    budget = MultiModalBudget(runner.vllm_config, runner.mm_registry, enable_cache=False)
-    for modality, n_max in budget.mm_max_items_per_batch.items():
-        if not runner.is_pooling_model and modality != "image":
-            continue
-        logger.info("Warming the %s encoder at batch widths 1..%d.", modality, n_max)
-        for n in range(1, int(n_max) + 1):
-            items = budget.get_dummy_encoder_profile_inputs(modality, n)
-            for _, _, batch in group_and_batch_mm_kwargs(items, device=runner.device):
-                wrapper.embed_multimodal(**batch)
 
 
 def _record_vision_graphs(runner: "SpyreModelRunnerV2", sizes: list[int]) -> None:
     """A SpyreVisionEncoderMixin tower compiles per token budget, then serves through the
-    encoder runner's graph manager (V1's _record_vision_graphs / _warmup_vision_merge).
+    encoder runner's graph manager.
 
     Not keyed on cudagraph_mm_encoder, which also gates GPU-only memory profiling.
     """
@@ -204,6 +200,9 @@ def _record_vision_graphs(runner: "SpyreModelRunnerV2", sizes: list[int]) -> Non
     budget = MultiModalBudget(runner.vllm_config, runner.mm_registry, enable_cache=False)
     # The processor's largest item, as upstream computes it for the scheduler's budget.
     model.max_tokens_per_item = max(budget.mm_max_toks_per_item[m] for m in model.vision_modalities)
+    model.max_items_per_step = max(
+        budget.mm_max_items_per_batch[m] for m in model.vision_modalities
+    )
     # The platform sets float16 for every engine run; the field is typed wider.
     dtype = cast(torch.dtype, runner.model_config.dtype)
     model.compile_vision_graphs()
@@ -226,9 +225,6 @@ def _record_vision_graphs(runner: "SpyreModelRunnerV2", sizes: list[int]) -> Non
 
 
 def _record_attention(runner: "SpyreModelRunnerV2") -> None:
-    if not envs.SPYRE_ATTN_RECORD:
-        logger.info("Attention graph recording disabled (SPYRE_ATTN_RECORD=0)")
-        return
     if runner.compilation_config.mode is CompilationMode.NONE:
         logger.info("Attention graph recording disabled (CompilationMode.NONE)")
         return
@@ -254,9 +250,33 @@ def _record_attention(runner: "SpyreModelRunnerV2") -> None:
     )
 
 
+@contextmanager
+def _set_spyre_compilation_settings(config: VllmConfig):
+    """Spyre's Inductor settings for the duration of warmup."""
+    import torch._inductor.config as torch_inductor_config
+
+    inductor_config = config.compilation_config.inductor_compile_config
+    freezing_value = torch_inductor_config.freezing
+    try:
+        if inductor_config.get("max_autotune", False):
+            # Freezing folds per-block weights into each block's graph, defeating
+            # artifact sharing. Warn rather than override an explicit max_autotune.
+            if compile_granularity() == "block" and not config.model_config.enforce_eager:
+                logger.warning(
+                    "max_autotune enables Inductor freezing, which folds per-block "
+                    "weights into each block's graph and defeats per-block artifact "
+                    "sharing. Compile time will grow with layer count."
+                )
+            torch_inductor_config.freezing = True
+        yield
+    finally:
+        torch_inductor_config.freezing = freezing_value
+
+
 def run(runner: "SpyreModelRunnerV2") -> None:
     """Execute plan(runner), then record attention and the sampler dummy."""
     allocate_staging_buffers(runner.compilation_config.static_forward_context, runner.spyre_device)
+    runner.device_greedy_ready = False
     calls = plan(runner)
     logger.info("MRV2 warmup: %d dummy runs %s", len(calls), [c.num_tokens for c in calls])
     t0 = time.time()
@@ -288,6 +308,7 @@ def run(runner: "SpyreModelRunnerV2") -> None:
             runner.speculator.warm_draft_batches()
         if runner.pooling_runner is not None and not runner.model_config.enforce_eager:
             _warm_encoder_inline_paths(runner, {c.num_tokens for c in calls})
+            _warm_encoder_embed_gather(runner, {c.num_tokens for c in calls})
         if not runner.model_config.enforce_eager:
             _warm_multimodal(runner, [c.num_tokens for c in calls])
         if widest is not None:
@@ -297,12 +318,18 @@ def run(runner: "SpyreModelRunnerV2") -> None:
             for rows in sorted(wrapper._logits_row_buckets, reverse=True):
                 if rows <= widest.shape[0]:
                     runner._dummy_sampler_run(widest[:rows])
+                    if envs.SPYRE_DEVICE_GREEDY:
+                        with device_greedy.activated():
+                            wrapper.compute_logits(widest[:rows])
                 else:
                     # Wider than any sampled batch: the prompt-logprobs chunk, which
                     # only goes through compute_logits, never the sampler.
                     wrapper.compute_logits(widest.new_zeros(rows, widest.shape[1]))
+        # The bench tooling (vllm-bench-serve's collect.py) parses this line.
+        logger.info("Warmup complete in %.3fs for %d buckets.", time.time() - t0, len(calls))
         if runner.spyre_kv_caches:
             _record_attention(runner)
         if not runner.model_config.enforce_eager:
             _record_vision_graphs(runner, [c.num_tokens for c in calls])
+    runner.device_greedy_ready = envs.SPYRE_DEVICE_GREEDY and runner.pooling_runner is None
     logger.info("MRV2 warmup done in %.3fs.", time.time() - t0)

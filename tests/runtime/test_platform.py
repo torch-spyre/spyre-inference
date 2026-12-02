@@ -1204,6 +1204,99 @@ def test_validate_request_rejects_an_item_above_its_modality_limit(monkeypatch, 
     assert (err.value.parameter, err.value.value) == ("mm_processor_kwargs", 281)
 
 
+def test_vision_slicing_installs_its_connector_as_a_consumer(monkeypatch):
+    from vllm.distributed.ec_transfer.ec_connector.base import ECConnectorRole
+    from vllm.distributed.ec_transfer.ec_connector.factory import ECConnectorFactory
+
+    from spyre_inference.platform import TorchSpyrePlatform
+    from spyre_inference.v1.core import vision_slices
+
+    slicing = vision_slices.VisionSlicing(6, 4, ("image",), "images")
+    monkeypatch.setattr(vision_slices, "vision_slicing", lambda vllm_config: slicing)
+    monkeypatch.setattr(TorchSpyrePlatform, "_sliced_modalities", ())
+    monkeypatch.setattr(TorchSpyrePlatform, "_sliced_pixels_key", "pixel_values")
+    config = SimpleNamespace(ec_transfer_config=None)
+    TorchSpyrePlatform._install_vision_slicing(config)
+
+    ec_config = config.ec_transfer_config
+    # A producer would also make vLLM load the encoder alone.
+    assert ec_config.is_ec_consumer and not ec_config.is_ec_producer
+    connector = ECConnectorFactory.create_connector(config, ECConnectorRole.SCHEDULER)
+    assert isinstance(connector, vision_slices.SpyreVisionSliceConnector)
+    assert connector._slicing == slicing
+    assert TorchSpyrePlatform._sliced_modalities == ("image",)
+    assert TorchSpyrePlatform._sliced_pixels_key == "images"
+
+
+def test_pixtral_names_its_pixels_images():
+    from spyre_inference.models._vision_encoder import SpyreVisionEncoderMixin
+    from spyre_inference.models.pixtral import SpyrePixtralForConditionalGeneration
+
+    assert SpyreVisionEncoderMixin.vision_pixels_key == "pixel_values"
+    assert SpyrePixtralForConditionalGeneration.vision_pixels_key == "images"
+
+
+def _mm_items(modality: str, *items):
+    return {"type": "multimodal", "mm_kwargs": {modality: list(items)}, "mm_placeholders": {}}
+
+
+def _pixels(missing: bool = False, key: str = "pixel_values"):
+    return {key: SimpleNamespace(data=None if missing else torch.zeros(1))}
+
+
+def _sliced(monkeypatch, pixels_key: str = "pixel_values") -> None:
+    from spyre_inference.platform import TorchSpyrePlatform
+
+    monkeypatch.setattr(TorchSpyrePlatform, "_sliced_modalities", ("image",))
+    monkeypatch.setattr(TorchSpyrePlatform, "_sliced_pixels_key", pixels_key)
+
+
+@pytest.mark.parametrize("key", ["pixel_values", "images"])
+def test_sliced_vision_accepts_pixels_and_processor_cache_hits(monkeypatch, key):
+    from spyre_inference.platform import TorchSpyrePlatform
+
+    _sliced(monkeypatch, key)
+    TorchSpyrePlatform.validate_request(_mm_items("image", _pixels(key=key), None), None)
+
+
+@pytest.mark.parametrize(
+    ("pixels_key", "item"),
+    [
+        ("pixel_values", {"image_embeds": SimpleNamespace(data=torch.zeros(1))}),
+        ("pixel_values", _pixels(missing=True)),
+        ("images", _pixels(missing=True, key="images")),
+        # The model reads ``images``, so these pixels would never reach the tower.
+        ("images", _pixels()),
+    ],
+    ids=["embeddings", "missing", "missing-images", "another-models-key"],
+)
+def test_sliced_vision_rejects_images_without_pixels(monkeypatch, pixels_key, item):
+    """As an encoder cache consumer, vLLM accepts these; a pass needs the pixels."""
+    from vllm.exceptions import VLLMValidationError
+
+    from spyre_inference.platform import TorchSpyrePlatform
+
+    _sliced(monkeypatch, pixels_key)
+    with pytest.raises(VLLMValidationError, match="pre-computed embeddings"):
+        TorchSpyrePlatform.validate_request(_mm_items("image", item), None)
+    monkeypatch.setattr(TorchSpyrePlatform, "_sliced_modalities", ())
+    TorchSpyrePlatform.validate_request(_mm_items("image", item), None)
+
+
+def test_sliced_vision_rejects_embeddings_for_other_modalities(monkeypatch):
+    """The consumer role turns embeddings on engine-wide, not just for the sliced modalities."""
+    from vllm.exceptions import VLLMValidationError
+
+    from spyre_inference.platform import TorchSpyrePlatform
+
+    _sliced(monkeypatch)
+    audio = {"audio_features": SimpleNamespace(data=torch.zeros(1))}
+    TorchSpyrePlatform.validate_request(_mm_items("audio", audio), None)
+    embeds = {"audio_embeds": SimpleNamespace(data=torch.zeros(1))}
+    with pytest.raises(VLLMValidationError, match="pre-computed embeddings"):
+        TorchSpyrePlatform.validate_request(_mm_items("audio", embeds), None)
+
+
 @pytest.mark.parametrize(
     ("max_model_len", "want"),
     [(128, 16), (256, 8), (512, 4), (514, 4), (2048, 4), (8192, 4)],

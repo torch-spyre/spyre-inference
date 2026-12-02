@@ -718,6 +718,15 @@ def _sparse(
         score = torch.zeros_like(router_logits).scatter(-1, indices, weights)
     fn = sparse_decode if decode else sparse_prefill
     ids = layer.spyre_moe_expert_ids if decode else layer.spyre_moe_token_ids
+    options = (
+        {}
+        if decode
+        else {
+            "top_k": layer.top_k,
+            "selected_experts": indices,
+            "expert_ids": layer.spyre_moe_expert_ids,
+        }
+    )
     return fn(
         x,
         score,
@@ -726,6 +735,7 @@ def _sparse(
         layer.spyre_moe_down,
         ids,
         recipe.activation,
+        **options,
     )
 
 
@@ -1134,7 +1144,12 @@ def _prepare_layer(layer: RoutedExperts) -> None:
     mode = getattr(layer, "spyre_moe_impl", "current")
     if mode != "current":
         chunk = 512 * ((experts + layer.top_k - 1) // layer.top_k)
-        layer.spyre_moe_token_ids = torch.arange(chunk, dtype=torch.int32).to("spyre")
+        layer.spyre_moe_token_ids = (
+            torch.arange(chunk, dtype=torch.int32)[:, None, None]
+            .expand(chunk, 1, 32)
+            .contiguous()
+            .to("spyre")
+        )
         layer.spyre_moe_expert_ids = torch.arange(experts, dtype=torch.int32).to("spyre")
     logger.info_once(
         "Spyre: relaid out routed-expert stacks (%d experts, hidden=%d, intermediate=%d%s).",

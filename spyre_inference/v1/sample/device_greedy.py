@@ -1,0 +1,124 @@
+# Copyright 2026 The Spyre-Inference Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Greedy sampling on the Spyre card, for the MRV2 runner.
+
+``torch.argmax(logits, dim=-1)`` over the fp16 ``[B, V]`` logits, then only the
+``[B]`` token ids are copied to the host. This assumes torch-spyre #5845: the
+reduction runs on the device and matches CPU ``torch.argmax`` (lowest index on a
+tie, NaN's index when a row contains NaN). The topk issues #5846-#5850 are the
+other way to pick a greedy token; this path does not call ``topk``.
+
+A step takes this path only when every request is greedy and nothing else reads or
+edits the logits: penalties, logit bias, bad words, logprobs, structured output,
+speculative decoding and tensor or pipeline parallel all keep the host ``Sampler``.
+Top-k, top-p and min-p never remove the argmax, so they do not block it.
+"""
+
+from collections.abc import Generator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from typing import TYPE_CHECKING, Any
+
+import numpy as np
+import torch
+
+if TYPE_CHECKING:
+    from spyre_inference.v1.worker.spyre.model_runner import SpyreModelRunnerV2
+
+_active: ContextVar[bool] = ContextVar("spyre_device_greedy", default=False)
+
+
+def sampling_active() -> bool:
+    return _active.get()
+
+
+@contextmanager
+def activated() -> Generator[None]:
+    token = _active.set(True)
+    try:
+        yield
+    finally:
+        _active.reset(token)
+
+
+def eligible(runner: "SpyreModelRunnerV2", input_batch: Any, grammar_output: Any) -> bool:
+    """True when every request in the step can take ``argmax`` on the card.
+
+    Fails closed: a sampler without the attributes read here keeps the host path.
+    """
+    if not runner.device_greedy_ready or input_batch.num_reqs == 0:
+        return False
+    parallel = runner.vllm_config.parallel_config
+    if (
+        parallel.tensor_parallel_size > 1
+        or parallel.pipeline_parallel_size > 1
+        or runner.speculator is not None
+        or runner.batch_sharder is not None
+        or grammar_output is not None
+        or input_batch.has_structured_output_reqs
+    ):
+        return False
+    sampler = runner.sampler
+    idx = input_batch.idx_mapping_np
+    needs_processing = getattr(sampler, "needs_logits_processing", None)
+    if (
+        needs_processing is None
+        or np.any(needs_processing[idx])
+        or sampler.get_logprobs_dims(idx) is not None
+    ):
+        return False
+    return bool(np.all(sampler.sampling_states.temperature.np[idx] == 0.0))
+
+
+def sample(
+    runner: "SpyreModelRunnerV2", hidden_states: torch.Tensor, input_batch: Any
+) -> tuple[Any, torch.Tensor, torch.Tensor]:
+    """The ``(sampler_output, num_sampled, num_rejected)`` that ``GPUModelRunner.sample``
+    returns, with the ids chosen on the card. Imported here: the MRV2 modules need the
+    Triton gate, and this module is also imported by ``SpyreLogitsProcessor``."""
+    from vllm.v1.worker.gpu.input_batch import get_num_sampled_and_rejected
+    from vllm.v1.worker.gpu.sample.output import SamplerOutput
+
+    with activated():
+        token_ids = runner.model.compute_logits(hidden_states[input_batch.logits_indices])
+    # The same call Sampler.__call__ makes: a request still in chunked prefill samples nothing.
+    num_sampled, num_rejected = get_num_sampled_and_rejected(
+        input_batch.seq_lens.new_ones(input_batch.num_reqs),
+        input_batch.seq_lens,
+        input_batch.cu_num_logits,
+        input_batch.idx_mapping,
+        runner.req_states.prefill_len.gpu,
+    )
+    output = SamplerOutput(
+        sampled_token_ids=token_ids.to(torch.int64).reshape(-1, 1),
+        logprobs_tensors=None,
+        num_nans=None,
+        num_sampled=num_sampled,
+        num_rejected=num_rejected,
+    )
+    return output, num_sampled, num_rejected
+
+
+def padding_mask(padded_vocab: int, org_vocab_size: int, device: torch.device) -> torch.Tensor:
+    """True on the lm_head pad columns. Those columns are logit 0 and can win an argmax."""
+    mask = torch.zeros(padded_vocab, dtype=torch.bool)
+    if org_vocab_size < padded_vocab:
+        mask[org_vocab_size:] = True
+    return mask.to(device)
+
+
+def greedy_token_ids(logits: torch.Tensor, pad_mask: torch.Tensor) -> torch.Tensor:
+    """``[B, V]`` logits to ``[B]`` ids. ``pad_mask`` is ``[V]`` and broadcasts over rows."""
+    return torch.argmax(logits.masked_fill(pad_mask, float("-inf")), dim=-1)

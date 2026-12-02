@@ -1,0 +1,155 @@
+# Copyright 2026 The Spyre-Inference Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Device greedy argmax, checked on CPU against ``torch.argmax``.
+
+The card path is the same function. It matches once torch-spyre #5845 runs
+``argmax`` on the device with PyTorch tie and NaN rules. Eligibility is checked
+against fakes shaped like the MRV2 sampler state.
+"""
+
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+import torch
+
+from spyre_inference.v1.sample import device_greedy as dg
+
+VOCAB = 128
+PADDED = 192
+MAX_REQS = 8
+
+
+def _runner(
+    *,
+    temperature: tuple[float, ...] = (0.0, 0.0, 0.0),
+    ready: bool = True,
+    tp: int = 1,
+    pp: int = 1,
+    speculator: object | None = None,
+    batch_sharder: object | None = None,
+    needs_processing: tuple[int, ...] = (),
+    logprobs_dims: tuple[int, int] | None = None,
+    has_needs_attr: bool = True,
+) -> SimpleNamespace:
+    temps = np.zeros(MAX_REQS, dtype=np.float32)
+    temps[: len(temperature)] = temperature
+    needs = np.zeros(MAX_REQS, dtype=bool)
+    needs[list(needs_processing)] = True
+    sampler = SimpleNamespace(
+        sampling_states=SimpleNamespace(temperature=SimpleNamespace(np=temps)),
+        get_logprobs_dims=lambda idx: logprobs_dims,
+    )
+    if has_needs_attr:
+        sampler.needs_logits_processing = needs
+    return SimpleNamespace(
+        device_greedy_ready=ready,
+        vllm_config=SimpleNamespace(
+            parallel_config=SimpleNamespace(tensor_parallel_size=tp, pipeline_parallel_size=pp)
+        ),
+        speculator=speculator,
+        batch_sharder=batch_sharder,
+        sampler=sampler,
+    )
+
+
+def _batch(idx: tuple[int, ...] = (0, 1, 2), structured: bool = False) -> SimpleNamespace:
+    return SimpleNamespace(
+        num_reqs=len(idx),
+        idx_mapping_np=np.array(idx),
+        has_structured_output_reqs=structured,
+    )
+
+
+def test_all_greedy_batch_is_eligible() -> None:
+    assert dg.eligible(_runner(), _batch(), None)
+
+
+def test_random_or_mixed_batch_stays_on_the_host() -> None:
+    assert not dg.eligible(_runner(temperature=(0.8, 0.8, 0.8)), _batch(), None)
+    assert not dg.eligible(_runner(temperature=(0.0, 0.7, 0.0)), _batch(), None)
+
+
+def test_only_the_requests_in_the_step_are_read() -> None:
+    runner = _runner(temperature=(0.0, 0.0, 0.0, 0.9), needs_processing=(3,))
+    assert dg.eligible(runner, _batch((0, 1, 2)), None)
+    assert not dg.eligible(runner, _batch((0, 3)), None)
+
+
+def test_not_armed_or_empty_step_stays_on_the_host() -> None:
+    assert not dg.eligible(_runner(ready=False), _batch(), None)
+    assert not dg.eligible(_runner(), _batch(()), None)
+
+
+@pytest.mark.parametrize(
+    "runner_kwargs",
+    [
+        {"tp": 2},
+        {"pp": 2},
+        {"speculator": object()},
+        {"batch_sharder": object()},
+    ],
+)
+def test_runner_features_that_read_the_logits_stay_on_the_host(runner_kwargs: dict) -> None:
+    assert not dg.eligible(_runner(**runner_kwargs), _batch(), None)
+
+
+def test_structured_output_stays_on_the_host() -> None:
+    assert not dg.eligible(_runner(), _batch(), grammar_output=object())
+    assert not dg.eligible(_runner(), _batch(structured=True), None)
+
+
+def test_penalties_logit_bias_and_bad_words_stay_on_the_host() -> None:
+    assert not dg.eligible(_runner(needs_processing=(1,)), _batch(), None)
+
+
+def test_logprobs_stay_on_the_host() -> None:
+    assert not dg.eligible(_runner(logprobs_dims=(5, 0)), _batch(), None)
+
+
+def test_a_sampler_without_the_processing_flag_fails_closed() -> None:
+    assert not dg.eligible(_runner(has_needs_attr=False), _batch(), None)
+
+
+def test_argmax_matches_cpu_including_ties_and_nan() -> None:
+    torch.manual_seed(0)
+    logits = torch.randn(4, VOCAB).half()
+    mask = dg.padding_mask(VOCAB, VOCAB, logits.device)
+    assert torch.equal(dg.greedy_token_ids(logits, mask), logits.argmax(dim=-1))
+
+    logits = logits.clone()
+    logits[0, 3] = logits[0].max() + 1
+    logits[0, 90] = logits[0, 3]
+    assert dg.greedy_token_ids(logits, mask)[0] == 3
+
+    logits = torch.randn(2, VOCAB).half()
+    logits[1, 11] = float("nan")
+    assert dg.greedy_token_ids(logits, mask)[1] == 11
+
+
+def test_padding_columns_cannot_win() -> None:
+    logits = torch.randn(2, PADDED).half()
+    logits[0, VOCAB + 4] = 100
+    mask = dg.padding_mask(PADDED, VOCAB, logits.device)
+    got = dg.greedy_token_ids(logits, mask)
+    assert got[0] == logits[0, :VOCAB].argmax()
+    assert int(got.max()) < VOCAB
+
+
+def test_sampling_context_restores() -> None:
+    assert not dg.sampling_active()
+    with dg.activated():
+        assert dg.sampling_active()
+    assert not dg.sampling_active()

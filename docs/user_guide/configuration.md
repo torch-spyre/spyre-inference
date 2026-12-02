@@ -73,6 +73,10 @@ patch group. An image larger than the largest entry, as listed, is rejected with
 raised to hold one at that size. An entry above `max_num_batched_tokens` (512 unless
 `--max-num-batched-tokens` sets it) needs chunked MM input, so `--disable-chunked-mm-input`
 with it fails at startup.
+
+Spyre ignores `encoder_cudagraph_max_token_budget`: the budgets are powers of two from the
+smallest up to the largest item, with no cap, because a batch past the largest budget would
+compile mid-request. To bound the budgets, list them in `encoder_cudagraph_token_budgets`.
 Raising the engine-wide `--mm-processor-kwargs '{"max_soft_tokens": 560}'` instead makes
 every image that size.
 

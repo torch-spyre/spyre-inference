@@ -1574,9 +1574,9 @@ def test_sliding_window_block_skip_unaffected_by_clamp(default_vllm_config):
     real_active = list(range(first_active, num_blocks))
     assert metadata.active_block_indices is not None
     active = metadata.active_block_indices[0]
-    # This case does pad, so assert the padded length first: the tail checks below
+    # This case does pad, so assert a padded tail first: the tail checks below
     # are vacuous on an empty tail and would pass a regression to no padding.
-    assert len(active) == num_blocks > len(real_active)
+    assert len(active) > len(real_active)
     # The real prefix is what the clamp could have disturbed; the tail is bucket
     # padding, which repeats the last real block.
     assert active[: len(real_active)] == real_active

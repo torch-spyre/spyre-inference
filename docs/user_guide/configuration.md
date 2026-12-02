@@ -63,11 +63,12 @@ Each larger size needs its own budget, compiled at warmup, so they are opt-in th
 ```bash
 vllm serve google/gemma-4-26B-A4B-it --tensor-parallel-size 4 \
   --trust-request-mm-kwargs \
-  -cc '{"encoder_cudagraph_token_budgets": [64, 128, 256, 280, 576, 1152]}'
+  -cc '{"encoder_cudagraph_token_budgets": [256, 280, 576, 1152]}'
 ```
 
-The list replaces the default budgets, so keep the small ones in it: 64 to 280 cover the
-engine's own 280, 576 covers 560 and 1152 covers 1120. Each budget is rounded up to a whole
+The list replaces the default budgets (`[256, 320]` at 280), so keep those in it: 256 and 280
+cover the engine's own 280, 576 covers 560 and 1152 covers 1120. A request asking for a
+smaller size (70 or 140) pads up to 256 unless 64 and 128 are listed too. Each budget is rounded up to a whole
 patch group. An image larger than the largest entry, as listed, is rejected with a 400
 (`VLLMValidationError` offline) rather than compiled mid-request, and the encoder cache is
 raised to hold one at that size. An entry above `max_num_batched_tokens` (512 unless

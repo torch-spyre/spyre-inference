@@ -278,8 +278,6 @@ def test_user_budgets_round_up_to_whole_patch_groups(budgets, larger):
 
 @pytest.mark.parametrize(("max_soft_tokens", "expected"), [(280, [256, 320]), (70, [64, 128])])
 def test_default_budgets_start_at_a_square_image(max_soft_tokens, expected):
-    """Every image comes out within about half of ``max_soft_tokens``: budgets below a square
-    image's count would never replay."""
     from spyre_inference.models._vision_encoder import SEGMENT_ITEMS
 
     model = _spyre_model(_tower_config(num_layers=1))

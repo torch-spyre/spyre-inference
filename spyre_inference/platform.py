@@ -188,13 +188,9 @@ def _spyre_loader_supported(vllm_config) -> bool:
     """Return True when SpyreModelLoader is safe to use for this config.
 
     Allow-list: only runner_type="generate", unquantized, dense, non-MoE,
-    non-multimodal, non-transformers-backend models are supported. Any config
-    outside that set stays on the stock loader until explicitly validated.
+    non-transformers-backend models are supported. Any config outside that set
+    stays on the stock loader until explicitly validated.
     Excluded:
-      - multimodal, including language_model_only runs, until the path is validated:
-        Pixtral-architecture checkpoints lose their vision projector (#1886).
-        ``model_loader._get_host_loaded_param_names`` keeps the tower and projector
-        handling for when this is re-enabled.
       - runner_type != "generate": pooling and any future runner types are
         excluded; their host-residency needs are not yet covered (torch-spyre#2971).
       - quantized: FP8 and other quant schemes have their own weight layout logic.
@@ -210,11 +206,11 @@ def _spyre_loader_supported(vllm_config) -> bool:
     Supported, and worth knowing about when touching the loader:
       - TP > 1: linear weights are sharded on read (see
         ``model_loader._iter_tp_sharded_weights``).
+      - multimodal: the language backbone streams direct-to-device; vision-tower and
+        projector parameters stay host-loaded (see ``_get_host_loaded_param_names``).
     """
     model_config = getattr(vllm_config, "model_config", None)
     if model_config is None:
-        return False
-    if getattr(model_config, "multimodal_config", None) is not None:
         return False
     if getattr(model_config, "quantization", None) is not None:
         return False
@@ -1070,7 +1066,7 @@ class TorchSpyrePlatform(CpuPlatform):
         ):
             raise ValueError(
                 "--load-format spyre is not supported for this configuration. "
-                "Supported: unquantized, dense, non-MoE, non-multimodal, generate-only, "
+                "Supported: unquantized, dense, non-MoE, generate-only, "
                 "non-transformers-backend models without head_dim / "
                 "intermediate_size padding or speculative decoding. "
                 "Use --load-format auto or --load-format safetensors instead."

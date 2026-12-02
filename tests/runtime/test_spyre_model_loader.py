@@ -102,13 +102,13 @@ def test_platform_defaults_load_format_to_spyre_tp2():
     assert vllm_config.load_config.load_format == "spyre"
 
 
-def test_platform_load_format_stays_auto_multimodal():
-    """Multimodal models stay on the stock loader: auto does not resolve to spyre."""
+def test_platform_defaults_load_format_to_spyre_multimodal():
+    """Multimodal models are supported: auto resolves to spyre."""
     vllm_config = _make_vllm_config()
     vllm_config.model_config.multimodal_config = object()
     vllm_config.load_config.load_format = "auto"
     TorchSpyrePlatform.apply_config_platform_defaults(vllm_config)
-    assert vllm_config.load_config.load_format == "auto"
+    assert vllm_config.load_config.load_format == "spyre"
 
 
 @pytest.mark.parametrize(
@@ -157,10 +157,14 @@ def test_spyre_loader_supported_accepts_valid_config():
     assert _spyre_loader_supported(_make_ns())
 
 
-@pytest.mark.parametrize("tp_size", [2, 4])
-def test_spyre_loader_supported_accepts_tp(tp_size):
-    """TP > 1 is supported by the direct-to-device loader."""
-    assert _spyre_loader_supported(_make_ns(tp_size=tp_size))
+@pytest.mark.parametrize(
+    "kwargs",
+    [{"tp_size": 2}, {"tp_size": 4}, {"multimodal": True}, {"tp_size": 2, "multimodal": True}],
+    ids=["tp2", "tp4", "multimodal", "tp2-multimodal"],
+)
+def test_spyre_loader_supported_accepts_tp_and_multimodal(kwargs):
+    """TP > 1 and multimodal models are supported by the direct-to-device loader."""
+    assert _spyre_loader_supported(_make_ns(**kwargs))
 
 
 @pytest.mark.parametrize(
@@ -171,7 +175,6 @@ def test_spyre_loader_supported_accepts_tp(tp_size):
         ({"quantization": "fp8"}, "quantized"),
         ({"transformers_backend": True}, "transformers backend"),
         ({"moe": True}, "MoE"),
-        ({"multimodal": True}, "multimodal"),
     ],
 )
 def test_spyre_loader_supported_rejects_unsupported(kwargs, description):
@@ -270,14 +273,6 @@ def test_gate_sees_padding_applied_by_the_hook(monkeypatch):
 def test_explicit_spyre_load_format_rejected_for_padded_config():
     vllm_config = _make_vllm_config()
     vllm_config.model_config.hf_text_config._spyre_orig_intermediate_size = 160
-    vllm_config.load_config.load_format = "spyre"
-    with pytest.raises(ValueError, match="--load-format spyre is not supported"):
-        TorchSpyrePlatform.check_and_update_config(vllm_config)
-
-
-def test_explicit_spyre_load_format_rejected_for_multimodal_config():
-    vllm_config = _make_vllm_config()
-    vllm_config.model_config.multimodal_config = object()
     vllm_config.load_config.load_format = "spyre"
     with pytest.raises(ValueError, match="--load-format spyre is not supported"):
         TorchSpyrePlatform.check_and_update_config(vllm_config)

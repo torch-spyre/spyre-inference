@@ -50,7 +50,12 @@ def test_the_staging_buffer_lives_on_the_spyre_device() -> None:
 
 
 def test_the_staging_buffer_is_an_inference_tensor() -> None:
-    assert _runner(_wrapper()).inputs_embeds.is_inference()
+    """Layer 0 reads it, every other layer a block output made under inference_mode. A plain
+    tensor carries ADInplaceOrView, and the dispatch-key guard gives layer 0 its own graph."""
+    # Built at model load, outside the inference_mode every test runs in.
+    with torch.inference_mode(False):
+        runner = _runner(_wrapper())
+    assert runner.inputs_embeds.is_inference()
 
 
 def test_the_wrapper_stages_into_the_runners_buffer() -> None:
@@ -76,8 +81,7 @@ def test_upstreams_copy_into_the_buffer_is_a_self_copy(monkeypatch) -> None:
     object.__setattr__(wrapper, "_shape_bucketer", bucketer)
 
     ids, is_mm = torch.zeros(10, dtype=torch.int32), torch.zeros(10, dtype=torch.bool)
-    with torch.inference_mode():
-        out = runner.get_inputs_embeds(ids, [], is_mm)
+    out = runner.get_inputs_embeds(ids, [], is_mm)
 
     assert out.data_ptr() == runner.inputs_embeds.data_ptr()
     assert torch.equal(runner.inputs_embeds[:10], torch.ones(10, _HIDDEN, dtype=torch.float16))

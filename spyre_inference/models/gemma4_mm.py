@@ -524,8 +524,9 @@ class SpyreGemma4ForConditionalGeneration(SpyreVisionEncoderMixin, Gemma4ForCond
         return self.max_tokens_per_item
 
     def get_encoder_cudagraph_budget_range(self, vllm_config: VllmConfig) -> tuple[int, int]:
-        # The processor scales every image to fill max_soft_tokens, so none comes out below
-        # about half of it; smaller budgets would be compiled but never replayed.
+        # No image at the engine's max_soft_tokens comes out far below a square image's count
+        # (2400x300: 235 of 256); requests that lower max_soft_tokens pad up to it. Under a
+        # max_model_len cap, the images above the cap are rejected anyway.
         _, largest = super().get_encoder_cudagraph_budget_range(vllm_config)
         return math.isqrt(largest) ** 2, largest
 

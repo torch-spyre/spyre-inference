@@ -759,6 +759,46 @@ def test_raise_dynamo_recompile_limits_survives_a_clobber():
         ) = saved
 
 
+_opaque_region: list = []
+
+
+@torch.library.custom_op("spyre_platform_test::opaque", mutates_args=())
+def _opaque(x: torch.Tensor) -> torch.Tensor:
+    return _opaque_region[0](x)
+
+
+@_opaque.register_fake
+def _(x):
+    return torch.empty_like(x)
+
+
+def test_a_region_compiled_inside_an_opaque_op_compiles_once():
+    """A region an opaque op compiles on first use, as moe_forward's are.
+
+    Its first compile runs inside a graph's first call, which AOTAutograd's custom-op aliasing
+    check wraps in a dispatch mode; the region's guards then fail on a plain tensor's dispatch
+    keys at the next call, and it compiles again.
+    """
+    import torch._functorch.config
+    from torch._dynamo.testing import CompileCounter
+
+    from spyre_inference.platform import _disable_custom_op_aliasing_check
+
+    counter = CompileCounter()
+    # A plain tensor, as the MoE expert aliases are (built at load, outside the
+    # inference_mode every test runs in); the calls' inputs are inference tensors.
+    with torch.inference_mode(False):
+        weight = torch.randn(8, 8)
+    _opaque_region[:] = [torch.compile(lambda x: x @ weight, backend=counter, fullgraph=True)]
+    block = torch.compile(lambda x: _opaque(x.sin()).cos(), backend="aot_eager", fullgraph=True)
+    with torch._functorch.config.patch(check_custom_op_aliasing=True):
+        _disable_custom_op_aliasing_check()
+        for _ in range(3):
+            block(torch.randn(4, 8))
+
+    assert counter.frame_count == 1
+
+
 def test_worker_reasserts_recompile_limits_after_autoload():
     """The re-assert must come *after* torch_spyre._autoload(), or it is undone."""
     import inspect

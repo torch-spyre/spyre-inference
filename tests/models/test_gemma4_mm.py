@@ -245,7 +245,7 @@ def test_item_tokens_count_valid_patches_only():
     assert model.vision_item_tokens(_mm_kwargs(_images())) == [6, 2]
 
 
-def _manager(model, budgets=()):
+def _manager(model, budgets=(), max_model_len=4096):
     from spyre_inference.v1.worker.spyre_encoder_graph import SpyreEncoderGraphManager
 
     vllm_config = SimpleNamespace(
@@ -255,7 +255,7 @@ def _manager(model, budgets=()):
             encoder_cudagraph_max_frames_per_batch=None,
         ),
         model_config=SimpleNamespace(
-            max_model_len=4096,
+            max_model_len=max_model_len,
             multimodal_config=SimpleNamespace(
                 get_limit_per_prompt=lambda modality: 0 if modality == "video" else 2,
                 mm_encoder_tp_mode="weights",
@@ -276,13 +276,24 @@ def test_user_budgets_round_up_to_whole_patch_groups(budgets, larger):
     assert _manager(model, budgets).token_budgets == [64, 128, 256, 320, *larger]
 
 
-@pytest.mark.parametrize(("max_soft_tokens", "expected"), [(280, [256, 320]), (70, [64, 128])])
-def test_default_budgets_start_at_a_square_image(max_soft_tokens, expected):
+@pytest.mark.parametrize(
+    ("max_soft_tokens", "max_model_len", "expected"),
+    [
+        (280, 4096, [256, 320]),
+        (70, 4096, [64, 128]),
+        # The range collapses to one budget once rounded to whole patch groups.
+        (560, 4096, [576]),
+        (1120, 4096, [1152]),
+        # max_model_len caps the largest item.
+        (280, 200, [256]),
+    ],
+)
+def test_default_budgets_start_at_a_square_image(max_soft_tokens, max_model_len, expected):
     from spyre_inference.models._vision_encoder import SEGMENT_ITEMS
 
     model = _spyre_model(_tower_config(num_layers=1))
     model.max_tokens_per_item = max_soft_tokens
-    manager = _manager(model)
+    manager = _manager(model, max_model_len=max_model_len)
     assert manager.token_budgets == expected
     assert manager.max_batch_size == SEGMENT_ITEMS
 

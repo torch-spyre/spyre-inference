@@ -49,7 +49,7 @@ class SpyreEncoderRunner(EncoderRunner):
     ) -> None:
         super().__init__(model, max_num_tokens, hidden_size, encoder_cache, dtype, device, **kwargs)
         # An inference tensor like the block outputs, or layer 0's block fails the dispatch-key
-        # guard and compiles its own graph.
+        # guard. Below the full buffer, the prefix view's layout still gives layer 0 its own graph.
         with torch.inference_mode():
             self.inputs_embeds = torch.zeros(
                 max_num_tokens, hidden_size, dtype=dtype, device=spyre_device

@@ -368,9 +368,9 @@ the pooler's `sqrt(hidden_size)` scale can leave the fp16 range, so the scale, s
 `embed_vision` never run on the card, and its graphs end at the pooled vision hidden size. It
 also overrides `get_encoder_cudagraph_budget_range` to start at a square image's token count
 (256 at `max_soft_tokens=280`): its processor scales every image to fill `max_soft_tokens`,
-so smaller budgets would never replay. The eager
-(`enforce_eager`) path runs the same hooks uncompiled. Upstream's processor, weight mapper,
-placeholders and `embed_input_ids` are inherited unchanged.
+so smaller budgets only serve requests that lower `max_soft_tokens`, which pad up instead. The
+eager (`enforce_eager`) path runs the same hooks uncompiled. Upstream's processor, weight
+mapper, placeholders and `embed_input_ids` are inherited unchanged.
 
 Constraints the layout follows:
 

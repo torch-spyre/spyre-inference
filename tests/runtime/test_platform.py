@@ -777,12 +777,11 @@ def test_a_region_compiled_inside_an_opaque_op_compiles_once():
 
     Its first compile runs inside a graph's first call, which AOTAutograd's custom-op aliasing
     check wraps in a dispatch mode; the region's guards then fail on a plain tensor's dispatch
-    keys at the next call, and it compiles again.
+    keys at the next call, and it compiles again. The platform turns the check off at import.
     """
-    import torch._functorch.config
     from torch._dynamo.testing import CompileCounter
 
-    from spyre_inference.platform import _disable_custom_op_aliasing_check
+    import spyre_inference.platform  # noqa: F401
 
     counter = CompileCounter()
     # A plain tensor, as the MoE expert aliases are (built at load, outside the
@@ -791,10 +790,8 @@ def test_a_region_compiled_inside_an_opaque_op_compiles_once():
         weight = torch.randn(8, 8)
     _opaque_region[:] = [torch.compile(lambda x: x @ weight, backend=counter, fullgraph=True)]
     block = torch.compile(lambda x: _opaque(x.sin()).cos(), backend="aot_eager", fullgraph=True)
-    with torch._functorch.config.patch(check_custom_op_aliasing=True):
-        _disable_custom_op_aliasing_check()
-        for _ in range(3):
-            block(torch.randn(4, 8))
+    for _ in range(3):
+        block(torch.randn(4, 8))
 
     assert counter.frame_count == 1
 

@@ -67,13 +67,13 @@ vllm serve google/gemma-4-26B-A4B-it --tensor-parallel-size 4 \
 ```
 
 The list replaces the default budgets (`[256, 320]` at 280), so keep those in it: 256 and 280
-cover the engine's own 280, 576 covers 560 and 1152 covers 1120. A request asking for 70 pads
-up to 256 unless 64 and 128 are listed too; one asking for 140 uses 256 either way. Each budget
-is rounded up to a whole patch group. An image larger than the largest entry, as listed, is
-rejected with a 400 (`VLLMValidationError` offline) rather than compiled mid-request, and the
-encoder cache is raised to hold one at that size. An entry above `max_num_batched_tokens` (512
-unless `--max-num-batched-tokens` sets it) needs chunked MM input, so
-`--disable-chunked-mm-input` with it fails at startup.
+cover the engine's own 280, 576 covers 560 and 1152 covers 1120. A request asking for a
+smaller size (70 or 140) pads up to 256, for most images about 4x (70) or 2x (140) the encoder
+work, unless 64 and 128 are listed too. Each budget is rounded up to a whole patch group. An
+image larger than the largest entry, as listed, is rejected with a 400 (`VLLMValidationError`
+offline) rather than compiled mid-request, and the encoder cache is raised to hold one at that
+size. An entry above `max_num_batched_tokens` (512 unless `--max-num-batched-tokens` sets it)
+needs chunked MM input, so `--disable-chunked-mm-input` with it fails at startup.
 Raising the engine-wide `--mm-processor-kwargs '{"max_soft_tokens": 560}'` instead makes
 every image that size.
 

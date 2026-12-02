@@ -27,7 +27,7 @@ from vllm.v1.pool.late_interaction_runner import LateInteractionRunner
 from vllm.v1.pool.metadata import PoolingStates
 
 from spyre_inference.v1.pool import warmup
-from spyre_inference.v1.pool.spyre_pooler import SpyreCLSPool, SpyreLastPool
+from spyre_inference.v1.pool.spyre_pooler import SpyreCLSPool, SpyreLastPool, SpyreMeanPool
 from spyre_inference.v1.worker.spyre.model_wrapper import _SpyreModelWrapper
 from spyre_inference.v1.worker.spyre.pool import pooling_runner
 from spyre_inference.v1.worker.spyre.pool.pooling_runner import SpyrePoolingRunner
@@ -106,6 +106,22 @@ def test_ragged_cls_reads_packed_rows() -> None:
     pooled, _ = runner.pool(hidden, batch, req_states)
 
     assert torch.stack(list(pooled))[:, 0].tolist() == [0, 3, 4]
+
+
+def test_ragged_mean_pools_packed_rows() -> None:
+    """Ragged MEAN has no grid: one D2H, then the upstream packed reduce."""
+    query_lens = [3, 1, 2]
+    runner = _with_state(_runner(SpyreMeanPool(), None))
+    batch, req_states = _batch(runner, query_lens)
+    hidden = torch.arange(sum(query_lens), dtype=torch.float32).unsqueeze(1).expand(-1, _HIDDEN)
+
+    pooled, finished = runner.pool(hidden, batch, req_states)
+
+    assert finished == [True, True, True]
+    lens = torch.tensor(query_lens)
+    starts = torch.cumsum(lens, 0) - lens
+    expected = torch.stack([hidden[s : s + n].mean(0) for s, n in zip(starts, lens)])
+    torch.testing.assert_close(torch.stack(list(pooled)), expected)
 
 
 def test_grid_last_unpads_before_pooling() -> None:
@@ -237,4 +253,47 @@ def test_grid_cls_on_spyre_matches_the_host() -> None:
     assert all(t.device.type == "spyre" for t in pooled)
     torch.testing.assert_close(
         torch.stack([t.cpu() for t in pooled]), hidden[[0, extent, 2 * extent]]
+    )
+
+
+@pytest.mark.spyre_device
+def test_grid_mean_on_spyre_reduces_each_lane(monkeypatch) -> None:
+    """The device path: MEAN reads the grid directly, pad masked off, no unpad gather.
+
+    ``pool_rows_for`` swaps in a ``SpyrePoolingCursor`` carrying the rectangle
+    extent, so every lane reduces in place on device. Re-compacting to packed
+    rows first would be correct too, but pays the gather on every step.
+    """
+    if not spyre_available():
+        pytest.skip("Spyre device not available")
+
+    def _no_unpad(*args, **kwargs):
+        raise AssertionError("grid-direct MEAN must not re-compact the grid")
+
+    monkeypatch.setattr("spyre_inference.v1.pool.encoder_grid.unpad_encoder_grid", _no_unpad)
+    extent, query_lens = 8, [3, 1, 2]
+    grid = (extent, 3, query_lens)
+    torch.manual_seed(0)
+    hidden = torch.randn(3 * extent, 64, dtype=torch.float16)
+    for i, n in enumerate(query_lens):
+        # Pad rows that would move the mean if any entered it.
+        hidden[i * extent + n : (i + 1) * extent] = 99.0
+    runner = _with_state(_runner(SpyreMeanPool(), grid, device="spyre"))
+    batch, req_states = _batch(runner, query_lens)
+
+    pooled, finished = runner.pool(hidden, batch, req_states)
+
+    assert finished == [True, True, True]
+    assert all(t.device.type == "spyre" for t in pooled)
+    expected = torch.stack(
+        [
+            hidden[i * extent : i * extent + n].to(torch.float32).mean(0)
+            for i, n in enumerate(query_lens)
+        ]
+    )
+    torch.testing.assert_close(
+        torch.stack([t.cpu() for t in pooled]).to(torch.float32),
+        expected,
+        atol=1e-2,
+        rtol=1e-3,
     )

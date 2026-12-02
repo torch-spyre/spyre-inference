@@ -81,7 +81,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # wall-clock comparable.
     "SPYRE_ATTN_PROFILING": lambda: bool(int(os.getenv("SPYRE_ATTN_PROFILING", "0"))),
     # Comma-separated query_len buckets to record, unset uses the default buckets
-    # [1] + multiples of min(512, max_num_batched_tokens) up to max_num_batched_tokens.
+    # [1], 64/128/256 below the step for a decoder, then multiples of
+    # min(512, max_num_batched_tokens) up to max_num_batched_tokens.
     "SPYRE_ATTN_QUERY_BUCKETS": lambda: os.getenv("SPYRE_ATTN_QUERY_BUCKETS"),
     # Comma-separated num_seqs buckets for the batched decode kernel, unset uses the
     # default buckets of powers of two from 1 up to max_num_seqs.

@@ -495,8 +495,11 @@ class TorchSpyrePlatform(CpuPlatform):
                         "(torch-spyre#5250).",
                         max_capture_size,
                     )
+                from spyre_inference.v1.worker.spyre_shape_bucketer import SHORT_PREFILL_BUCKETS
+
                 num_seqs = min(vllm_config.scheduler_config.max_num_seqs, max_capture_size)
                 sizes = {max_capture_size, num_seqs}
+                sizes.update(s for s in SHORT_PREFILL_BUCKETS if s < max_capture_size)
                 # Short prefills keep a default-size bucket instead of padding up.
                 if max_capture_size > prefill:
                     sizes.add(prefill)

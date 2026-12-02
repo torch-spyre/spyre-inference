@@ -547,8 +547,8 @@ Key constraints:
   up to `max_model_len`, or pads to that count where there is no range (see the
   configuration guide). Sliding-window layers keep power-of-two block counts, capped at the
   pages their window touches.
-- **Query length bucketing**: `[1] + multiples of min(512, max_num_batched_tokens)`
-  (consistent tensor shapes for compilation)
+- **Query length bucketing**: `[1]`, 64/128/256 below the step for a decoder, then multiples
+  of `min(512, max_num_batched_tokens)` (consistent tensor shapes for compilation)
 - **Num-sequences bucketing** (batched-decode kernel only): powers of two from 1 to
   `max_num_seqs` (`SPYRE_ATTN_NUM_SEQS_BUCKETS`); eligible `(num_blocks, num_seqs)` combinations
   are recorded during warmup. With the shared-slot kernels, only the buckets above `E` (64, or

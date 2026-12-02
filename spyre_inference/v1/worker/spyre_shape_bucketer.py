@@ -64,6 +64,10 @@ ENCODER_SEQ_ALIGNMENT = 64
 # platform reads it from here, so the cap and the tier ladder cannot drift.
 POOLING_FAST_BODY_ROWS = 2048
 
+# Decoder prefills shorter than the prefill bucket pad to the next of these instead.
+# The body compile sizes and the attention query buckets share them.
+SHORT_PREFILL_BUCKETS = (64, 128, 256)
+
 
 def pooling_default_max_num_seqs(max_model_len: int) -> int:
     """The max-length sequences the fast body holds: a full step fills the body and always

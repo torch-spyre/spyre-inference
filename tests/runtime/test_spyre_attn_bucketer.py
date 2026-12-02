@@ -68,20 +68,26 @@ def _clear_env_cache(monkeypatch):
 class TestBuckets:
     def test_query_buckets_lead_with_decode_case(self, bucketer):
         assert bucketer.query_buckets[0] == 1
-        assert bucketer.query_buckets == [1, 512]
+        assert bucketer.query_buckets == [1, 64, 128, 256, 512]
+
+    def test_pooling_query_buckets_skip_the_short_prefill_buckets(self):
+        b = SpyreAttnBucketer(
+            make_config(max_model_len=512, max_num_batched_tokens=512, runner_type="pooling")
+        )
+        assert b.query_buckets == [1, 512]
 
     def test_query_buckets_are_multiples_of_the_step(self):
         b = SpyreAttnBucketer(make_config(max_num_batched_tokens=2048))
-        assert b.query_buckets == [1, 512, 1024, 1536, 2048]
+        assert b.query_buckets == [1, 64, 128, 256, 512, 1024, 1536, 2048]
 
     def test_query_bucket_step_capped_by_max_num_batched_tokens(self):
         b = SpyreAttnBucketer(make_config(max_num_batched_tokens=300))
-        assert b.query_buckets == [1, 300]
+        assert b.query_buckets == [1, 64, 128, 256, 300]
 
     def test_buckets_include_non_power_of_two_limit(self):
         b = SpyreAttnBucketer(make_config(max_model_len=3000, max_num_batched_tokens=100))
         assert b.num_blocks_buckets == [-(-3000 // BLOCK_SIZE)]
-        assert b.query_buckets == [1, 100]
+        assert b.query_buckets == [1, 64, 100]
 
     def test_largest_bucket_is_always_the_limit(self):
         for limit in (1, 2, 3, 64, 100, 4096, 32768):
@@ -139,15 +145,16 @@ class TestFindBucket:
         assert bucketer.find_query_bucket(512) == 512
 
     def test_rounds_up(self, bucketer):
-        assert bucketer.find_query_bucket(33) == 512
+        assert bucketer.find_query_bucket(33) == 64
+        assert bucketer.find_query_bucket(300) == 512
 
     def test_query_len_one_maps_to_decode_bucket(self, bucketer):
         assert bucketer.find_query_bucket(1) == 1
 
-    def test_query_above_decode_rounds_to_the_step(self, bucketer):
-        """Only two buckets by default, so every non-decode query pads to the step."""
-        for query_len in (2, 33, 129, 511, 512):
-            assert bucketer.find_query_bucket(query_len) == 512
+    def test_short_queries_pad_to_a_short_bucket_then_the_step(self, bucketer):
+        expected = {2: 64, 64: 64, 65: 128, 129: 256, 256: 256, 257: 512, 511: 512, 512: 512}
+        for query_len, bucket in expected.items():
+            assert bucketer.find_query_bucket(query_len) == bucket
 
     def test_every_block_count_pads_to_max_model_len(self, bucketer):
         assert {bucketer.find_blocks_bucket(n) for n in range(1, 33)} == {2048 // BLOCK_SIZE}
@@ -160,9 +167,19 @@ class TestFindBucket:
         """The length the recorder builds its synthetic sequence at, and the one
         ``variants()`` prunes against."""
         assert bucketer.min_real_query_len(1) == 1
-        assert bucketer.min_real_query_len(512) == 2
+        assert bucketer.min_real_query_len(64) == 2
+        assert bucketer.min_real_query_len(512) == 257
         b = SpyreAttnBucketer(make_config(max_num_batched_tokens=2048))
-        assert [b.min_real_query_len(q) for q in b.query_buckets] == [1, 2, 513, 1025, 1537]
+        assert [b.min_real_query_len(q) for q in b.query_buckets] == [
+            1,
+            2,
+            65,
+            129,
+            257,
+            513,
+            1025,
+            1537,
+        ]
 
     def test_min_real_query_len_rounds_back_onto_its_own_bucket(self, bucketer):
         for bucket in bucketer.query_buckets:

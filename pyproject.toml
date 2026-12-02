@@ -72,6 +72,13 @@ local_scheme   = "_versioning:ci_local_scheme"
 [tool.uv]
 default-groups = ["dev"]
 
+# The uv version every environment runs. astral-sh/setup-uv reads this on every
+# call site and installs exactly this version, instead of resolving `latest`
+# through the astral-sh/versions manifest — a raw.githubusercontent fetch with a
+# 5 s timeout that has killed matrix legs at bootstrap (#1695). uv enforces the
+# same value at run time.
+required-version = "0.13.7"
+
 # Rebuild the csrc/ extension when its sources change, not just the metadata files.
 cache-keys = [
     { file = "pyproject.toml" },
@@ -174,7 +181,7 @@ vllm = [
   # Built from source with VLLM_TARGET_DEVICE=empty (no C kernels).
   { git = "https://github.com/vllm-project/vllm", rev = "v0.33.0" },
 ]
-torch-spyre = { git = "https://github.com/torch-spyre/torch-spyre", rev = "e8228ed6f96c3e239f9d0d35c98757653bd04a10" }
+torch-spyre = { git = "https://github.com/torch-spyre/torch-spyre", rev = "3d8a22ae0bfea6ab4b550deeadd27ee2cbb68b45" }
 torch = [
   # Power has no prebuilt wheels on the pytorch-cpu index; build from source at the
   # tag matching the runtime pin. Everything else keeps the fast CPU-wheel path.

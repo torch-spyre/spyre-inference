@@ -36,7 +36,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from vllm.model_executor.models import pixtral
-from vllm.model_executor.models.utils import maybe_prefix
+from vllm.model_executor.models.utils import WeightsMapper, maybe_prefix
 from vllm.model_executor.models.vision import is_vit_use_data_parallel
 
 from spyre_inference.custom_ops.utils import convert
@@ -146,6 +146,17 @@ def offset_major_merge_weight(weight: torch.Tensor, merge: int) -> torch.Tensor:
     return weight.reshape(out_dim, in_dim // merge**2, merge**2).permute(2, 1, 0).contiguous()
 
 
+def unpermute_hf_vision_rope(weights, args: pixtral.VisionEncoderArgs):
+    """Undo HF's rotate-half q/k row permute: this tower rotates interleaved pairs, like wq/wk."""
+    head_dim = args.hidden_size // args.num_attention_heads
+    for name, w in weights:
+        hf_tower = name.removeprefix("model.").startswith("vision_tower.")
+        if hf_tower and name.endswith((".q_proj.weight", ".k_proj.weight")):
+            rows, cols = w.shape
+            w = w.view(rows // head_dim, 2, head_dim // 2, cols).transpose(1, 2).reshape(rows, cols)
+        yield name, w
+
+
 def _images(mm_kwargs: dict[str, Any]) -> list[torch.Tensor]:
     """The ``[C, H, W]`` images in ``mm_kwargs``, whether batched in one tensor or a list."""
     images = mm_kwargs.get("images")
@@ -197,6 +208,38 @@ class SpyrePixtralForConditionalGeneration(
                 prefix=maybe_prefix(prefix, f"vision_encoder.transformer.layers.{i}"),
                 disable_tp=is_vit_use_data_parallel(),
             )
+
+    # Upstream's mapper misses HF keys without a `model.` root, as Ministral-3 ships them, and
+    # sends the projector's norm and patch merger to the adapter. Ours run first.
+    hf_to_vllm_mapper = (
+        WeightsMapper(
+            orig_to_new_prefix={
+                root + hf: new
+                for root in ("model.", "")
+                for hf, new in {
+                    "vision_tower.": "vision_encoder.",
+                    "multi_modal_projector.patch_merger.": "patch_merger.",
+                    "multi_modal_projector.norm.": "pre_mm_projector_norm.",
+                    "multi_modal_projector.": "vision_language_adapter.",
+                }.items()
+            }
+        )
+        | pixtral.PixtralForConditionalGeneration.hf_to_vllm_mapper
+    )
+
+    def load_weights(self, weights) -> None:
+        # Upstream skips vision keys it can't place and returns no loaded set to check; a NaN
+        # fill shows which vision/projector parameters no key reached.
+        vision = {
+            name: p for name, p in self.named_parameters() if not name.startswith("language_model.")
+        }
+        for p in vision.values():
+            p.data.fill_(float("nan"))
+        super().load_weights(
+            self.hf_to_vllm_mapper.apply(unpermute_hf_vision_rope(weights, self.vision_args))
+        )
+        if missing := sorted(name for name, p in vision.items() if p.isnan().any()):
+            raise ValueError(f"No checkpoint weight reached {missing}")
 
     def process_weights_after_loading(self) -> None:
         """Reshape the patch-conv and merging weights for the vision graphs, in place, as the

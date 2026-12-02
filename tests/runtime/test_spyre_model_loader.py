@@ -14,6 +14,8 @@
 
 """Unit tests for SpyreModelLoader and direct-to-device weight loading."""
 
+import json
+import os
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, nullcontext
@@ -415,6 +417,69 @@ def test_hf_to_vllm_name_matches_the_real_pixtral_mapper():
     assert _hf_to_vllm_name(model, legacy) == legacy
 
 
+@pytest.mark.parametrize("root", ["", "model."])
+def test_spyre_pixtral_mapper_maps_hf_format_vision_keys(root):
+    from spyre_inference.models.pixtral import SpyrePixtralForConditionalGeneration as P
+
+    expected = {
+        "vision_tower.transformer.layers.0.attention.q_proj.weight": (
+            "vision_encoder.transformer.layers.0.attention.q_proj.weight"
+        ),
+        "multi_modal_projector.linear_1.weight": "vision_language_adapter.w_in.weight",
+        "multi_modal_projector.linear_2.weight": "vision_language_adapter.w_out.weight",
+        "multi_modal_projector.norm.weight": "pre_mm_projector_norm.weight",
+        "multi_modal_projector.patch_merger.merging_layer.weight": (
+            "patch_merger.merging_layer.weight"
+        ),
+    }
+    model = SimpleNamespace(hf_to_vllm_mapper=P.hf_to_vllm_mapper)
+    for hf, vllm_name in expected.items():
+        assert _hf_to_vllm_name(model, root + hf) == vllm_name
+    legacy = "language_model.model.embed_tokens.weight"
+    assert _hf_to_vllm_name(model, legacy) == legacy
+    assert _hf_to_vllm_name(model, "model.language_model.embed_tokens.weight") == legacy
+    # Upstream's renames of the consolidated names survive, for the quantization layer lists.
+    assert (
+        _hf_to_vllm_name(model, "vision_encoder.transformer.layers.0.attention.wq.weight")
+        == "vision_encoder.transformer.layers.0.attention.q_proj.weight"
+    )
+
+
+@pytest.mark.parametrize("root", ["", "model."])
+@pytest.mark.parametrize("shards", [1, 2])
+def test_unpermute_hf_vision_rope_inverts_hf_permute(shards, root):
+    from spyre_inference.models.pixtral import unpermute_hf_vision_rope
+
+    heads, head_dim, cols = 4, 8, 3
+    mistral = torch.arange(heads * head_dim * cols, dtype=torch.float32).view(-1, cols)
+    # transformers' convert_pixtral_weights_to_hf permute_for_rope
+    hf = mistral.view(heads, head_dim // 2, 2, cols).transpose(1, 2).reshape(-1, cols)
+    args = SimpleNamespace(hidden_size=heads * head_dim, num_attention_heads=heads)
+    layer = f"{root}vision_tower.transformer.layers.0.attention"
+    for shard_hf, shard_mistral in zip(hf.chunk(shards), mistral.chunk(shards)):
+        weights = [(f"{layer}.{n}.weight", shard_hf) for n in ("q_proj", "k_proj", "v_proj")]
+        out = dict(unpermute_hf_vision_rope(weights, args))
+        for n in ("q_proj", "k_proj"):
+            assert torch.equal(out[f"{layer}.{n}.weight"], shard_mistral)
+        assert out[f"{layer}.v_proj.weight"] is shard_hf
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "vision_encoder.transformer.layers.0.attention.wq.weight",
+        "language_model.model.layers.0.self_attn.q_proj.weight",
+    ],
+)
+def test_unpermute_hf_vision_rope_leaves_other_weights_alone(name):
+    """Consolidated wq/wk are already interleaved; the text model rotates halves."""
+    from spyre_inference.models.pixtral import unpermute_hf_vision_rope
+
+    w = torch.randn(32, 3)
+    args = SimpleNamespace(hidden_size=32, num_attention_heads=4)
+    assert next(unpermute_hf_vision_rope([(name, w)], args))[1] is w
+
+
 def test_spyre_loader_supported_rejects_speculative_decoding():
     """The draft model reuses the target's load_config; drafters need host tensors."""
     ns = _make_ns()
@@ -434,10 +499,14 @@ def _loader_and_config(tmp_path):
     return loader, config
 
 
-def test_load_model_uses_default_loader_for_bin_only_checkpoints(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "files", [["pytorch_model.bin"], ["consolidated.safetensors", "params.json"]]
+)
+def test_load_model_uses_default_loader_without_hf_safetensors(tmp_path, monkeypatch, files):
     import spyre_inference.model_loader as loader_module
 
-    (tmp_path / "pytorch_model.bin").write_bytes(b"")
+    for name in files:
+        (tmp_path / name).write_bytes(b"")
     seen = {}
 
     class FakeDefaultLoader:
@@ -456,10 +525,14 @@ def test_load_model_uses_default_loader_for_bin_only_checkpoints(tmp_path, monke
     assert loader.load_config.load_format == "spyre"  # the caller's config is untouched
 
 
-def test_load_model_does_not_fall_back_when_safetensors_exist(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "files", [["model.safetensors"], ["model.safetensors", "consolidated.safetensors"]]
+)
+def test_load_model_does_not_fall_back_when_hf_safetensors_exist(tmp_path, monkeypatch, files):
     import spyre_inference.model_loader as loader_module
 
-    (tmp_path / "model.safetensors").write_bytes(b"")
+    for name in files:
+        (tmp_path / name).write_bytes(b"")
 
     def stop(**kwargs):
         raise RuntimeError("stop")
@@ -469,6 +542,24 @@ def test_load_model_does_not_fall_back_when_safetensors_exist(tmp_path, monkeypa
 
     with pytest.raises(RuntimeError, match="stop"):
         loader.load_model(SimpleNamespace(), config)
+
+
+@pytest.mark.parametrize("index", [False, True])
+def test_resolve_checkpoint_files_drops_consolidated_beside_hf_shards(tmp_path, index):
+    from spyre_inference.model_loader import _resolve_checkpoint_files
+
+    for name in ("model.safetensors", "consolidated.safetensors"):
+        (tmp_path / name).write_bytes(b"")
+    if index:
+        weight_map = {"w": "model.safetensors"}
+        (tmp_path / "model.safetensors.index.json").write_text(
+            json.dumps({"weight_map": weight_map})
+        )
+    loader, config = _loader_and_config(tmp_path)
+
+    _, files = _resolve_checkpoint_files(config, loader.load_config)
+
+    assert [os.path.basename(f) for f in files] == ["model.safetensors"]
 
 
 _PHI3 = {"qkv_proj": ["qkv_proj"], "gate_up_proj": ["gate_up_proj"]}

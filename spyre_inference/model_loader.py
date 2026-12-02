@@ -36,6 +36,8 @@ from vllm.utils.torch_utils import set_default_torch_dtype
 if TYPE_CHECKING:
     from vllm.config import ModelConfig, VllmConfig
 
+    from spyre_inference.moe_stream import ExpertStreamer
+
 logger = init_logger(__name__)
 
 
@@ -68,6 +70,11 @@ class SpyreModelLoader(BaseModelLoader):
         only this rank's slice is fetched via ``get_slice`` and DMA'd to the device,
         because vLLM's weight loaders cannot narrow a tensor that already lives on
         the device in Spyre's stick layout.
+
+        Tensors that a ``get_all_weights`` wrapper transforms (head / MLP padding, see
+        ``host_tensor_predicates``) are always read on the host and never sharded on
+        read: the transform needs the full tensor, and vLLM's weight loaders narrow it
+        afterwards, as on the stock path.
         """
         from safetensors import safe_open
         from vllm.distributed import (
@@ -75,42 +82,76 @@ class SpyreModelLoader(BaseModelLoader):
             get_tensor_model_parallel_world_size,
         )
 
+        from spyre_inference.moe import wait_for_pending_moe_prep
+        from spyre_inference.moe_stream import is_expert_key, stream_shard
+
         target_dtype = getattr(model_config, "dtype", torch.float16)
         tp_size = get_tensor_model_parallel_world_size()
         tp_rank = get_tensor_model_parallel_rank()
         cpu_fallback_names = _get_host_loaded_param_names(model)
         _, shard_files = _resolve_checkpoint_files(model_config, self.load_config)
+        streamer, planned_keys = _plan_expert_streaming(model, shard_files)
 
-        for shard_path in shard_files:
+        pos = 0
+        for shard_idx, shard_path in enumerate(shard_files):
             with safe_open(
                 shard_path,
                 framework="pt",
                 device="spyre",
                 target_dtype=target_dtype,  # ty: ignore[unknown-argument]
             ) as f_spyre:
-                ordered_keys = f_spyre.offset_keys()
+                # The plan flushes layers at global key positions, so the order it
+                # was made in is the order to stream.
+                ordered_keys = (
+                    planned_keys[shard_idx] if planned_keys is not None else f_spyre.offset_keys()
+                )
+                # Routed-experts keys are host reads: their parameters are host-resident
+                # and vLLM copies slices of the tensor (chunk/unbind) into them.
                 cpu_keys = {
-                    k for k in ordered_keys if _param_name_for(model, k) in cpu_fallback_names
+                    k
+                    for k in ordered_keys
+                    if is_expert_key(k)
+                    or _is_host_loaded(self, k, _param_name_for(model, k), cpu_fallback_names)
                 }
                 f_cpu = None
                 if cpu_keys or tp_size > 1:
                     f_cpu = safe_open(shard_path, framework="pt", device="cpu")
 
-                try:
+                def emit(name: str, _f_spyre=f_spyre, _f_cpu=f_cpu, _cpu_keys=cpu_keys):
                     if tp_size > 1:
                         yield from _iter_tp_sharded_weights(
-                            model, f_spyre, f_cpu, ordered_keys, cpu_keys, tp_size, tp_rank
+                            model, _f_spyre, _f_cpu, [name], _cpu_keys, tp_size, tp_rank
                         )
+                    elif name in _cpu_keys and _f_cpu is not None:
+                        yield name, _f_cpu.get_tensor(name)
                     else:
-                        for name in ordered_keys:
-                            if name in cpu_keys and f_cpu is not None:
-                                tensor = f_cpu.get_tensor(name)
-                            else:
-                                tensor = f_spyre.get_tensor(name)
-                            yield name, tensor
+                        yield name, _f_spyre.get_tensor(name)
+
+                try:
+                    pos = yield from stream_shard(
+                        ordered_keys,
+                        pos,
+                        read_cpu=lambda name, _f=f_cpu: (
+                            _f.get_tensor(name)  # ty: ignore[possibly-missing-attribute]
+                        ),
+                        emit=emit,
+                        streamer=streamer,
+                    )
+                    # Layers queued on prep threads still read this shard's host tensors
+                    # (mmap views); do not close the handle under them. This also bounds
+                    # the views held at once to one shard's worth.
+                    if streamer is not None:
+                        wait_for_pending_moe_prep()
                 finally:
                     if f_cpu is not None:
                         f_cpu.__exit__(None, None, None)
+
+        if streamer is not None:
+            streamer.finish()
+            logger.info(
+                "SpyreModelLoader: streamed expert stacks for %d MoE layers directly to Spyre",
+                len(streamer.flushed),
+            )
 
     def load_weights(self, model: nn.Module, model_config: ModelConfig) -> None:
         """Stream checkpoint weights directly to Spyre device and CPU fallback modules."""
@@ -190,6 +231,11 @@ def _get_host_loaded_param_names(model: nn.Module) -> set[str]:
       projector). Their ``process_weights_after_loading`` hooks run eager ops on the
       weight (e.g. Pixtral pads the patch embedding) and expect a host tensor, as under
       the stock loader. They are small, so keeping them on the host costs little.
+    - Routed-experts parameters: they are either relaid out per layer straight from the
+      checkpoint (``moe_stream``) or filled by vLLM's weight loader and relaid out after.
+      Neither works on a Spyre placeholder (host->device DMA only).
+    - Parameters a recipe reads on the host while relaying experts out, marked
+      ``spyre_keep_on_host`` (Gemma 4's ``router.per_expert_scale``).
 
     Pooling heads are not listed: pooling runners are excluded at the platform gate
     (torch-spyre#2971).
@@ -197,13 +243,33 @@ def _get_host_loaded_param_names(model: nn.Module) -> set[str]:
     from vllm.model_executor.layers.vocab_parallel_embedding import VocabParallelEmbedding
 
     from spyre_inference.custom_ops.text_backbone import non_text_parameter_names
+    from spyre_inference.moe_stream import routed_experts_param_names
 
     names = non_text_parameter_names(model)
     for module_name, module in model.named_modules():
         if isinstance(module, VocabParallelEmbedding):
             for param_name in module._parameters:
                 names.add(f"{module_name}.{param_name}" if module_name else param_name)
+    names |= routed_experts_param_names(model)
+    for name, param in model.named_parameters():
+        if getattr(param, "spyre_keep_on_host", False):
+            names.add(name)
     return names
+
+
+def _is_host_loaded(loader, key: str, param_name: str, host_param_names: set[str]) -> bool:
+    """Whether checkpoint tensor ``key`` must be read through the host handle.
+
+    True for parameters that stay on the host (``host_param_names``, matched on the vLLM
+    ``param_name`` the key loads into) and for tensors that a ``get_all_weights`` wrapper
+    transforms before vLLM sees them (head / MLP padding). Those transforms need the
+    full, unsharded, host-resident tensor, so the wrappers register a predicate on
+    ``loader.host_tensor_predicates``; it sees the raw checkpoint ``key``, as the wrappers
+    do. Such tensors skip shard-on-read; vLLM's ``weight_loader`` narrows them afterwards.
+    """
+    if param_name in host_param_names:
+        return True
+    return any(pred(key) for pred in getattr(loader, "host_tensor_predicates", ()))
 
 
 def _hf_to_vllm_name(model: nn.Module, key: str) -> str:
@@ -229,6 +295,54 @@ def _param_name_for(model: nn.Module, key: str) -> str:
             if f".{shard}." in name:
                 return name.replace(f".{shard}.", f".{packed}.", 1)
     return name
+
+
+def _plan_expert_streaming(
+    model: nn.Module, shard_files: list[str]
+) -> tuple[ExpertStreamer | None, list[list[str]] | None]:
+    """Plan per-layer expert streaming. Returns ``(streamer, per-shard key order)``.
+
+    ``(None, None)`` when the model has no MoE layers, a shard is not safetensors, or no
+    layer is eligible; those loads use the regular path unchanged.
+    """
+    from safetensors import safe_open
+
+    from spyre_inference.moe import _prepare_layer_soon
+    from spyre_inference.moe_stream import (
+        ExpertStreamer,
+        expert_stack_key,
+        find_expert_layers,
+        plan_streaming,
+    )
+
+    layers = find_expert_layers(model)
+    if not layers or not all(f.endswith(".safetensors") for f in shard_files):
+        return None, None
+
+    shard_keys: list[list[str]] = []
+    shapes: dict[str, tuple[int, ...]] = {}
+    for shard_path in shard_files:
+        with safe_open(shard_path, framework="pt", device="cpu") as f:
+            keys = list(f.offset_keys())
+            for key in keys:
+                if expert_stack_key(key) is not None:
+                    shapes[key] = tuple(f.get_slice(key).get_shape())
+        shard_keys.append(keys)
+
+    plan = plan_streaming(shard_keys, shapes, layers)
+    for idx, reason in sorted(plan.skipped.items()):
+        logger.warning("SpyreModelLoader: MoE layer %d not streamed: %s", idx, reason)
+    if not plan.eligible:
+        return None, None
+
+    logger.info(
+        "SpyreModelLoader: streaming expert stacks for %d/%d MoE layers",
+        len(plan.eligible),
+        len(layers),
+    )
+    # ``_prepare_layer_soon`` runs the layer on a prep thread when the load is inside
+    # ``prepare_moe_layers_on_threads``, so the next layer's reads overlap this one's DMA.
+    return ExpertStreamer(layers, plan, _prepare_layer_soon), shard_keys
 
 
 def _check_all_weights_loaded(model: nn.Module, loaded_weights: set[str] | None) -> None:

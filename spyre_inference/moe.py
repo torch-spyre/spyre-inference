@@ -734,27 +734,35 @@ def _to_spyre_expert_weight(
     *,
     kernel_order: bool = False,
     prepare: Callable[[torch.Tensor, slice], torch.Tensor] | None = None,
+    dtype: torch.dtype | None = None,
 ) -> torch.Tensor:
     """Move an ``[E, C, F]`` expert stack, widened by the ``F.pad`` spec ``pad``, to the device
-    in chunks of experts, each transformed by ``prepare(chunk, experts)`` when given."""
+    in chunks of experts, each transformed by ``prepare(chunk, experts)`` when given.
+
+    A ``dtype`` other than the stack's casts each chunk first, so ``prepare`` sees the model
+    dtype as it would after the weight loader, and no whole-stack cast is staged on the host.
+    """
     from torch_spyre._C import copy_tensor
     from torch_spyre.model_utils import spyre_empty_with_layout
 
+    dtype = weight.dtype if dtype is None else dtype
     if not torch.spyre.is_initialized():
-        torch.empty(0, dtype=weight.dtype, device="spyre")
+        torch.empty(0, dtype=dtype, device="spyre")
     assert len(pad) <= 4, "pad never touches the expert axis, so chunks pad like the stack"
-    padded = torch.empty(weight.shape, dtype=weight.dtype, device="meta")
+    padded = torch.empty(weight.shape, dtype=dtype, device="meta")
     if any(pad):
         padded = F.pad(padded, pad)
     layout = _expert_kernel_layout(padded) if kernel_order else _gather_layout(padded)
     assert layout is not None, "the free dim must span whole sticks"
     # Lands on the current Spyre device, as the ``dma_*`` helpers do.
-    dst = spyre_empty_with_layout(padded.size(), padded.stride(), weight.dtype, layout, device=None)
+    dst = spyre_empty_with_layout(padded.size(), padded.stride(), dtype, layout, device=None)
     experts = weight.shape[0]
-    per_expert = padded[0].numel() * weight.element_size()
+    per_expert = padded[0].numel() * padded.element_size()
     chunk = max(1, min(experts, _EXPERT_CHUNK_BYTES // max(1, per_expert)))
     for start in range(0, experts, chunk):
         part = weight[start : start + chunk]
+        if part.dtype != dtype:
+            part = part.to(dtype)
         if prepare is not None:
             part = prepare(part, slice(start, min(start + chunk, experts)))
         part = F.pad(part, pad) if any(pad) else part.contiguous()
@@ -912,12 +920,12 @@ class _MoePrep:
         self._futures: list[Future[None]] = []
         self._started = False
 
-    def prepare(self, layer: RoutedExperts) -> None:
+    def prepare(self, layer: RoutedExperts, *stacks: Any) -> None:
         if self._threads is None:
             self._threads = _prep_thread_count()
         if self._threads <= 1 or not self._started:
             # The first layer runs here, which also starts the runtime the threads share.
-            _prepare_layer(layer)
+            _prepare_layer(layer, *stacks)
             self._started = True
             return
         if self._pool is None:
@@ -933,12 +941,12 @@ class _MoePrep:
                 self._threads,
                 _EXPERT_CHUNK_BYTES >> 20,
             )
-        self._futures.append(self._pool.submit(self._prepare_on_thread, layer))
+        self._futures.append(self._pool.submit(self._prepare_on_thread, layer, *stacks))
 
     @staticmethod
-    def _prepare_on_thread(layer: RoutedExperts) -> None:
+    def _prepare_on_thread(layer: RoutedExperts, *stacks: Any) -> None:
         with torch.spyre.stream(_prep_thread.stream):
-            _prepare_layer(layer)
+            _prepare_layer(layer, *stacks)
 
     def wait(self) -> None:
         futures, self._futures = self._futures, []
@@ -974,23 +982,70 @@ def prepare_moe_layers_on_threads() -> Iterator[None]:
         prep.shutdown()
 
 
-def _prepare_layer_soon(layer: RoutedExperts) -> None:
+def wait_for_pending_moe_prep() -> None:
+    """Block until every layer handed to a prep thread has finished, re-raising a failure.
+
+    A no-op outside ``prepare_moe_layers_on_threads``. ``SpyreModelLoader`` calls it before
+    closing a checkpoint shard, since queued layers still read that shard's mmapped views.
+    """
+    prep = _active_prep.get()
+    if prep is not None:
+        prep.wait()
+
+
+def _prepare_layer_soon(layer: RoutedExperts, *stacks: Any) -> None:
+    """Prepare ``layer`` now, or on a prep thread inside ``prepare_moe_layers_on_threads``.
+
+    ``stacks`` is ``_prepare_layer``'s optional ``(w13, w2, dtype)``.
+    """
     prep = _active_prep.get()
     if prep is None:
-        _prepare_layer(layer)
+        _prepare_layer(layer, *stacks)
     else:
-        prep.prepare(layer)
+        prep.prepare(layer, *stacks)
 
 
-def _prepare_layer(layer: RoutedExperts) -> None:
+def _prepare_layer(
+    layer: RoutedExperts,
+    w13: torch.Tensor | None = None,
+    w2: torch.Tensor | None = None,
+    dtype: torch.dtype | None = None,
+) -> None:
+    """Relayout a layer's expert stacks onto Spyre; see ``relayout_expert_stacks``."""
+    relayout_expert_stacks(layer, w13, w2, dtype)
+
+
+def relayout_expert_stacks(
+    layer: RoutedExperts,
+    w13: torch.Tensor | None = None,
+    w2: torch.Tensor | None = None,
+    dtype: torch.dtype | None = None,
+) -> None:
+    """Relayout expert stacks onto Spyre and attach them to ``layer``.
+
+    Without ``w13``/``w2`` they are the layer's loaded CPU parameters, which are freed as
+    soon as each is on the device, so the host never holds the gate/up copy during the down
+    stack. With them (``SpyreModelLoader``'s per-layer streaming, see ``moe_stream``) the
+    caller owns the parameters and frees them; the stacks may be views of an mmapped
+    checkpoint and nothing here keeps a reference to them once it returns.
+
+    ``w13`` is the ``[E, 2*I, H]`` gate/up stack and ``w2`` the ``[E, H, I]`` down stack, in
+    any float dtype. They are cast to ``dtype`` (default ``w13.dtype``) chunk by chunk
+    before the recipe's down transform, so the numerics match a load through the weight
+    loader.
+    """
     from torch_spyre._C import get_elem_in_stick
 
     if hasattr(layer, "spyre_moe_gate"):
         raise RuntimeError(
             "Spyre MoE weights are immutable after loading; weight reload is unsupported."
         )
-    w13 = layer.get_parameter("w13_weight").data
-    w2_shape = tuple(layer.get_parameter("w2_weight").shape)
+    owned = w13 is None or w2 is None
+    if w13 is None or w2 is None:
+        w13 = layer.get_parameter("w13_weight").data
+        w2 = layer.get_parameter("w2_weight").data
+    dtype = w13.dtype if dtype is None else dtype
+    w2_shape = tuple(w2.shape)
     experts, twice_inter, hidden = w13.shape
     if twice_inter % 2:
         raise ValueError(f"Spyre MoE requires a gated w13 stack, got {tuple(w13.shape)}.")
@@ -1014,7 +1069,7 @@ def _prepare_layer(layer: RoutedExperts) -> None:
     from torch_spyre._inductor import config as spyre_config
 
     # All shape and alignment checks run before the first device relayout.
-    stick = get_elem_in_stick(w13.dtype)
+    stick = get_elem_in_stick(dtype)
     chunks = _derive_moe_chunks(
         hidden, layer.top_k, stick, spyre_config.sencores, envs.SPYRE_MOE_CHUNKS
     )
@@ -1028,18 +1083,19 @@ def _prepare_layer(layer: RoutedExperts) -> None:
     else:
         gate, up = w13[:, :inter, :], w13[:, inter:, :]
     # Share gate/up allocations between persistent and gathered chunk views.
-    layer.spyre_moe_gate = _to_spyre_expert_weight(gate.transpose(1, 2), (0, pad))
-    layer.spyre_moe_up = _to_spyre_expert_weight(up.transpose(1, 2), (0, pad))
+    layer.spyre_moe_gate = _to_spyre_expert_weight(gate.transpose(1, 2), (0, pad), dtype=dtype)
+    layer.spyre_moe_up = _to_spyre_expert_weight(up.transpose(1, 2), (0, pad), dtype=dtype)
     layer.spyre_moe_chunks = chunks
     layer.spyre_moe_gate_alias = _chunk_pool_alias(layer.spyre_moe_gate, chunks)
     layer.spyre_moe_up_alias = _chunk_pool_alias(layer.spyre_moe_up, chunks)
-    del layer.w13_weight, w13, gate, up  # gate and up are views of w13
-    w2 = layer.get_parameter("w2_weight").data
+    if owned:
+        del layer.w13_weight
+    del w13, gate, up  # gate and up are views of w13
     transform_down = layer.spyre_moe_recipe.prepare_down_weight
     prepare = _chunked_down_transform(transform_down) if transform_down is not None else None
     # Keep the complete stack for persistent compute and expose a view for gathered decode.
     layer.spyre_moe_down = _to_spyre_expert_weight(
-        w2.transpose(1, 2), (0, 0, 0, pad), kernel_order=True, prepare=prepare
+        w2.transpose(1, 2), (0, 0, 0, pad), kernel_order=True, prepare=prepare, dtype=dtype
     )
     layer.spyre_moe_down_alias = _down_chunk_pool_alias(layer.spyre_moe_down, chunks)
     layer.spyre_moe_chunk_scale, layer.spyre_moe_chunk_offsets = _chunk_entry_constants(chunks)
@@ -1049,10 +1105,11 @@ def _prepare_layer(layer: RoutedExperts) -> None:
         layer.top_k,
         spyre_config.sencores,
     )
-    del layer.w2_weight, w2
+    if owned:
+        del layer.w2_weight
+    del w2
     layer.spyre_moe_biases = _prepare_biases(layer, inter, pad, chunks)
 
-    dtype = layer.spyre_moe_gate.dtype
     layer.spyre_moe_stick = stick
     layer.spyre_moe_route_dtype = (
         _route_reduce_dtype(experts, dtype)
@@ -1114,7 +1171,9 @@ class SpyreUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
                 "Spyre MoE backend requires an explicit model-specific recipe; "
                 "this architecture has not opted in."
             )
-        _prepare_layer_soon(cast("RoutedExperts", layer))
+        # SpyreModelLoader already streamed this layer's experts to the card (moe_stream).
+        if not getattr(layer, "spyre_moe_streamed", False):
+            _prepare_layer_soon(cast("RoutedExperts", layer))
         # MoERunner._forward_impl initializes this lazily. Traced, that check becomes a guard
         # which warmup's first call flips, so the first real request would re-trace the block.
         layer._ensure_moe_quant_config_init()

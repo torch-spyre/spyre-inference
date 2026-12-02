@@ -73,7 +73,7 @@ local_scheme   = "_versioning:ci_local_scheme"
 default-groups = ["dev"]
 
 # uv refuses to run outside this range; setup-uv installs the newest release in it.
-required-version = ">=0.13.7,<=0.13.10"
+required-version = ">=0.13.7,<0.14"
 
 # Rebuild the csrc/ extension when its sources change, not just the metadata files.
 cache-keys = [

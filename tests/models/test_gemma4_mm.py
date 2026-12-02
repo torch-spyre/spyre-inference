@@ -1132,3 +1132,21 @@ def test_compiled_pipeline_matches_stock_on_spyre():
     for got, want in zip(actual, expected, strict=True):
         assert got is not None
         assert _cosine(got, want) > 0.99
+
+
+def test_layer_zero_reads_the_layout_every_block_returns_on_spyre():
+    """Layer 0 reads vision_embed's output, the others a block's. In two layouts the block's
+    layout guard fails at layer 1, and every budget compiles the block twice."""
+    if not spyre_available():
+        pytest.skip("Spyre device not available")
+    from spyre_inference.custom_ops.utils import convert
+
+    model = _spyre_model(_tower_config(num_layers=1)).to("spyre")
+    # 64 tokens of patches; the two layouts differ at any size.
+    values = {k: convert(v, device="spyre") for k, v in model._vision_empty(64 * POOL**2).items()}
+    with torch.inference_mode():
+        model.compile_vision_graphs()
+        x, block_kwargs = model._spyre_vision_embed(values)
+        out = model.vision_call_block(model.vision_blocks()[0], x, block_kwargs)
+
+    assert x.device_tensor_layout() == out.device_tensor_layout()

@@ -3166,12 +3166,12 @@ rather than lazily on first use: warmup records per-sequence variants from
 <code>max_model_len</code>; variants exceeding the allocated page count are skipped.
 When the per-sequence page count is dynamic (copied to the device with
 <code>tensor.to(dynamic=...)</code>), that kernel runs every page count up to it; otherwise every
-sequence pads to it. A sliding-window layer has no page range and records one variant per
-(power-of-two page count, query bucket) pair instead. When prefill gets its own range of
+sequence pads to it. A sliding-window layer records at the pages its window touches instead,
+fewer for decode than for the widest query bucket. When prefill gets its own range of
 multiples of 8 pages, a prefill variant is traced at that page count rounded up to a
 multiple of 8. Failed recordings are logged and compile on first use instead.
 For the batched-decode kernel, warmup enumerates its variants, one per num-sequences bucket at the page count of <code>max_model_len</code>, or
-at each power-of-two count up to its window for a sliding-window layer; variants that reach
+at the pages a one-token window touches for a sliding-window layer; variants that reach
 or exceed the allocated page count are skipped and declined at dispatch. When the chunk count is dynamic too, a num-sequences bucket records
 one dynamic variant, at the chunk count of <code>max_model_len</code>, that runs every batch, a
 single chunk included.</p>
@@ -3187,7 +3187,8 @@ its block <code>c * slots + k</code>. After the last chunk, an <code>[E, S]</cod
 block slots into its output row, as the per-bucket kernel sums a sequence's block slots.
 Output rows past the batch copy row 0, so they stay finite.</p>
 <p>One dynamic variant serves every batch of up to <code>S</code> sequences. Its chunk count runs from one
-chunk up to what <code>S</code> sequences at <code>max_model_len</code> need, so one call serves every such batch.
+chunk up to what <code>S</code> sequences at <code>max_model_len</code> need, or at the pages a one-token window
+touches for a sliding-window layer, so one call serves every such batch.
 <code>SPYRE_ATTN_SHARED_SLOT_MAX_CHUNKS</code> (32 by default; <code>0</code> or below for none) caps that range, at
 no less than one <code>max_model_len</code> sequence needs; a batch past it splits into grouped calls,
 longest sequences first, each joining the first call it fits.</p>
@@ -3259,8 +3260,7 @@ calibrated one.</p>
 <ul>
 <li><strong>KV length</strong>: not bucketed. Each sequence keeps its own block count within a page range
   up to <code>max_model_len</code>, or pads to that count where there is no range (see the
-  configuration guide). Sliding-window layers keep power-of-two block counts, capped at the
-  pages their window touches.</li>
+  configuration guide). A sliding-window layer's range ends at the pages its window touches.</li>
 <li><strong>Query length bucketing</strong>: <code>[1] + multiples of min(512, max_num_batched_tokens)</code>
   (consistent tensor shapes for compilation)</li>
 <li><strong>Num-sequences bucketing</strong> (batched-decode kernel only): powers of two from 1 to

@@ -134,7 +134,7 @@ def test_a_compile_on_the_card_reaches_the_line_the_harness_parses():
     line = format_compile_cache_line(before, after)
     counts = runner.parse_cache_counts(line)
     assert counts is not None, f"the benchmark parser rejected the worker's line: {line!r}"
-    assert (
-        counts["spyre_kernel_hits"] + counts["spyre_kernel_misses"] > 0
-    ), f"the spyre kernel layer recorded no lookup: {line!r}"
+    assert counts["spyre_kernel_hits"] + counts["spyre_kernel_misses"] > 0, (
+        f"the spyre kernel layer recorded no lookup: {line!r}"
+    )
     assert runner.cache_state(counts) != "unknown"

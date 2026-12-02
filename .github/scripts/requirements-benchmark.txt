@@ -1,4 +1,4 @@
 clickhouse-connect>=0.7.0
 # Shared v2 schema model, identity and write path; the same package the composite
 # ingest action installs, so both entry points run one implementation.
-spyre-clickhouse-ingest @ git+https://github.com/torch-spyre/torch-spyre@main#subdirectory=extensions/clickhouse-ingest
+spyre-clickhouse-ingest @ git+https://github.com/torch-spyre/torch-spyre@910f2c028ed5fce9a0b0f3f45469524dc3c7b0cf#subdirectory=extensions/clickhouse-ingest

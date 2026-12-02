@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import getpass
+import itertools
 import json
 import os
 import re
@@ -167,12 +168,22 @@ def _drop_jobserver(makeflags: str) -> str:
     return " ".join(w for w in makeflags.split() if not w.startswith("--jobserver"))
 
 
+_JOB_IDS = itertools.count()
+
+
 def job_env(base: dict[str, str], cards: list[str]) -> dict[str, str]:
     env = dict(base)
     env["SPYRE_DEVICES"] = ",".join(cards)
     env["AIU_WORLD_SIZE"] = str(len(cards))
     env[CARD_SCOPE_ENV] = f"cards-{'-'.join(cards)}-{os.getpid()}"
     env[WORKER_ENV] = "1"
+    # Outside torchrun, spyre-comms names its session dir ibm.spyrecomms.<euid>.-1, so two
+    # concurrent TP jobs share it and the first to finish deletes the other's collective
+    # bundles ("bundle.mlir not found"; spyre-comms docs/SessionDir.md).
+    env["SPYRE_COMMS_SESSION_DIR"] = (
+        f"ibm.spyrecomms.{os.geteuid()}.parallel-{os.getpid()}-{next(_JOB_IDS)}"
+        f"-cards-{'-'.join(cards)}"
+    )
     for var, src in cache_dirs(base).items():
         env[var] = card_cache_dir(src, cards[0])
     if "MAKEFLAGS" in env:

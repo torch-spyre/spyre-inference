@@ -152,6 +152,15 @@ def test_job_env_pins_cards_and_scopes_the_reaper():
     assert env["VLLM_CACHE_ROOT"].endswith("__card_2")
 
 
+def test_job_env_gives_each_job_its_own_spyre_comms_session():
+    a = rtp.job_env({"SPYRE_COMMS_SESSION_DIR": "shared"}, ["0", "1"])["SPYRE_COMMS_SESSION_DIR"]
+    b = rtp.job_env({}, ["2", "3"])["SPYRE_COMMS_SESSION_DIR"]
+    c = rtp.job_env({}, ["0", "1"])["SPYRE_COMMS_SESSION_DIR"]  # a later job on the same cards
+    assert len({a, b, c}) == 3
+    for name in (a, b, c):  # spyre-comms: one path component, at most NAME_MAX bytes
+        assert "/" not in name and name not in (".", "..") and len(name.encode()) <= 255
+
+
 def test_job_env_drops_the_jobserver_fds():
     env = rtp.job_env({"MAKEFLAGS": " -j4 --jobserver-auth=3,4 -- TEST_TYPE=trunk"}, ["0"])
     assert env["MAKEFLAGS"] == "-j4 -- TEST_TYPE=trunk"
@@ -334,6 +343,8 @@ _FAKE_MAKE = textwrap.dedent(
         f.write(json.dumps({"t": target, "cards": os.environ["SPYRE_DEVICES"],
                             "start": time.time()}) + "\\n")
     time.sleep(0.05)
+    if target in plan.get("crash", []):
+        sys.exit(2)  # make's exit when pytest fails
     keys = [(i.split("::")[0].replace("/", ".")[:-3], i.split("::")[1]) for i in ids]
     cases = "".join(f'<testcase classname="{c}" name="{n}"/>' for c, n in keys)
     open(kv["JUNIT_XML"], "w").write(f"<testsuites><testsuite>{cases}</testsuite></testsuites>")
@@ -361,12 +372,12 @@ _COLLECT = {
 }
 
 
-def _fake_run(tmp_path, collect, run=None, cards="auto", world="4"):
+def _fake_run(tmp_path, collect, run=None, cards="auto", world="4", crash=()):
     make = tmp_path / "fake-make"
     make.write_text(_FAKE_MAKE)
     make.chmod(0o755)
     plan = tmp_path / "plan.json"
-    plan.write_text(json.dumps({"collect": collect, "run": run or {}}))
+    plan.write_text(json.dumps({"collect": collect, "run": run or {}, "crash": list(crash)}))
     matrix = tmp_path / "matrix.yaml"
     include = [
         {"test_target": t, "runs_on": ["x86_64", f"spyre_pf_x{2 if 'dist' in t else 1}"]}
@@ -433,6 +444,14 @@ def test_end_to_end_stops_when_a_shard_drops_a_test(tmp_path):
     assert "test-smoke-shard-2: collected 0 test IDs" in proc.stdout
     assert "smoke: 1 test(s) in no shard, e.g. tests/t.py::s4" in proc.stdout
     assert not log.exists()  # nothing ran
+
+
+def test_end_to_end_exits_nonzero_when_one_shard_fails(tmp_path):
+    proc, log = _fake_run(tmp_path, _COLLECT, crash=["test-distributed-shard-1"])
+    assert proc.returncode == 1
+    assert "FAILED test-distributed-shard-1 rc=2" in proc.stdout
+    # The other shards still ran to the end.
+    assert len([e for e in map(json.loads, log.read_text().splitlines()) if "end" in e]) == 4
 
 
 def test_end_to_end_subset_of_a_suite_skips_the_suite_check(tmp_path):

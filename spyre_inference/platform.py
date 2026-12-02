@@ -292,6 +292,10 @@ class TorchSpyrePlatform(CpuPlatform):
 
     # A `--max-num-batched-tokens` the user passes (recorded by `pre_register_and_update`) wins.
     _DEFAULT_PREFILL_BUCKET = 512
+    # Text-only decoders chunk prefills at this many tokens, multimodal ones at the bucket. Measured
+    # on attention up to this many elements wide per card; wider attention keeps the bucket.
+    _DEFAULT_TEXT_PREFILL_BUDGET = 1024
+    _TEXT_PREFILL_MAX_ATTN_WIDTH = 4096
     _user_max_num_batched_tokens: int | None = None
 
     # Paged attention needs a KV block that is a multiple of 64 (128-byte stick /
@@ -426,6 +430,22 @@ class TorchSpyrePlatform(CpuPlatform):
         print(message % (version, model_name), flush=True)
 
     @classmethod
+    def _takes_text_prefill_budget(cls, vllm_config: VllmConfig) -> bool:
+        model_config = vllm_config.model_config
+        if (
+            model_config.is_multimodal_model
+            or model_config.max_model_len <= cls._DEFAULT_PREFILL_BUCKET
+        ):
+            return False
+        # gemma-4's global layers are wider than its head_dim says.
+        head_size = max(
+            model_config.get_head_size(),
+            getattr(model_config.hf_text_config, "global_head_dim", None) or 0,
+        )
+        heads = model_config.get_num_attention_heads(vllm_config.parallel_config)
+        return heads * head_size <= cls._TEXT_PREFILL_MAX_ATTN_WIDTH
+
+    @classmethod
     def apply_config_platform_defaults(cls, vllm_config: VllmConfig) -> None:
         """Set Spyre-specific config defaults before vLLM's defaulting logic."""
         from vllm.config import CompilationMode
@@ -482,24 +502,31 @@ class TorchSpyrePlatform(CpuPlatform):
                 # built without EngineArgs carries vLLM's own default.
                 budget = vllm_config.scheduler_config.max_num_batched_tokens
                 prefill = cls._DEFAULT_PREFILL_BUCKET
+                default_budget = (
+                    cls._DEFAULT_TEXT_PREFILL_BUDGET
+                    if cls._takes_text_prefill_budget(vllm_config)
+                    else prefill
+                )
                 user_budget = cls._user_max_num_batched_tokens
                 max_capture_size = (
                     budget
                     if user_budget is not None and budget == user_budget
-                    else min(budget, prefill)
+                    else min(budget, default_budget)
                 )
                 if max_capture_size > 2 * prefill:
                     logger.warning(
-                        "max_num_batched_tokens=%d: prefill variants this wide can exceed "
+                        "max_num_batched_tokens=%d: prefill attention costs several times more "
+                        "per query row past %d rows, and variants this wide can exceed "
                         "torch-spyre's backend compile time limit at a long context "
                         "(torch-spyre#5250).",
                         max_capture_size,
+                        2 * prefill,
                     )
                 num_seqs = min(vllm_config.scheduler_config.max_num_seqs, max_capture_size)
                 sizes = {max_capture_size, num_seqs}
-                # Short prefills keep a default-size bucket instead of padding up.
-                if max_capture_size > prefill:
-                    sizes.add(prefill)
+                # Prefills shorter than the budget pad to the next multiple of the bucket, as the
+                # attention query buckets do, rather than up to the budget.
+                sizes.update(range(prefill, max_capture_size, prefill))
                 size = 1
                 while size < num_seqs:
                     sizes.add(size)

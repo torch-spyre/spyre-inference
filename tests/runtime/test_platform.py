@@ -858,6 +858,43 @@ def test_compile_sizes_default_honors_a_user_budget(monkeypatch, budget, user_bu
     assert vllm_config.scheduler_config.max_num_batched_tokens == sizes[-1]
 
 
+@pytest.mark.parametrize(
+    ("max_model_len", "multimodal", "head_size", "global_head_dim", "sizes"),
+    [
+        pytest.param(4096, False, None, None, [1, 2, 4, 512, 1024], id="text"),
+        pytest.param(512, False, None, None, [1, 2, 4, 512], id="short_context"),
+        pytest.param(4096, True, None, None, [1, 2, 4, 512], id="multimodal"),
+        pytest.param(4096, False, 512, None, [1, 2, 4, 512], id="wide_attention"),
+        pytest.param(4096, False, None, 512, [1, 2, 4, 512], id="wide_global_layers"),
+    ],
+)
+def test_compile_sizes_default_text_prefill_budget(
+    monkeypatch, max_model_len, multimodal, head_size, global_head_dim, sizes
+):
+    """Only a text model with a context past the bucket and attention up to the measured width
+    defaults to the larger prefill budget."""
+    from spyre_inference.platform import TorchSpyrePlatform
+
+    vllm_config = _defaults_config(enforce_eager=False, mode=None)
+    model_config = vllm_config.model_config
+    model_config.max_model_len = max_model_len
+    monkeypatch.setattr(type(model_config), "is_multimodal_model", property(lambda _: multimodal))
+    if head_size is not None:
+        monkeypatch.setattr(type(model_config), "get_head_size", lambda _: head_size)
+    if global_head_dim is not None:
+        monkeypatch.setattr(
+            model_config.hf_text_config, "global_head_dim", global_head_dim, raising=False
+        )
+    vllm_config.compilation_config.compile_sizes = None
+    vllm_config.scheduler_config.max_num_seqs = 4
+    vllm_config.scheduler_config.max_num_batched_tokens = 2048
+
+    TorchSpyrePlatform.apply_config_platform_defaults(vllm_config)
+
+    assert vllm_config.compilation_config.compile_sizes == sizes
+    assert vllm_config.scheduler_config.max_num_batched_tokens == sizes[-1]
+
+
 @pytest.mark.parametrize(("budget", "expect_warn"), [(1024, False), (2048, True)])
 def test_compile_sizes_warns_above_twice_the_default(monkeypatch, caplog, budget, expect_warn):
     import logging
@@ -874,13 +911,14 @@ def test_compile_sizes_warns_above_twice_the_default(monkeypatch, caplog, budget
         caplog.clear()
         TorchSpyrePlatform.apply_config_platform_defaults(vllm_config)
 
-    assert vllm_config.compilation_config.compile_sizes == [1, 2, 4, 512, budget]
+    assert vllm_config.compilation_config.compile_sizes == [1, 2, 4, *range(512, budget + 1, 512)]
     warned = any("torch-spyre#5250" in r.message for r in caplog.records)
     assert warned == expect_warn
 
 
 @pytest.mark.parametrize(
-    ("flag", "budget", "sizes"), [(None, 512, [512]), (1024, 1024, [512, 1024])]
+    ("flag", "budget", "sizes"),
+    [(None, 1024, [512, 1024]), (512, 512, [512]), (2048, 2048, [512, 1024, 1536, 2048])],
 )
 def test_engine_args_budget_reaches_the_scheduler(monkeypatch, flag, budget, sizes):
     """Through EngineArgs: an omitted flag keeps the default, a passed one is honored."""

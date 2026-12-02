@@ -2340,6 +2340,51 @@ def test_spyre_attn_one_kernel_serves_every_page_count(
 
 
 @pytest.mark.parametrize(
+    "configure_compilation",
+    [pytest.param("STOCK_TORCH_COMPILE", id="compiled")],
+    indirect=True,
+)
+@pytest.mark.parametrize(
+    "configure_device", [pytest.param("spyre", id="device_spyre")], indirect=True
+)
+def test_spyre_attn_ungrouped_prefill_walks_its_own_page_count(
+    default_vllm_config,
+    monkeypatch,
+    configure_compilation,
+    configure_device,
+):
+    """An ungrouped prefill walks its own page count, floored at two, on one compiled kernel."""
+    from torch._dynamo.eval_frame import _debug_get_cache_entry_list
+    from torch_spyre._inductor import config as ts_config
+
+    walked: set[int] = set()
+    run = SpyreAttentionImpl._run_page_attn
+
+    def recording(self, query, row_table, k_pages, v_pages, index_table, *args):
+        walked.add(index_table.shape[0])
+        return run(self, query, row_table, k_pages, v_pages, index_table, *args)
+
+    monkeypatch.setattr(SpyreAttentionImpl, "_run_page_attn", recording)
+    query_len = 64
+    kernel_code = spyre_attn.page_attn_prefill.__code__
+    with ts_config.patch(min_reserved_dim_size=8):
+        for kv_len in (2048, query_len + 10, 300, 1000):
+            _run_spyre_attn_test(
+                seq_lens=[(query_len, kv_len)],
+                block_size=128,
+                sliding_window=None,
+                configure_compilation=configure_compilation,
+                configure_device=configure_device,
+                # 32 x 128 query heads are too wide for prefill page grouping.
+                num_query_heads=32,
+                num_kv_heads=8,
+            )
+            assert len(_debug_get_cache_entry_list(kernel_code)) == 1, f"recompiled at {kv_len=}"
+    # 16 pages for 2048, the two-page floor for one page, then 3 and 8 pages of their own.
+    assert walked == {16, 2, 3, 8}, walked
+
+
+@pytest.mark.parametrize(
     ("seq_len", "walked", "num_kv_heads"),
     [((7, 7), [2], 2), ((1, 11), [], 2), ((1, 11), [], 1)],
     ids=["prefill", "decode", "decode_one_kv_head"],

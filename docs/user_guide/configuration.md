@@ -142,8 +142,9 @@ Compiled pooling warmup runs one dummy at the body shape. With the rectangular p
 opaque, the first attention call in it traces every declared rectangle and group pair,
 against that call's own tensors (a Spyre tensor's device layout is part of its cache
 key). With it traced in, warmup adds one dummy per rectangle, plus one forced onto the
-ragged path (when any group is reachable) that traces the group pairs. Eager pooling
-uses one short dummy and always takes the packed path.
+ragged path (when any group is reachable) that traces the group pairs. A multimodal
+pooling model (CLIP) also warms its embeddings-to-grid gather once per rectangle body.
+Eager pooling uses one short dummy and always takes the packed path.
 
 Example:
 
@@ -192,9 +193,7 @@ vllm serve google/gemma-4-26B-A4B -tp 4 --max-model-len 32768 \
 ```
 
 Warmup takes longer, and for prompts under a few thousand tokens it gains little; decode
-can get slightly slower. The example serves text only: a larger token budget also raises
-the number of image-batch widths the vision tower is warmed at, which can run out of
-device memory (#1302). At a long `--max-model-len`, a 2048-token bucket can push the
+can get slightly slower. At a long `--max-model-len`, a 2048-token bucket can push the
 largest attention variants past torch-spyre's 60 s backend compile limit at warmup, so
 they are left to compile on first use (torch-spyre#5250 makes that limit configurable).
 
@@ -229,9 +228,13 @@ The page tables and mask stacks are copied to the device with torch-spyre's
 
 A `--max-model-len` of one page has no page range: every sequence runs that one page.
 
-Sliding-window layers have no page range. Each sequence pads to the power of two at or above
-its page count, capped at the pages its window touches, with one kernel per (page count,
-query) bucket pair.
+A sliding-window layer reads only the pages its window touches, so its page range ends there
+instead of at `--max-model-len`: at `ceil(window / block_size) + 1` pages for decode, and at
+`ceil((window + max_num_batched_tokens - 1) / block_size) + 1` for prefill. The extra page is
+the one a window straddles when it does not start on a page boundary. For example, gemma-4's
+1024-token window at block size 128 and 512-token batches gives 9 pages for decode and 13 for
+prefill. Prefill keeps its own page count there, at least two pages, rather than a multiple
+of 8.
 
 The batched decode kernel takes its chunk count at run time in the same way, and under the
 same conditions. The kernel reads the KV cache one *chunk* per loop step: the next
@@ -241,8 +244,43 @@ and if its longest sequence has 256 pages, the batch runs 64 chunks. Shorter seq
 masked past their own length. The same kernel runs a batch that fits in one chunk, so warmup
 compiles one batched kernel per num-sequences bucket. A num-sequences bucket whose
 `--max-model-len` fits in one chunk, or any bucket under the conditions above, pads every
-batch to the page count of `--max-model-len` instead. A sliding-window layer pads its
-batches to their power-of-two page count, capped at the pages a one-token window touches.
+batch to the page count of `--max-model-len` instead. A sliding-window layer uses the decode
+end of its page range here in place of `--max-model-len`.
+
+#### One batched decode kernel for every batch size
+
+Batched decode of up to 64 sequences (or up to `--max-num-seqs`, if that is lower) does not
+compile kernels per num-sequences bucket.
+
+Each chunk of these kernels reads 64 pages, two per core. Each of these reads is a *block
+slot*. A layer group whose per-card KV heads times head size is too wide for two pages per
+core (for example 16 KV heads of 128 at TP1) reads 32, one per core, and serves up to 32
+sequences. So does a KV cache of 64 pages or fewer, since a chunk must not gather the whole
+cache; a cache of 32 pages or fewer runs the per-bucket kernels below instead. The per-bucket kernels above give every sequence the same number of block slots, 32
+divided by the bucket. These kernels share their block slots by length instead, at every step:
+a long sequence gets many, a short one gets few. So a batch runs only as many chunks as all
+its pages need together, not as many as its longest sequence needs.
+
+For example, take one sequence of 235 pages and four of 5 pages. The kernel for the bucket of
+8 sequences gives each sequence 4 block slots, so the batch runs 59 chunks, most of them
+reading nothing but padding. Shared by length over 32 block slots, the long sequence gets 27
+and each short one gets 1, and the batch runs 9 chunks; over 64, it runs 5.
+
+Warmup compiles a single such kernel for all batch sizes up to 64, instead of one per
+num-sequences bucket. It runs every chunk count, from a batch that fits in a single chunk up to
+every sequence at `--max-model-len`.
+
+Every launch of that kernel prepares data on the host for every chunk in its range, so a long
+range costs every call. `SPYRE_ATTN_SHARED_SLOT_MAX_CHUNKS`, 32 by default, caps the range at
+that many chunks; a range that `--max-model-len` and `--max-num-seqs` keep shorter stays as it
+is. A batch that needs more chunks than the cap runs as several calls, whether or not
+`SPYRE_JAGGED_DECODE` is set. A cap below what one sequence at `--max-model-len` needs is raised
+to that, since no call can split a sequence. `0` or below turns the cap off, so the range
+reaches what every sequence at `--max-model-len` needs and a batch never splits.
+
+Batches of more than 64 sequences keep their per-bucket kernels. On a sliding-window layer, each
+sequence counts only the pages a one-token window touches, which shortens the range. These
+kernels need the same torch-spyre as the dynamic chunk count above.
 
 ## KV cache size
 
@@ -306,8 +344,8 @@ compiles them once, as an fp16 cache does.
 The plugin runs vLLM's Model Runner V2 (MRV2), its only model runner: the V1 runner was
 removed (#1245), and `SPYRE_MODEL_RUNNER=v1` is refused at startup. MRV2's Triton
 kernels are replaced by host kernels built into the plugin (`SPYRE_MRV2_KERNELS=host`), so
-no Triton install is needed on any architecture. The plugin pins
-`VLLM_USE_V2_MODEL_RUNNER=1`, so don't set it yourself.
+no Triton install is needed on any architecture. That includes Power and Z, where vLLM's
+own CPU platform would pick its standalone CPU runner instead.
 
 Differences from the removed V1 runner:
 

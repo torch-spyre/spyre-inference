@@ -56,7 +56,6 @@ class SpyreModelRunnerV2(GPUModelRunner):
         self.spyre_kv_caches: dict[str, SpyrePagedKVCache] = {}
         # Set by load_model.
         self.pooling_on_spyre = False
-        self.compiled_tower_blocks = 0
 
     def load_model(self, *args: Any, **kwargs: Any) -> None:
         load.load_and_wrap(self, *args, **kwargs)
@@ -71,7 +70,11 @@ class SpyreModelRunnerV2(GPUModelRunner):
         kv_cache_config: KVCacheConfig,
         is_profiling: bool = False,
         kv_cache_allocation_context: AbstractContextManager | None = None,
+        extensible: bool = False,
     ) -> None:
+        if extensible:
+            # VllmConfig only enables it on CUDA/ROCm.
+            raise NotImplementedError("Spyre does not support an extensible KV cache.")
         kv_cache.init(
             self,
             kv_cache_config,

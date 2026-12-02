@@ -97,6 +97,10 @@ It collects every shard first and stops if a shard is empty or a test is in no s
 Each shard writes its log to `RESULTS_DIR/parallel-logs/` and its JUnit file to the same place
 as a serial run.
 
+The shards share the host's memory and CPUs. A full `TEST_TYPE=trunk PARALLEL=4` run peaked at
+220 to 480 GB of host memory, as the model-loading shards happened to overlap. On a host with
+less memory, use a smaller `PARALLEL`.
+
 #### Model Output Quality Gate
 
 The quality gate holds the product models to their output, and runs as one suite of two

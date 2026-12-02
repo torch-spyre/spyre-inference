@@ -1,6 +1,6 @@
 ---
 name: prepare-pull-request
-description: Strip verbose comments, docstrings, unneeded tests and commit messages out of a finished change, then push and open a PR with a brief plain-English body. Use whenever the user asks to clean up code for a PR, tidy up before review, or open/raise a PR for work that is already written — and always before running `gh pr create`. Encodes hard limits (comments deleted by default, 1-2 lines each if kept, a new test deleted only if it cannot catch a real bug, no absolute performance numbers anywhere) because the unguided default is far too verbose.
+description: Strip verbose comments, docstrings, unneeded tests and commit messages out of a finished change, then push and open a PR with a brief plain-English body. Use whenever the user asks to clean up code for a PR, tidy up before review, or open/raise a PR for work that is already written — and always before running `gh pr create`. Encodes hard limits (comments deleted by default, 1-2 lines each if kept, a new test deleted only if it cannot catch a real bug or another test already does, no absolute performance numbers anywhere) because the unguided default is far too verbose.
 ---
 
 # Clean up and open a PR
@@ -85,8 +85,8 @@ git diff origin/main...HEAD -U0 -- '*.py' |
 It finds new functions and decorators only: a case added inside an existing parametrize
 list shows up only in the diff of the test files.
 
-For each test, ask: would it fail on a plausible bug in the code this branch adds? If
-yes, keep it. Delete it when it is one of:
+For each test, ask: would it fail on a plausible bug in the code this branch adds?
+Delete it when it is one of:
 
 - tests of minor behaviour nobody would notice breaking
 - tests that re-implement the code: the expected value comes from the same logic as the

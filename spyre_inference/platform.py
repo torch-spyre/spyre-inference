@@ -175,17 +175,6 @@ def _hf_config_has_moe(text_config) -> bool:
     return False
 
 
-def _is_multimodal_config(model_config) -> bool:
-    """Return True when model_config describes a multimodal model.
-
-    Checks the two vLLM-native attributes that are authoritatively set for
-    multimodal models.
-    """
-    if getattr(model_config, "is_multimodal_model", False):
-        return True
-    return getattr(model_config, "multimodal_config", None) is not None
-
-
 def _padding_active(vllm_config) -> bool:
     """True when head_dim / intermediate_size padding was applied to the text config.
 
@@ -213,7 +202,10 @@ def _spyre_loader_supported(vllm_config) -> bool:
     non-multimodal, non-transformers-backend models are supported. Any config
     outside that set stays on the stock loader until explicitly validated.
     Excluded:
-      - multimodal: vision-tower / projector parameters need host-resident loading.
+      - multimodal, including language_model_only runs: Pixtral-architecture checkpoints
+        lose their vision projector, and consolidated-only snapshots fail to load
+        (#1886). ``model_loader._get_host_loaded_param_names`` keeps the tower and
+        projector handling for when this is re-enabled.
       - runner_type != "generate": pooling and any future runner types are
         excluded; their host-residency needs are not yet covered (torch-spyre#2971).
       - quantized: FP8 and other quant schemes have their own weight layout logic.
@@ -233,7 +225,7 @@ def _spyre_loader_supported(vllm_config) -> bool:
     model_config = getattr(vllm_config, "model_config", None)
     if model_config is None:
         return False
-    if _is_multimodal_config(model_config):
+    if getattr(model_config, "multimodal_config", None) is not None:
         return False
     if getattr(model_config, "quantization", None) is not None:
         return False

@@ -154,7 +154,6 @@ def _make_ns(
         quantization=quantization,
         hf_text_config=SimpleNamespace(num_experts=8) if moe else SimpleNamespace(),
         multimodal_config=object() if multimodal else None,
-        is_multimodal_model=False,
     )
     if transformers_backend:
         model_config.using_transformers_backend = lambda: True
@@ -280,6 +279,14 @@ def test_gate_sees_padding_applied_by_the_hook(monkeypatch, on_power):
 def test_explicit_spyre_load_format_rejected_for_padded_config():
     vllm_config = _make_vllm_config()
     vllm_config.model_config.hf_text_config._spyre_orig_intermediate_size = 160
+    vllm_config.load_config.load_format = "spyre"
+    with pytest.raises(ValueError, match="--load-format spyre is not supported"):
+        TorchSpyrePlatform.check_and_update_config(vllm_config)
+
+
+def test_explicit_spyre_load_format_rejected_for_multimodal_config():
+    vllm_config = _make_vllm_config()
+    vllm_config.model_config.multimodal_config = object()
     vllm_config.load_config.load_format = "spyre"
     with pytest.raises(ValueError, match="--load-format spyre is not supported"):
         TorchSpyrePlatform.check_and_update_config(vllm_config)

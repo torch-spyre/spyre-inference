@@ -3043,7 +3043,7 @@ budgets and <code>EncoderItemSpec.output_tokens</code>, and host inputs hold one
 <td>no</td>
 <td>limit items per call by budget tokens and <code>vision_max_items_per_call</code> (then required) instead of upstream's smallest budget</td>
 <td><code>False</code></td>
-<td><code>False</code></td>
+<td><code>True</code></td>
 <td><code>True</code></td>
 </tr>
 <tr>
@@ -3074,9 +3074,13 @@ upstream class when it implements the protocol (Gemma 3/4, Qwen-VL), else from t
 upstream Pixtral and CLIP do not, so their Spyre subclasses write them. Gemma 4
 overrides <code>postprocess_encoder_output</code> to run its tail on the host in fp32, as upstream does:
 the pooler's <code>sqrt(hidden_size)</code> scale can leave the fp16 range, so the scale, standardize and
-<code>embed_vision</code> never run on the card, and its graphs end at the pooled vision hidden size. The eager
-(<code>enforce_eager</code>) path runs the same hooks uncompiled. Upstream's processor, weight mapper,
-placeholders and <code>embed_input_ids</code> are inherited unchanged.</p>
+<code>embed_vision</code> never run on the card, and its graphs end at the pooled vision hidden size. It
+also overrides <code>get_encoder_cudagraph_budget_range</code> to compile one budget, the largest image's
+(320 at <code>max_soft_tokens=280</code>): its processor scales every image to fill <code>max_soft_tokens</code>
+(235–276 tokens at 280), so a smaller budget would only spare some images their padding, at
+the cost of another encoder compile at warmup. The eager (<code>enforce_eager</code>) path runs the same
+hooks uncompiled. Upstream's processor, weight mapper, placeholders and <code>embed_input_ids</code> are
+inherited unchanged.</p>
 <p>Constraints the layout follows:</p>
 <ul>
 <li>The doubling's largest budget is the largest item the model's upstream processor can produce

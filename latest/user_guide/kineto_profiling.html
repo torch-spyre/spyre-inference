@@ -1114,10 +1114,10 @@
 </li>
         
           <li class="md-nav__item">
-  <a href="#13-enabling-the-aiupti-backend" class="md-nav__link">
+  <a href="#13-building-with-the-aiupti-backend" class="md-nav__link">
     <span class="md-ellipsis">
       
-        1.3 Enabling the AIUPTI backend
+        1.3 Building with the AIUPTI backend
       
     </span>
   </a>
@@ -1956,10 +1956,10 @@
 </li>
         
           <li class="md-nav__item">
-  <a href="#13-enabling-the-aiupti-backend" class="md-nav__link">
+  <a href="#13-building-with-the-aiupti-backend" class="md-nav__link">
     <span class="md-ellipsis">
       
-        1.3 Enabling the AIUPTI backend
+        1.3 Building with the AIUPTI backend
       
     </span>
   </a>
@@ -2435,10 +2435,10 @@
 </li>
         
           <li class="md-nav__item">
-  <a href="#13-enabling-the-aiupti-backend" class="md-nav__link">
+  <a href="#13-building-with-the-aiupti-backend" class="md-nav__link">
     <span class="md-ellipsis">
       
-        1.3 Enabling the AIUPTI backend
+        1.3 Building with the AIUPTI backend
       
     </span>
   </a>
@@ -2706,13 +2706,12 @@ of torch-spyre PR
 registered via PyTorch's <code>REGISTER_PRIVATEUSE1_PROFILER</code> macro. The
 Python-facing API is unchanged — you still use
 <code>torch.profiler.profile(activities=[CPU, PrivateUse1])</code>.</p>
-<p>The AIUPTI backend is compiled in <strong>only</strong> when torch-spyre is built
-with <code>USE_SPYRE_PROFILER=1</code>. The <code>spyre-inference</code> <code>pyproject.toml</code>
-currently pins this flag to <code>"0"</code> (under
-<code>[tool.uv.extra-build-variables.torch-spyre]</code>) to avoid a long
-model-load stall on Z, so a plain <code>uv sync</code> produces a torch-spyre
-wheel with <strong>no AIU device events</strong> in the trace — CPU-side rows are
-present, the device row is empty, and no error is raised.</p>
+<p>The AIUPTI backend is compiled in when torch-spyre is built with
+<code>USE_SPYRE_PROFILER=1</code>, which is torch-spyre's default. <code>spyre-inference</code>
+no longer overrides it, so a plain <code>uv sync</code> produces a torch-spyre wheel
+with AIUPTI linked in. A wheel built without it still runs, but the trace
+has <strong>no AIU device events</strong> — CPU-side rows are present, the device row
+is empty, and no error is raised.</p>
 <h3 id="12-requirements-on-the-target-system">1.2 Requirements on the target system<a class="headerlink" href="#12-requirements-on-the-target-system" title="Permanent link">&para;</a></h3>
 <ol>
 <li><strong><code>libaiupti.so</code> and its headers are present:</strong></li>
@@ -2735,42 +2734,20 @@ present, the device row is empty, and no error is raised.</p>
 <p><strong><code>uv</code> is available</strong> (or an equivalent Python package installer).</p>
 </li>
 </ol>
-<h3 id="13-enabling-the-aiupti-backend">1.3 Enabling the AIUPTI backend<a class="headerlink" href="#13-enabling-the-aiupti-backend" title="Permanent link">&para;</a></h3>
-<p>For pinned-RPM installs, select matching runtime headers before either rebuild option:</p>
+<h3 id="13-building-with-the-aiupti-backend">1.3 Building with the AIUPTI backend<a class="headerlink" href="#13-building-with-the-aiupti-backend" title="Permanent link">&para;</a></h3>
+<p>For pinned-RPM installs, select matching runtime headers before building:</p>
 <div class="language-bash highlight"><pre><span></span><code><span id="__span-1-1"><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a><span class="nb">source</span><span class="w"> </span>~/spyre-libs/env.sh
 </span><span id="__span-1-2"><a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a><span class="nb">export</span><span class="w"> </span><span class="nv">SEN_COMMON_HEADERS</span><span class="o">=</span><span class="s2">"</span><span class="si">${</span><span class="nv">SENTIENT_BASE_INSTALL_DIR</span><span class="si">}</span><span class="s2">/runtime/include"</span>
 </span></code></pre></div>
-<p><strong>Option A — persistent (<code>pyproject.toml</code> flip):</strong></p>
-<p>Edit <code>pyproject.toml</code> in <code>spyre-inference</code>:</p>
-<div class="language-toml highlight"><pre><span></span><code><span id="__span-2-1"><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="k">[tool.uv.extra-build-variables.torch-spyre]</span>
-</span><span id="__span-2-2"><a id="__codelineno-2-2" name="__codelineno-2-2" href="#__codelineno-2-2"></a><span class="n">USE_SPYRE_PROFILER</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"1"</span><span class="w">   </span><span class="c1"># was "0"</span>
+<p>uv rebuilds torch-spyre when its build variables change, so a <code>uv sync</code>
+after the override was dropped replaces an older profiler-free wheel. If
+<code>ldd</code> (§1.4) still shows no <code>libaiupti</code>, force it:</p>
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-2-1"><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a>uv<span class="w"> </span>cache<span class="w"> </span>clean<span class="w"> </span>torch-spyre<span class="w"> </span><span class="o">&amp;&amp;</span><span class="w"> </span>uv<span class="w"> </span>sync<span class="w"> </span>--reinstall-package<span class="w"> </span>torch-spyre
 </span></code></pre></div>
-<p>Then rebuild with <code>uv cache clean torch-spyre &amp;&amp; uv sync --reinstall-package torch-spyre</code>
-to avoid reusing a wheel built with the old flag. The resulting wheel has AIUPTI compiled
-in. This is the right path for anyone using this venv for profiling long-term.
-Because the flag was originally set to <code>"0"</code> to work around long Z
-model-load times, flipping it in-tree is a project-level decision, not
-a silent local edit.</p>
-<p><strong>Option B — rebuild in place after each pod recreate:</strong></p>
-<p>If you want to leave <code>pyproject.toml</code> alone, force-reinstall
-torch-spyre with the flag set:</p>
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-3-1"><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a><span class="nv">RUNTIME_DIR</span><span class="o">=</span><span class="s2">"</span><span class="si">${</span><span class="nv">SENTIENT_BASE_INSTALL_DIR</span><span class="k">:-</span><span class="p">/opt/ibm/spyre</span><span class="si">}</span><span class="s2">/runtime"</span>
-</span><span id="__span-3-2"><a id="__codelineno-3-2" name="__codelineno-3-2" href="#__codelineno-3-2"></a><span class="nv">USE_SPYRE_PROFILER</span><span class="o">=</span><span class="m">1</span><span class="w"> </span><span class="se">\</span>
-</span><span id="__span-3-3"><a id="__codelineno-3-3" name="__codelineno-3-3" href="#__codelineno-3-3"></a><span class="w">  </span><span class="nv">LIBAIUPTI_INSTALL_DIR</span><span class="o">=</span><span class="s2">"</span><span class="nv">$RUNTIME_DIR</span><span class="s2">"</span><span class="w"> </span><span class="se">\</span>
-</span><span id="__span-3-4"><a id="__codelineno-3-4" name="__codelineno-3-4" href="#__codelineno-3-4"></a><span class="w">  </span><span class="nv">LD_LIBRARY_PATH</span><span class="o">=</span><span class="s2">"</span><span class="nv">$RUNTIME_DIR</span><span class="s2">/lib:</span><span class="si">${</span><span class="nv">LD_LIBRARY_PATH</span><span class="k">:-</span><span class="si">}</span><span class="s2">"</span><span class="w"> </span><span class="se">\</span>
-</span><span id="__span-3-5"><a id="__codelineno-3-5" name="__codelineno-3-5" href="#__codelineno-3-5"></a><span class="w">  </span>/path/to/your-venv/bin/python<span class="w"> </span>-m<span class="w"> </span>pip<span class="w"> </span>install<span class="w"> </span><span class="se">\</span>
-</span><span id="__span-3-6"><a id="__codelineno-3-6" name="__codelineno-3-6" href="#__codelineno-3-6"></a><span class="w">    </span>--no-deps<span class="w"> </span>--force-reinstall<span class="w"> </span>--no-cache-dir<span class="w"> </span><span class="se">\</span>
-</span><span id="__span-3-7"><a id="__codelineno-3-7" name="__codelineno-3-7" href="#__codelineno-3-7"></a><span class="w">    </span><span class="s2">"torch-spyre @ git+https://github.com/torch-spyre/torch-spyre@&lt;rev&gt;"</span>
+<p>To build without the profiler, opt out in <code>pyproject.toml</code>:</p>
+<div class="language-toml highlight"><pre><span></span><code><span id="__span-3-1"><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a><span class="k">[tool.uv.extra-build-variables.torch-spyre]</span>
+</span><span id="__span-3-2"><a id="__codelineno-3-2" name="__codelineno-3-2" href="#__codelineno-3-2"></a><span class="n">USE_SPYRE_PROFILER</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"0"</span>
 </span></code></pre></div>
-<p>Pin <code>&lt;rev&gt;</code> to whatever commit <code>[tool.uv.sources.torch-spyre]</code> in
-<code>pyproject.toml</code> resolves to. Do <strong>not</strong> pass <code>--no-build-isolation</code>:
-the build system's <code>torch~=2.14.0</code> requirement needs an isolated env,
-and the venv's torch is not trusted for build. Build isolation
-downloads ~1 GB of torch into <code>/tmp/pip-build-env-*/</code> and cleans up
-after; watch <code>/tmp</code> space on tight pods.</p>
-<p><code>uv sync</code> / <code>uv run</code> will silently re-install the pinned non-profiler
-wheel on top of this — invoke Python from the venv directly, or use
-<code>uv run --no-sync …</code>, when iterating.</p>
 <h3 id="14-verify-installation">1.4 Verify installation<a class="headerlink" href="#14-verify-installation" title="Permanent link">&para;</a></h3>
 <p>Stock torch is expected — the <code>+aiu.kineto</code> suffix is gone:</p>
 <div class="language-bash highlight"><pre><span></span><code><span id="__span-4-1"><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a>python<span class="w"> </span>-c<span class="w"> </span><span class="s2">"import torch; print(torch.__version__)"</span>

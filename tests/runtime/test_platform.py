@@ -539,11 +539,16 @@ def _defaults_config(enforce_eager: bool, mode) -> VllmConfig:
     if mode is not None:
         compilation_config.mode = getattr(CompilationMode, mode)
 
-    return VllmConfig(
+    vllm_config = VllmConfig(
         model_config=model_config,
         cache_config=CacheConfig(),
         compilation_config=compilation_config,
     )
+    # On POWER, construction resolves `auto` to `spyre`. These tests then mutate the config
+    # (quantization, speculative_config, ...) into one the spyre loader rejects, and none of
+    # them is about the loader, so keep the stock `auto`.
+    vllm_config.load_config.load_format = "auto"
+    return vllm_config
 
 
 def test_compile_default_is_stock_when_not_eager():

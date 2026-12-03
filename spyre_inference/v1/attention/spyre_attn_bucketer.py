@@ -55,6 +55,7 @@ Vocabulary:
 from __future__ import annotations
 
 import bisect
+import os
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import NamedTuple, TypedDict
@@ -420,6 +421,12 @@ class SpyreAttnBucketer:
         # be asked for.
         max_num_seqs = vllm_config.scheduler_config.max_num_seqs
         self._num_seqs_buckets: list[int] = list(_powers_of_two_up_to(max_num_seqs))
+        if os.environ.get("SPYRE_ATTN_NUM_SEQS_BUCKETS"):
+            logger.warning_once(
+                "SPYRE_ATTN_NUM_SEQS_BUCKETS is no longer read (#1896); the num_seqs buckets "
+                "are powers of two up to max_num_seqs: %s.",
+                ",".join(map(str, self._num_seqs_buckets)),
+            )
 
         # Default: [1] (the decode-only batch, exempt from query padding by
         # build()) then multiples of a step up to max_num_batched_tokens, the

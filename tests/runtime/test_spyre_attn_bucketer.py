@@ -14,6 +14,7 @@
 
 """Unit tests for SpyreAttnBucketer. No hardware required."""
 
+import logging
 from dataclasses import FrozenInstanceError
 from unittest.mock import MagicMock
 
@@ -290,6 +291,13 @@ class TestEnvOverride:
     def test_parse_buckets_empty_is_none(self):
         assert _parse_buckets("") is None
         assert _parse_buckets(None) is None
+
+    def test_removed_num_seqs_override_warns_and_is_ignored(self, monkeypatch, caplog):
+        monkeypatch.setenv("SPYRE_ATTN_NUM_SEQS_BUCKETS", "1,3")
+        with caplog.at_level(logging.WARNING, logger="spyre_inference"):
+            b = SpyreAttnBucketer(make_config(max_num_seqs=8))
+        assert b.num_seqs_buckets == [1, 2, 4, 8]
+        assert any("SPYRE_ATTN_NUM_SEQS_BUCKETS" in r.getMessage() for r in caplog.records)
 
 
 class TestBatchedDecodeVariants:

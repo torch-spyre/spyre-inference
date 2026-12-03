@@ -19,6 +19,7 @@ import re
 
 import pytest
 import torch
+from vllm.triton_utils.importing import TritonPlaceholder
 
 from spyre_inference.v1.worker.spyre import kernels
 
@@ -53,6 +54,54 @@ def test_host_kernel_refuses_unknown_launch_arguments() -> None:
         kernel[(1,)](a=1, b=2)
     with pytest.raises(TypeError, match="positional"):
         kernel[(1,)](1, 2)
+
+
+def test_host_kernel_resolves_a_callable_grid_after_the_heuristics() -> None:
+    calls = []
+    kernel = kernels.HostKernel(
+        "k",
+        lambda *args: calls.append(args),
+        ["n", "BLOCK_SIZE"],
+        ["n", "BLOCK_SIZE"],
+        {"BLOCK_SIZE": lambda args: 8192},
+    )
+    kernel[lambda meta: (meta["n"], -(-100_000 // meta["BLOCK_SIZE"]))](3)
+    assert calls == [([3, 13], 3, 8192)]
+
+
+def test_a_heuristic_overrides_an_explicit_keyword() -> None:
+    calls = []
+    kernel = kernels.HostKernel(
+        "k", lambda *args: calls.append(args), ["BLOCK"], ["BLOCK"], {"BLOCK": lambda a: 64}
+    )
+    kernel[(1,)](BLOCK=1024)
+    assert calls == [([1], 64)]
+
+
+def test_host_kernel_names_a_missing_argument() -> None:
+    kernel = kernels.HostKernel("k", lambda *args: None, ["a", "BLOCK_SIZE"], ["a", "BLOCK_SIZE"])
+    with pytest.raises(TypeError, match=r"missing arguments \['BLOCK_SIZE'\]"):
+        kernel[lambda meta: (1,)](1)
+
+
+_placeholder = TritonPlaceholder()
+
+
+@_placeholder.heuristics({"BLOCK_SIZE": lambda args: 8192, "EVEN": lambda args: args["n"] % 2 == 0})
+@_placeholder.jit
+def _placeholder_kernel(n, BLOCK_SIZE, EVEN):
+    pass
+
+
+def test_heuristics_are_recovered_under_the_triton_placeholder() -> None:
+    """The placeholder's ``heuristics`` drops its values, so they come from the source."""
+    heuristics = kernels.kernel_heuristics(_placeholder_kernel)
+    assert list(heuristics) == ["BLOCK_SIZE", "EVEN"]
+    assert heuristics["BLOCK_SIZE"]({}) == 8192
+    assert heuristics["EVEN"]({"n": 4}) is True
+    assert (
+        kernels.kernel_heuristics(test_heuristics_are_recovered_under_the_triton_placeholder) == {}
+    )
 
 
 def test_an_unlisted_launch_site_is_named(monkeypatch: pytest.MonkeyPatch) -> None:

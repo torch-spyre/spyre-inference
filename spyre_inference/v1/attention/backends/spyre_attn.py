@@ -46,7 +46,7 @@ from vllm.v1.attention.backend import (
     MultipleOf,
 )
 from vllm.v1.attention.backends.utils import split_decodes_and_prefills
-from vllm.v1.kv_cache_interface import AttentionSpec, EncoderOnlyAttentionSpec, KVCacheSpec
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from spyre_inference import envs
@@ -582,13 +582,23 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
         )
         self.block_size = kv_cache_spec.block_size
         self.head_size = kv_cache_spec.head_size
+        # Window and attention type come from the layers, not the spec: vLLM 0.35 keeps
+        # them only there once the planner promotes sliding layers to full allocation.
+        static_ctx = vllm_config.compilation_config.static_forward_context
+        own_layers = [static_ctx[name] for name in layer_names if name in static_ctx]
+        windows = {getattr(layer, "sliding_window", None) for layer in own_layers}
+        if len(windows) > 1:
+            raise ValueError(f"layers of one attention group disagree on sliding_window: {windows}")
         # No KV cache, so build() skips every block-, page- and tile-shaped field.
-        self._encoder_only = isinstance(kv_cache_spec, EncoderOnlyAttentionSpec)
+        self._encoder_only = bool(own_layers) and all(
+            getattr(layer, "attn_type", None) in (AttentionType.ENCODER_ONLY, AttentionType.ENCODER)
+            for layer in own_layers
+        )
         # Real requests satisfy query_len == seq_len <= max_model_len; build()
         # clamps to this when a pooling model's dummy warmup batch does not.
         self._is_pooling = vllm_config.model_config.runner_type == "pooling"
         self._max_model_len = vllm_config.model_config.max_model_len
-        self.sliding_window = getattr(kv_cache_spec, "sliding_window", None)
+        self.sliding_window = windows.pop() if windows else None
         # Set for a draft's groups: one KV group can hold both causal and non-causal
         # draft layers, so upstream's per-KV-group causality can't reach them.
         self.causal_override: bool | None = None
@@ -622,8 +632,6 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
         # Shared fully-masked tiles for the sliding-window path's padded blocks.
         self._masked_tiles: dict[int, torch.Tensor] = {}
 
-        static_ctx = vllm_config.compilation_config.static_forward_context
-        own_layers = [static_ctx[name] for name in layer_names if name in static_ctx]
         self._slot_mapping = attn_layer.install(own_layers)
         # Imported here, not at module scope: spyre_encoder_attn imports this module.
         from spyre_inference.v1.attention.backends.spyre_encoder_attn import install_encoder

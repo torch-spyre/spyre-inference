@@ -16,11 +16,8 @@
 
 A page is stored as ``[num_kv_heads, block_size, head_size]``, which needs no permute before
 the matmuls and pays for it in the KV write, whose per-token destinations are one head apart
-rather than contiguous. The cache is decomposed so a gathered page stays LX-resident; see
-``page_attn_decode``. Past one query token that residency stops paying, and
-``page_attn_prefill`` runs instead; across sequences at decode,
-``batched_decode`` gathers whole pages, which are LX-resident too, so it needs
-none of the per-sequence kernel's ``(page, kv_head)`` fold.
+rather than contiguous. Every decode row, one sequence included, runs ``batched_decode``,
+which gathers whole LX-resident pages; ``page_attn_prefill`` serves the per-sequence loop.
 """
 
 import contextlib
@@ -30,10 +27,11 @@ import time
 from collections.abc import Callable
 from contextvars import copy_context
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, ClassVar, NamedTuple, TypeVar
+from typing import TYPE_CHECKING, Any, ClassVar, NamedTuple, TypeVar
 
 import torch
-from vllm.config import CompilationMode, VllmConfig, get_current_vllm_config
+from torch.fx.experimental import _config as fx_config
+from vllm.config import VllmConfig, get_current_vllm_config, get_current_vllm_config_or_none
 from vllm.config.cache import CacheDType
 from vllm.logger import init_logger
 from vllm.v1.attention.backend import (
@@ -49,11 +47,11 @@ from vllm.v1.attention.backend import (
 )
 from vllm.v1.attention.backends.utils import split_decodes_and_prefills
 from vllm.v1.kv_cache_interface import AttentionSpec, EncoderOnlyAttentionSpec, KVCacheSpec
+from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from spyre_inference import envs
 from spyre_inference.custom_ops.utils import convert, row_outermost_layout
 from spyre_inference.v1.attention import attn_layer
-from spyre_inference.v1.attention.ops import tile_loop
 from spyre_inference.v1.attention.ops.batched_decode import (
     batched_decode_kernel,
 )
@@ -62,9 +60,6 @@ from spyre_inference.v1.attention.ops.layout import (
     head_major_kv_layout,
     temporary_chunk_major_page_index_layout,
 )
-from spyre_inference.v1.attention.ops.page_attn_decode import (
-    page_attn_decode_kernel,
-)
 from spyre_inference.v1.attention.ops.page_attn_prefill import (
     page_attn_prefill_kernel,
 )
@@ -72,10 +67,12 @@ from spyre_inference.v1.attention.ops.reshape_and_cache import (
     reshape_and_cache_kernel,
 )
 from spyre_inference.v1.attention.spyre_attn_bucketer import (
+    BatchedDecodePlan,
+    DynamicRange,
+    SharedSlotPlan,
     SpyreAttnBatchedDecodeBucket,
     SpyreAttnBucket,
     SpyreAttnBucketer,
-    batched_decode_chunking,
 )
 from spyre_inference.v1.worker import compile_guard
 
@@ -138,6 +135,9 @@ class BatchedDecodeGroup:
     rep_row_ids_cpu: torch.Tensor
     chunk_page_ids_cpu: torch.Tensor
     mask_by_chunk_cpu: torch.Tensor
+    chunk_range: DynamicRange | None
+    shared_slot_seqs: int | None = None
+    slot_onehot_cpu: torch.Tensor | None = None
     rows_dev: torch.Tensor | None = None
     metadata: "SpyreAttentionMetadata | None" = None
 
@@ -152,7 +152,7 @@ class SpyrePagedKVCache(NamedTuple):
     (`k_pages, v_pages = cache`) traces cleanly under Dynamo without relying on
     attribute access on a custom object.
 
-    Allocated by `TorchSpyreModelRunner.initialize_kv_cache_tensors` and
+    Allocated by the runner's KV cache init (`v1/worker/spyre/kv_cache.py`) and
     consumed by `SpyreAttentionImpl.forward`. vLLM's `bind_kv_cache` types
     the relay path as `dict[str, torch.Tensor]`; see the suppression at the
     `bind_kv_cache(...)` call site for why that type-hole is benign.
@@ -160,6 +160,24 @@ class SpyrePagedKVCache(NamedTuple):
 
     k_pages: torch.Tensor
     v_pages: torch.Tensor
+
+
+def _to_device_with_page_range(
+    host: torch.Tensor, page_range: DynamicRange, device: torch.device
+) -> torch.Tensor:
+    """Copy ``host``, one row per page, to ``device`` with a dynamic page count.
+
+    The device buffer is allocated for ``page_range["max"]`` pages, so every page count
+    gets the same device layout and reuses one compiled kernel. The full buffer is
+    copied and then shrunk to ``host``'s length, since copying only part of it is several
+    times slower (torch-spyre#6026).
+    """
+    # CPU unit tests run this path too, and only a copy to Spyre takes `dynamic=`.
+    if device.type != "spyre":
+        return convert(host, device=device)
+    padded = host.new_zeros((page_range["max"], *host.shape[1:]))
+    padded[: host.shape[0]] = host
+    return convert(padded, device=device, dynamic={0: page_range}).resize_(host.shape)
 
 
 def _mirror_mask_stack(
@@ -183,9 +201,20 @@ def _mirror_mask_stack(
         stack_cpu = stack_cpu.contiguous().as_strided(
             stack_cpu.shape, (query_rows * block_size, block_size, 1)
         )
-        # `convert` copies, so even a nonzero-offset host view arrives contiguous at
-        # offset 0, ready for an in-graph dim-0 slice.
-        stack_device = convert(stack_cpu, device=device)
+        page_range = attn_metadata.seq_page_range(seq_idx)
+        if page_range is not None and device.type == "spyre":
+            # Pages outermost make the real pages a prefix of the reservation, so only they
+            # are copied; the default layout scatters them (torch-spyre#6026).
+            layout = row_outermost_layout(
+                (page_range["max"], query_rows, block_size), stack_cpu.dtype
+            )
+            stack_device = stack_cpu.to(  # ty: ignore[no-matching-overload]
+                device, dynamic={0: page_range}, device_layout=layout
+            )
+        else:
+            # `convert` copies, so even a nonzero-offset host view arrives contiguous at
+            # offset 0, ready for an in-graph dim-0 slice.
+            stack_device = convert(stack_cpu, device=device)
         stacks_device[seq_idx] = stack_device
     return stack_device
 
@@ -212,17 +241,95 @@ def _build_query_row_tables(
     return tables
 
 
+def _walked_pages(
+    page_index_table: torch.Tensor,
+    mask_stack: torch.Tensor,
+    page_range: DynamicRange | None,
+) -> int:
+    """Return the number of pages the kernel loops over, ``page_index_table``'s length.
+
+    With a ``page_range`` that length is symbolic during tracing. The checks give the
+    compiler its bounds, tell it that ``mask_stack`` has the same length and, with a
+    granularity above 1, that the length is a multiple of it. One compiled kernel then
+    runs every page count in the range.
+    """
+    num_blocks = page_index_table.shape[0]
+    if page_range is not None:
+        torch._check(num_blocks >= page_range["min"])
+        torch._check(num_blocks <= page_range["max"])
+        torch._check(mask_stack.shape[0] == num_blocks)
+        if page_range["granularity"] > 1:
+            torch._check(num_blocks % page_range["granularity"] == 0)
+    return num_blocks
+
+
+def page_attn_prefill(
+    *,
+    page_index_table: torch.Tensor,
+    mask_stack: torch.Tensor,
+    page_range: DynamicRange | None,
+    **kwargs: Any,
+) -> torch.Tensor:
+    """Run ``page_attn_prefill_kernel`` over every page in ``page_index_table``."""
+    return page_attn_prefill_kernel(
+        page_index_table=page_index_table,
+        mask_stack=mask_stack,
+        num_blocks=_walked_pages(page_index_table, mask_stack, page_range),
+        **kwargs,
+    )
+
+
+def batched_decode(
+    *,
+    chunk_page_ids: torch.Tensor,
+    mask_by_chunk: torch.Tensor,
+    chunk_range: DynamicRange | None,
+    slot_onehot: torch.Tensor | None = None,
+    **kwargs: Any,
+) -> torch.Tensor:
+    """Run ``batched_decode_kernel`` once per chunk in ``chunk_page_ids``."""
+    # The kernel loops over chunks the way the per-sequence kernels loop over pages, so
+    # the same checks bound a dynamic chunk count.
+    _walked_pages(chunk_page_ids, mask_by_chunk, chunk_range)
+    return batched_decode_kernel(
+        chunk_page_ids=chunk_page_ids,
+        mask_by_chunk=mask_by_chunk,
+        entry_local=(
+            slot_onehot is not None or chunk_range is not None or chunk_page_ids.shape[0] > 1
+        ),
+        slot_onehot=slot_onehot,
+        **kwargs,
+    )
+
+
+def _compile_with_dynamic_count(
+    fn: Callable[..., torch.Tensor], range_arg: str
+) -> Callable[..., torch.Tensor]:
+    """``torch.compile`` ``fn``, whose trip count may vary over its ``range_arg`` range.
+
+    Dynamo traces a size of 1 as a constant, so a graph traced at another size guards the
+    count at 2 or more and recompiles for one page or chunk. With a range, ``fn`` therefore
+    traces size-obliviously: the count starts at 0 and only the range's own checks bound
+    it. The count is the only size these kernels leave dynamic. The inductor caches do not
+    key on this setting, so an artifact traced without it keeps the floor.
+    """
+    compiled = torch.compile(fn, dynamic=False, fullgraph=True)
+
+    @functools.wraps(fn)
+    def run(**kwargs: Any) -> torch.Tensor:
+        if kwargs[range_arg] is None:
+            return compiled(**kwargs)
+        with fx_config.patch(backed_size_oblivious=True):
+            return compiled(**kwargs)
+
+    return run
+
+
 # Attention compiles separately from the model's fullgraph capture, which can't
 # hold the per-sequence Python loop around these. ``for_each_tile`` needs fullgraph.
-_page_attn_prefill_compiled = torch.compile(
-    page_attn_prefill_kernel, dynamic=False, fullgraph=tile_loop.USE_FOR_EACH_TILE
-)
-_page_attn_decode_compiled = torch.compile(
-    page_attn_decode_kernel, dynamic=False, fullgraph=tile_loop.USE_FOR_EACH_TILE
-)
-_batched_decode_compiled = torch.compile(
-    batched_decode_kernel, dynamic=False, fullgraph=tile_loop.USE_FOR_EACH_TILE
-)
+# Compiled even under --enforce-eager: the eager page gather fails (torch-spyre#4334).
+_page_attn_prefill_compiled = _compile_with_dynamic_count(page_attn_prefill, "page_range")
+_batched_decode_compiled = _compile_with_dynamic_count(batched_decode, "chunk_range")
 
 
 # Compiled: eager index_copy_ rejects the int32 row index that convert() uploads.
@@ -234,9 +341,8 @@ def _scatter_rows_kernel(dst: torch.Tensor, rows: torch.Tensor, src: torch.Tenso
 _scatter_rows_compiled = torch.compile(_scatter_rows_kernel, dynamic=False)
 
 # Warmup's recorder covers these, so a compile afterwards is a coverage gap.
-compile_guard.watch(page_attn_prefill_kernel, "page attention prefill kernel")
-compile_guard.watch(page_attn_decode_kernel, "page attention decode kernel")
-compile_guard.watch(batched_decode_kernel, "batched decode kernel")
+compile_guard.watch(page_attn_prefill, "page attention prefill kernel")
+compile_guard.watch(batched_decode, "batched decode kernel")
 compile_guard.watch(_scatter_rows_kernel, "grouped decode store")
 compile_guard.watch(reshape_and_cache_kernel, "reshape_and_cache kernel")
 
@@ -255,8 +361,16 @@ def _prefill_page_group(num_blocks: int, num_heads: int, head_size: int) -> int:
     # beyond it. A group over most of a short context is slower too.
     if num_heads * head_size > _PAGE_GROUP_MAX_QUERY_WIDTH:
         return 1
-    # A divisor of num_blocks itself: a sliding window's block count is not a bucket.
+    # A divisor of num_blocks itself, which need not be a multiple of the group.
     return math.gcd(_PAGE_GROUP, num_blocks, max(1, num_blocks // 4))
+
+
+def _prefill_page_group_for_range(page_range: DynamicRange, num_heads: int, head_size: int) -> int:
+    """Return the prefill page group for a page range: a divisor of its granularity, so it
+    divides every page count in the range."""
+    if num_heads * head_size > _PAGE_GROUP_MAX_QUERY_WIDTH:
+        return 1
+    return math.gcd(_PAGE_GROUP, page_range["granularity"])
 
 
 def _lx_max_cores(output_units: int) -> int:
@@ -362,7 +476,7 @@ class SpyreAttentionMetadata(AttentionMetadata):
 
     # Per-sequence padded active-block count, rounded up onto the recorder's
     # buckets; equals attention_mask_stacks[s].shape[0]. None on the sliding-window
-    # path, which pads to its own tighter per-bucket maximum instead (see build()).
+    # path, which pads the count of its active blocks instead (see build()).
     padded_num_blocks: list[int] | None = None
 
     # Gather indices for the paged attention loop, one row per active block:
@@ -388,6 +502,13 @@ class SpyreAttentionMetadata(AttentionMetadata):
     # layer whose per-sequence kernel reads it. None entries have not been mirrored yet.
     attention_mask_stacks_device: list[torch.Tensor | None] | None = None
 
+    # The range of page counts the page index tables and mask stacks are copied to the
+    # device with. None when page counts are rounded up to the num_blocks buckets instead.
+    page_range: DynamicRange | None = None
+    # The same for a prefill sequence (aligned query length > 1), whose page counts are
+    # multiples of the prefill page group.
+    prefill_page_range: DynamicRange | None = None
+
     # Batched-decode precomputes. None-valued when the batch is ineligible
     # (callers fall back to the per-seq loop). entries = B_seqs * blocks_per_chunk.
     num_decode_seqs: int = 0  # leading decode-only seqs; == num_seqs for pure-decode batches
@@ -404,6 +525,15 @@ class SpyreAttentionMetadata(AttentionMetadata):
     # tiled walk needs it materialized (see the construction site).
     mask_by_chunk_cpu: torch.Tensor | None = None
     mask_by_chunk_dev: torch.Tensor | None = None
+    # The chunk counts this batch's dynamic kernel runs; the chunk index and mask are
+    # copied to the device with this range. None for a kernel with a fixed chunk count.
+    chunk_range: DynamicRange | None = None
+    # Shared-slot mode: the gather is the B=1, J=slots one above, and the kernel writes
+    # shared_slot_seqs output rows. None otherwise.
+    shared_slot_seqs: int | None = None
+    # [slots, shared_slot_seqs, 1, 1, 1] model dtype: the rows each block slot counts towards.
+    slot_onehot_cpu: torch.Tensor | None = None
+    slot_onehot_dev: torch.Tensor | None = None
     decode_groups: list[BatchedDecodeGroup] | None = None
 
     # Which one it is *is* the path selection: one rectangle for the dense path, a list
@@ -415,6 +545,18 @@ class SpyreAttentionMetadata(AttentionMetadata):
     def query_lens(self) -> torch.Tensor:
         """Per-sequence query lengths, derived from query_start_loc. [num_seqs]"""
         return self.query_start_loc[1:] - self.query_start_loc[:-1]
+
+    @property
+    def batched_out_rows(self) -> int | None:
+        """The output rows the batched kernel writes, from row 0."""
+        return self.shared_slot_seqs or self.padded_num_seqs
+
+    def seq_page_range(self, seq_idx: int) -> DynamicRange | None:
+        """Return the page range sequence ``seq_idx``'s page table and mask stack are
+        copied to the device with."""
+        if self.page_range is not None and self.aligned_query_lens[seq_idx] > 1:
+            return self.prefill_page_range
+        return self.page_range
 
 
 class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetadata]):
@@ -490,11 +632,17 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
 
         # record_graphs() enumerates this same instance, so the buckets warmup
         # compiles are exactly the ones build() can round onto.
-        self._attn_bucketer = SpyreAttnBucketer(vllm_config)
-
-        self._init_reorder_batch_threshold(
-            reorder_batch_threshold=1 if envs.SPYRE_BATCHED_DECODE else None
+        self._attn_bucketer = SpyreAttnBucketer(
+            vllm_config,
+            declare_pages=not self._encoder_only,
+            sliding_window=self.sliding_window,
+            kv_row=(self.num_kv_heads, self.head_size),
+            # Set from the KV cache config before the builders exist. A layer's pages are this
+            # many blocks times its kernel blocks per block, so never fewer.
+            kv_pages=vllm_config.cache_config.num_gpu_blocks,
         )
+
+        self._init_reorder_batch_threshold(reorder_batch_threshold=1)
 
     @property
     def attn_bucketer(self) -> SpyreAttnBucketer:
@@ -515,8 +663,9 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
             self._zero_tiles[aligned_query_len] = tile
         return tile
 
-    def _pad_num_blocks(self, num_blocks: int) -> int:
-        """Round an active-block count up onto the recorder's num_blocks buckets.
+    def _pad_num_blocks(self, num_blocks: int, prefill: bool = False) -> int:
+        """Round an active-block count up onto the recorder's num_blocks buckets, or onto
+        the declared page count with a page range.
 
         block_table is allocated at width ceil(max_model_len / block_size) for
         the engine's lifetime, so the padded bucket always fits.
@@ -525,35 +674,25 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
             # A fully-masked padded tile would divide by a zero softmax
             # denominator, so zero real blocks must stay zero.
             return 0
-        padded = self._attn_bucketer.find_blocks_bucket(num_blocks)
-        # The buckets cover ceil(max_model_len / block_size), and the scheduler
-        # bounds seq_lens by max_model_len. Encoder-only builds, whose profiling
-        # seq_lens come from the token budget instead, never reach here.
-        assert padded is not None, (
-            f"num_blocks={num_blocks} exceeds the largest recorded bucket "
-            f"{self._attn_bucketer.num_blocks_buckets[-1]}, which should cover "
-            f"ceil(max_model_len / block_size)."
+        bucketer = self._attn_bucketer
+        if bucketer.page_range is not None:
+            page_range = bucketer.prefill_page_range if prefill else bucketer.page_range
+            assert page_range is not None
+            padded: int | None = bucketer.find_declared_pages(num_blocks, prefill)
+            largest = page_range["max"]
+        else:
+            padded = bucketer.find_blocks_bucket(num_blocks, prefill)
+            largest = bucketer.blocks_buckets(prefill)[-1]
+        # The buckets and the page range cover ceil(max_model_len / block_size), or under a
+        # sliding window the pages it touches, and the scheduler bounds seq_lens by
+        # max_model_len. Encoder-only builds, whose profiling seq_lens come from the token
+        # budget instead, never reach here.
+        assert padded is not None and padded <= largest, (
+            f"num_blocks={num_blocks} exceeds the largest recorded bucket {largest}, which "
+            f"should cover every page count a sequence walks."
         )
         assert padded >= num_blocks
         return padded
-
-    def _max_active_blocks(self, num_blocks: int, aligned_query_len: int) -> int:
-        """Largest active-block count the (num_blocks, aligned_query_len) bucket admits.
-
-        ceil(kv_len / B) - floor(max(0, context_len - W + 1) / B), maximized over
-        every (kv_len, query_len) the bucket admits. The span term needs
-        aligned_query_len, not just the window: under chunked prefill a wide query
-        pushes context_len back and widens the active span.
-        """
-        if num_blocks == 0:
-            # A fully-masked padded tile would divide by a zero softmax denominator.
-            return 0
-        assert self.sliding_window is not None
-        block_size = self.block_size
-        span = self.sliding_window + aligned_query_len - 1
-        bound = min(num_blocks, (span + block_size - 1) // block_size + 1)
-        assert bound >= 1
-        return bound
 
     def _get_masked_tile(self, aligned_query_len: int) -> torch.Tensor:
         """Shared fully-masked tile for padded blocks, read-only like _get_zero_tile.
@@ -785,8 +924,13 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
         common_attn_metadata: CommonAttentionMetadata,
         fast_build: bool = False,
         per_seq_only: bool = False,
+        window_pages: int | None = None,
     ) -> SpyreAttentionMetadata:
-        """Build attention metadata from common metadata."""
+        """Build attention metadata from common metadata.
+
+        ``window_pages`` pads a sliding window's sequences to that many pages instead of
+        their own count, as warmup records them.
+        """
 
         seq_lens = common_attn_metadata.seq_lens
         query_start_loc = common_attn_metadata.query_start_loc
@@ -803,7 +947,7 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
             # tiles, page-index tables, batched-decode precomputes -- and
             # SpyreEncoderAttentionImpl reads none of it, deriving its own packed
             # grid from seq_lens and query_start_loc. Besides the per-step waste,
-            # _pad_num_blocks would reject the batch: its ladder comes from
+            # _pad_num_blocks would reject the batch: its bucket comes from
             # max_model_len while a pooling model's body buckets come from
             # max_num_batched_tokens, and warmup profiles every sequence at the full
             # body size (a 256-token sentence-transformer asks for 512).
@@ -878,7 +1022,10 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
             for s in range(num_seqs):
                 n = (int(seq_lens[s].item()) + block_size - 1) // block_size
                 real_num_blocks.append(n)
-            padded_num_blocks = [self._pad_num_blocks(n) for n in real_num_blocks]
+            padded_num_blocks = [
+                self._pad_num_blocks(n, aligned_query_lens[s] > 1)
+                for s, n in enumerate(real_num_blocks)
+            ]
 
             # Padded tiles need no special construction — kv_valid = kv_pos <
             # seq_lens already emits finfo.min past the true length.
@@ -918,11 +1065,10 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
             # Sliding window: arithmetic block-skip. Blocks entirely outside
             # every query's window are dropped; interior blocks share a
             # zero mask tile; only boundary blocks get real per-query cutoffs.
-            # The count is padded up to _max_active_blocks so it stops sliding with
-            # the context, which would compile a new kernel inside the request. Not
-            # rounded onto the num_blocks ladder: that inflates the exact per-bucket
-            # bound several-fold. padded_num_blocks stays None so forward() keeps
-            # gathering through active_block_indices.
+            # The active count is padded like a page count, into the page range or up to
+            # the bucket, both bounded by the pages the window touches.
+            # padded_num_blocks stays None so forward() keeps gathering through
+            # active_block_indices.
             active_block_indices = []
             query_lens_list = query_lens.tolist()
             seq_lens_list = seq_lens.tolist()
@@ -943,21 +1089,17 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
                     # Repeat the last real block rather than inventing an index: the
                     # column is gathered from block_table, where out-of-range would
                     # fault. Its tile is fully masked, so the duplicate contributes
-                    # exp(finfo.min - max) == 0. Keyed on the bucket's block count,
-                    # not the sequence's, so one shape serves the whole bucket.
-                    max_active_s = self._max_active_blocks(
-                        self._pad_num_blocks((kv_len_s + block_size - 1) // block_size),
-                        aligned_query_lens[s],
+                    # exp(finfo.min - max) == 0.
+                    num_padded = window_pages or self._pad_num_blocks(
+                        len(active_bs), aligned_query_lens[s] > 1
                     )
-                    # A bound below the real count would silently leave the count
-                    # sliding, i.e. the bug this padding fixes, with no signal.
-                    assert len(active_bs) <= max_active_s, (
-                        f"{len(active_bs)} active blocks exceed the bucket bound "
-                        f"{max_active_s} (kv_len={kv_len_s}, query_len={query_len_s})"
+                    assert len(active_bs) <= num_padded, (
+                        f"{len(active_bs)} active blocks exceed the {num_padded} they pad to "
+                        f"(kv_len={kv_len_s}, query_len={query_len_s})"
                     )
-                    if len(active_bs) < max_active_s:
+                    if len(active_bs) < num_padded:
                         masked_tile = self._get_masked_tile(aligned_query_lens[s])
-                        pad = max_active_s - len(active_bs)
+                        pad = num_padded - len(active_bs)
                         active_bs = active_bs + [active_bs[-1]] * pad
                         tiles = tiles + [masked_tile] * pad
                 active_block_indices.append(active_bs)
@@ -975,7 +1117,14 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
         num_active = [int(stack.shape[0]) for stack in attention_mask_stacks]
         page_index_tables_cpu = []
         for s, n in enumerate(num_active):
-            blocks_s = slice(n) if active_block_indices is None else active_block_indices[s]
+            if active_block_indices is not None:
+                blocks_s = active_block_indices[s]
+            else:
+                # Pad with the last real page, as forward() does: rounding the count up to
+                # the range's minimum or granularity, or to the num_blocks bucket, can take
+                # it past the block table's width.
+                real = real_num_blocks[s]
+                blocks_s = list(range(real)) + [real - 1] * (n - real)
             table = torch.zeros(n, INT32_ELEMS_PER_STICK, dtype=torch.int32)
             table[:, 0] = block_table[s, blocks_s]
             page_index_tables_cpu.append(table)
@@ -986,8 +1135,8 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
 
         num_decode_seqs, _, num_decode_tokens, _ = split_decodes_and_prefills(
             common_attn_metadata,
-            decode_threshold=self.reorder_batch_threshold or 1,
-            treat_short_extends_as_decodes=common_attn_metadata.is_prefilling is None,
+            # A one-token extend is a decode to attention: its causal mask is the kv cutoff.
+            decode_threshold=1,
         )
         padded_num_seqs = None
         padded_batch_blocks = None
@@ -995,25 +1144,41 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
         rep_row_ids_cpu = None
         chunk_page_ids_cpu = None
         mask_by_chunk_cpu = None
+        chunk_range = None
+        shared_slot_seqs = None
+        slot_onehot_cpu = None
         decode_groups = None
         decode_uniformity = 0.0
-        if not per_seq_only and envs.SPYRE_BATCHED_DECODE and num_decode_seqs > 0:
+        if not per_seq_only and num_decode_seqs > 0:
             # Real counts for the decode prefix only — same reasoning as before.
             blocks_per_seq = real_num_blocks if active_block_indices is None else num_active
 
             decode_blocks = blocks_per_seq[:num_decode_seqs]
-            b_seqs = self._attn_bucketer.find_sequence_bucket(num_decode_seqs)
-            b_blocks = (
-                self._attn_bucketer.find_batched_blocks_bucket(max(decode_blocks), b_seqs)
-                if b_seqs is not None
-                else None
+            plan = self._batched_decode_call_plan(decode_blocks)
+            rest = (
+                blocks_per_seq,
+                block_table,
+                query_start_loc,
+                active_block_indices,
+                attention_mask_stacks,
             )
-
-            if b_seqs is not None and b_blocks is not None:
-                # Mean/max block count: how uniform the contexts are, independent of
-                # bucket round-up (which padding the denser ladder addresses instead).
-                decode_uniformity = (sum(decode_blocks) / num_decode_seqs) / max(decode_blocks)
+            # Mean/max block count: how uniform the contexts are, independent of
+            # bucket round-up.
+            uniformity = (sum(decode_blocks) / num_decode_seqs) / max(1, max(decode_blocks))
+            if plan is None:
+                # Past SPYRE_ATTN_SHARED_SLOT_MAX_CHUNKS: the batch splits into calls that fit,
+                # whether or not jagged grouping is on.
+                decode_groups = self._batched_decode_groups(decode_blocks, *rest)
+                if decode_groups is not None:
+                    decode_uniformity = uniformity
+            else:
+                decode_uniformity = uniformity
                 prefix = list(range(num_decode_seqs))
+                if isinstance(plan, SharedSlotPlan):
+                    shared_slot_seqs = self._attn_bucketer.shared_slot_seqs
+                    fields, slot_onehot_cpu = self._shared_slot_tensors(prefix, plan, *rest)
+                else:
+                    fields = self._batched_decode_tensors(prefix, plan, *rest)
                 (
                     padded_num_seqs,
                     blocks_per_chunk,
@@ -1021,27 +1186,17 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
                     rep_row_ids_cpu,
                     chunk_page_ids_cpu,
                     mask_by_chunk_cpu,
-                ) = self._batched_decode_tensors(
-                    prefix,
-                    b_seqs,
-                    b_blocks,
-                    blocks_per_seq,
-                    block_table,
-                    query_start_loc,
-                    active_block_indices,
-                    attention_mask_stacks,
-                )
-                # Guards the identity scatter used by _run_batched_decode_dispatch.
+                ) = fields
+                chunk_range = plan.chunk_range
                 assert query_start_loc[:num_decode_seqs].tolist() == prefix
-                if envs.SPYRE_JAGGED_DECODE and decode_uniformity < 1.0:
-                    decode_groups = self._batched_decode_groups(
-                        decode_blocks,
-                        blocks_per_seq,
-                        block_table,
-                        query_start_loc,
-                        active_block_indices,
-                        attention_mask_stacks,
-                    )
+                # Grouping keeps two groups apart only to save more than a dispatch's chunks,
+                # and no part of a batch takes more chunks than the whole, so a shared-slot
+                # call of at most 2 + _GROUP_DISPATCH_CHUNKS chunks always stays one call.
+                may_split = not isinstance(plan, SharedSlotPlan) or (
+                    plan.num_chunks > 2 + _GROUP_DISPATCH_CHUNKS
+                )
+                if envs.SPYRE_JAGGED_DECODE and decode_uniformity < 1.0 and may_split:
+                    decode_groups = self._batched_decode_groups(decode_blocks, *rest)
 
         return SpyreAttentionMetadata(
             num_actual_tokens=common_attn_metadata.num_actual_tokens,
@@ -1062,6 +1217,8 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
             page_index_tables_cpu=page_index_tables_cpu,
             aligned_query_lens=aligned_query_lens,
             padded_num_blocks=padded_num_blocks,
+            page_range=self._attn_bucketer.page_range,
+            prefill_page_range=self._attn_bucketer.prefill_page_range,
             num_decode_seqs=num_decode_seqs,
             num_decode_tokens=num_decode_tokens,
             decode_uniformity=decode_uniformity,
@@ -1071,14 +1228,91 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
             rep_row_ids_cpu=rep_row_ids_cpu,
             chunk_page_ids_cpu=chunk_page_ids_cpu,
             mask_by_chunk_cpu=mask_by_chunk_cpu,
+            chunk_range=chunk_range,
+            shared_slot_seqs=shared_slot_seqs,
+            slot_onehot_cpu=slot_onehot_cpu,
             decode_groups=decode_groups,
         )
+
+    def _batched_decode_call_plan(
+        self, blocks: list[int]
+    ) -> BatchedDecodePlan | SharedSlotPlan | None:
+        """How to run one batched call over sequences of ``blocks`` pages: on the shared-slot
+        kernels when they take this many sequences, else on its num_seqs bucket's kernels.
+        None when one call cannot run it: past ``SPYRE_ATTN_SHARED_SLOT_MAX_CHUNKS`` or without
+        a kernel for its bucket."""
+        bucketer = self._attn_bucketer
+        slot_plan = bucketer.shared_slot_plan(blocks)
+        if slot_plan is not None or len(blocks) <= (bucketer.shared_slot_seqs or 0):
+            return slot_plan
+        b_seqs = bucketer.find_sequence_bucket(len(blocks))
+        return None if b_seqs is None else bucketer.batched_decode_plan(b_seqs, max(blocks))
+
+    def _shared_slot_tensors(
+        self,
+        members: list[int],
+        plan: SharedSlotPlan,
+        blocks_per_seq: list[int],
+        block_table: torch.Tensor,
+        query_start_loc: torch.Tensor,
+        active_block_indices: list | None,
+        attention_mask_stacks: list[torch.Tensor],
+    ) -> tuple[tuple[int, int, int, torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor]:
+        """The shared-slot kernel's inputs, in the batched kernel's layout at B=1 and
+        J=slots, and the ``[slots, rows, 1, 1, 1]`` one-hot that merges them.
+
+        Member i takes ``plan.slots[i]`` consecutive block slots, and at chunk c its slot k
+        reads block ``c * plan.slots[i] + k``. A spare slot reads page 0 under an all--inf
+        mask and is in no row. A row past the members sums row 0's slots, so it is finite.
+        """
+        slots = self._attn_bucketer.shared_slots
+        rows = self._attn_bucketer.shared_slot_seqs
+        assert rows is not None and len(members) <= rows
+        num_chunks = plan.num_chunks
+        block_size = self.block_size
+        rep_row_ids = torch.zeros(slots, dtype=torch.int32)
+        slot_onehot = torch.zeros(slots, rows, dtype=self.model_dtype)
+        page_ids = torch.zeros(num_chunks, slots, dtype=torch.int32)
+        mask = torch.full((num_chunks, slots, block_size), float("-inf"), dtype=self.model_dtype)
+        first = 0
+        for row, (m, width) in enumerate(zip(members, plan.slots, strict=True)):
+            n_blocks = blocks_per_seq[m]
+            span = num_chunks * width
+            assert n_blocks <= span
+            # Position i is the i-th ACTIVE block, matching the mask tiles.
+            cols = slice(n_blocks) if active_block_indices is None else active_block_indices[m]
+            seq_pages = torch.zeros(span, dtype=torch.int32)
+            seq_pages[:n_blocks] = block_table[m, cols]
+            seq_mask = mask.new_full((span, block_size), float("-inf"))
+            seq_mask[:n_blocks] = attention_mask_stacks[m][:n_blocks, 0]
+            own = slice(first, first + width)
+            page_ids[:, own] = seq_pages.reshape(num_chunks, width)
+            mask[:, own] = seq_mask.reshape(num_chunks, width, block_size)
+            rep_row_ids[own] = int(query_start_loc[m])
+            slot_onehot[own, row] = 1
+            first += width
+        slot_onehot[:, len(members) :] = slot_onehot[:, :1]
+        # The KV axis is materialized, as in _batched_decode_tensors.
+        mask_by_chunk = (
+            mask.reshape(num_chunks * slots, 1, 1, 1, block_size)
+            .expand(-1, -1, self.num_kv_heads, -1, -1)
+            .contiguous()
+        )
+        fields = (
+            1,
+            slots,
+            num_chunks * slots,
+            rep_row_ids,
+            page_ids.reshape(num_chunks * slots, 1),
+            mask_by_chunk,
+        )
+        # The carry's rank, so every input of the merge's pointwise ops has it too.
+        return fields, slot_onehot.reshape(slots, rows, 1, 1, 1)
 
     def _batched_decode_tensors(
         self,
         members: list[int],
-        b_seqs: int,
-        b_blocks: int,
+        plan: BatchedDecodePlan,
         blocks_per_seq: list[int],
         block_table: torch.Tensor,
         query_start_loc: torch.Tensor,
@@ -1087,11 +1321,15 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
     ) -> tuple[int, int, int, torch.Tensor, torch.Tensor, torch.Tensor]:
         block_size = self.block_size
         n = len(members)
+        b_seqs = self._attn_bucketer.find_sequence_bucket(n)
+        assert b_seqs is not None
         decode_blocks = [blocks_per_seq[m] for m in members]
         # Padding columns gather page 0 under an all--inf mask and
         # contribute zero; chunk 0 still holds every real row's block 0,
         # so the running max stays finite.
-        blocks_per_chunk, num_chunks = batched_decode_chunking(b_seqs, b_blocks)
+        b_blocks = plan.num_blocks
+        blocks_per_chunk = plan.blocks_per_chunk
+        num_chunks = plan.num_chunks
         padded_batch_blocks = num_chunks * blocks_per_chunk
         assert padded_batch_blocks >= b_blocks
         query_row_ids = torch.zeros(b_seqs, dtype=torch.int32)
@@ -1137,14 +1375,13 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
         # Holds under a window too: first_active <= num_blocks - 1.
         mask_bs_bb[n:, 0] = torch.finfo(self.model_dtype).min
         # Block-major, so each blocks_per_chunk tile is contiguous. The KV axis
-        # is only materialized for the tiled walk, whose body cannot propagate a
-        # broadcast window's layout through a trip.
-        kv_extent = self.num_kv_heads if tile_loop.USE_FOR_EACH_TILE else 1
+        # is materialized: the tiled body cannot propagate a broadcast window's
+        # layout through a trip.
         mask_by_chunk_cpu = (
             mask_bs_bb.transpose(0, 1)
             .unsqueeze(2)
             .unsqueeze(3)
-            .expand(padded_batch_blocks, b_seqs, kv_extent, 1, block_size)
+            .expand(padded_batch_blocks, b_seqs, self.num_kv_heads, 1, block_size)
             .contiguous()
         )
         return (
@@ -1165,19 +1402,34 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
         active_block_indices: list | None,
         attention_mask_stacks: list[torch.Tensor],
     ) -> "list[BatchedDecodeGroup] | None":
+        """The decode sequences in groups of one batched call each: by power-of-two block
+        count, a group past one shared-slot call split into calls that fit, then neighbours
+        merged while one call runs them in at most ``_GROUP_DISPATCH_CHUNKS`` more chunks than
+        two. None for a single group, or when a group has no kernel."""
         bucketer = self._attn_bucketer
 
-        def chunks(members: list[int]) -> int | None:
-            b_seqs = bucketer.find_sequence_bucket(len(members))
-            b_blocks = bucketer.find_blocks_bucket(max(decode_blocks[m] for m in members))
-            if b_seqs is None or b_blocks is None:
-                return None
-            return batched_decode_chunking(b_seqs, b_blocks)[1]
+        def group_plan(members: list[int]) -> BatchedDecodePlan | SharedSlotPlan | None:
+            return self._batched_decode_call_plan([decode_blocks[m] for m in members])
 
+        def chunks(members: list[int]) -> int | None:
+            plan = group_plan(members)
+            return None if plan is None else plan.num_chunks
+
+        # One seed group per power-of-two block count.
         by_bucket: dict[int, list[int]] = {}
         for s, nb in enumerate(decode_blocks):
-            by_bucket.setdefault(bucketer.find_blocks_bucket(nb) or 0, []).append(s)
-        groups = [by_bucket[k] for k in sorted(by_bucket, reverse=True)]
+            by_bucket.setdefault((max(nb, 1) - 1).bit_length(), []).append(s)
+        groups = []
+        for k in sorted(by_bucket, reverse=True):
+            members = by_bucket[k]
+            if group_plan(members) is not None:
+                groups.append(members)
+                continue
+            # Past one shared-slot call's chunks (SPYRE_ATTN_SHARED_SLOT_MAX_CHUNKS).
+            parts = bucketer.shared_slot_call_groups([decode_blocks[m] for m in members])
+            if parts is None:
+                return None
+            groups.extend([members[j] for j in part] for part in parts)
         merged = True
         while merged and len(groups) > 1:
             merged = False
@@ -1187,32 +1439,41 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
                     chunks(groups[i + 1]),
                     chunks(groups[i] + groups[i + 1]),
                 )
-                if ca is None or cb is None or cab is None:
+                if ca is None or cb is None:
                     return None
-                if cab <= ca + cb + _GROUP_DISPATCH_CHUNKS:
+                if cab is not None and cab <= ca + cb + _GROUP_DISPATCH_CHUNKS:
                     groups[i : i + 2] = [groups[i] + groups[i + 1]]
                     merged = True
                     break
         if len(groups) == 1:
             return None
         out = []
+        rest = (
+            blocks_per_seq,
+            block_table,
+            query_start_loc,
+            active_block_indices,
+            attention_mask_stacks,
+        )
         for members in groups:
             members.sort()
-            b_seqs = bucketer.find_sequence_bucket(len(members))
-            b_blocks = bucketer.find_blocks_bucket(max(decode_blocks[m] for m in members))
-            assert b_seqs is not None and b_blocks is not None
-            fields = self._batched_decode_tensors(
-                members,
-                b_seqs,
-                b_blocks,
-                blocks_per_seq,
-                block_table,
-                query_start_loc,
-                active_block_indices,
-                attention_mask_stacks,
-            )
+            plan = group_plan(members)
+            assert plan is not None
+            shared_slot_seqs = slot_onehot = None
+            if isinstance(plan, SharedSlotPlan):
+                shared_slot_seqs = bucketer.shared_slot_seqs
+                fields, slot_onehot = self._shared_slot_tensors(members, plan, *rest)
+            else:
+                fields = self._batched_decode_tensors(members, plan, *rest)
             out.append(
-                BatchedDecodeGroup(len(members), torch.tensor(members, dtype=torch.int32), *fields)
+                BatchedDecodeGroup(
+                    len(members),
+                    torch.tensor(members, dtype=torch.int32),
+                    *fields,
+                    chunk_range=plan.chunk_range,
+                    shared_slot_seqs=shared_slot_seqs,
+                    slot_onehot_cpu=slot_onehot,
+                )
             )
         return out
 
@@ -1226,7 +1487,9 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
         """Metadata for the one-sequence batch that runs ``bucket`` through the per-seq loop.
 
         A variant stands for every request of its shape, prefill or decode alike: the loop
-        picks its kernel by query width and block count alone.
+        picks its kernel by query width and block count alone. A sliding window walks fewer
+        pages than ``bucket.num_blocks``, so it pads up to them: torch-spyre then traces
+        every kernel at the end of its range.
         """
         query_len = self._attn_bucketer.min_real_query_len(bucket.padded_query_len)
         kv_len = bucket.num_blocks * self.block_size
@@ -1248,6 +1511,7 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
                 causal=causal,
             ),
             per_seq_only=True,
+            window_pages=bucket.num_blocks,
         )
 
     def build_for_batched_decode_variant(
@@ -1257,7 +1521,9 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
 
         ``num_seqs`` sequences of one query token each, all at the same length, so
         ``find_sequence_bucket`` and ``find_batched_blocks_bucket`` return the bucket's own
-        values and ``decode_uniformity`` is 1.
+        values and ``decode_uniformity`` is 1. For a shared-slot bucket that is
+        ``shared_slot_seqs`` sequences, which at its ``num_blocks`` need its chunk count.
+        A sliding window pads them up to ``bucket.num_blocks``, as ``build_for_variant`` does.
         """
         num_seqs = bucket.num_seqs
         kv_len = bucket.num_blocks * self.block_size
@@ -1281,6 +1547,7 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
                 causal=True,
                 is_prefilling=torch.zeros(num_seqs, dtype=torch.bool),
             ),
+            window_pages=bucket.num_blocks,
         )
         assert metadata.padded_num_seqs is not None, (
             f"build() declined the batched path for {bucket}; the recorded variant would "
@@ -1317,11 +1584,19 @@ class SpyreAttentionBackend(AttentionBackend):
     def get_supported_kernel_block_sizes(
         kv_cache_spec: KVCacheSpec | None = None,
     ) -> list[int | MultipleOf]:
-        # `kv_cache_spec` is ignored: the stick constraint is the same for every spec.
-        # Spyre stick size is 128 bytes; tensors are transferred as float16 (2 bytes),
-        # so block_size must be a multiple of 64 (= 128 / 2) to satisfy stick alignment.
-        # This matches the constraint on head_size in supports_head_size().
-        return [MultipleOf(64)]
+        # Pages, buckets and recorded kernels exist for cache_config.block_size only;
+        # upstream splits a larger manager block into it. Without a config, the 128-byte
+        # stick (64 fp16 elements) is the only constraint.
+        config = get_current_vllm_config_or_none()
+        if config is None:
+            return [MultipleOf(64)]
+        return [config.cache_config.block_size]
+
+    @classmethod
+    def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
+        # allocate_spyre_kv_caches and the sizing replay take a KVCacheTensor's block
+        # stride as one layer's page, which holds only for a layer-outer layout.
+        return (KVCacheLayout.LBNHC, KVCacheLayout.LBHNC)
 
     @staticmethod
     def get_name() -> str:
@@ -1367,11 +1642,9 @@ class SpyreAttentionImpl(AttentionImpl[SpyreAttentionMetadata]):
     page index. A float8 cache stores ``K / k_scale`` and ``V / v_scale``, dequantized on
     read.
 
-    The KV store is always compiled. The attention kernels are compiled under
-    STOCK_TORCH_COMPILE, and on Spyre under --enforce-eager too: their page gather is a
-    2-D subscript, and eager aten.index takes only a single 1-D index (torch-spyre#4334,
-    tracked by test_spyre_indirect_page_gather_2d_index). Off Spyre an eager run calls
-    them uncompiled.
+    The KV store and the attention kernels are always compiled, under --enforce-eager
+    too: the page gather is a 2-D subscript, and eager aten.index takes only a single
+    1-D index (torch-spyre#4334, tracked by test_spyre_indirect_page_gather_2d_index).
     """
 
     # False for layers that keep no KV cache (encoder self-attention).
@@ -1408,13 +1681,6 @@ class SpyreAttentionImpl(AttentionImpl[SpyreAttentionMetadata]):
         self.num_queries_per_kv = num_heads // num_kv_heads
         self.kv_cache_dtype = kv_cache_dtype
         self.attn_type = attn_type
-
-        # `== STOCK`, not `!= NONE`: a CompilationConfig that never went through the
-        # platform hook leaves mode unset (Python None), which `!= NONE` would wrongly
-        # treat as compiled. The platform resolves compiled runs to STOCK, which is also
-        # what the `default_vllm_config` test fixture ends up with.
-        _mode = get_current_vllm_config().compilation_config.mode
-        self._compile_attn = _mode == CompilationMode.STOCK_TORCH_COMPILE
 
         # TorchSpyrePlatform.check_and_update_config enforces float16 or bfloat16.
         _dtype = get_current_vllm_config().model_config.dtype
@@ -1459,12 +1725,9 @@ class SpyreAttentionImpl(AttentionImpl[SpyreAttentionMetadata]):
         # Always compiled: eager index_copy_ rejects an int32 index and falls
         # back to CPU with an int64 one.
         self._reshape_fn = torch.compile(reshape_and_cache_kernel, dynamic=False)
-        # Only reached compiled: _batched_decode_supported declines it otherwise.
         self._decode_fn = _batched_decode_compiled
 
         self._kv_slots: SpyrePagedKVCache | None = None
-        self._folded: SpyrePagedKVCache | None = None
-        self._kv_row_pool_device: torch.Tensor | None = None
 
         # Constant for the run, so the kernel's arguments never carry the model
         # graph's token count. The +1 keeps every gather a strict subset: selecting
@@ -1478,17 +1741,6 @@ class SpyreAttentionImpl(AttentionImpl[SpyreAttentionMetadata]):
         logger.debug_once(
             "Using SpyreAttentionBackend with a head-major paged KV cache, LX-resident pages"
         )
-
-    def _attn_compiled(self, device: torch.device) -> bool:
-        """Whether attention runs compiled: always on Spyre, whose eager page gather fails
-        (torch-spyre#4334); elsewhere only under STOCK_TORCH_COMPILE."""
-        return self._compile_attn or device.type == "spyre"
-
-    def _page_attn_fns(self, device: torch.device) -> tuple[Callable, Callable]:
-        """The per-sequence (prefill, decode) kernels."""
-        if self._attn_compiled(device):
-            return _page_attn_prefill_compiled, _page_attn_decode_compiled
-        return page_attn_prefill_kernel, page_attn_decode_kernel
 
     def _staging_buffers(self, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
         """Constant-shaped query and output buffers the kernel is called on.
@@ -1504,9 +1756,7 @@ class SpyreAttentionImpl(AttentionImpl[SpyreAttentionMetadata]):
         """
         if self._staging is None:
             shape = (self.staging_rows, self.num_heads, self.head_size)
-            layout = (
-                row_outermost_layout(shape, self.model_dtype) if device.type == "spyre" else None
-            )
+            layout = row_outermost_layout(shape, self.model_dtype)
             self._staging = (
                 convert(
                     torch.zeros(shape, dtype=self.model_dtype),
@@ -1520,8 +1770,9 @@ class SpyreAttentionImpl(AttentionImpl[SpyreAttentionMetadata]):
                 ),
             )
             # Each grouped dispatch writes its batch here before the scatter into
-            # out_staging; same shape and layout, so it matches the recorded variants.
-            if envs.SPYRE_JAGGED_DECODE:
+            # out_staging; same shape and layout, so it matches the recorded variants. A
+            # shared-slot chunk cap splits calls too.
+            if envs.SPYRE_JAGGED_DECODE or envs.SPYRE_ATTN_SHARED_SLOT_MAX_CHUNKS > 0:
                 self._group_staging = convert(
                     torch.zeros(shape, dtype=self.model_dtype), device, device_layout=layout
                 )
@@ -1557,20 +1808,9 @@ class SpyreAttentionImpl(AttentionImpl[SpyreAttentionMetadata]):
             "itself; a gather selecting its whole source faults the device"
         )
 
-    def _batched_decode_supported(self, device: torch.device) -> bool:
-        """The batch-independent preconditions, so the warmup recorder can share them."""
-        # Set SPYRE_BATCHED_DECODE=0 to force the per-seq loop for all sizes.
-        if not envs.SPYRE_BATCHED_DECODE:
-            return False
-        # The 2-D page index lowers to aten.index, which upcasts the int32 index
-        # to int64 and fails eager; eager takes the per-seq loop instead.
-        return self._attn_compiled(device)
-
     def _batched_decode_preconditions_met(
         self, attn_metadata: "SpyreAttentionMetadata", kv_pages: torch.Tensor
     ) -> bool:
-        if not self._batched_decode_supported(kv_pages.device):
-            return False
         # Layer 0's builder gates on the decode count and the bucket lattice.
         if attn_metadata.padded_num_seqs is None:
             return False
@@ -1580,7 +1820,7 @@ class SpyreAttentionImpl(AttentionImpl[SpyreAttentionMetadata]):
         return attn_metadata.padded_num_seqs * attn_metadata.blocks_per_chunk < kv_pages.shape[0]
 
     # `kv_cache` widens the base's `torch.Tensor` to `SpyrePagedKVCache`,
-    # which `TorchSpyreModelRunner.initialize_kv_cache_tensors` allocates
+    # which the runner's KV cache init (`v1/worker/spyre/kv_cache.py`) allocates
     # and `bind_kv_cache` smuggles through a dict typed `dict[str, Tensor]`.
     # The matching pair of overrides preserves the runtime contract; ty
     # cannot see the co-evolution.
@@ -1655,17 +1895,10 @@ class SpyreAttentionImpl(AttentionImpl[SpyreAttentionMetadata]):
         raised, so it cannot take down engine startup; dispatch then compiles it on
         first use.
         """
-        device = kv_cache[0].device
-        if not self._attn_compiled(device):
-            return 0
-
         num_pages = kv_cache[0].shape[0]
-        variants = builder.attn_bucketer.variants()
-        decode_variants = (
-            builder.attn_bucketer.batched_decode_variants()
-            if self._batched_decode_supported(device)
-            else []
-        )
+        bucketer = builder.attn_bucketer
+        variants = bucketer.variants()
+        decode_variants = bucketer.shared_slot_variants() + bucketer.batched_decode_variants()
         t_start = time.time()
 
         # Belt-and-suspenders: platform._raise_dynamo_recompile_limits already
@@ -1762,16 +1995,21 @@ class SpyreAttentionImpl(AttentionImpl[SpyreAttentionMetadata]):
             num_blocks=int(attn_metadata.attention_mask_stacks[0].shape[0]),
             padded_query_len=attn_metadata.aligned_query_lens[0],
         )
-        # Several requested buckets realize onto one kernel: a sliding window pads the
-        # block count to its own per-bucket maximum, below the num_blocks bucket.
-        # Without a window build() rounds onto the bucketer's own buckets, so a
-        # mismatch means the two have drifted and dispatch can ask for a kernel
+        # build() rounds onto the bucketer's own buckets, or with a page range onto its page
+        # counts, so a mismatch means the two have drifted and dispatch can ask for a kernel
         # warmup never recorded.
-        if realized != bucket and builder.sliding_window is None:
+        expected = bucket
+        if builder.attn_bucketer.page_range is not None:
+            expected = replace(
+                bucket,
+                num_blocks=builder.attn_bucketer.find_declared_pages(
+                    bucket.num_blocks, prefill=bucket.padded_query_len > 1
+                ),
+            )
+        if realized != expected:
             logger.warning(
-                "Attention variant %s realized as %s without a sliding window; the "
-                "bucketer and build() have diverged and some shapes will compile on "
-                "first use.",
+                "Attention variant %s realized as %s; the bucketer and build() have "
+                "diverged and some shapes will compile on first use.",
                 bucket,
                 realized,
             )
@@ -1801,7 +2039,7 @@ class SpyreAttentionImpl(AttentionImpl[SpyreAttentionMetadata]):
             f"bucket {widest}; the recorded variants would not be the ones dispatch reaches"
         )
 
-        recorded: set[tuple[int, int, int]] = set()
+        recorded: set[tuple[int, int, int, bool, bool]] = set()
         for i, bucket in enumerate(variants, start=1):
             t0 = time.time()
             try:
@@ -1826,7 +2064,7 @@ class SpyreAttentionImpl(AttentionImpl[SpyreAttentionMetadata]):
                 realized,
                 time.time() - t0,
             )
-        if envs.SPYRE_JAGGED_DECODE:
+        if envs.SPYRE_JAGGED_DECODE or builder.attn_bucketer.splits_shared_slot_calls:
             self._record_group_scatter(sorted({v.num_seqs for v in variants}), kv_cache)
         return len(recorded)
 
@@ -1845,42 +2083,46 @@ class SpyreAttentionImpl(AttentionImpl[SpyreAttentionMetadata]):
         layer: AttentionLayer,
         kv_cache: SpyrePagedKVCache,
         builder: "SpyreAttentionMetadataBuilder",
-        recorded: "set[tuple[int, int, int]]",
+        recorded: "set[tuple[int, int, int, bool, bool]]",
         num_pages: int,
-    ) -> "tuple[int, int, int] | None":
+    ) -> "tuple[int, int, int, bool, bool] | None":
         """Trace the batched kernel ``bucket`` needs; None if already traced or unreachable.
 
-        Returns the ``(num_seqs, blocks_per_chunk, num_chunks)`` key the metadata
-        ``build()`` produced actually dispatches on, not ``bucket``'s own.
+        Returns the ``(num_seqs, blocks_per_chunk, num_chunks, dynamic_chunks, shared_slots)``
+        key the metadata ``build()`` produced actually dispatches on, not ``bucket``'s own;
+        num_seqs is the output row count.
         """
         attn_metadata = builder.build_for_batched_decode_variant(bucket)
+        assert attn_metadata.batched_out_rows is not None
         assert attn_metadata.padded_num_seqs is not None
         assert attn_metadata.blocks_per_chunk is not None
         assert attn_metadata.chunk_page_ids_cpu is not None
         realized = (
-            attn_metadata.padded_num_seqs,
+            attn_metadata.batched_out_rows,
             attn_metadata.blocks_per_chunk,
             attn_metadata.chunk_page_ids_cpu.shape[0] // attn_metadata.blocks_per_chunk,
+            attn_metadata.chunk_range is not None,
+            attn_metadata.shared_slot_seqs is not None,
         )
-        # Several requested buckets realize onto one kernel: a sliding window pads the
-        # block count to its own per-bucket maximum, below the num_blocks bucket.
-        # Without a window build() rounds onto the bucketer's own buckets, so a
-        # mismatch means the two have drifted and dispatch can ask for a kernel
-        # warmup never recorded.
-        requested = (bucket.num_seqs, bucket.blocks_per_chunk, bucket.num_chunks)
-        if realized != requested and builder.sliding_window is None:
+        # build() rounds onto the bucketer's own buckets, so a mismatch means the two have
+        # drifted and dispatch can ask for a kernel warmup never recorded.
+        requested = (
+            bucket.num_seqs,
+            bucket.blocks_per_chunk,
+            bucket.num_chunks,
+            bucket.dynamic_chunks,
+            bucket.shared_slots,
+        )
+        if realized != requested:
             logger.warning(
-                "Batched decode variant %s realized as %s without a sliding window; the "
-                "bucketer and build() have diverged and some shapes will compile on "
-                "first use.",
+                "Batched decode variant %s realized as %s; the bucketer and build() have "
+                "diverged and some shapes will compile on first use.",
                 requested,
                 realized,
             )
         # The kernel gathers `entries` pages per chunk, not num_blocks of them, and
-        # selecting a whole source faults the device (torch-spyre#4033). A sliding
-        # window pads the block count to its own tighter maximum, so this keys on
-        # what build() realized, not the bucket's window-agnostic count, to skip
-        # only the variants dispatch cannot reach either.
+        # selecting a whole source faults the device (torch-spyre#4033). This keys on
+        # what build() realized, to skip only the variants dispatch cannot reach either.
         if attn_metadata.padded_num_seqs * attn_metadata.blocks_per_chunk >= num_pages:
             return None
         if realized in recorded:
@@ -1895,20 +2137,54 @@ class SpyreAttentionImpl(AttentionImpl[SpyreAttentionMetadata]):
         cls, num_blocks: int, spec: AttentionSpec, device: torch.device
     ) -> SpyrePagedKVCache:
         """Allocate the paged K/V tensors in the layout this impl's kernels read."""
+        dtype, shape, layout = cls._page_geometry(num_blocks, spec)
+
+        def _zeroed():
+            return torch.empty(shape, dtype=dtype, device=device, device_layout=layout).zero_()  # ty: ignore[no-matching-overload]
+
+        return SpyrePagedKVCache(_zeroed(), _zeroed())
+
+    @classmethod
+    def view_pages(
+        cls, pages: SpyrePagedKVCache, num_blocks: int, spec: AttentionSpec
+    ) -> SpyrePagedKVCache:
+        """``pages``' storage in this impl's page layout for ``spec``.
+
+        Page rows are outermost and dense, so block ``b`` covers the same bytes in every
+        page shape of the same size, as upstream's KV cache group overlay requires.
+        """
+        from torch_spyre._C import (
+            as_strided_with_layout,
+            get_device_size_in_bytes,
+            get_spyre_tensor_layout,
+        )
+
+        dtype, shape, layout = cls._page_geometry(num_blocks, spec)
+        stride = torch.empty(shape, device="meta").stride()
+
+        def _view(base: torch.Tensor) -> torch.Tensor:
+            have = get_device_size_in_bytes(get_spyre_tensor_layout(base))
+            need = get_device_size_in_bytes(layout)
+            if base.dtype != dtype or have != need:
+                raise ValueError(
+                    f"KV pages {tuple(base.shape)} {base.dtype} ({have} device bytes) cannot "
+                    f"be viewed as {shape} {dtype} ({need} device bytes)."
+                )
+            return as_strided_with_layout(base, shape, stride, 0, layout)
+
+        return SpyrePagedKVCache(
+            k_pages=_view(pages.k_pages),
+            v_pages=_view(pages.v_pages),
+        )
+
+    @staticmethod
+    def _page_geometry(num_blocks: int, spec: AttentionSpec):
         # Upstream sizes an fp8 cache as uint8 bytes; the pages hold e4m3 values.
         dtype = torch.float8_e4m3fn if spec.dtype == torch.uint8 else spec.dtype
         layout = head_major_kv_layout(
             num_blocks * spec.num_kv_heads, spec.block_size, spec.head_size, dtype
         )
-        shape = (num_blocks, spec.num_kv_heads, spec.block_size, spec.head_size)
-        pages = [
-            torch.empty(shape, dtype=dtype, device=device, device_layout=layout)  # ty: ignore[no-matching-overload]
-            for _ in range(2)
-        ]
-        # Through a byte view: the device fill has no fp8 pattern.
-        for p in pages:
-            p.view(torch.uint8).zero_()
-        return SpyrePagedKVCache(*pages)
+        return dtype, (num_blocks, spec.num_kv_heads, spec.block_size, spec.head_size), layout
 
     def _kernel_kv_scales(self) -> tuple[float | None, float | None]:
         """The (k_scale, v_scale) store arguments; both None for a model-dtype cache."""
@@ -1955,41 +2231,6 @@ class SpyreAttentionImpl(AttentionImpl[SpyreAttentionMetadata]):
             self._kv_slots = SpyrePagedKVCache(k_pages.view(shape), v_pages.view(shape))
         return self._kv_slots
 
-    def _folded_pages(self, k_pages: torch.Tensor, v_pages: torch.Tensor) -> SpyrePagedKVCache:
-        """The cache as [pages * kv_head, block_size, head_size]; free under this layout."""
-        if self._folded is None:
-            shape = (k_pages.shape[0] * k_pages.shape[1], k_pages.shape[2], k_pages.shape[3])
-            self._folded = SpyrePagedKVCache(k_pages.view(shape), v_pages.view(shape))
-        return self._folded
-
-    def _kv_row_pool(self, num_pages: int, device: torch.device) -> torch.Tensor:
-        """Every page's rows in the folded cache, for the decode kernel to gather from.
-
-        A page's rows are ``page * num_kv_heads + kv``. The kernel gathers
-        them out of this pool rather than reading a per-block table, which also settles the
-        question the unrolled walk had to work around: an index argument that is a row of
-        a stacked table loses its layout (torch-spyre#3851,
-        test_spyre_scatter_index_row_of_2d_table), and an in-graph slice of a stacked table
-        gathers the wrong rows at that shape (test_spyre_in_graph_slice_of_stacked_kv_row_index).
-        One pool serves every block.
-
-        Pure cache geometry, so it is built once rather than per step, unlike the index
-        tables -- which retires one H2D transfer per active block per sequence per step.
-
-        Uploaded page-outermost, as the gather needs it (torch-spyre#3705).
-        """
-        if self._kv_row_pool_device is None:
-            rows = torch.arange(num_pages * self.num_kv_heads, dtype=torch.int32)
-            layout = (
-                temporary_chunk_major_page_index_layout(num_pages, self.num_kv_heads)
-                if device.type == "spyre"
-                else None
-            )
-            self._kv_row_pool_device = convert(
-                rows.reshape(num_pages, self.num_kv_heads, 1), device=device, device_layout=layout
-            )
-        return self._kv_row_pool_device
-
     def prepare_kv_scales(self, layer: AttentionLayer | None) -> None:
         """Read the layer's float8 KV scales as floats (a [1] tensor fails torch-spyre's
         pointwise layout pass). The runner calls it at load and after a reload."""
@@ -2035,62 +2276,44 @@ class SpyreAttentionImpl(AttentionImpl[SpyreAttentionMetadata]):
     ) -> None:
         # Spyre-lowering shapes drive several structural choices here: K/V/q keep
         # (entries, KV) as the two batch axes lower_bmm allows; for_each_tile keeps
-        # each chunk block-major to avoid an int32 index relayout; and the result
-        # scatter is a single contiguous copy_ at offset 0, valid because the decode
-        # prefix's query rows are range(num_decode_seqs) (asserted in the builder).
+        # each chunk block-major to avoid an int32 index relayout; and the kernel writes
+        # decode row i to staging row i, valid because the decode prefix's query rows are
+        # range(num_decode_seqs) (asserted in the builder).
         b_seqs = attn_metadata.padded_num_seqs
         blocks_per_chunk = attn_metadata.blocks_per_chunk
-        num_decode_seqs = attn_metadata.num_decode_seqs
-        num_heads = self.num_heads
-        head_size = self.head_size
         block_size = attn_metadata.block_size
 
         assert b_seqs is not None and blocks_per_chunk is not None
         assert attn_metadata.rep_row_ids_dev is not None
         assert attn_metadata.chunk_page_ids_dev is not None
         assert attn_metadata.mask_by_chunk_dev is not None
+        assert (attn_metadata.shared_slot_seqs is None) == (attn_metadata.slot_onehot_dev is None)
+        # The kernel's store writes out[:out_rows] -- the seq bucket or the shared-slot rows,
+        # not the real count -- into the staging buffers warmup recorded with.
+        q_staging, _ = self._staging_buffers(query_dev.device)
+        assert query_dev is q_staging, "batched decode runs on the staging buffers only"
+        assert output.shape == q_staging.shape and output.dtype == q_staging.dtype
 
-        # The kernel's store writes out[:b_seqs] -- its num_seqs parameter receives
-        # b_seqs, not the real count -- so the destination needs that many rows and a
-        # plain offset-0 layout; the scatter below covers every other case, including
-        # a query buffer narrower than the seq bucket. Re-checked per call: vLLM hands
-        # out a fresh buffer per layer.
-        store_out = (
-            query_dev.shape[0] >= b_seqs
-            and output.shape[0] >= b_seqs
-            and output.dtype == query_dev.dtype
-            and output.storage_offset() == 0
-            and output.is_contiguous()
-        )
-        result = self._run_batched_decode(
+        self._run_batched_decode(
             query_dev,
             attn_metadata.rep_row_ids_dev,
             k_pages,
             v_pages,
             attn_metadata.chunk_page_ids_dev,
             attn_metadata.mask_by_chunk_dev,
+            attn_metadata.chunk_range,
             b_seqs,
             blocks_per_chunk,
             block_size,
-            output if store_out else None,
+            output,
+            attn_metadata.slot_onehot_dev,
         )
-        if store_out:
-            return
-
-        # The decode prefix's query rows are range(num_decode_seqs), so the scatter
-        # is a contiguous prefix write at (0, 0). Neither per-row
-        # slice-assign (spyre::copy_from_d2d specialises on (src_off, dst_off)
-        # via @compile_once and can return a stale binary) nor eager index_copy_
-        # (rejects the int32 row index) is safe here.
-        result_flat = result.reshape(b_seqs, num_heads, head_size)
-        src_block = result_flat[:num_decode_seqs].clone()
-        output[:num_decode_seqs].copy_(src_block)
 
     def _grouped_decode_preconditions_met(
         self, attn_metadata: "SpyreAttentionMetadata", kv_pages: torch.Tensor
     ) -> bool:
         groups = attn_metadata.decode_groups
-        if groups is None or not self._batched_decode_supported(kv_pages.device):
+        if groups is None:
             return False
         # The recorder's bound, per group (torch-spyre#4033).
         return all(g.padded_num_seqs * g.blocks_per_chunk < kv_pages.shape[0] for g in groups)
@@ -2108,7 +2331,7 @@ class SpyreAttentionImpl(AttentionImpl[SpyreAttentionMetadata]):
         _, out_staging = self._staging_buffers(device)
         group_out = self._group_staging
         assert group_out is not None
-        store = output if output is out_staging else out_staging
+        assert output is out_staging, "grouped decode runs on the staging buffers only"
         for group in attn_metadata.decode_groups:
             if group.metadata is None:
                 group.metadata = replace(
@@ -2123,21 +2346,24 @@ class SpyreAttentionImpl(AttentionImpl[SpyreAttentionMetadata]):
                     chunk_page_ids_dev=None,
                     mask_by_chunk_cpu=group.mask_by_chunk_cpu,
                     mask_by_chunk_dev=None,
+                    chunk_range=group.chunk_range,
+                    shared_slot_seqs=group.shared_slot_seqs,
+                    slot_onehot_cpu=group.slot_onehot_cpu,
+                    slot_onehot_dev=None,
                     decode_groups=None,
                 )
                 self._mirror_batched_decode_indices(group.metadata, device)
                 group.rows_dev = convert(
-                    self._group_store_rows(group.rows_cpu.tolist(), group.padded_num_seqs),
+                    self._group_store_rows(
+                        group.rows_cpu.tolist(), group.shared_slot_seqs or group.padded_num_seqs
+                    ),
                     device=device,
                 )
             self._run_batched_decode_dispatch(
                 query_dev, k_pages, v_pages, group.metadata, group_out
             )
             assert group.rows_dev is not None
-            _scatter_rows_compiled(store, group.rows_dev, group_out)
-        if store is not output:
-            num_decode_seqs = attn_metadata.num_decode_seqs
-            output[:num_decode_seqs].copy_(store[:num_decode_seqs].clone())
+            _scatter_rows_compiled(output, group.rows_dev, group_out)
 
     def _group_store_rows(self, rows: list[int], padded_num_seqs: int) -> torch.Tensor:
         # Padded to the seq bucket so the store compiles once per bucket. Padding writes the
@@ -2153,14 +2379,9 @@ class SpyreAttentionImpl(AttentionImpl[SpyreAttentionMetadata]):
         assert attn_metadata.chunk_page_ids_cpu is not None
         assert attn_metadata.mask_by_chunk_cpu is not None
         attn_metadata.rep_row_ids_dev = convert(attn_metadata.rep_row_ids_cpu, device=device)
-        if not tile_loop.USE_FOR_EACH_TILE:
-            attn_metadata.chunk_page_ids_dev = convert(
-                attn_metadata.chunk_page_ids_cpu, device=device
-            )
-            attn_metadata.mask_by_chunk_dev = convert(
-                attn_metadata.mask_by_chunk_cpu, device=device
-            )
-            return
+        if attn_metadata.shared_slot_seqs is not None:
+            assert attn_metadata.slot_onehot_cpu is not None
+            attn_metadata.slot_onehot_dev = convert(attn_metadata.slot_onehot_cpu, device=device)
         # TEMPORARY until torch-spyre#4603 is validated: each page ID gets its own
         # stick. Preserve the CPU metadata shapes used by the recorder and dispatch.
         b = attn_metadata.padded_num_seqs
@@ -2174,15 +2395,33 @@ class SpyreAttentionImpl(AttentionImpl[SpyreAttentionMetadata]):
             .to(torch.int32)
             .contiguous()
         )
-        attn_metadata.chunk_page_ids_dev = idx.to(  # ty: ignore[no-matching-overload]
-            device, device_layout=temporary_chunk_major_page_index_layout(c, e)
+        mask = attn_metadata.mask_by_chunk_cpu.reshape(
+            c, bpc, b, *attn_metadata.mask_by_chunk_cpu.shape[2:]
         )
-        attn_metadata.mask_by_chunk_dev = convert(
-            attn_metadata.mask_by_chunk_cpu.reshape(
-                c, bpc, b, *attn_metadata.mask_by_chunk_cpu.shape[2:]
-            ),
-            device=device,
+        chunk_range = attn_metadata.chunk_range
+        # CPU unit tests run this path too, and only a copy to Spyre takes `dynamic=`.
+        if chunk_range is not None and device.type == "spyre":
+            # Both tensors get a layout with the chunk axis outermost on the device. The
+            # buffer is reserved for chunk_range["max"] chunks, this batch's chunks are its
+            # first rows, and only those rows are copied. In torch-spyre's default layout
+            # the mask's chunks would be spread through the buffer, and copying part of such
+            # a buffer is slower than copying all of it (torch-spyre#6026).
+            idx_layout = temporary_chunk_major_page_index_layout(chunk_range["max"], e)
+            mask_layout = row_outermost_layout((chunk_range["max"], *mask.shape[1:]), mask.dtype)
+            # The mask's last dim is block_size, a multiple of 64, so it is whole sticks.
+            assert mask_layout is not None
+            dynamic = {0: chunk_range}
+            attn_metadata.chunk_page_ids_dev = idx.to(  # ty: ignore[no-matching-overload]
+                device, dynamic=dynamic, device_layout=idx_layout
+            )
+            attn_metadata.mask_by_chunk_dev = mask.to(  # ty: ignore[no-matching-overload]
+                device, dynamic=dynamic, device_layout=mask_layout
+            )
+            return
+        attn_metadata.chunk_page_ids_dev = convert(
+            idx, device=device, device_layout=temporary_chunk_major_page_index_layout(c, e)
         )
+        attn_metadata.mask_by_chunk_dev = convert(mask, device=device)
 
     def _run_batched_decode(
         self,
@@ -2192,13 +2431,15 @@ class SpyreAttentionImpl(AttentionImpl[SpyreAttentionMetadata]):
         v_pages: torch.Tensor,
         chunk_index_tables: torch.Tensor,
         mask_by_chunk: torch.Tensor,
+        chunk_range: DynamicRange | None,
         b_seqs: int,
         blocks_per_chunk: int,
         block_size: int,
-        out: torch.Tensor | None,
-    ) -> torch.Tensor:
+        out: torch.Tensor,
+        slot_onehot: torch.Tensor | None = None,
+    ) -> None:
         scale, v_scale = self._read_scales()
-        return _run_with_capped_cores(
+        _run_with_capped_cores(
             b_seqs * blocks_per_chunk * self.num_kv_heads,
             self._decode_fn,
             query=query_dev,
@@ -2207,6 +2448,7 @@ class SpyreAttentionImpl(AttentionImpl[SpyreAttentionMetadata]):
             v_pages=v_pages,
             chunk_page_ids=chunk_index_tables,
             mask_by_chunk=mask_by_chunk,
+            chunk_range=chunk_range,
             scale=scale,
             num_seqs=b_seqs,
             blocks_per_chunk=blocks_per_chunk,
@@ -2218,6 +2460,7 @@ class SpyreAttentionImpl(AttentionImpl[SpyreAttentionMetadata]):
             out=out,
             v_scale=v_scale,
             sinks=self._device_sinks(query_dev.device),
+            slot_onehot=slot_onehot,
         )
 
     def build_index_tables(
@@ -2226,8 +2469,15 @@ class SpyreAttentionImpl(AttentionImpl[SpyreAttentionMetadata]):
         """Per sequence, the device index table this impl's kernel gathers pages with."""
         tables_cpu = attn_metadata.page_index_tables_cpu
         assert tables_cpu is not None, "page_index_tables_cpu must come from the builder"
-        # Fresh offset-0 allocations (torch-spyre#3770).
-        return [convert(table, device=device) for table in tables_cpu]
+        tables = []
+        for s, table in enumerate(tables_cpu):
+            page_range = attn_metadata.seq_page_range(s)
+            if page_range is not None:
+                tables.append(_to_device_with_page_range(table, page_range, device))
+            else:
+                # Fresh offset-0 allocations (torch-spyre#3770).
+                tables.append(convert(table, device=device))
+        return tables
 
     def index_tables(self, attn_metadata: "SpyreAttentionMetadata", device: torch.device) -> list:
         """`build_index_tables`, memoized so only the step's first layer pays for it."""
@@ -2244,72 +2494,44 @@ class SpyreAttentionImpl(AttentionImpl[SpyreAttentionMetadata]):
         index_table: torch.Tensor,
         mask_stack: torch.Tensor,
         num_blocks: int,
+        page_range: DynamicRange | None,
         padded_query_len: int,
-        out: torch.Tensor | None,
+        out: torch.Tensor,
     ) -> torch.Tensor:
-        # The kernels index `row_table` whole rather than slicing it to padded_query_len,
+        # The kernel indexes `row_table` whole rather than slicing it to padded_query_len,
         # so a wrong width is a shape mismatch at trace time — a surprise compile in the
         # serving path.
         assert row_table.shape == (padded_query_len,), (
             f"row table {tuple(row_table.shape)} must be 1D of padded_query_len {padded_query_len}"
         )
-        # Both kernels tile `index_table` on dim 0, so a short table is a trip-count
+        # The kernel tiles `index_table` on dim 0, so a short table is a trip-count
         # mismatch rather than a shape error.
         assert index_table.shape[0] == num_blocks, (
             f"index table has {index_table.shape[0]} rows for {num_blocks} blocks"
         )
         scale, v_scale = self._read_scales()
-        prefill_fn, decode_fn = self._page_attn_fns(query.device)
-        # Beyond one query token the page transfer LX residency saves is amortised over every
-        # query row, and the unrolling it costs is not.
-        if padded_query_len > 1:
-            return _run_with_capped_cores(
-                self.num_kv_heads * padded_query_len,
-                prefill_fn,
-                query=query,
-                query_row_index=row_table,
-                k_pages=k_pages,
-                v_pages=v_pages,
-                page_index_table=index_table,
-                mask_stack=mask_stack,
-                scale=scale,
-                num_blocks=num_blocks,
-                padded_query_len=padded_query_len,
-                num_heads=self.num_heads,
-                num_kv_heads=self.num_kv_heads,
-                head_size=self.head_size,
-                logits_soft_cap=self.logits_soft_cap,
-                out=out,
-                v_scale=v_scale,
-                sinks=self._device_sinks(query.device),
-                page_group=_prefill_page_group(num_blocks, self.num_heads, self.head_size),
-            )
-
-        k_folded, v_folded = self._folded_pages(k_pages, v_pages)
-        kv_row_pool = self._kv_row_pool(k_pages.shape[0], query.device)
-        # The folded kernel carries num_heads output units; lifting the cap for it
-        # measured no difference, so it is left as is.
         return _run_with_capped_cores(
             self.num_kv_heads * padded_query_len,
-            decode_fn,
+            _page_attn_prefill_compiled,
             query=query,
             query_row_index=row_table,
-            k_pages=k_folded,
-            v_pages=v_folded,
+            k_pages=k_pages,
+            v_pages=v_pages,
             page_index_table=index_table,
-            kv_row_pool=kv_row_pool,
             mask_stack=mask_stack,
             scale=scale,
-            num_blocks=num_blocks,
+            page_range=page_range,
             padded_query_len=padded_query_len,
             num_heads=self.num_heads,
             num_kv_heads=self.num_kv_heads,
             head_size=self.head_size,
-            block_size=self.block_size,
             logits_soft_cap=self.logits_soft_cap,
             out=out,
             v_scale=v_scale,
             sinks=self._device_sinks(query.device),
+            page_group=_prefill_page_group_for_range(page_range, self.num_heads, self.head_size)
+            if page_range is not None
+            else _prefill_page_group(num_blocks, self.num_heads, self.head_size),
         )
 
     @_record_function("spyre_attn::online_softmax")
@@ -2344,35 +2566,10 @@ class SpyreAttentionImpl(AttentionImpl[SpyreAttentionMetadata]):
         active_block_indices_all = attn_metadata.active_block_indices
         padded_num_blocks = attn_metadata.padded_num_blocks
         aligned_query_lens = attn_metadata.aligned_query_lens
-        # Let the kernel write its output buffer directly, saving a copy per layer.
-        store_out = self._attn_compiled(_target_device)
 
-        num_decode_seqs = attn_metadata.num_decode_seqs
-        batched_done = False
-        if self._grouped_decode_preconditions_met(attn_metadata, k_pages):
-            self._run_grouped_decode(
-                query_dev, k_pages, v_pages, attn_metadata, output, _target_device
-            )
-            if num_decode_seqs == num_seqs:
-                return output
-            batched_done = True
-        elif self._batched_decode_preconditions_met(attn_metadata, k_pages):
-            self._run_batched_decode_dispatch(query_dev, k_pages, v_pages, attn_metadata, output)
-            if num_decode_seqs == num_seqs:
-                return output
-            batched_done = True
-
-        # Past the early return: only the per-sequence loop reads these tables.
-        index_tables = self.index_tables(attn_metadata, _target_device)
-
-        # Past the early return, so a step the batched kernel fully served pays nothing.
-        # Entries are filled at their read site below: in a mixed batch, the decode
-        # prefix was already served by the batched kernel and needs no mask transfer.
-        # Mirrors the batch layout row for row, so the absolute query_start_loc
-        # offsets in the row tables still apply.
+        # Every kernel runs on the staging buffers warmup records with; a query attn_layer
+        # did not stage is copied in, in batch order so query_start_loc offsets apply.
         q_staging, out_staging = self._staging_buffers(_target_device)
-        # attn_layer stages inside the traced graph where it can be; then the
-        # buffers arrive here already staged and both copies are already done.
         pre_staged = query_dev is q_staging
         batch_rows = self.staging_rows
         if not pre_staged:
@@ -2382,9 +2579,28 @@ class SpyreAttentionImpl(AttentionImpl[SpyreAttentionMetadata]):
                 f"{self.staging_rows}; the staging buffers cannot hold it"
             )
             q_staging[:batch_rows] = query_dev
-        # Where this loop writes. With a fused store the kernel writes the staging
-        # buffer and it is copied back once, after the loop.
-        dest = out_staging if store_out else output
+
+        num_decode_seqs = attn_metadata.num_decode_seqs
+        batched_done = False
+        if self._grouped_decode_preconditions_met(attn_metadata, k_pages):
+            self._run_grouped_decode(
+                q_staging, k_pages, v_pages, attn_metadata, out_staging, _target_device
+            )
+            batched_done = True
+        elif self._batched_decode_preconditions_met(attn_metadata, k_pages):
+            self._run_batched_decode_dispatch(
+                q_staging, k_pages, v_pages, attn_metadata, out_staging
+            )
+            batched_done = True
+        if batched_done and num_decode_seqs == num_seqs:
+            if not pre_staged:
+                output.copy_(out_staging[:batch_rows])
+            return output
+
+        # Past the early return: only the per-sequence loop reads these tables.
+        # Entries are filled at their read site below: in a mixed batch, the decode
+        # prefix was already served by the batched kernel and needs no mask transfer.
+        index_tables = self.index_tables(attn_metadata, _target_device)
 
         self._assert_query_fits_staging(max(aligned_query_lens, default=1))
 
@@ -2396,7 +2612,6 @@ class SpyreAttentionImpl(AttentionImpl[SpyreAttentionMetadata]):
             # over sequences or GQA optimization
             q_start = int(query_start_loc[seq_idx].item())
             q_end = int(query_start_loc[seq_idx + 1].item())
-            query_len = q_end - q_start
             kv_len = int(seq_lens[seq_idx].item())
 
             # Restrict to active (non-fully-masked) blocks when sliding window
@@ -2420,19 +2635,22 @@ class SpyreAttentionImpl(AttentionImpl[SpyreAttentionMetadata]):
             if len(active_bs) == 0:
                 # Every KV position is outside every query's window. Attention
                 # over the empty set is undefined; write zeros.
-                dest[q_start:q_end] = 0.0
+                out_staging[q_start:q_end] = 0.0
                 continue
 
             # Wider than the kernel's num_blocks, so its shape is a Dynamo guard the
             # cache key misses. Narrowing belongs before the convert, not here.
             index_table = index_tables[seq_idx]
             mask_stack = _mirror_mask_stack(attn_metadata, seq_idx, _target_device)
-            # Indexed by position within active_bs; a prefix keeps storage_offset 0.
-            mask_stack = mask_stack[: len(active_bs)]
+            page_range = attn_metadata.seq_page_range(seq_idx)
+            # With a page range the stack already has exactly len(active_bs) tiles, and
+            # slicing it would drop the range.
+            if page_range is None:
+                # Indexed by position within active_bs; a prefix keeps storage_offset 0.
+                mask_stack = mask_stack[: len(active_bs)]
             # A short slice here would silently hand the kernel a wrong shape.
             assert mask_stack.shape[0] == len(active_bs)
-            if isinstance(index_table, torch.Tensor):
-                assert index_table.shape[0] == len(active_bs)
+            assert index_table.shape[0] == len(active_bs)
 
             if attn_metadata.query_row_tables is None:
                 attn_metadata.query_row_tables = _build_query_row_tables(
@@ -2449,25 +2667,15 @@ class SpyreAttentionImpl(AttentionImpl[SpyreAttentionMetadata]):
                 index_table,
                 mask_stack,
                 len(active_bs),
+                page_range,
                 aligned_query_lens[seq_idx],
-                out_staging if store_out else None,
+                out_staging,
             )
-
             assert result.dtype == output.dtype
-            if store_out:
-                # The kernel wrote `out_staging` itself; copied back below.
-                continue
-            dest[q_start:q_end] = result[:query_len]
 
-        if store_out and not pre_staged:
-            if batched_done:
-                # Decode rows are already in output; copy only the prefill suffix.
-                prefill_token_start = attn_metadata.num_decode_tokens
-                output[prefill_token_start:batch_rows].copy_(
-                    out_staging[prefill_token_start:batch_rows]
-                )
-            else:
-                output.copy_(out_staging[:batch_rows])
+        # The kernels wrote `out_staging`; copy it back once.
+        if not pre_staged:
+            output.copy_(out_staging[:batch_rows])
 
         return output
 

@@ -28,22 +28,15 @@ if TYPE_CHECKING:
     # Declarations so type checkers and IDEs resolve the lazily-provided
     # module attributes. Keep in sync with ``environment_variables``.
     SPYRE_DEVICES: str | None = None
-    SPYRE_MODEL_RUNNER: str = "v1"
     SPYRE_MRV2_KERNELS: str = "host"
     SPYRE_COMPILE_GRANULARITY: str = "block"
     SPYRE_COMPILE_GUARD: str = "warn"
     SPYRE_ATTN_PROFILING: bool = False
-    SPYRE_ATTN_RECORD: bool = True
-    SPYRE_ATTN_FOR_EACH_TILE: bool = True
-    SPYRE_ATTN_KV_BUCKETS: str | None = None
-    SPYRE_ATTN_KV_LADDER: str = "pow2"
-    SPYRE_ATTN_KV_LADDER_LARGE_BATCH: str | None = None
-    SPYRE_ATTN_LARGE_BATCH_MIN_SEQS: int = 16
     SPYRE_ATTN_QUERY_BUCKETS: str | None = None
     SPYRE_ATTN_NUM_SEQS_BUCKETS: str | None = None
     SPYRE_ATTN_MAX_CORES: int = 0
-    SPYRE_BATCHED_DECODE: bool = True
     SPYRE_JAGGED_DECODE: bool = True
+    SPYRE_ATTN_SHARED_SLOT_MAX_CHUNKS: int = 32
     SPYRE_BLOCKED_TRANSPOSE: bool = True
     SPYRE_KERNEL_CACHE: bool = False
     SPYRE_LOGITS_CPU_GATHER: bool = False
@@ -54,6 +47,7 @@ if TYPE_CHECKING:
     SPYRE_MOE_IMPL: str = "current"
     SPYRE_NUM_CPUS: int = 0
     SPYRE_UPDATE_THREAD_CONFIG: bool = True
+    SPYRE_VISION_BLOCKS_PER_STEP: int = 0
 
 _cache: dict[str, Any] = {}
 
@@ -63,14 +57,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Comma-separated Spyre device indices to run on, mapping each tensor-parallel
     # local rank to a physical card. Unset lets the runtime pick the default device(s).
     "SPYRE_DEVICES": lambda: os.getenv("SPYRE_DEVICES"),
-    # Which model runner the worker uses:
-    #  - "v1": the V1 runner (default)
-    #  - "v2": the Model Runner V2 port (#906), in bring-up
-    "SPYRE_MODEL_RUNNER": lambda: os.getenv("SPYRE_MODEL_RUNNER") or "v1",
-    # What runs MRV2's Triton kernels under SPYRE_MODEL_RUNNER=v2:
+    # What runs Model Runner V2's (MRV2's) Triton kernels:
     #  - "host": the csrc/ host ops kernels.bind() puts in their place; vLLM never
     #    sees Triton (default, every arch)
-    #  - "triton": upstream's kernels on triton-cpu (x86 only; the parity reference)
+    #  - "triton": upstream's kernels on triton-cpu (x86 only; the parity reference,
+    #    installed by the opt-in triton-cpu dependency group)
     "SPYRE_MRV2_KERNELS": lambda: os.getenv("SPYRE_MRV2_KERNELS") or "host",
     # Granularity of the decoder's torch.compile graph:
     #  - "block": compile one transformer block at a time (default)
@@ -91,27 +82,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # spans for kineto trace capture. Off by default: profiled runs are not
     # wall-clock comparable.
     "SPYRE_ATTN_PROFILING": lambda: bool(int(os.getenv("SPYRE_ATTN_PROFILING", "0"))),
-    # When "1" (default), pre-compile every attention variant the run can need during
-    # warmup, so no request pays an Inductor compile mid-serving. "0" falls back to
-    # compiling each variant lazily on first use.
-    "SPYRE_ATTN_RECORD": lambda: bool(int(os.getenv("SPYRE_ATTN_RECORD", "1"))),
-    # When "1", paged attention walks KV pages and batched decode walks logical
-    # block chunks with torch-spyre's `for_each_tile`, so each traced graph holds
-    # one loop body. Enabled by default; "0" runs the same bodies under Python loops.
-    "SPYRE_ATTN_FOR_EACH_TILE": lambda: bool(int(os.getenv("SPYRE_ATTN_FOR_EACH_TILE", "1"))),
-    # Comma-separated kv_len buckets to record, unset uses the SPYRE_ATTN_KV_LADDER preset.
-    "SPYRE_ATTN_KV_BUCKETS": lambda: os.getenv("SPYRE_ATTN_KV_BUCKETS"),
-    # Named KV bucket ladder: pow2 (default), 8_5, 4_3, 9_8 or uniform.
-    "SPYRE_ATTN_KV_LADDER": lambda: os.getenv("SPYRE_ATTN_KV_LADDER") or "pow2",
-    # A denser preset for batched decode at SPYRE_ATTN_LARGE_BATCH_MIN_SEQS sequences or
-    # more, unioned with SPYRE_ATTN_KV_LADDER. Unset keeps one ladder for every batch size;
-    # rejected together with SPYRE_ATTN_KV_BUCKETS.
-    "SPYRE_ATTN_KV_LADDER_LARGE_BATCH": lambda: (
-        os.getenv("SPYRE_ATTN_KV_LADDER_LARGE_BATCH") or None
-    ),
-    "SPYRE_ATTN_LARGE_BATCH_MIN_SEQS": lambda: int(
-        os.getenv("SPYRE_ATTN_LARGE_BATCH_MIN_SEQS") or "16"
-    ),
     # Comma-separated query_len buckets to record, unset uses the default buckets
     # [1] + multiples of min(512, max_num_batched_tokens) up to max_num_batched_tokens.
     "SPYRE_ATTN_QUERY_BUCKETS": lambda: os.getenv("SPYRE_ATTN_QUERY_BUCKETS"),
@@ -121,11 +91,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Core cap for the attention compile only, leaving the rest of the model on all 32.
     # "0" (default) lets the LX path pick its own cap and leaves the others uncapped.
     "SPYRE_ATTN_MAX_CORES": lambda: int(os.getenv("SPYRE_ATTN_MAX_CORES", "0")),
-    # When "1" (default), enables the batched multi-sequence decode kernel.
-    "SPYRE_BATCHED_DECODE": lambda: bool(int(os.getenv("SPYRE_BATCHED_DECODE", "1"))),
     # When "1" (default), a decode batch spanning several KV buckets runs one batched
     # dispatch per bucket group instead of padding every sequence to the longest.
     "SPYRE_JAGGED_DECODE": lambda: bool(int(os.getenv("SPYRE_JAGGED_DECODE", "1"))),
+    # The most chunks, the for_each_tile loop count, one shared-slot batched decode call runs:
+    # "32" by default. A shorter range costs every launch less host time; a batch needing more
+    # chunks runs as several calls. Raised to what one max_model_len sequence needs if it is
+    # below. "0" or below: no cap, the range reaches what max_num_seqs sequences at
+    # max_model_len need, so a batch never splits.
+    "SPYRE_ATTN_SHARED_SLOT_MAX_CHUNKS": lambda: int(
+        os.getenv("SPYRE_ATTN_SHARED_SLOT_MAX_CHUNKS", "32")
+    ),
     # When "1" (default), build each linear layer's transposed weight on the host in
     # blocks of source rows. A plain `w.t().contiguous()` copies on one thread; the
     # blocked copy runs on torch's CPU threads and cuts model load time. Bit-identical.
@@ -166,6 +142,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # friends) to the detected budget to avoid thread oversubscription in
     # CPU-limited containers. Set to "0" to leave them untouched and only warn.
     "SPYRE_UPDATE_THREAD_CONFIG": lambda: bool(int(os.getenv("SPYRE_UPDATE_THREAD_CONFIG", "1"))),
+    # Experimental. Vision encoder blocks run per engine step while other requests are
+    # running, so an image's encoder pass spreads over several steps instead of stalling
+    # every running decode for its whole length. The image's prefill waits until its pass
+    # completes. "0" (default) encodes each image in one step. Compiled vision towers
+    # (SpyreVisionEncoderMixin) only.
+    "SPYRE_VISION_BLOCKS_PER_STEP": lambda: int(os.getenv("SPYRE_VISION_BLOCKS_PER_STEP", "0")),
 }
 # --8<-- [end:env-vars-definition]
 

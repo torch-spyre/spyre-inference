@@ -18,23 +18,40 @@ bias-free SiLU and GELU experts; upstream's other expert semantics remain
 available through `current`.
 
 Prefill uses `512 * ceil(E/K)` as the maximum chunk size (8192 at E=128, K=8).
-Each chunk packs per-expert token ids and weights, appends a zero input row and
-a sink output row, and uses `for_each_tile` for chunk, expert, and token-tile
-loops. The inner trip count reads the FP32 rounded count tensor on device;
-bounded symbolic narrowing exposes it to the shape-derived loop API. The
-gather/add/scatter carry is functional to satisfy the loop's no-alias contract.
+The revised list build scans membership per expert, adds expert bases, and
+selects top-k **address values** per token. It scatters only `Tq*K` token sticks
+into expert-major lists initialized with pad token `Tq`. Weights stay in
+token-major `[Tq+16,E,64]` df16 sticks and are gathered per tile. Selected ids
+from the router preserve K finite keys even when a selected weight underflows
+to zero. Padding rows retain unique K-selected ids and zero weights.
+
+A zero input row and sink output row handle unused token slots.
+`for_each_tile` implements chunk, expert, and token-tile loops. The inner loop
+uses `active_count` with the FP32 tile count and static capacity `Tq/512`.
+The gather/add/scatter carry is functional to satisfy the no-alias contract.
 Decode uses `Gather` tile specifications for indirect expert weights and
 routing-weight columns, running the full batch once per selected expert.
 
-The new scan/count ops are called directly. This code supplies no replacement
-kernels and performs no manual unstaggering or index-to-address conversion.
+The scan/count APIs are called directly, using keyword arguments:
+`non_zero_pos_to_idx(x, dim=0, padval=-inf)` and
+`count_non_zero_div_ceil(x, divisor=512, dim=0)` for prefill. Decode scans
+along experts with `padval=E` and counts with `divisor=1`. This code supplies
+no replacement kernels and performs no manual unstaggering or index-to-address conversion.
 Dummy fp32 stick dimensions have 32 elements. The `aten.scatter` boundary casts
 scan positions to logical int64 indices, which Spyre stores as int32.
 
-The paths are for compiler bring-up: device-value trip counts and several
-packing/indirect-access layouts are still unsupported in the tested stack.
-The detailed report and standalone stage probe in the development workspace
-are under `/mnt/devel/inductor_src/analysis/moe-rfc48/`.
+The paths are for compiler bring-up. On the already compiled `sentient/deeptools`
+with torch-spyre scan/count PRs #6627/#6815 and selected layout/loop/scatter
+fixes, scan, count, the router, device-loaded trip counts, and an isolated FFN
+tile execute. Full sparse prefill and decode still encounter layout/loop gaps.
+PR #6627 rejects scan dimensions above 2048, blocking the target 8192-token chunk.
+An FP16-to-FP32 conversion feeding scan also misplaces expert lanes at 512
+tokens on this stack; an independent FP32-input scan passes. Packing and nested
+prefill loops encounter broadcast/layout/kernel-body rejections. Decode fails
+while expanding the expert-selection vector, before its expert loop runs.
+The report and real device probes are under
+`/mnt/devel/inductor_src/analysis/moe-rfc48-20261202/`; the older directory
+`analysis/moe-rfc48/` records a different stack.
 
 TP expert sharding and reduction remain owned by vLLM. Gemma4 normalizes dense
 and routed outputs separately, so its existing separate reductions must remain

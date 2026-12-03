@@ -23,6 +23,7 @@ import io
 import sys
 
 import pytest
+import torch
 from spyre_testing_plugin.pytest_plugin import spyre_device_count
 
 # Pixtral vision encoder + multimodal projector + Ministral-3 text decoder.
@@ -159,12 +160,11 @@ def test_single_image_prompt_produces_output(monkeypatch):
 @pytest.mark.uses_subprocess
 @pytest.mark.e2e_smoke
 def test_two_image_prompt_produces_output():
-    """Two images make the vision mask non-trivial: the `cu_seqlens`-derived
-    block-diagonal mask must actually block cross-image attention, not collapse to a
-    single full-range block.
+    """Two images per prompt: the encoder runs once per image, and both images' tokens
+    reach the decoder.
 
-    Eager only: the mask is built on CPU either way, so a compiled twin would cost a
-    graph build for no new coverage.
+    Eager only: the compiled one-call-per-image path is covered on the card by
+    `test_compiled_manager_runs_one_call_per_image_on_spyre`.
     """
     if spyre_device_count() == 0:
         pytest.skip("Spyre device not available")
@@ -207,6 +207,73 @@ def test_gemma4_single_image_prompt_produces_output(monkeypatch):
 @pytest.mark.multimodal
 @pytest.mark.gemma4_vision
 @pytest.mark.uses_subprocess
+@pytest.mark.timeout(3600)
+def test_gemma4_sliced_vision_pass_matches_one_shot(monkeypatch):
+    """With SPYRE_VISION_BLOCKS_PER_STEP, an image arriving behind a decode is encoded over
+    several steps, through graphs compiled at warmup, to what one encoder call gives.
+
+    The CPU tests use a fake tower in one process; this checks the plan's trip to the worker
+    and the pass's activations held on the card between steps.
+    """
+    _skip_without_gemma4()
+    monkeypatch.setenv("VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS", "36000")
+    monkeypatch.setenv("SPYRE_COMPILE_GUARD", "error")
+    monkeypatch.setenv("SPYRE_VISION_BLOCKS_PER_STEP", "4")
+    # One prefill per step, so the text request is decoding by the time the image is scanned.
+    monkeypatch.setenv("SPYRE_MAX_NUM_PARTIAL_PREFILLS", "1")
+    # collective_rpc ships the probes below to the engine process with cloudpickle.
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+    from vllm import SamplingParams
+
+    def record_slices(worker):
+        manager = worker.model_runner.model_state.encoder_runner.cudagraph_manager
+        manager.advances, manager.finished = 0, []
+        run_slices, finish_item = manager.run_slices, manager.finish_item
+
+        def recording_run(slices, device):
+            manager.advances += sum(n is not None for n in slices.run.values())
+            return run_slices(slices, device)
+
+        def recording_finish(state, mm_kwargs):
+            output = finish_item(state, mm_kwargs)
+            (one_shot,) = manager.execute(mm_kwargs)
+            # Compared here: tensors come back from collective_rpc as strings.
+            try:
+                torch.testing.assert_close(output.cpu(), one_shot.cpu())
+                manager.finished.append(None)
+            except AssertionError as mismatch:
+                manager.finished.append(str(mismatch))
+            return output
+
+        manager.run_slices, manager.finish_item = recording_run, recording_finish
+
+    def recorded_slices(worker):
+        manager = worker.model_runner.model_state.encoder_runner.cudagraph_manager
+        return manager.advances, manager.finished
+
+    llm = _llm(
+        False, max_num_seqs=2, model=GEMMA4_MODEL, config_format="hf", revision=GEMMA4_REVISION
+    )
+    llm.collective_rpc(record_slices)
+    outputs = llm.chat(
+        [_conversation(), _conversation(_synthetic_image_data_uri())],
+        [
+            # Long enough to keep decoding until the image's pass finishes.
+            SamplingParams(max_tokens=64, temperature=0.0),
+            SamplingParams(max_tokens=MAX_TOKENS, temperature=0.0),
+        ],
+    )
+
+    assert all(o.outputs[0].text.strip() for o in outputs), "empty generation"
+    ((advances, finished),) = llm.collective_rpc(recorded_slices)
+    assert advances > 0, "the image was encoded in one step, not sliced"
+    (mismatch,) = finished
+    assert mismatch is None, mismatch
+
+
+@pytest.mark.multimodal
+@pytest.mark.gemma4_vision
+@pytest.mark.uses_subprocess
 # Cold cache: ~30min of decoder warmup, then six vision budgets compile at ~5min each.
 @pytest.mark.timeout(7200)
 def test_gemma4_request_max_soft_tokens_replays_warmed_budgets(monkeypatch):
@@ -222,8 +289,15 @@ def test_gemma4_request_max_soft_tokens_replays_warmed_budgets(monkeypatch):
     monkeypatch.setenv("SPYRE_MAX_NUM_PARTIAL_PREFILLS", "2")
     from vllm import SamplingParams
 
+    def encoder_graph_manager(worker):
+        runner = worker.model_runner
+        if hasattr(runner, "encoder_cudagraph_manager"):
+            return runner.encoder_cudagraph_manager
+        # The V2 runner keeps it on the model state's encoder runner.
+        return runner.model_state.encoder_runner.cudagraph_manager
+
     def record_encoder_calls(worker):
-        manager = worker.model_runner.encoder_cudagraph_manager
+        manager = encoder_graph_manager(worker)
         manager.calls = []
         execute = manager._execute_local
 
@@ -235,7 +309,7 @@ def test_gemma4_request_max_soft_tokens_replays_warmed_budgets(monkeypatch):
         return manager.graph_hits, manager.graph_misses
 
     def encoder_calls(worker):
-        manager = worker.model_runner.encoder_cudagraph_manager
+        manager = encoder_graph_manager(worker)
         return manager.calls, manager._pack_tokens, manager.graph_hits, manager.graph_misses
 
     llm = _llm(

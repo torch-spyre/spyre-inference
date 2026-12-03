@@ -494,20 +494,21 @@ class TestDynamicChunks:
 @pytest.mark.parametrize(
     ("blocks", "chunks", "slots"),
     [
-        ([256] * 3, 26, [12, 10, 10]),
-        ([256] * 5, 43, [8] + [6] * 4),
-        ([256] * 10, 86, [5] + [3] * 9),
+        ([256] * 3, 26, [11, 11, 10]),
+        ([256] * 5, 43, [7, 7, 6, 6, 6]),
+        ([256] * 10, 86, [4, 4] + [3] * 8),
+        ([13] * 5, 3, [7, 7, 6, 6, 6]),
         ([235, 5, 5, 5, 5], 9, [28, 1, 1, 1, 1]),
         ([256] + [8] * 31, 256, [1] * 32),
         ([3], 1, [3]),
         ([33], 2, [32]),
         # The spare slots go to the 4-block sequences (4 chunks), not the 6-block one (3).
-        ([6] + [4] * 16, 4, [2, 4, 4, 4, 4, 3] + [1] * 11),
+        ([6] + [4] * 16, 4, [2] + [2] * 14 + [1] * 2),
     ],
 )
 def test_share_block_slots_takes_the_fewest_chunks(blocks, chunks, slots):
-    """Spare block slots go to the sequences that take the most chunks, at most one per block;
-    the call still takes the fewest chunks, which no assignment of the slots can lower."""
+    """Spare block slots are dealt evenly to the sequences that take all the chunks, at most one
+    per block; the call still takes the fewest chunks, which no slot assignment can lower."""
     assert share_block_slots(blocks, 32) == (chunks, slots)
     assert sum(slots) <= 32 and all(1 <= s <= b for b, s in zip(blocks, slots, strict=True))
     assert max(-(-b // s) for b, s in zip(blocks, slots, strict=True)) == chunks

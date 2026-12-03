@@ -133,9 +133,9 @@ def share_block_slots(blocks: list[int], slots: int) -> tuple[int, list[int]]:
     """The fewest chunks C with ``sum(ceil(b / C)) <= slots``, and each sequence's block slots.
 
     Sequence i takes at least ``ceil(blocks[i] / C)`` consecutive block slots. The slots left
-    over go to the sequences that take the most chunks, most first, up to one slot per block,
-    so each slot still reads at least one real block. Every sequence needs at least one block
-    and one block slot.
+    over are dealt one at a time, round-robin, to the sequences that take all C chunks, the
+    longest first, at most one slot per block so each slot still reads a real block. Every
+    sequence needs at least one block and one block slot.
     """
     assert blocks and min(blocks) >= 1 and len(blocks) <= slots, (blocks, slots)
     lo, hi = -(-sum(blocks) // slots), max(blocks)
@@ -148,13 +148,13 @@ def share_block_slots(blocks: list[int], slots: int) -> tuple[int, list[int]]:
     widths = [-(-b // lo) for b in blocks]
     spare = slots - sum(widths)
     if spare:
-        by_chunks = sorted(
-            range(len(blocks)), key=lambda i: (-(-blocks[i] // widths[i]), blocks[i]), reverse=True
+        longest = sorted(
+            (i for i, b in enumerate(blocks) if -(-b // widths[i]) == lo), key=lambda i: -blocks[i]
         )
-        for i in by_chunks:
-            extra = min(spare, blocks[i] - widths[i])
-            widths[i] += extra
-            spare -= extra
+        while spare and (open_members := [i for i in longest if widths[i] < blocks[i]]):
+            for i in open_members[:spare]:
+                widths[i] += 1
+            spare -= min(spare, len(open_members))
     return lo, widths
 
 

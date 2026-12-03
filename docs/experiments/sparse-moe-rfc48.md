@@ -17,7 +17,9 @@ and keeps full-softmax routing in the logits' dtype. The experiment supports
 bias-free SiLU and GELU experts; upstream's other expert semantics remain
 available through `current`.
 
-Prefill uses `512 * ceil(E/K)` as the maximum chunk size (8192 at E=128, K=8).
+Prefill processes one chunk supplied by the caller, padding its final token tile
+to 512 rows. Prepared token-id capacity is `512 * ceil(E/K)` (8192 at E=128,
+K=8); larger inputs must be chunked by the caller. The MoE graph has no chunk loop.
 The revised list build scans membership per expert, adds expert bases, and
 selects top-k **address values** per token. It scatters only `Tq*K` token sticks
 into expert-major lists initialized with pad token `Tq`. Weights stay in
@@ -26,7 +28,7 @@ from the router preserve K finite keys even when a selected weight underflows
 to zero. Padding rows retain unique K-selected ids and zero weights.
 
 A zero input row and sink output row handle unused token slots.
-`for_each_tile` implements chunk, expert, and token-tile loops. The inner loop
+`for_each_tile` implements the expert and token-tile loops. The inner loop
 uses `active_count` with the FP32 tile count and static capacity `Tq/512`.
 The gather/add/scatter carry is functional to satisfy the no-alias contract.
 Decode uses `Gather` tile specifications for indirect expert weights and
@@ -40,20 +42,21 @@ no replacement kernels and performs no manual unstaggering or index-to-address c
 Dummy fp32 stick dimensions have 32 elements. The `aten.scatter` boundary casts
 scan positions to logical int64 indices, which Spyre stores as int32.
 
-The paths are for compiler bring-up. On the already compiled `sentient/deeptools`
-with torch-spyre scan/count PRs #6627/#6815 and selected layout/loop/scatter
-fixes, scan, count, the router, device-loaded trip counts, and an isolated FFN
-tile execute. Full sparse prefill and decode still encounter layout/loop gaps.
-PR #6627 rejects scan dimensions above 2048, blocking the target 8192-token chunk.
-An FP16-to-FP32 conversion feeding scan also misplaces expert lanes at 512
-tokens on this stack; an independent FP32-input scan passes. Packing and nested
-prefill loops encounter broadcast/layout/kernel-body rejections. Decode fails
-in the int32 expert-id scatter before its expert loop runs. The selection
-source now includes a dummy stick `[B,E,32]` before batch reduction and FP32
-conversion, avoiding the previous FP32 `[E]` to `[E,32]` expansion rejection.
-The report and real device probes are under
-`/mnt/devel/inductor_src/analysis/moe-rfc48-20261202/`; the older directory
-`analysis/moe-rfc48/` records a different stack.
+The paths are for compiler bring-up. The rebuilt `sentient/deeptools` accepts
+current torch-spyre JSON. With scan/count PRs #6627/#6815 and selected
+layout/loop/scatter fixes, independent FP32 scan and both count ops pass at 8192
+tokens. The router, device-loaded trip counts, and an isolated FFN tile execute.
+An FP16-to-FP32 conversion feeding scan still misplaces expert lanes at 512
+tokens, and packing rejects a broadcast stick expression. Nested expert/token
+loops lose the outer accumulator's dependency on the inner result during
+splicing; dead-code elimination removes the FFN, leaving an empty token loop
+that the scheduler rejects. The extra outer chunk loop has been removed.
+Decode fails in the packed int32 expert-id scatter before its expert loop runs.
+Its selection source includes a dummy stick `[B,E,32]` before batch reduction
+and FP32 conversion. Raw FP32 selection readback has a separate native
+stick-pair restriction. The rebuilt-stack report and device probes are under
+`/mnt/devel/inductor_src/analysis/moe-rfc48-rebuilt-20261203-162937/`;
+`analysis/moe-rfc48-20261202/` and `analysis/moe-rfc48/` record historical stacks.
 
 TP expert sharding and reduction remain owned by vLLM. Gemma4 normalizes dense
 and routed outputs separately, so its existing separate reductions must remain

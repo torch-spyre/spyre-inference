@@ -504,11 +504,17 @@ def _dispatch_recorder(monkeypatch, fail_on=None):
             calls.append((name, fn.__name__))
             if name == fail_on:
                 raise RuntimeError("region blew up")
-            return torch.zeros(args[1].shape[0] if name == "gathered_batch" else 1)
+            return torch.zeros(args[1].shape if name == "gathered_tokens" else 1)
 
         return run
 
     monkeypatch.setattr(moe_module, "_region", fake_region)
+    # Staging declares device buffers; the recorder only checks the dispatch.
+    monkeypatch.setattr(
+        moe_module,
+        "_token_stage",
+        lambda device, dtype, row, max_tokens: torch.zeros(max_tokens, *row),
+    )
     monkeypatch.setattr(moe_module, "_compiler_scopes", lambda: (nullcontext(), nullcontext()))
     monkeypatch.setattr(moe_module, "_name_persistent_dims", lambda *args: None)
     monkeypatch.setattr(moe_module, "_reset_named_dims", lambda: resets.append(1))
@@ -541,21 +547,24 @@ def _apply(layer, tokens):
     return method.apply_monolithic(layer, torch.zeros(tokens, HIDDEN), torch.zeros(tokens, EXPERTS))
 
 
-def test_single_token_dispatches_to_the_gathered_form(monkeypatch):
-    """One token takes the gathered region, whose combine is the only legal layout there."""
+@pytest.mark.parametrize("tokens", [1, 3])
+def test_a_small_batch_uses_the_token_loop(monkeypatch, tokens):
+    """Up to the bound, one token or several, the batch runs the one token-loop graph."""
+    monkeypatch.setenv("SPYRE_MOE_GATHERED_MAX_TOKENS", "4")
     calls, resets = _dispatch_recorder(monkeypatch)
-    _apply(_dispatch_layer("full_softmax"), tokens=1)
-    assert calls == [("gathered", "_gathered")]
+    out = _apply(_dispatch_layer("full_softmax"), tokens=tokens)
+    assert calls == [("gathered_tokens", "_gathered_token_loop")]
+    assert out.shape == (tokens, HIDDEN), "the loop's rows must come back as one batch"
     assert resets == [], "the gathered form declares no persistent dims to reset"
 
 
-def test_a_small_batch_uses_the_compiled_gathered_loop(monkeypatch):
-    """Below the bound the packed batch is handled by one compiled gathered loop."""
-    monkeypatch.setenv("SPYRE_MOE_GATHERED_MAX_TOKENS", "4")
+def test_a_single_token_whose_row_is_not_stick_addressable_takes_the_gathered_form(monkeypatch):
+    """A row narrower than a stick cannot be staged; one such token keeps the per-row region."""
     calls, resets = _dispatch_recorder(monkeypatch)
-    out = _apply(_dispatch_layer("full_softmax"), tokens=3)
-    assert calls == [("gathered_batch", "_gathered_tokens")]
-    assert out.shape[0] == 3, "the per-token results must be reassembled into one batch"
+    layer = _dispatch_layer("full_softmax")
+    layer.spyre_moe_stick = 64
+    _apply(layer, tokens=1)
+    assert calls == [("gathered", "_gathered")]
     assert resets == [], "the gathered form declares no persistent dims to reset"
 
 
@@ -605,7 +614,7 @@ def test_single_chunk_layout_uses_gathered_dispatch(monkeypatch):
 
     _apply(layer, tokens=1)
 
-    assert calls == [("gathered", "_gathered")]
+    assert calls == [("gathered_tokens", "_gathered_token_loop")]
     assert resets == []
 
 
@@ -651,7 +660,7 @@ def test_traced_dispatch_inlines_the_persistent_form_without_compiled_regions(
     monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
     monkeypatch.setattr(moe_module, "_region", lambda *args: pytest.fail("entered a region"))
     calls = []
-    for name in ("_gathered", "_gathered_tokens", "_probs", "_topk_probs", "_route"):
+    for name in ("_gathered", "_gathered_token_loop", "_probs", "_topk_probs", "_route"):
         monkeypatch.setattr(
             moe_module, name, lambda *args, _name=name: calls.append((_name, args[-1]))
         )
@@ -912,31 +921,25 @@ def stick_aligned_moe_weights():
     return host, device
 
 
-# 3 is the bucket the e2e quality gate decodes at; ``T`` sets the row count each row is copied
-# out of, so 4 does not subsume it.
-@pytest.mark.parametrize("num_tokens", [2, 3, 4])
-def test_gathered_loop_matches_dense_reference(stick_aligned_moe_weights, num_tokens):
-    """The per-token driver over a packed batch, against the same dense reference.
+def test_token_loop_serves_every_batch_size_with_one_graph(stick_aligned_moe_weights):
+    """Every batch size up to the bound runs one token-loop graph, against the dense reference.
 
-    A reused region output would give a row another token's experts, which only values catch.
-    A CPU fallback would still pass the tolerance while inverting the point, hence that assert.
+    The sizes start at 4 so that 1 is not the size traced: a size-1 trace would specialize the
+    token count. 3 is the bucket the e2e quality gate decodes at. A reused output row would give
+    a token another token's experts, which only values catch; a CPU fallback would pass the
+    tolerance while inverting the point, hence that assert.
     """
-    from torch_spyre._C import get_elem_in_stick
+    from torch._dynamo.eval_frame import _debug_get_cache_entry_list
+    from torch_spyre._C import SpyreTensorLayout, get_elem_in_stick, get_spyre_tensor_layout
     from torch_spyre.ops.fallbacks import FallbackWarning
 
-    from spyre_inference.moe import SpyreMoERecipe, _gathered_tokens
+    from spyre_inference import moe as moe_module
 
     host, device = stick_aligned_moe_weights
-    gen = torch.Generator().manual_seed(num_tokens)
-    x = torch.randn(num_tokens, HIDDEN, dtype=torch.float16, generator=gen) * 0.5
-    logits = torch.randn(num_tokens, STICK_EXPERTS, dtype=torch.float16, generator=gen)
     layer = SimpleNamespace(
-        spyre_moe_recipe=SpyreMoERecipe("gelu_tanh", "full_softmax"),
+        spyre_moe_recipe=moe_module.SpyreMoERecipe("gelu_tanh", "full_softmax"),
         spyre_moe_gate_alias=device["gate_alias"],
         spyre_moe_up_alias=device["up_alias"],
-        spyre_moe_gate=device["gate"],
-        spyre_moe_up=device["up"],
-        spyre_moe_down=device["down"],
         spyre_moe_down_alias=device["down_alias"],
         spyre_moe_stick=get_elem_in_stick(torch.float16),
         # The transport dtype, so the routing softmax matches the reference exactly.
@@ -948,30 +951,33 @@ def test_gathered_loop_matches_dense_reference(stick_aligned_moe_weights, num_to
         spyre_moe_chunk_offsets=device["chunk_offsets"],
         spyre_moe_biases=None,
     )
+    torch._dynamo.reset()
+    for num_tokens in (4, 1, 3, 2):
+        gen = torch.Generator().manual_seed(num_tokens)
+        x = torch.randn(num_tokens, HIDDEN, dtype=torch.float16, generator=gen) * 0.5
+        logits = torch.randn(num_tokens, STICK_EXPERTS, dtype=torch.float16, generator=gen)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", FallbackWarning)
+            actual = moe_module._gathered_token_batch(layer, x.to("spyre"), logits.to("spyre"))
 
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always", FallbackWarning)
-        region = torch.compile(_gathered_tokens, backend="inductor", fullgraph=True, dynamic=False)
-        actual = region(
-            layer,
-            x.to("spyre"),
-            logits.to("spyre"),
+        fallbacks = [str(w.message) for w in caught if issubclass(w.category, FallbackWarning)]
+        assert not fallbacks, f"the token loop fell back to CPU: {fallbacks}"
+        assert get_spyre_tensor_layout(actual) == SpyreTensorLayout(
+            [num_tokens, HIDDEN], torch.float16
+        ), "the block reads the MoE output in the canonical layout for its shape"
+        expected = _dense_reference(
+            x,
+            torch.softmax(logits, dim=-1),
+            host["gate"],
+            host["up"],
+            host["down"],
+            host["scale"],
+            TOP_K,
         )
+        torch.testing.assert_close(actual.cpu().float(), expected, atol=2e-2, rtol=2e-2)
 
-    fallbacks = [str(w.message) for w in caught if issubclass(w.category, FallbackWarning)]
-    assert not fallbacks, f"the gathered loop fell back to CPU: {fallbacks}"
-
-    expected = _dense_reference(
-        x,
-        torch.softmax(logits, dim=-1),
-        host["gate"],
-        host["up"],
-        host["down"],
-        host["scale"],
-        TOP_K,
-    )
-    assert actual.shape == x.shape
-    torch.testing.assert_close(actual.cpu().float(), expected, atol=2e-2, rtol=2e-2)
+    graphs = _debug_get_cache_entry_list(moe_module._gathered_token_loop.__code__)
+    assert len(graphs) == 1, f"the token loop compiled {len(graphs)} graphs for four batch sizes"
 
 
 # 8 and 16: decode beyond the gathered bound; 512: prefill.

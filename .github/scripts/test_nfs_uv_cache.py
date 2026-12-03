@@ -73,12 +73,39 @@ def test_key_salt_busts_everything(lockfiles):
         ("pull_request", "refs/pull/7/merge", "7", "pr-7"),
         ("pull_request", "refs/pull/7/merge", "", None),
         ("merge_group", "refs/heads/gh-readonly-queue/main/x", "", None),
+        ("merge_group", "refs/heads/gh-readonly-queue/main/pr-3-abc", "", None),
+        ("merge_group", "refs/heads/gh-readonly-queue/release-1.0/pr-3-abc", "", "release-1.0"),
+        ("push", "refs/heads/release-1.0", "", None),
         ("workflow_dispatch", "refs/heads/main", "", None),
         ("schedule", "refs/heads/main", "", None),
     ],
 )
 def test_write_scope(event, ref, pr, expected):
     assert nuc.write_scope(event, ref, pr) == expected
+
+
+def test_release_pr_still_writes_own_scope():
+    assert nuc.write_scope("pull_request", "refs/pull/7/merge", "7", "release-1.0") == "pr-7"
+
+
+@pytest.mark.parametrize(
+    "event,ref,pr,base,expected",
+    [
+        ("pull_request", "refs/pull/9/merge", "9", "release-1.0", ["pr-9", "release-1.0", "main"]),
+        ("pull_request", "refs/pull/9/merge", "9", "feature", ["pr-9", "main"]),
+        ("pull_request", "refs/pull/9/merge", "9", "release-1.0/x", ["pr-9", "main"]),
+        (
+            "merge_group",
+            "refs/heads/gh-readonly-queue/release-1.0/pr-9-abc",
+            "",
+            "",
+            ["release-1.0", "main"],
+        ),
+        ("push", "refs/heads/release-1.0", "", "", ["main"]),
+    ],
+)
+def test_read_scopes_release(event, ref, pr, base, expected):
+    assert nuc.read_scopes(event, ref, pr, base) == expected
 
 
 def test_read_scopes_pr_prefers_own_then_main():
@@ -117,8 +144,9 @@ def _push_main():
     return {"event_name": "push", "ref": "refs/heads/main"}
 
 
-def _pr(n):
-    return {"event_name": "pull_request", "ref": f"refs/pull/{n}/merge", "pr_number": n}
+def _pr(n, base=""):
+    ctx = {"event_name": "pull_request", "ref": f"refs/pull/{n}/merge", "pr_number": n}
+    return {**ctx, "base_ref": base} if base else ctx
 
 
 def test_roundtrip_ship_wipe_restore_main(tmp_path, lockfiles):
@@ -201,6 +229,30 @@ def test_pr_falls_back_to_main_scope(tmp_path):
 
     _populate(local)
     assert nuc.main(_args("save", nfs, local, lock, **_pr("7"))) == 0
+    assert not (nfs / "pr-7").exists()
+
+
+def test_release_merge_queue_fills_release_scope(tmp_path):
+    nfs = tmp_path / "nfs"
+    local = tmp_path / "uvcache"
+    lock = [_write(tmp_path / "uv.lock", "release")]
+    _populate(local)
+    queue = {
+        "event_name": "merge_group",
+        "ref": "refs/heads/gh-readonly-queue/release-1.0/pr-3-abc",
+    }
+    assert nuc.main(_args("save", nfs, local, lock, **queue)) == 0
+    assert (nfs / "release-1.0" / "x86_64" / f"{nuc.compute_key(lock)}.tar").is_file()
+
+    shutil.rmtree(local)
+    gh_out = tmp_path / "out"
+    pr = _pr("7", "release-1.0")
+    assert nuc.main(_args("restore", nfs, local, lock, github_output=gh_out, **pr)) == 0
+    assert "cache-hit=true" in gh_out.read_text()
+    assert "restored-from=release-1.0/" in gh_out.read_text()
+
+    _populate(local)
+    assert nuc.main(_args("save", nfs, local, lock, **pr)) == 0
     assert not (nfs / "pr-7").exists()
 
 

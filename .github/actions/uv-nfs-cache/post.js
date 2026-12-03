@@ -27,5 +27,6 @@ lib.runHelper([
   '--event-name', process.env.GITHUB_EVENT_NAME || '',
   '--ref', process.env.GITHUB_REF || '',
   '--pr-number', lib.getState('prnumber'),
+  '--base-ref', process.env.GITHUB_BASE_REF || '',
   '--uv', 'uv',
 ]);

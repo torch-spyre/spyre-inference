@@ -162,7 +162,7 @@ PYTORCH_VERSION = "2.14.1"
 
 [tool.uv.extra-build-variables.torch-spyre]
 # Must equal [tool.spyre-rpms] bundle: a change makes uv rebuild a cached torch-spyre wheel against the new RPMs.
-SPYRE_RPM_BUNDLE = "main_snap_2026_12_02_00"
+SPYRE_RPM_BUNDLE = "main_snap_2026_12_03_01"
 
 # vLLM and torch-spyre must be pulled from github to be built from source
 # NB: torch-spyre can only be compiled where `sendnn` is available
@@ -258,7 +258,7 @@ provides-extras = ["gdown", "scipy"]
 # spyre-rpms.lock is generated from this; after editing, re-run
 # `python3 scripts/lock_spyre_rpms.py`. Bump SPYRE_RPM_BUNDLE above with `bundle`.
 [tool.spyre-rpms]
-bundle = "main_snap_2026_12_02_00"
+bundle = "main_snap_2026_12_03_01"
 packages = [
   "ibm-aiu-toolbox-e2e",
   "ibm-deeptools",
@@ -279,10 +279,6 @@ ibm-deeptools-devel = "ibm-deeptools"
 ibm-flex-devel = "ibm-flex"
 ibm-senlib-headers = "ibm-senlib-core"
 ibm-spyre-comms-devel = "ibm-spyre-comms"
-
-# s390x never built spyre-comms 276 (it went from 272 to 277).
-[tool.spyre-rpms.stale.s390x]
-ibm-spyre-comms = "2.0.0-0.main.1+272.fdca55b"
 
 [tool.ty.rules]
 # TODO: re-enable after fixing subclass attribute lookups in custom_ops/linear.py.

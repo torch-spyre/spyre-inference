@@ -32,7 +32,7 @@ if sys.platform.startswith("darwin"):
     if sys.modules.get("triton"):
         del sys.modules["triton"]
 
-from vllm.logger import init_logger
+from vllm.logger import current_formatter_type, init_logger
 from vllm.platforms import PlatformEnum
 from vllm.platforms.cpu import CpuPlatform
 from vllm.v1.attention.backends.registry import AttentionBackendEnum, register_backend
@@ -392,15 +392,31 @@ class TorchSpyrePlatform(CpuPlatform):
         except AttributeError:
             return int(os.environ.get("AIU_WORLD_SIZE", "0"))
 
-    _banner_printed = False
+    _banner_models: set[str] = set()
 
     @classmethod
     def log_server_boot(cls, vllm_config: VllmConfig) -> None:
-        # Once per process, and only in the main one (not in the EngineCore or TP workers):
-        # this hook runs for every VllmConfig built.
-        if cls._banner_printed or multiprocessing.current_process().name != "MainProcess":
+        # Once per model, and only in the main process (not in the EngineCore or TP workers):
+        # this hook runs for every VllmConfig built, a bare one included.
+        model_config = vllm_config.model_config
+        if model_config is None or multiprocessing.current_process().name != "MainProcess":
             return
-        cls._banner_printed = True
+        if model_config.model in cls._banner_models:
+            return
+        cls._banner_models.add(model_config.model)
+
+        version = importlib.metadata.version("spyre_inference")
+        vllm_version = importlib.metadata.version("vllm")
+        # Like vLLM's logo: the art only on vLLM's own handler, one plain line elsewhere.
+        formatter = current_formatter_type(logger)
+        if formatter is None:
+            logger.info(
+                "spyre-inference version %s, vLLM %s, serving model %s",
+                version,
+                vllm_version,
+                model_config.model,
+            )
+            return
 
         # yapf: disable
         logo_template = Template(
@@ -423,13 +439,9 @@ class TorchSpyrePlatform(CpuPlatform):
             "blue": "\033[94m",  # blue (rainbow end)
         }
 
-        message = logo_template.substitute(colors)
-
-        version = importlib.metadata.version("spyre_inference")
-
-        model_name = vllm_config.model_config.model if vllm_config.model_config else "N/A"
-
-        print(message % (version, importlib.metadata.version("vllm"), model_name), flush=True)
+        if formatter != "color":
+            colors = dict.fromkeys(colors, "")
+        logger.info(logo_template.substitute(colors), version, vllm_version, model_config.model)
 
     @classmethod
     def apply_config_platform_defaults(cls, vllm_config: VllmConfig) -> None:

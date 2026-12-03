@@ -1074,13 +1074,23 @@ def test_configure_threading_raises_when_undetectable(monkeypatch):
         configure_threading(worker_count=1)
 
 
-def test_banner_prints_once_per_process(monkeypatch, capsys):
+def test_banner_logs_once_per_model(monkeypatch, caplog):
+    import logging
+
     from spyre_inference.platform import TorchSpyrePlatform
 
-    monkeypatch.setattr(TorchSpyrePlatform, "_banner_printed", False)
-    VllmConfig()
-    VllmConfig()
-    assert capsys.readouterr().out.count("    version ") == 1
+    monkeypatch.setattr(TorchSpyrePlatform, "_banner_models", set())
+    # The one-line form, as under a custom logging config.
+    monkeypatch.setattr("spyre_inference.platform.current_formatter_type", lambda lgr: None)
+    with caplog.at_level(logging.INFO, logger="spyre_inference.platform"):
+        caplog.clear()
+        TorchSpyrePlatform.log_server_boot(SimpleNamespace(model_config=None))
+        for model in ("org/a", "org/a", "org/b"):
+            TorchSpyrePlatform.log_server_boot(
+                SimpleNamespace(model_config=SimpleNamespace(model=model))
+            )
+    banners = [r.getMessage() for r in caplog.records if "serving model" in r.getMessage()]
+    assert [m.rsplit(" ", 1)[-1] for m in banners] == ["org/a", "org/b"]
 
 
 # ---------------------------------------------------------------------------

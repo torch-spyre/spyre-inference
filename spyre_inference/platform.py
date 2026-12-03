@@ -35,6 +35,7 @@ if sys.platform.startswith("darwin"):
 from vllm.logger import init_logger
 from vllm.platforms import PlatformEnum
 from vllm.platforms.cpu import CpuPlatform
+from vllm.utils.mem_constants import GiB_bytes
 from vllm.v1.attention.backends.registry import AttentionBackendEnum, register_backend
 
 from spyre_inference import envs
@@ -46,6 +47,7 @@ if TYPE_CHECKING:
     from vllm.inputs import EngineInput
     from vllm.pooling_params import PoolingParams
     from vllm.sampling_params import SamplingParams
+    from vllm.usage.usage_lib import UsageContext
 else:
     VllmConfig = None
 
@@ -278,10 +280,21 @@ class TorchSpyrePlatform(CpuPlatform):
     # `check_max_model_len` runs only in vLLM's model-derived branch.
     _DEFAULT_DERIVED_MAX_MODEL_LEN = 2048
 
-    # Applied only when the user didn't pass `--max-num-seqs`; vLLM's own
-    # LLM_CLASS default is 256, which is heavy for CI/fixtures. Enforced by
-    # `pre_register_and_update`.
-    _DEFAULT_MAX_NUM_SEQS = 4
+    # flex's tensor memory on one Spyre card, as torch.accelerator.get_memory_info reports it.
+    # A constant: the engine picks its batch defaults before any worker opens a card.
+    _SPYRE_CARD_MEMORY_BYTES = 96 * GiB_bytes
+
+    # Default max_num_seqs as (TP group's Spyre memory at least, LLM_CLASS, OPENAI_API_SERVER),
+    # largest first: upstream's get_batch_defaults tiers, all at its smallest value for now.
+    _MAX_NUM_SEQS_TIERS: ClassVar[tuple[tuple[int, int, int], ...]] = (
+        (160 * GiB_bytes, 256, 256),
+        (70 * GiB_bytes, 256, 256),
+        (0, 256, 256),
+    )
+
+    # Floor of a pooling model's default max_num_seqs, so a long model keeps batching short
+    # documents.
+    _MIN_POOLING_MAX_NUM_SEQS = 4
 
     # A `--max-num-batched-tokens` the user passes (recorded by `pre_register_and_update`) wins.
     _DEFAULT_PREFILL_BUCKET = 512
@@ -309,6 +322,16 @@ class TorchSpyrePlatform(CpuPlatform):
         return min(max_model_len, cls._DEFAULT_DERIVED_MAX_MODEL_LEN)
 
     @classmethod
+    def default_max_num_seqs(cls, world_size: int) -> "dict[UsageContext | None, int]":
+        """``EngineArgs.get_batch_defaults``' max_num_seqs table, tiered on the TP group's
+        Spyre memory rather than the host RAM ``CpuPlatform`` reports as device memory."""
+        from vllm.usage.usage_lib import UsageContext
+
+        memory = cls._SPYRE_CARD_MEMORY_BYTES * world_size
+        _, llm_class, api_server = next(t for t in cls._MAX_NUM_SEQS_TIERS if memory >= t[0])
+        return {UsageContext.LLM_CLASS: llm_class, UsageContext.OPENAI_API_SERVER: api_server}
+
+    @classmethod
     def pre_register_and_update(cls, parser=None) -> None:
         # Runs at the top of `EngineArgs.create_engine_config`, before
         # `_set_default_max_num_seqs_and_batched_tokens_args`. This is the
@@ -317,6 +340,17 @@ class TorchSpyrePlatform(CpuPlatform):
         # discovery, and the swallowed ImportError silently downgrades us
         # to CpuPlatform.
         from vllm.engine.arg_utils import EngineArgs
+
+        get_batch_defaults = EngineArgs.__dict__["get_batch_defaults"].__func__
+        if not getattr(get_batch_defaults, "_spyre_patched", False):
+
+            @functools.wraps(get_batch_defaults)
+            def _spyre_get_batch_defaults(engine_args_cls, world_size):
+                max_num_batched_tokens, _ = get_batch_defaults(engine_args_cls, world_size)
+                return max_num_batched_tokens, cls.default_max_num_seqs(world_size)
+
+            _spyre_get_batch_defaults._spyre_patched = True
+            EngineArgs.get_batch_defaults = classmethod(_spyre_get_batch_defaults)  # ty: ignore[invalid-assignment]
 
         original = EngineArgs._set_default_max_num_seqs_and_batched_tokens_args
         if getattr(original, "_spyre_patched", False):
@@ -327,15 +361,20 @@ class TorchSpyrePlatform(CpuPlatform):
             user_supplied = self.max_num_seqs is not None
             cls._user_max_num_batched_tokens = self.max_num_batched_tokens
             original(self, usage_context, model_config, parallel_config)
-            if not user_supplied and self.max_num_seqs is not None:
-                default = cls._DEFAULT_MAX_NUM_SEQS
-                if getattr(model_config, "runner_type", None) == "pooling":
-                    from spyre_inference.v1.worker.spyre_shape_bucketer import (
-                        pooling_default_max_num_seqs,
-                    )
+            if (
+                not user_supplied
+                and self.max_num_seqs is not None
+                and getattr(model_config, "runner_type", None) == "pooling"
+            ):
+                from spyre_inference.v1.worker.spyre_shape_bucketer import (
+                    pooling_default_max_num_seqs,
+                )
 
-                    # Only widen: a long model keeps batching short documents.
-                    default = max(default, pooling_default_max_num_seqs(model_config.max_model_len))
+                # Only widen: a long model keeps batching short documents.
+                default = max(
+                    cls._MIN_POOLING_MAX_NUM_SEQS,
+                    pooling_default_max_num_seqs(model_config.max_model_len),
+                )
                 self.max_num_seqs = min(self.max_num_seqs, default)
 
         _spyre_patched._spyre_patched = True

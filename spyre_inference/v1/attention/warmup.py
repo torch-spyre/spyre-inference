@@ -102,7 +102,7 @@ def _variant_set_marker(static_ctx, kv_caches, builders, causal_by_layer) -> str
             continue
         num_pages = kv_cache[0].shape[0]
         bucketer = builder.attn_bucketer
-        batched = bucketer.batched_decode_variants() if impl._batched_decode_supported() else []
+        batched = bucketer.shared_slot_variants() + bucketer.batched_decode_variants()
         entries.add(
             repr(
                 (
@@ -175,13 +175,13 @@ def _precompile_in_workers(static_ctx, kv_caches, builders, causal_by_layer, mar
                 for b in builder.attn_bucketer.variants()
                 if b.num_blocks <= num_pages
             ]
-            if impl._batched_decode_supported():
-                runs += [
-                    functools.partial(
-                        impl._record_batched_one, b, layer, kv_cache, builder, set(), num_pages
-                    )
-                    for b in builder.attn_bucketer.batched_decode_variants()
-                ]
+            bucketer = builder.attn_bucketer
+            runs += [
+                functools.partial(
+                    impl._record_batched_one, b, layer, kv_cache, builder, set(), num_pages
+                )
+                for b in bucketer.shared_slot_variants() + bucketer.batched_decode_variants()
+            ]
             for run in runs:
                 try:
                     run()

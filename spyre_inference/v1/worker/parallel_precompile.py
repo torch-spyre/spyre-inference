@@ -107,6 +107,9 @@ def precompile_in_workers(
         warm = trace(pool)
         if not warm:
             warm_regions()
+    from spyre_inference.v1.worker import rank_shared_compile
+
+    rank_shared_compile.barrier_after_precompile()
     if not warm:
         # Forget the stand-in graphs; the normal pass retraces the buckets into cache hits.
         # A warm start traced real graphs, which the normal pass reuses.

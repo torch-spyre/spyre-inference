@@ -224,6 +224,9 @@ class SpyreWorkerV2(Worker):
         # Pin this worker to its assigned card before the spyreccl
         # backend is constructed in `init_process_group`.
         torch.spyre.set_device(self.local_rank)
+        from spyre_inference.v1.worker import rank_shared_compile
+
+        rank_shared_compile.install(self.local_rank)
         logger.info(
             "Spyre worker device selection: "
             "local_rank=%d requested SPYRE_DEVICES=%r pcie_address=%s",

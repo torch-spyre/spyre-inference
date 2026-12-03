@@ -230,18 +230,12 @@ class TestVariants:
         assert SpyreAttnBucketer(make_config(max_num_seqs=6)).num_seqs_buckets == [1, 2, 4, 6]
 
     @pytest.mark.parametrize("max_num_seqs", [1, 2, 3])
-    def test_num_seqs_buckets_cover_small_batches(self, max_num_seqs, monkeypatch):
+    def test_num_seqs_buckets_cover_small_batches(self, max_num_seqs):
         """Small batches dispatch to the batched kernel too, so each has a bucket."""
         b = SpyreAttnBucketer(make_config(max_num_seqs=max_num_seqs))
         assert b.num_seqs_buckets == list(range(1, max_num_seqs + 1))
         assert b.batched_decode_variants()
         assert b.find_sequence_bucket(max_num_seqs) == max_num_seqs
-
-        monkeypatch.setenv("SPYRE_ATTN_NUM_SEQS_BUCKETS", str(max_num_seqs))
-        envs.clear_env_cache()
-        assert SpyreAttnBucketer(make_config(max_num_seqs=max_num_seqs)).num_seqs_buckets == [
-            max_num_seqs
-        ]
 
 
 class TestEnvOverride:

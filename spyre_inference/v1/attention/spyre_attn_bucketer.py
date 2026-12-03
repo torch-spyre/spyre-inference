@@ -350,10 +350,9 @@ def _resolve_buckets(
 ) -> list[int]:
     """One axis's buckets: the env override clamped to ``limit``, else ``default()``.
 
-    ``limit`` bounds the lengths the engine can schedule (max_model_len for kv,
-    max_num_batched_tokens for query, max_num_seqs for the batch axis). Entries
-    above it are unreachable, so they are dropped, and ``limit`` itself is added
-    when missing.
+    ``limit`` bounds the lengths the engine can schedule (max_num_batched_tokens for
+    query). Entries above it are unreachable, so they are dropped, and ``limit`` itself
+    is added when missing.
     """
     buckets = _parse_buckets(raw)
     if buckets is None:
@@ -417,15 +416,10 @@ class SpyreAttnBucketer:
         if vllm_config.model_config.runner_type == "pooling":
             max_batched = min(max_batched, _align_up_pow2(max_model_len))
 
-        # Default: powers of two up to max_num_seqs, the batch sizes the batched
-        # decode kernel can be asked for.
+        # Powers of two up to max_num_seqs, the batch sizes the batched decode kernel can
+        # be asked for.
         max_num_seqs = vllm_config.scheduler_config.max_num_seqs
-        self._num_seqs_buckets: list[int] = _resolve_buckets(
-            envs.SPYRE_ATTN_NUM_SEQS_BUCKETS,
-            max_num_seqs,
-            "SPYRE_ATTN_NUM_SEQS_BUCKETS",
-            lambda: list(_powers_of_two_up_to(max_num_seqs)),
-        )
+        self._num_seqs_buckets: list[int] = list(_powers_of_two_up_to(max_num_seqs))
 
         # Default: [1] (the decode-only batch, exempt from query padding by
         # build()) then multiples of a step up to max_num_batched_tokens, the
@@ -482,7 +476,7 @@ class SpyreAttnBucketer:
                 )
             else:
                 self._shared_slots = slots
-                self._shared_slot_seqs = min(slots, self._num_seqs_buckets[-1])
+                self._shared_slot_seqs = min(slots, max_num_seqs)
                 self._shared_slot_chunk_range = _shared_slot_chunk_range(
                     self._page_range,
                     self._shared_slot_seqs,

@@ -550,7 +550,7 @@ Key constraints:
 - **Query length bucketing**: `[1] + multiples of min(512, max_num_batched_tokens)`
   (consistent tensor shapes for compilation)
 - **Num-sequences bucketing** (batched-decode kernel only): powers of two from 1 to
-  `max_num_seqs` (`SPYRE_ATTN_NUM_SEQS_BUCKETS`); eligible `(num_blocks, num_seqs)` combinations
+  `max_num_seqs`, not configurable; eligible `(num_blocks, num_seqs)` combinations
   are recorded during warmup. With the shared-slot kernels, only the buckets above `E` (64, or
   32 for a wide KV row) sequences are, since those kernels serve every batch of up to `E`
 - **Head size**: Must be a multiple of 64 (128-byte Spyre stick ÷ 2-byte float16)

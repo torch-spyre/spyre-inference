@@ -34,7 +34,7 @@ if sys.platform.startswith("darwin"):
 
 from vllm.logger import init_logger
 from vllm.platforms import PlatformEnum
-from vllm.platforms.cpu import CpuPlatform, _cpu_mamba_backend
+from vllm.platforms.cpu import CpuPlatform
 from vllm.v1.attention.backends.registry import AttentionBackendEnum, register_backend
 
 from spyre_inference import envs
@@ -1171,15 +1171,6 @@ class TorchSpyrePlatform(CpuPlatform):
                 "Ignoring VLLM_CPU_KVCACHE_SPACE: Spyre sizes the KV cache from free "
                 "device memory. Pass --kv-cache-memory-bytes for a fixed budget."
             )
-
-        # CpuPlatform resets an unset SSM cache dtype to float32 with a warning even when the
-        # model has no SSM state; setting it first skips that branch.
-        if (
-            vllm_config.model_config is not None
-            and vllm_config.cache_config.mamba_ssm_cache_dtype == "auto"
-            and _cpu_mamba_backend(vllm_config) == "none"
-        ):
-            vllm_config.cache_config.mamba_ssm_cache_dtype = "float32"
 
         # CpuPlatform turns "uni" into "mp"; remember what was asked for (see _maybe_uniproc).
         requested_backend = parallel_config.distributed_executor_backend

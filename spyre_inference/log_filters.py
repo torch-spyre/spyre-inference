@@ -42,6 +42,11 @@ def _platform_cast(record: logging.LogRecord) -> bool:
     )
 
 
+# Backend 'none' is a model with no SSM layers, which never uses the reset dtype.
+def _no_ssm_state(record: logging.LogRecord) -> bool:
+    return isinstance(record.args, tuple) and record.args[:1] == ("none",)
+
+
 # Our banner names the vLLM version; register() sets VLLM_DISABLE_LOG_LOGO, so vLLM's
 # logo is this one line.
 _VLLM_VERSION_LINE = "vLLM server version %s, serving model %s"
@@ -64,6 +69,11 @@ FILTERS: tuple[LogFilter, ...] = (
             "vllm.model_executor.models.utils",
             "vllm.model_executor.model_loader.sharded_state_loader",
         )
+    ),
+    LogFilter(
+        "vllm.platforms.cpu",
+        "Reset SSM cache type to float32 for accelerated GDN mamba backend '%s'.",
+        _no_ssm_state,
     ),
     LogFilter(
         "vllm.config.kernel",

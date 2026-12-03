@@ -63,6 +63,7 @@ class _Collect(logging.Handler):
 
 
 _CASTS = [e for e in FILTERS if e.template.startswith("Attempted")]
+_SSM_RESET = next(e.template for e in FILTERS if e.template.startswith("Reset SSM"))
 
 
 def _emit(name: str, msg: str, *args) -> list[str]:
@@ -108,4 +109,10 @@ def test_unconditional_entries_drop(entry):
 )
 def test_weight_cast_dropped_only_for_the_platform_cast(entry, weight, param, dropped):
     out = _emit(entry.logger, entry.template, "w", weight, param)
+    assert (out == []) is dropped
+
+
+@pytest.mark.parametrize("backend, dropped", [("none", True), ("gdn", False), ("mamba", False)])
+def test_ssm_reset_dropped_only_without_ssm_state(backend, dropped):
+    out = _emit("vllm.platforms.cpu", _SSM_RESET, backend)
     assert (out == []) is dropped

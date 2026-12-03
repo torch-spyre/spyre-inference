@@ -442,16 +442,15 @@ def test_compiled_pipeline_matches_upstream_at_every_budget_on_spyre(tp_group, p
     if not spyre_available():
         pytest.skip("Spyre device not available")
 
-    from vllm.v1.worker.encoder_cudagraph import EncoderCudaGraphManager
-
     from spyre_inference.custom_ops.utils import convert
+    from spyre_inference.v1.worker.spyre_encoder_graph import SpyreEncoderGraphManager
 
     config = _tower_config()
     images = _pixels(3)
     model = _spyre_model(config, pooling_type).to("spyre")
     model.max_items_per_step = 3
     tokens = sum(model.vision_item_tokens({"pixel_values": images}))
-    budgets = EncoderCudaGraphManager._generate_budgets(
+    budgets = SpyreEncoderGraphManager._generate_budgets(
         *model.get_encoder_cudagraph_budget_range(None)
     )
     budgets = [b for b in budgets if b >= tokens]

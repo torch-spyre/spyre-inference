@@ -104,6 +104,11 @@ Delete it when it is one of:
 Never delete a regression test for the bug the branch fixes, a numerical check against a
 CPU reference, or a probe on an upstream bug.
 
+Keep tests grouped by component: a new test goes in the existing file of the component
+it tests (like `tests/runtime/test_platform.py`), not in a new file for the feature. Create
+a test file only for a new component. Move the branch's own new tests; never move existing
+ones.
+
 When unsure, ask the user: list the doubtful tests with a one-line reason each, rather
 than delete them silently.
 

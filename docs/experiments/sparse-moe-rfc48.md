@@ -48,7 +48,9 @@ PR #6627 rejects scan dimensions above 2048, blocking the target 8192-token chun
 An FP16-to-FP32 conversion feeding scan also misplaces expert lanes at 512
 tokens on this stack; an independent FP32-input scan passes. Packing and nested
 prefill loops encounter broadcast/layout/kernel-body rejections. Decode fails
-while expanding the expert-selection vector, before its expert loop runs.
+in the int32 expert-id scatter before its expert loop runs. The selection
+source now includes a dummy stick `[B,E,32]` before batch reduction and FP32
+conversion, avoiding the previous FP32 `[E]` to `[E,32]` expansion rejection.
 The report and real device probes are under
 `/mnt/devel/inductor_src/analysis/moe-rfc48-20261202/`; the older directory
 `analysis/moe-rfc48/` records a different stack.

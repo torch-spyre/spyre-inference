@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# CI smoke test for PRs against release-1.0; do not merge.
 import contextlib
 import importlib.metadata
 import logging

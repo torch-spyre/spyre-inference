@@ -133,10 +133,11 @@ are missing.
 | `spyre_inference/log_filters.py` entries `vLLM server version %s, serving model %s` | `vllm/entrypoints/common/startup.py` (`log_version_and_model`), logged through the `launcher.py` and `grpc_server.py` loggers | Always dropped: the Spyre banner names the vLLM version, and `register()` defaults `VLLM_DISABLE_LOG_LOGO=1`, so this line is all that is left of vLLM's logo. If upstream renames the env var, the logo comes back. |
 | `spyre_inference/log_filters.py` entry `Attempted to load weight %s with dtype %s into parameter with dtype %s` | `vllm/model_executor/models/utils.py` (`AutoWeightsLoader`) | Dropped only for an fp16 parameter loading a bf16 or fp32 weight, the cast the platform forces. Delete the entry if upstream makes that cast a debug line. |
 | `spyre_inference/log_filters.py` entry `Final IR op priority after setting platform defaults: %s` | `vllm/config/kernel.py` | Always dropped: MRV2 binds host kernels, so the IR op priority is not ours. |
+| `spyre_inference/log_filters.py` entry `Pinned host memory is not available on this platform; UVA buffers fall back to pageable host memory with explicit host-to-device copies.` | `vllm/v1/worker/gpu/buffer_utils.py` (`NonUvaBuffer`) | Always dropped: Spyre has no pinned memory, and every engine start builds these buffers. |
 | `spyre_inference/log_filters.py` entry `Inductor compilation was disabled by user settings, ...` | `vllm/config/vllm.py` | Always dropped: Spyre does not use inductor's CPU passes. |
 | `spyre_inference/log_filters.py` entry `OMP_NUM_THREADS=%s is set; leaving Torch threads at %d for serving. ...` | `vllm/utils/torch_utils.py` | Always dropped: `threading_config` sets and reports the thread count. |
 
-The `log_filters.py` rows drop vLLM log records that are noise on Spyre. `tests/runtime/test_log_filters.py` fails when a bump rewords one; update the entry's template, or delete the entry when the message is gone or fixed upstream.
+The `log_filters.py` rows drop vLLM log records that are noise on Spyre. `tests/runtime/test_log_filters.py` fails when a bump rewords or removes one. Find the message in the new vLLM source first: a reworded one gets its template updated here and in `log_filters.py`; delete the entry only when the message is gone or fixed upstream.
 
 Diff the upstream side between the current pin and the target:
 

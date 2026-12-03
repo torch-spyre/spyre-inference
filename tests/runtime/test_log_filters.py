@@ -39,9 +39,10 @@ def test_template_still_logged_by_vllm(entry):
     importlib.import_module(entry.logger)
     source = entry.source or entry.logger
     assert entry.template in _string_constants(source), (
-        f"{source} no longer logs {entry.template!r}: vLLM reworded or removed it. "
-        "Update the entry in spyre_inference/log_filters.py and its row in "
-        "docs/contributing/vllm-upgrade-procedure.md (Step 2b)."
+        f"{source} no longer logs {entry.template!r}. Find the message in the new vLLM "
+        "source first: if it was reworded, update the entry in spyre_inference/log_filters.py "
+        "and its row in docs/contributing/vllm-upgrade-procedure.md (Step 2b); delete both "
+        "only if the message is gone."
     )
 
 

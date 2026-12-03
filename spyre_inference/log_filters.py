@@ -64,6 +64,11 @@ FILTERS: tuple[LogFilter, ...] = (
         "Final IR op priority after setting platform defaults: %s",
     ),
     LogFilter(
+        "vllm.v1.worker.gpu.buffer_utils",
+        "Pinned host memory is not available on this platform; UVA buffers fall back to "
+        "pageable host memory with explicit host-to-device copies.",
+    ),
+    LogFilter(
         "vllm.config.vllm",
         "Inductor compilation was disabled by user settings, optimizations settings "
         "that are only active during inductor compilation will be ignored.",

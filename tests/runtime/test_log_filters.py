@@ -55,7 +55,7 @@ class _Collect(logging.Handler):
         self.messages.append(record.getMessage())
 
 
-_CAST = next(e.template for e in FILTERS if e.template.startswith("Attempted"))
+_CASTS = [e for e in FILTERS if e.template.startswith("Attempted")]
 
 
 def _emit(name: str, msg: str, *args) -> list[str]:
@@ -88,6 +88,7 @@ def test_unconditional_entries_drop(entry):
     assert _emit(entry.logger, entry.template, *args) == []
 
 
+@pytest.mark.parametrize("entry", _CASTS, ids=lambda e: e.logger.rsplit(".", 1)[-1])
 @pytest.mark.parametrize(
     "weight, param, dropped",
     [
@@ -98,6 +99,6 @@ def test_unconditional_entries_drop(entry):
         (torch.float16, torch.bfloat16, False),
     ],
 )
-def test_weight_cast_dropped_only_for_the_platform_cast(weight, param, dropped):
-    out = _emit("vllm.model_executor.models.utils", _CAST, "w", weight, param)
+def test_weight_cast_dropped_only_for_the_platform_cast(entry, weight, param, dropped):
+    out = _emit(entry.logger, entry.template, "w", weight, param)
     assert (out == []) is dropped

@@ -54,10 +54,16 @@ FILTERS: tuple[LogFilter, ...] = (
             "vllm.entrypoints.launchers.grpc_server",
         )
     ),
-    LogFilter(
-        "vllm.model_executor.models.utils",
-        "Attempted to load weight %s with dtype %s into parameter with dtype %s",
-        _platform_cast,
+    *(
+        LogFilter(
+            loader,
+            "Attempted to load weight %s with dtype %s into parameter with dtype %s",
+            _platform_cast,
+        )
+        for loader in (
+            "vllm.model_executor.models.utils",
+            "vllm.model_executor.model_loader.sharded_state_loader",
+        )
     ),
     LogFilter(
         "vllm.config.kernel",

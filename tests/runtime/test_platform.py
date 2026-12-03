@@ -882,6 +882,61 @@ def test_compile_sizes_warns_above_twice_the_default(monkeypatch, caplog, budget
 
 
 @pytest.mark.parametrize(
+    ("budget", "user_budget", "sizes", "expected"),
+    [
+        pytest.param(
+            256,
+            256,
+            [1024],
+            "WARNING Raising max_num_batched_tokens from 256 to 1024",
+            id="user_raised",
+        ),
+        pytest.param(
+            4096,
+            4096,
+            [1024],
+            "WARNING Capping max_num_batched_tokens from 4096 to 1024",
+            id="user_capped",
+        ),
+        pytest.param(
+            4096,
+            None,
+            [1024],
+            "INFO Capping max_num_batched_tokens from 4096 to 1024",
+            id="default_capped",
+        ),
+        pytest.param(1024, None, [1024], None, id="unchanged"),
+    ],
+)
+def test_batched_token_cap_logs_only_a_change(
+    monkeypatch, caplog, budget, user_budget, sizes, expected
+):
+    import logging
+
+    from vllm.logger import _print_info_once
+
+    from spyre_inference.platform import TorchSpyrePlatform
+
+    _print_info_once.cache_clear()
+    monkeypatch.setattr(TorchSpyrePlatform, "_user_max_num_batched_tokens", user_budget)
+    vllm_config = _defaults_config(enforce_eager=False, mode=None)
+    vllm_config.compilation_config.compile_sizes = sizes
+    vllm_config.scheduler_config.max_num_batched_tokens = budget
+
+    with caplog.at_level(logging.INFO, logger="spyre_inference.platform"):
+        caplog.clear()
+        TorchSpyrePlatform.apply_config_platform_defaults(vllm_config)
+
+    assert vllm_config.scheduler_config.max_num_batched_tokens == sizes[-1]
+    logged = [
+        f"{r.levelname} {r.getMessage()}"
+        for r in caplog.records
+        if "max_num_batched_tokens from" in r.getMessage()
+    ]
+    assert logged == ([] if expected is None else [f"{expected}, the largest body bucket."])
+
+
+@pytest.mark.parametrize(
     ("flag", "budget", "sizes"), [(None, 512, [512]), (1024, 1024, [512, 1024])]
 )
 def test_engine_args_budget_reaches_the_scheduler(monkeypatch, flag, budget, sizes):

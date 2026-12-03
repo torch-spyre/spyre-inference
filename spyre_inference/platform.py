@@ -517,19 +517,25 @@ class TorchSpyrePlatform(CpuPlatform):
                 max_capture_size = max(int(s) for s in compile_sizes)
                 # Scheduler must not send more tokens than the largest body bucket.
                 scheduler_config = vllm_config.scheduler_config
-                user_budget = cls._user_max_num_batched_tokens
-                if (
-                    user_budget is not None
-                    and scheduler_config.max_num_batched_tokens == user_budget
-                    and user_budget != max_capture_size
-                ):
-                    logger.warning(
-                        "Capping max_num_batched_tokens from %d to %d, the largest body bucket.",
-                        user_budget,
-                        max_capture_size,
-                    )
-                else:
-                    logger.info_once("Capping max_num_batched_tokens to %d", max_capture_size)
+                budget = scheduler_config.max_num_batched_tokens
+                if budget != max_capture_size:
+                    # Overriding the user's own value is worth a warning; vLLM's default is not.
+                    user_set = budget == cls._user_max_num_batched_tokens
+                    log = logger.warning if user_set else logger.info_once
+                    if max_capture_size < budget:
+                        log(
+                            "Capping max_num_batched_tokens from %d to %d, the largest body "
+                            "bucket.",
+                            budget,
+                            max_capture_size,
+                        )
+                    else:
+                        log(
+                            "Raising max_num_batched_tokens from %d to %d, the largest body "
+                            "bucket.",
+                            budget,
+                            max_capture_size,
+                        )
                 scheduler_config.max_num_batched_tokens = max_capture_size
 
         # In check_and_update_config we assert the dtype is one Spyre supports.

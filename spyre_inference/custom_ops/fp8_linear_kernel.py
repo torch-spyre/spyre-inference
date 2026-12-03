@@ -38,10 +38,7 @@ from typing import cast
 import torch
 from torch.nn.parameter import Parameter
 from vllm.logger import init_logger
-from vllm.model_executor.kernels.linear import (
-    _POSSIBLE_FP8_BLOCK_KERNELS,
-    register_linear_kernel,
-)
+from vllm.model_executor.kernels.linear import register_linear_kernel
 from vllm.model_executor.kernels.linear.scaled_mm.ScaledMMLinearKernel import (
     FP8ScaledMMLinearKernel,
     FP8ScaledMMLinearLayerConfig,
@@ -358,6 +355,6 @@ def register_spyre_fp8_linear_kernel() -> None:
     if _REGISTERED:
         return
     register_linear_kernel(SpyreFp8LinearKernel, PlatformEnum.OOT, kernel_type="fp8")
-    _POSSIBLE_FP8_BLOCK_KERNELS.setdefault(PlatformEnum.OOT, []).append(SpyreFp8BlockLinearKernel)
+    register_linear_kernel(SpyreFp8BlockLinearKernel, PlatformEnum.OOT, kernel_type="fp8_block")
     _REGISTERED = True
     logger.info("Registered SpyreFp8LinearKernel for PlatformEnum.OOT (spyre.scaled_mm)")

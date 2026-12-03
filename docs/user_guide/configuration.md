@@ -104,14 +104,17 @@ mid-request.
 
 ## Default batch size
 
-An unset `--max-num-seqs` is chosen the way vLLM chooses it, from a table of memory tiers
-per usage context, but on the Spyre cards' memory, 96 GiB per card times
-`--tensor-parallel-size`, rather than the host's RAM. Every tier gives 256 for now, for `LLM`
+An unset `--max-num-seqs` comes from vLLM's own table of memory tiers per usage context,
+on a Spyre card's 96 GiB rather than the host's RAM, capped at 32. That gives 32 for `LLM`
 and `vllm serve` alike. `--performance-mode throughput` doubles it, and any other entry point
 gets vLLM's own default of 128. A pooling model instead defaults to the sequences at
-`--max-model-len` that its body holds, at least 4. Each power of two up to `--max-num-seqs`
-adds a decoder body bucket to warm up, so pass a smaller value when fewer requests run at
-once.
+`--max-model-len` that its body holds, at least 4.
+
+The cap keeps decode on the shared-slot kernels described below, which run every batch of up
+to 32 sequences (64 for most layer groups) in one kernel. Larger batches run per-bucket
+kernels that are far slower per step: granite-4.2-8b at TP1 ran its decode steps about ten
+times slower above 64 running sequences than at 38. Pass a larger `--max-num-seqs` only after
+measuring it on your model.
 
 ## Decoder compile buckets
 

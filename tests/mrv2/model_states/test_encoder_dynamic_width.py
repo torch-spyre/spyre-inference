@@ -72,18 +72,19 @@ def test_one_graph_per_length_for_bge_reranker():
         (256, 4),
         (1024, 4),
         (2048, 4),
+        (4096, 2),
     ]
-    # 512 (four fill the fast body), 4096 (at most a pair) and 8192 (one sequence) stay
-    # static, as does the 1024 pair: 5 ranges + 5 = 10 graphs, against 12 today.
+    # 512 (four fill the fast body) and 8192 (one sequence) stay static, as does the 1024
+    # pair: 6 ranges + 3 = 9 graphs, against 12 today.
     static = {extent for extent, _ in _encoder_shape_tables(*_BGE).rectangles}
-    assert static - {r.extent for r in ranges} == {512, 4096, 8192}
+    assert static - {r.extent for r in ranges} == {512, 8192}
     assert len(_encoder_shape_tables(*_BGE).rectangles) == 12
 
 
 def test_two_sequences_per_trip():
     ranges = _rect_ranges(*_BGE, 3)  # rounded down to 2
     assert {r.seqs_per_trip for r in ranges} == {2}
-    # 4096 is at most 2 wide, so it goes static too.
+    # 4096 is at most 2 wide, so two per trip leaves it one size: static.
     assert [r.extent for r in ranges] == [64, 128, 256, 1024, 2048]
     assert ranges[0].widths() == [2, 4]
     assert ranges[0].width_for(3) == 4
@@ -93,9 +94,9 @@ def test_two_sequences_per_trip():
 @pytest.mark.parametrize(
     ("max_num_seqs", "want"),
     [
-        (4, {64: 2, 128: 2, 256: 2, 1024: 1, 2048: 1}),
+        (4, {64: 2, 128: 2, 256: 2, 1024: 1, 2048: 1, 4096: 1}),
         # Two per trip would leave one size, so these stay ranges at one.
-        (2, {64: 1, 128: 1, 256: 1, 512: 1, 2048: 1}),
+        (2, {64: 1, 128: 1, 256: 1, 512: 1, 2048: 1, 4096: 1}),
     ],
 )
 def test_sequences_per_trip_by_length(max_num_seqs, want):
@@ -117,7 +118,7 @@ def test_range_declaration_at_one_sequence_per_trip():
         (2, 1100, (2048, 2)),  # static today: the 2048 body's 2048 rectangle is 1 wide
         (3, 100, (128, 3)),
         (4, 64, (64, 4)),
-        (2, 3000, None),  # 4096 has no range
+        (2, 3000, (4096, 2)),
         (1, 5000, None),  # 8192 has no range
         (0, 10, None),
     ],
@@ -199,9 +200,8 @@ def test_a_batch_static_rectangles_miss_gets_a_declared_width():
         # Any batch at 512 keeps today's rectangle, which four sequences fill.
         ([500], 2048, (512, 4)),
         ([500, 10], 2048, (512, 4)),
-        # A pair at 1024 or 4096 keeps its static rectangle.
+        # A pair at 1024 keeps its static rectangle.
         ([900, 10], 2048, (1024, 2)),
-        ([3500, 3000], 8192, (4096, 2)),
         # A 2048 x 2 grid would pad past the 2048-row body, so the step runs packed.
         ([1100, 10], 2048, None),
     ],
@@ -232,12 +232,12 @@ def test_warmup_plans_every_static_rectangle_a_request_takes(monkeypatch):
     warmup._warm_encoder_inline_paths(runner, {2048, 4096, 8192})
 
     served = set()
-    batches = (([500], 2048), ([900, 10], 2048), ([3500, 3000], 8192), ([3000], 4096))
+    batches = (([500], 2048), ([900, 10], 2048))
     for lens, rows in (*batches, ([5000], 8192)):
         _step(state, make_input_batch(lens, num_tokens_after_padding=rows))
         assert state.encoder_plan.rect_range is None
         served.add(state.encoder_plan.grid[:2])
-    assert served == warmed == {(512, 4), (1024, 2), (4096, 2), (4096, 1), (8192, 1)}
+    assert served == warmed == {(512, 4), (1024, 2), (8192, 1)}
 
 
 @pytest.mark.parametrize(
@@ -249,6 +249,14 @@ def test_the_1024_range_still_serves_the_other_batches(lens, rows, width):
     state = _state()
     _step(state, make_input_batch(lens, num_tokens_after_padding=rows))
     assert state.encoder_plan.grid[:2] == (1024, width)
+    assert state.encoder_plan.rect_range is not None
+
+
+@pytest.mark.parametrize(("lens", "rows", "width"), [([3000], 4096, 1), ([3500, 3000], 8192, 2)])
+def test_4096_runs_declared_at_both_widths(lens, rows, width):
+    state = _state()
+    _step(state, make_input_batch(lens, num_tokens_after_padding=rows))
+    assert state.encoder_plan.grid[:2] == (4096, width)
     assert state.encoder_plan.rect_range is not None
 
 

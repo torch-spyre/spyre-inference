@@ -57,6 +57,9 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
+# Lengths whose attention runs faster with the heads split (bge-reranker-v2-m3 layer sizes).
+_HEADS_FIRST_LENGTHS = frozenset({4096})
+
 # Rows per trip of the embedding loop. It only has to divide every legal row count.
 _EMBED_TILE_ROWS = 512
 
@@ -121,6 +124,7 @@ class SpyreTiledBertLayer(BertLayer):
         extent, seqs = rect.extent, rect.seqs_per_trip
         heads, kv_heads, head_dim = sa.num_heads, sa.num_kv_heads, sa.head_dim
         scale = sa.scaling
+        heads_first = extent in _HEADS_FIRST_LENGTHS
         pad1, pad2, pad3 = self.spyre_tile_pads
 
         def body(h, m, qw, qb, kw, kb, vw, vb, aw, ab, n1w, n1b, iw, ib, ow, ob, n2w, n2b):
@@ -135,6 +139,7 @@ class SpyreTiledBertLayer(BertLayer):
                 heads,
                 kv_heads,
                 head_dim,
+                heads_first,
             ).reshape(-1, heads * head_dim)
             x = spyre_linear_t(attn, aw, ab, pad_rows=pad1) + h
             x = _layer_norm_kernel(x, None, None, ln1.eps) * n1w + n1b

@@ -218,6 +218,7 @@ def _encoder_rect_kernel(
     num_heads,
     num_kv_heads,
     head_size,
+    heads_first=False,
 ):
     """Rectangular path: view ``[B*L, H, D]`` as the grid, attend, un-view. One graph.
 
@@ -228,10 +229,15 @@ def _encoder_rect_kernel(
     ``enable_gqa`` lets SDPA broadcast the KV heads itself, keeping operands 4-D: the
     rank-5 tensor an explicit expand would build is rejected by
     ``insert_restickify_padding``.
+
+    ``heads_first`` materializes the transposes, so torch-spyre's SDPA planner sees a
+    layout it will split by head. Faster or slower depending on the length.
     """
     q = query.view(width, extent, num_heads, head_size).transpose(1, 2)
     k = key.view(width, extent, num_kv_heads, head_size).transpose(1, 2)
     v = value.view(width, extent, num_kv_heads, head_size).transpose(1, 2)
+    if heads_first:
+        q, k, v = q.contiguous(), k.contiguous(), v.contiguous()
     attn = F.scaled_dot_product_attention(
         q,
         k,

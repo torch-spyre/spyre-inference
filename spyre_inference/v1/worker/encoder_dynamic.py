@@ -47,7 +47,7 @@ logger = init_logger(__name__)
 _PAIRED_TRIP_MAX_LEN = 256
 # Lengths where two sequences ran faster as a static rectangle than as two loop trips
 # (bge-reranker-v2-m3).
-_STATIC_PAIR_LENGTHS = frozenset({1024, 4096})
+_STATIC_PAIR_LENGTHS = frozenset({1024})
 # Up to this length, batches that can fill the fast body keep the static rectangle: loop
 # trips were slower there (granite-embedding-125m and 278m at 512 tokens).
 _STATIC_FULL_BODY_MAX_LEN = 512

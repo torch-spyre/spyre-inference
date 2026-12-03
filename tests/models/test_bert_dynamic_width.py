@@ -107,6 +107,7 @@ def _layer(group_rects: frozenset = frozenset()) -> BertLayer:
 
 
 @torch.no_grad()
+@pytest.mark.parametrize("heads_first", [False, True], ids=["interleaved", "heads_first"])
 @pytest.mark.parametrize("grouped", [False, True], ids=["one_group", "head_groups"])
 @pytest.mark.parametrize(
     ("seqs_per_trip", "lens"),
@@ -114,7 +115,7 @@ def _layer(group_rects: frozenset = frozenset()) -> BertLayer:
     ids=["one", "three_ragged", "trip_of_two", "two_trips"],
 )
 def test_tiled_layer_matches_the_grid_layer(
-    default_vllm_config, tp_group, monkeypatch, seqs_per_trip, lens, grouped
+    default_vllm_config, tp_group, monkeypatch, seqs_per_trip, lens, grouped, heads_first
 ):
     trips = []
     real = bert_tiled.for_each_row_tile
@@ -124,6 +125,8 @@ def test_tiled_layer_matches_the_grid_layer(
         return real(body, operands, dims, tile_size)
 
     monkeypatch.setattr(bert_tiled, "for_each_row_tile", counting)
+    if heads_first:
+        monkeypatch.setattr(bert_tiled, "_HEADS_FIRST_LENGTHS", frozenset({EXTENT}))
     # A model with head groups on a static rectangle runs declared steps tiled too.
     layer = _layer(frozenset({(4, EXTENT)}) if grouped else frozenset())
     assert hasattr(layer.attention.self.qkv_proj, "q_weight_t_1") is grouped

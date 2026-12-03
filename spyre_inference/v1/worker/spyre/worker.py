@@ -19,6 +19,7 @@ import os
 from contextlib import AbstractContextManager, nullcontext
 
 import torch
+import torch._functorch.config
 from vllm.config import VllmConfig
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
@@ -220,6 +221,10 @@ class SpyreWorkerV2(Worker):
         # torch_spyre's autoload sets cache_size_limit=1024, undoing the limits
         # platform.py raised at import.
         _raise_dynamo_recompile_limits()
+        # The aliasing check runs a graph's first call under a dispatch mode, so a region compiled
+        # inside that call (the MoE region) gets guards no later call matches and compiles again.
+        # Off for the worker's lifetime: off only for warmup, the first request would compile it.
+        torch._functorch.config.check_custom_op_aliasing = False  # ty: ignore[invalid-assignment]
 
         # Pin this worker to its assigned card before the spyreccl
         # backend is constructed in `init_process_group`.
@@ -272,9 +277,7 @@ class SpyreWorkerV2(Worker):
         device_shims.install()  # torch.cuda Stream/Event placeholders
         kernels.bind_or_raise()  # host ops in place of MRV2's Triton kernels
 
-        # Worker.model_runner is typed to V1's GPUModelRunner; upstream's gpu_worker.py
-        # carries the same ignore for its V2 runner.
-        self.model_runner = SpyreModelRunnerV2(  # ty: ignore[invalid-assignment]
+        self.model_runner = SpyreModelRunnerV2(
             self.vllm_config,
             torch.device("spyre"),
         )

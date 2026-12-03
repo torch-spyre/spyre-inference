@@ -370,9 +370,9 @@ in a transfer consumes one entry. The KV cache is one dense K and one
 dense V tensor per layer, pages selected by indirect indexing, so it
 costs only `num_layers × 2` mappings whatever the block count.
 
-**Fix:** keep the number of live Spyre allocations bounded. The platform
-already caps an unset `max_num_seqs` at 4; pass an explicit, modest value
-when you override it.
+**Fix:** keep the number of live Spyre allocations bounded: pass an
+explicit, modest `max_num_seqs`, since an unset one defaults to 256 (see
+the configuration guide).
 The "consider restarting Linux" text in the error message is
 misleading — pod restart does not help. This is a configuration issue,
 not an IOMMU-state issue.

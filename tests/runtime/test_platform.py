@@ -899,6 +899,52 @@ def test_engine_args_budget_reaches_the_scheduler(monkeypatch, flag, budget, siz
     assert vllm_config.compilation_config.compile_sizes[-len(sizes) :] == sizes
 
 
+@pytest.mark.parametrize(
+    ("usage_context", "performance_mode", "max_num_seqs", "want"),
+    [
+        ("LLM_CLASS", "balanced", None, 256),
+        ("OPENAI_API_SERVER", "balanced", None, 256),
+        ("LLM_CLASS", "throughput", None, 512),
+        # A context the table has no entry for gets upstream's SchedulerConfig default.
+        ("ENGINE_CONTEXT", "balanced", None, 128),
+        ("LLM_CLASS", "balanced", 8, 8),
+    ],
+)
+def test_engine_args_default_max_num_seqs_follows_upstream(
+    usage_context, performance_mode, max_num_seqs, want
+):
+    """An unset --max-num-seqs takes the Spyre table's default the way upstream does."""
+    from vllm.engine.arg_utils import EngineArgs
+    from vllm.usage.usage_lib import UsageContext
+
+    vllm_config = EngineArgs(
+        model="Qwen/Qwen3-0.6B",
+        max_model_len=2048,
+        max_num_seqs=max_num_seqs,
+        performance_mode=performance_mode,
+    ).create_engine_config(usage_context=UsageContext[usage_context])
+
+    assert vllm_config.scheduler_config.max_num_seqs == want
+
+
+@pytest.mark.parametrize(("tensor_parallel_size", "want"), [(1, 2), (2, 3), (4, 3)])
+def test_default_max_num_seqs_tier_is_the_tp_groups_spyre_memory(
+    monkeypatch, tensor_parallel_size, want
+):
+    """96 GiB per card times TP picks the tier, not the host RAM CpuPlatform reports."""
+    from vllm.utils.mem_constants import GiB_bytes
+
+    from spyre_inference.platform import TorchSpyrePlatform
+
+    monkeypatch.setattr(
+        TorchSpyrePlatform,
+        "_MAX_NUM_SEQS_TIERS",
+        ((160 * GiB_bytes, 3, 3), (70 * GiB_bytes, 2, 2), (0, 1, 1)),
+    )
+    defaults = TorchSpyrePlatform.default_max_num_seqs(tensor_parallel_size)
+    assert set(defaults.values()) == {want}
+
+
 def test_engine_args_honors_a_user_max_model_len_above_the_derived_cap():
     """``check_max_model_len`` caps only a derived length; a user's 128k passes through."""
     from vllm.engine.arg_utils import EngineArgs

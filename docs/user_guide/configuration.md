@@ -76,6 +76,17 @@ with it fails at startup.
 Raising the engine-wide `--mm-processor-kwargs '{"max_soft_tokens": 560}'` instead makes
 every image that size.
 
+## Default batch size
+
+An unset `--max-num-seqs` is chosen the way vLLM chooses it, from a table of memory tiers
+per usage context, but on the Spyre cards' memory, 96 GiB per card times
+`--tensor-parallel-size`, rather than the host's RAM. Every tier gives 256 for now, for `LLM`
+and `vllm serve` alike. `--performance-mode throughput` doubles it, and any other entry point
+gets vLLM's own default of 128. A pooling model instead defaults to the sequences at
+`--max-model-len` that its body holds, at least 4. Each power of two up to `--max-num-seqs`
+adds a decoder body bucket to warm up, so pass a smaller value when fewer requests run at
+once.
+
 ## Decoder compile buckets
 
 The body pads the packed token count to the next `compile_sizes` bucket, and warmup

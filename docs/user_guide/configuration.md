@@ -228,9 +228,13 @@ The page tables and mask stacks are copied to the device with torch-spyre's
 
 A `--max-model-len` of one page has no page range: every sequence runs that one page.
 
-Sliding-window layers have no page range. Each sequence pads to the power of two at or above
-its page count, capped at the pages its window touches, with one kernel per (page count,
-query) bucket pair.
+A sliding-window layer reads only the pages its window touches, so its page range ends there
+instead of at `--max-model-len`: at `ceil(window / block_size) + 1` pages for decode, and at
+`ceil((window + max_num_batched_tokens - 1) / block_size) + 1` for prefill. The extra page is
+the one a window straddles when it does not start on a page boundary. For example, gemma-4's
+1024-token window at block size 128 and 512-token batches gives 9 pages for decode and 13 for
+prefill. Prefill keeps its own page count there, at least two pages, rather than a multiple
+of 8.
 
 The batched decode kernel takes its chunk count at run time in the same way, and under the
 same conditions. The kernel reads the KV cache one *chunk* per loop step: the next
@@ -240,8 +244,8 @@ and if its longest sequence has 256 pages, the batch runs 64 chunks. Shorter seq
 masked past their own length. The same kernel runs a batch that fits in one chunk, so warmup
 compiles one batched kernel per num-sequences bucket. A num-sequences bucket whose
 `--max-model-len` fits in one chunk, or any bucket under the conditions above, pads every
-batch to the page count of `--max-model-len` instead. A sliding-window layer pads its
-batches to their power-of-two page count, capped at the pages a one-token window touches.
+batch to the page count of `--max-model-len` instead. A sliding-window layer uses the decode
+end of its page range here in place of `--max-model-len`.
 
 #### One batched decode kernel for every batch size
 
@@ -274,8 +278,9 @@ is. A batch that needs more chunks than the cap runs as several calls, whether o
 to that, since no call can split a sequence. `0` or below turns the cap off, so the range
 reaches what every sequence at `--max-model-len` needs and a batch never splits.
 
-Batches of more than 64 sequences keep their per-bucket kernels, and sliding-window layers keep
-their KV buckets. These kernels need the same torch-spyre as the dynamic chunk count above.
+Batches of more than 64 sequences keep their per-bucket kernels. On a sliding-window layer, each
+sequence counts only the pages a one-token window touches, which shortens the range. These
+kernels need the same torch-spyre as the dynamic chunk count above.
 
 ## KV cache size
 
@@ -339,8 +344,8 @@ compiles them once, as an fp16 cache does.
 The plugin runs vLLM's Model Runner V2 (MRV2), its only model runner: the V1 runner was
 removed (#1245), and `SPYRE_MODEL_RUNNER=v1` is refused at startup. MRV2's Triton
 kernels are replaced by host kernels built into the plugin (`SPYRE_MRV2_KERNELS=host`), so
-no Triton install is needed on any architecture. The plugin pins
-`VLLM_USE_V2_MODEL_RUNNER=1`, so don't set it yourself.
+no Triton install is needed on any architecture. That includes Power and Z, where vLLM's
+own CPU platform would pick its standalone CPU runner instead.
 
 Differences from the removed V1 runner:
 
@@ -349,6 +354,31 @@ Differences from the removed V1 runner:
 - These are refused at startup: speculative decoding other than DFlash/XPress,
   batch-sharded sampling, `cudagraph_mm_encoder`, prefill context parallelism, and,
   untested on Spyre, HiSparse, watermarking and AuxOutput (e.g. returning routed experts).
+
+## Multithreaded weight loading
+
+The direct-to-device weight loader (`--load-format spyre`) is the default for the models
+it supports; `--load-format safetensors` goes back to vLLM's loader. It takes vLLM's two
+`--model-loader-extra-config` keys to read ahead on a thread pool. The pool is on by
+default; to go back to the serial loop:
+
+```bash
+vllm serve <model> --model-loader-extra-config '{"enable_multithread_load": false}'
+```
+
+| Key | Default | Effect |
+|---|---|---|
+| `enable_multithread_load` | `true` | Convert and transfer tensors on a thread pool. They are still loaded in checkpoint order. |
+| `num_threads` | `8` | Pool size, used only when the pool is enabled. It is capped at the process's torch thread count and at 32, the device's pool-stream count. Each pool thread's host conversion can itself use that many threads. |
+
+Other keys are ignored with a warning. A checkpoint without safetensors files goes to vLLM's
+loader instead, which rejects keys it does not know and reads serially unless
+`enable_multithread_load` is set.
+
+The pool shortens the load most at `--tensor-parallel-size 1`. With tensor parallelism the
+ranks already read side by side, so the gain is smaller, and each rank uses more host
+memory: the pool threads' conversion buffers stay with the process's allocator after the
+load.
 
 ## Offline engine in the calling process
 

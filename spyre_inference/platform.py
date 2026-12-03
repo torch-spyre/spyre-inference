@@ -21,7 +21,6 @@ from string import Template
 from typing import TYPE_CHECKING, ClassVar
 
 import torch
-import torch._functorch.config
 
 # When running this plugin on a Mac, we assume it's for local development
 # purposes. However, due to a compatibility issue with vLLM, which overrides
@@ -123,11 +122,6 @@ def _raise_dynamo_recompile_limits() -> None:
 
 
 _raise_dynamo_recompile_limits()
-
-
-# The aliasing check runs a graph's first call under a dispatch mode, so a region compiled
-# inside that call (the MoE region) gets guards no later call matches and compiles twice.
-torch._functorch.config.check_custom_op_aliasing = False  # ty: ignore[invalid-assignment]
 
 
 def _maybe_uniproc(parallel_config, requested_backend) -> None:

@@ -774,16 +774,15 @@ def _(x):
     return torch.empty_like(x)
 
 
-def test_a_region_compiled_inside_an_opaque_op_compiles_once():
+def test_a_region_compiled_inside_an_opaque_op_compiles_once_with_the_check_off():
     """A region an opaque op compiles on first use, as moe_forward's are.
 
     Its first compile runs inside a graph's first call, which AOTAutograd's custom-op aliasing
     check wraps in a dispatch mode; the region's guards then fail on a plain tensor's dispatch
-    keys at the next call, and it compiles again. The platform turns the check off at import.
+    keys at the next call, and it compiles again. The worker turns the check off.
     """
+    import torch._functorch.config
     from torch._dynamo.testing import CompileCounter
-
-    import spyre_inference.platform  # noqa: F401
 
     counter = CompileCounter()
     # A plain tensor, as the MoE expert aliases are (built at load, outside the
@@ -792,10 +791,44 @@ def test_a_region_compiled_inside_an_opaque_op_compiles_once():
         weight = torch.randn(8, 8)
     _opaque_region[:] = [torch.compile(lambda x: x @ weight, backend=counter, fullgraph=True)]
     block = torch.compile(lambda x: _opaque(x.sin()).cos(), backend="aot_eager", fullgraph=True)
-    for _ in range(3):
-        block(torch.randn(4, 8))
+    with torch._functorch.config.patch(check_custom_op_aliasing=False):
+        for _ in range(3):
+            block(torch.randn(4, 8))
 
     assert counter.frame_count == 1
+
+
+def test_the_check_off_only_for_warmup_compiles_the_region_at_the_first_request():
+    """Why the worker keeps the check off instead of patching it around warmup: a graph's
+    first call counts only while the check is on, so the first request after warmup runs
+    under the dispatch mode and compiles the region again there."""
+    import torch._functorch.config
+    from torch._dynamo.testing import CompileCounter
+
+    counter = CompileCounter()
+    with torch.inference_mode(False):
+        weight = torch.randn(8, 8)
+    _opaque_region[:] = [torch.compile(lambda x: weight @ x.t(), backend=counter, fullgraph=True)]
+    block = torch.compile(lambda x: _opaque(x.cos()).sin(), backend="aot_eager", fullgraph=True)
+    with torch._functorch.config.patch(check_custom_op_aliasing=False):
+        block(torch.randn(8, 8))  # warmup
+    warmed = counter.frame_count
+    with torch._functorch.config.patch(check_custom_op_aliasing=True):
+        block(torch.randn(8, 8))  # the first request
+
+    assert (warmed, counter.frame_count) == (1, 2)
+
+
+def test_the_worker_turns_the_custom_op_aliasing_check_off():
+    """Set in the worker, where the graphs are compiled and run, not at platform import:
+    the API server, tests and tools keep the check."""
+    import inspect
+
+    import spyre_inference.platform
+    from spyre_inference.v1.worker.spyre.worker import SpyreWorkerV2
+
+    assert "check_custom_op_aliasing = False" in inspect.getsource(SpyreWorkerV2.init_device)
+    assert "check_custom_op_aliasing" not in inspect.getsource(spyre_inference.platform)
 
 
 def test_worker_reasserts_recompile_limits_after_autoload():

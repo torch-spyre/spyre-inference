@@ -104,13 +104,15 @@ def compute_key(key_files, salt=KEY_SALT, uv_version=""):
 
 
 MAIN_SCOPE = "main"
+# release-1.0 gets no push runs, so its merge queue fills this scope.
+RELEASE_SCOPE = "release-1.0"
 
 
 def read_scopes(event_name, ref, pr_number):
-    """Scopes this job may read, highest priority first (a PR falls back to main)."""
+    """Scopes this job may read, highest priority first (a PR: own, release, then main)."""
     if event_name == "pull_request" and pr_number:
-        return [f"pr-{pr_number}", MAIN_SCOPE]
-    return [MAIN_SCOPE]
+        return [f"pr-{pr_number}", RELEASE_SCOPE, MAIN_SCOPE]
+    return [RELEASE_SCOPE, MAIN_SCOPE]
 
 
 def write_scope(event_name, ref, pr_number):
@@ -119,6 +121,8 @@ def write_scope(event_name, ref, pr_number):
         return MAIN_SCOPE
     if event_name == "pull_request" and pr_number:
         return f"pr-{pr_number}"
+    if event_name == "merge_group":
+        return RELEASE_SCOPE
     return None
 
 

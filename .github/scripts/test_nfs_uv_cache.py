@@ -72,7 +72,7 @@ def test_key_salt_busts_everything(lockfiles):
         ("push", "refs/heads/feature", "", None),
         ("pull_request", "refs/pull/7/merge", "7", "pr-7"),
         ("pull_request", "refs/pull/7/merge", "", None),
-        ("merge_group", "refs/heads/gh-readonly-queue/main/x", "", None),
+        ("merge_group", "refs/heads/gh-readonly-queue/release-1.0/x", "", "release-1.0"),
         ("workflow_dispatch", "refs/heads/main", "", None),
         ("schedule", "refs/heads/main", "", None),
     ],
@@ -81,21 +81,25 @@ def test_write_scope(event, ref, pr, expected):
     assert nuc.write_scope(event, ref, pr) == expected
 
 
-def test_read_scopes_pr_prefers_own_then_main():
-    assert nuc.read_scopes("pull_request", "refs/pull/9/merge", "9") == ["pr-9", "main"]
+def test_read_scopes_pr_prefers_own_then_release_then_main():
+    assert nuc.read_scopes("pull_request", "refs/pull/9/merge", "9") == [
+        "pr-9",
+        "release-1.0",
+        "main",
+    ]
 
 
 @pytest.mark.parametrize(
     "event,ref,pr",
     [
         ("push", "refs/heads/main", ""),
-        ("merge_group", "refs/heads/gh-readonly-queue/main/x", ""),
+        ("merge_group", "refs/heads/gh-readonly-queue/release-1.0/x", ""),
         ("workflow_dispatch", "refs/heads/main", ""),
-        ("pull_request", "refs/pull/9/merge", ""),  # no number -> main only
+        ("pull_request", "refs/pull/9/merge", ""),  # no number -> no PR scope
     ],
 )
-def test_read_scopes_non_pr_is_main_only(event, ref, pr):
-    assert nuc.read_scopes(event, ref, pr) == ["main"]
+def test_read_scopes_non_pr_is_release_then_main(event, ref, pr):
+    assert nuc.read_scopes(event, ref, pr) == ["release-1.0", "main"]
 
 
 def _args(cmd, nfs, local, keyfiles, arch="x86_64", **extra):

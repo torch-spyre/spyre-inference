@@ -1,22 +1,4 @@
-"""EXPERIMENTAL: let tensor-parallel ranks share their Inductor compiles.
-
-Off unless ``SPYRE_RANK_SHARED_COMPILE=1``. At TP > 1 every rank traces the same graphs
-(only the device index differs), but compiles all of them itself: the FX graph cache key
-holds ``spyre:<rank>``, and the generated code allocates on ``torch.device('spyre:<rank>')``.
-
-1. Cache key: hash with ``FxGraphCachePickler(device_id_agnostic=True)`` and drop the
-   Spyre device index from the graph module's code, so the ranks' keys agree.
-2. Generated code: allocate on this process's current Spyre device instead of a literal
-   index, so an entry one rank wrote runs on any rank.
-3. Parallel warm-up precompile (SI #1729 on torch-spyre's ``fork_inner_compiles``): a
-   graph's owner is its key hash mod the TP world size. Every rank still forks a child
-   per graph, because the parent's trace needs the child's output-layout report, but a
-   child of a non-owner exits right after that report, before LX planning and dbo-opt.
-   ``barrier_after_precompile`` then waits for every rank's children, so the second pass
-   finds every graph in the shared cache.
-
-Needs one ``TORCHINDUCTOR_CACHE_DIR`` for all ranks (the default per user is shared).
-"""
+"""EXPERIMENTAL, opt-in: TP ranks share Inductor compiles through one shared FX graph cache."""
 
 from __future__ import annotations
 
@@ -29,7 +11,7 @@ logger = init_logger(__name__)
 
 ENV = "SPYRE_RANK_SHARED_COMPILE"
 _installed = False
-_last_key: str | None = None  # parent: the key of the inner compile about to be submitted
+_last_key: str | None = None
 _stats = {"owned": 0, "skipped": 0, "unkeyed": 0}
 
 _GM_DEVICE = re.compile(r"device\(type='spyre', index=\d+\)")
@@ -44,7 +26,6 @@ _device_index = 0
 
 
 def device_index() -> int:
-    """This process's Spyre device, for the generated code (hoisted to module load)."""
     return _device_index
 
 
@@ -147,7 +128,7 @@ def _patch_pool() -> None:
         _stats["skipped"] += 1
 
         def report_then_exit():
-            # In the child: send the layout report as usual, then stop before LX planning.
+            # The parent's trace needs the layout report; the owner rank does the rest.
             send = pp._report_outputs
 
             def _report_outputs(specs):
@@ -179,7 +160,6 @@ def install(local_rank: int) -> None:
 
 
 def barrier_after_precompile() -> None:
-    """Wait until every rank's precompile children are done, so the second pass hits."""
     if not _installed:
         return
     rank, world = _tp()

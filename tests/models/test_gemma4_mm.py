@@ -277,19 +277,28 @@ def test_user_budgets_round_up_to_whole_patch_groups(budgets, larger):
     assert _manager(model, budgets).token_budgets == [64, 128, 256, 320, *larger]
 
 
+def test_listed_budgets_replace_the_single_default():
+    """Smaller budgets stay available by listing them, e.g. 256 for square images at 280."""
+    model = _spyre_model(_tower_config(num_layers=1))
+    model.max_tokens_per_item = 280
+    assert _manager(model).token_budgets == [320]
+    assert _manager(model, (256, 280)).token_budgets == [256, 320]
+    # Main's default list.
+    assert _manager(model, (64, 128, 256, 280)).token_budgets == [64, 128, 256, 320]
+
+
 @pytest.mark.parametrize(
     ("max_soft_tokens", "max_model_len", "expected"),
     [
-        (280, 4096, [256, 320]),
-        (70, 4096, [64, 128]),
-        # The range collapses to one budget once rounded to whole patch groups.
+        (280, 4096, [320]),
+        (70, 4096, [128]),
         (560, 4096, [576]),
         (1120, 4096, [1152]),
         # max_model_len caps the largest item.
         (280, 200, [256]),
     ],
 )
-def test_default_budgets_start_at_a_square_image(max_soft_tokens, max_model_len, expected):
+def test_default_is_one_budget_for_the_largest_item(max_soft_tokens, max_model_len, expected):
     from spyre_inference.models._vision_encoder import SEGMENT_ITEMS
 
     model = _spyre_model(_tower_config(num_layers=1))

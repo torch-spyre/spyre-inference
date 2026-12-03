@@ -19,7 +19,6 @@ The text decoder and the startup hooks are in ``gemma4.py``.
 
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 
@@ -524,11 +523,11 @@ class SpyreGemma4ForConditionalGeneration(SpyreVisionEncoderMixin, Gemma4ForCond
         return self.max_tokens_per_item
 
     def get_encoder_cudagraph_budget_range(self, vllm_config: VllmConfig) -> tuple[int, int]:
-        # No image at the engine's max_soft_tokens comes out far below a square image's count
-        # (2400x300: 235 of 256); requests that lower max_soft_tokens pad up to it. Under a
-        # max_model_len cap, the images above the cap are rejected anyway.
+        # One budget, the largest item's (320 at the default 280): every budget is another encoder
+        # compile at warmup, while padding a smaller image up to it costs little when serving.
+        # encoder_cudagraph_token_budgets lists more.
         _, largest = super().get_encoder_cudagraph_budget_range(vllm_config)
-        return math.isqrt(largest) ** 2, largest
+        return largest, largest
 
     def postprocess_encoder_output(
         self,

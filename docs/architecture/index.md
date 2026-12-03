@@ -366,11 +366,12 @@ upstream Pixtral and CLIP do not, so their Spyre subclasses write them. Gemma 4
 overrides `postprocess_encoder_output` to run its tail on the host in fp32, as upstream does:
 the pooler's `sqrt(hidden_size)` scale can leave the fp16 range, so the scale, standardize and
 `embed_vision` never run on the card, and its graphs end at the pooled vision hidden size. It
-also overrides `get_encoder_cudagraph_budget_range` to start at a square image's token count
-(256 at `max_soft_tokens=280`): its processor scales every image to fill `max_soft_tokens`,
-so smaller budgets only serve requests that lower `max_soft_tokens`, which pad up instead. The
-eager (`enforce_eager`) path runs the same hooks uncompiled. Upstream's processor, weight
-mapper, placeholders and `embed_input_ids` are inherited unchanged.
+also overrides `get_encoder_cudagraph_budget_range` to compile one budget, the largest image's
+(320 at `max_soft_tokens=280`): its processor scales every image to fill `max_soft_tokens`
+(235–276 tokens at 280), so a smaller budget would only spare some images their padding, at
+the cost of another encoder compile at warmup. The eager (`enforce_eager`) path runs the same
+hooks uncompiled. Upstream's processor, weight mapper, placeholders and `embed_input_ids` are
+inherited unchanged.
 
 Constraints the layout follows:
 

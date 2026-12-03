@@ -1,6 +1,6 @@
 ---
 name: gemma4-benchmark-detailed
-description: "Benchmark Gemma-4 26B-A4B on Spyre: hf-adapters, at whichever version the user installed, against spyre-inference main and the spyre-inference branch under test, on the already installed environment. Two workloads on the same 1984-token prompt, each at whichever of TP1, TP2 and TP4 the user picks: the prefill TTFT of spyre-inference#1102 (the maintainer's ttft.py vs `vllm bench latency`) and decode ITL as the granite TP4 ITL report measured it ((lat64 - lat1) / 63). Every arm runs at the same TP (vLLM --tensor-parallel-size, hf-adapters under torchrun). Checks the environment read-only (checkouts not at their latest upstream main, profiler-free build, consistent Spyre libraries, env knobs, enough cards) and flags every inconsistency to the user instead of fixing it; never installs, syncs, rebuilds, fetches or checks anything out. Runs the arms one at a time and ends with a shareable Markdown report and HTML page, TP scaling included. Use when asked to benchmark or reproduce Gemma-4 / gemma-4-26B-A4B TTFT, prefill or decode latency or ITL, at one or several tensor-parallel sizes, reproduce #1102, compare spyre-inference with hf-adapters, or measure a branch or an MoE change against main."
+description: "Benchmark Gemma-4 26B-A4B on Spyre: hf-adapters, at whichever version the user installed, against spyre-inference main and the spyre-inference branch under test, on the already installed environment. Two workloads on the same 1984-token prompt, each at whichever of TP1, TP2 and TP4 the user picks: the prefill TTFT of spyre-inference#1102 (the maintainer's ttft.py vs `vllm bench latency`) and decode ITL as the granite TP4 ITL report measured it ((lat64 - lat1) / 63). Every arm runs at the same TP (vLLM --tensor-parallel-size, hf-adapters under torchrun). Checks the environment read-only (checkouts not at their latest upstream main, consistent Spyre libraries, env knobs, enough cards) and flags every inconsistency to the user instead of fixing it; never installs, syncs, rebuilds, fetches or checks anything out. Runs the arms one at a time and ends with a shareable Markdown report and HTML page, TP scaling included. Use when asked to benchmark or reproduce Gemma-4 / gemma-4-26B-A4B TTFT, prefill or decode latency or ITL, at one or several tensor-parallel sizes, reproduce #1102, compare spyre-inference with hf-adapters, or measure a branch or an MoE change against main."
 ---
 
 # Gemma-4 benchmark: hf-adapters vs spyre-inference main vs the branch under test
@@ -69,7 +69,7 @@ On dt-inductor pods: `--env-script /scratch/virtualenv/<env>/bin/activate`, or
    1 ERROR, 3 WARN. Run it while the cards are idle: it imports torch_spyre.
 4. **Flag the findings to the user, verbatim.**
    - **ERROR:** stop. Explain what is wrong and what the user would need to change, e.g.
-     "torch-spyre links libaiupti: rebuild it with the profiler off", or "--tp 4 needs 4
+     "_C.so has unresolved libraries: libsendnn.so", or "--tp 4 needs 4
      cards, this host has 2: drop TP4 from the list". Do not change it.
    - **WARN:** list each one and ask whether to benchmark anyway. A checkout behind its
      upstream main is expected when the user picked that version on purpose. Only after a
@@ -166,7 +166,6 @@ fetched. Otherwise the installed versions are taken to be the ones the user want
 | finding | level |
 |---|---|
 | torch / torch_spyre do not import; `_C.so` has unresolved libraries | ERROR |
-| `_C.so` links `libaiupti` (profiler build) | ERROR (WARN with `--allow-profiler`; numbers labelled inflated) |
 | hf-adapters or vllm / spyre-inference not installed; model `config.json` unreadable | ERROR |
 | main arm: no checkout, no remote pointing at `torch-spyre/spyre-inference`, or `--main-ref` does not resolve | ERROR |
 | `--tp` above the host's cards (`$SPYRE_DEVICES`, else `/dev/vfio`) | ERROR |
@@ -176,7 +175,7 @@ fetched. Otherwise the installed versions are taken to be the ones the user want
 | modified tracked files in a checkout; a requirement of hf-adapters, torch-spyre or spyre-inference the env does not meet | WARN |
 | Spyre libraries resolving from more than one install tree (e.g. in-tree `sentient/` plus `/opt/ibm/spyre`) | WARN |
 | behaviour-changing env vars (`SPYRE_*`, `VLLM_*`, `TORCHINDUCTOR_*`, `TORCH_LOGS`, `SENCORES`, `FRONTEND_POOL_ALLOCATION`, `CO_OPTIMIZING*`, `DXP_*`) | WARN |
-| cache dirs, `OMP_NUM_THREADS`, `VLLM_PLUGINS`, `SPYRE_DEVICES`; stale editable metadata; spyre-inference's own torch-spyre pin vs the env's; GitHub unreachable; a package with no recorded commit | INFO |
+| `_C.so` links `libaiupti` (the default profiler build); cache dirs, `OMP_NUM_THREADS`, `VLLM_PLUGINS`, `SPYRE_DEVICES`; stale editable metadata; spyre-inference's own torch-spyre pin vs the env's; GitHub unreachable; a package with no recorded commit | INFO |
 | model `model_type` not Gemma-4 | WARN |
 
 The run itself refuses a busy card (`fuser /dev/vfio/vfio`). The `OMP_WAIT_POLICY` /
@@ -200,9 +199,10 @@ only, so they are not environment findings.
 ## Pitfalls (measured)
 
 - **Profiler builds.** torch-spyre's `setup.py` defaults to `USE_SPYRE_PROFILER=1`, and
-  hf-adapters has no override, so the issue's literal hf-adapters install links
-  `libaiupti`. spyre-inference's uv build pins the profiler off. On dt-inductor pods,
-  `install-spyre-env.sh` needs `--no-profiler`. Tell the user; do not rebuild.
+  neither spyre-inference nor hf-adapters overrides it, so both installs link `libaiupti`.
+  #1020 measured no ITL overhead on a decoder (granite-4.1-8B); prefill TTFT was not
+  measured. It is an INFO, so the report records which build was timed. With `--hf-python`, the
+  two envs' INFOs show whether both were built alike.
 - **Threads.** The issue leaves `SPYRE_NUM_CPUS` unset. Without a cgroup CPU quota,
   spyre-inference then uses all physical cores, split across its TP workers, while every
   hf rank pins 8. Measured irrelevant for TTFT at TP1: `SPYRE_NUM_CPUS=8` moved main and

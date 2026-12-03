@@ -47,7 +47,6 @@ if TYPE_CHECKING:
     from vllm.inputs import EngineInput
     from vllm.pooling_params import PoolingParams
     from vllm.sampling_params import SamplingParams
-    from vllm.usage.usage_lib import UsageContext
 else:
     VllmConfig = None
 
@@ -280,17 +279,9 @@ class TorchSpyrePlatform(CpuPlatform):
     # `check_max_model_len` runs only in vLLM's model-derived branch.
     _DEFAULT_DERIVED_MAX_MODEL_LEN = 2048
 
-    # flex's tensor memory on one Spyre card, as torch.accelerator.get_memory_info reports it.
-    # A constant: the engine picks its batch defaults before any worker opens a card.
-    _SPYRE_CARD_MEMORY_BYTES = 96 * GiB_bytes
-
-    # Default max_num_seqs as (TP group's Spyre memory at least, LLM_CLASS, OPENAI_API_SERVER),
-    # largest first: upstream's get_batch_defaults tiers, all at its smallest value for now.
-    _MAX_NUM_SEQS_TIERS: ClassVar[tuple[tuple[int, int, int], ...]] = (
-        (160 * GiB_bytes, 256, 256),
-        (70 * GiB_bytes, 256, 256),
-        (0, 256, 256),
-    )
+    # Cap on upstream's get_batch_defaults max_num_seqs, whose Spyre tier gives 1024. Past 32,
+    # a wide KV row's decode leaves the shared-slot kernels for far slower per-bucket ones.
+    _MAX_DEFAULT_MAX_NUM_SEQS = 32
 
     # Floor of a pooling model's default max_num_seqs, so a long model keeps batching short
     # documents.
@@ -322,16 +313,6 @@ class TorchSpyrePlatform(CpuPlatform):
         return min(max_model_len, cls._DEFAULT_DERIVED_MAX_MODEL_LEN)
 
     @classmethod
-    def default_max_num_seqs(cls, world_size: int) -> "dict[UsageContext | None, int]":
-        """``EngineArgs.get_batch_defaults``' max_num_seqs table, tiered on the TP group's
-        Spyre memory rather than the host RAM ``CpuPlatform`` reports as device memory."""
-        from vllm.usage.usage_lib import UsageContext
-
-        memory = cls._SPYRE_CARD_MEMORY_BYTES * world_size
-        _, llm_class, api_server = next(t for t in cls._MAX_NUM_SEQS_TIERS if memory >= t[0])
-        return {UsageContext.LLM_CLASS: llm_class, UsageContext.OPENAI_API_SERVER: api_server}
-
-    @classmethod
     def pre_register_and_update(cls, parser=None) -> None:
         # Runs at the top of `EngineArgs.create_engine_config`, before
         # `_set_default_max_num_seqs_and_batched_tokens_args`. This is the
@@ -346,8 +327,12 @@ class TorchSpyrePlatform(CpuPlatform):
 
             @functools.wraps(get_batch_defaults)
             def _spyre_get_batch_defaults(engine_args_cls, world_size):
-                max_num_batched_tokens, _ = get_batch_defaults(engine_args_cls, world_size)
-                return max_num_batched_tokens, cls.default_max_num_seqs(world_size)
+                max_num_batched_tokens, max_num_seqs = get_batch_defaults(
+                    engine_args_cls, world_size
+                )
+                return max_num_batched_tokens, {
+                    ctx: min(n, cls._MAX_DEFAULT_MAX_NUM_SEQS) for ctx, n in max_num_seqs.items()
+                }
 
             _spyre_get_batch_defaults._spyre_patched = True
             EngineArgs.get_batch_defaults = classmethod(_spyre_get_batch_defaults)  # ty: ignore[invalid-assignment]
@@ -416,6 +401,12 @@ class TorchSpyrePlatform(CpuPlatform):
     @classmethod
     def get_device_name(cls, device_id: int = 0) -> str:
         return "torch-spyre"
+
+    @classmethod
+    def get_device_total_memory(cls, device_id: int = 0) -> int:
+        # One card's tensor memory, as torch.accelerator.get_memory_info reports it. A constant:
+        # that query opens the card, which the engine process must leave to the workers.
+        return 96 * GiB_bytes
 
     @classmethod
     def device_count(cls) -> int:

@@ -351,7 +351,7 @@ budgets and `EncoderItemSpec.output_tokens`, and host inputs hold one entry per 
 | `vision_taps` | no | intermediate hidden states passed to `vision_project` | none | none | none |
 | `vision_pad_groups`, `vision_patch_multiple` | no | padding layout and alignment (default: one group per merge offset, 64-wide sticks) | default | default (576 patches at `k = 3`) | 1; the slot (`class`) or 64 (`full`) |
 | `vision_max_items_per_call` | no | layout bound on items per encoder call | 1 (so the mask only hides padding) | 63 (one-hot width) | 63: one-hot width (`full`), bound on the largest budget (`class`) |
-| `vision_items_limited_by_tokens` | no | limit items per call by budget tokens and `vision_max_items_per_call` (then required) instead of upstream's smallest budget | `False` | `False` | `True` |
+| `vision_items_limited_by_tokens` | no | limit items per call by budget tokens and `vision_max_items_per_call` (then required) instead of upstream's smallest budget | `False` | `True` | `True` |
 | `vision_pack_tokens` | no | packing stops at the budget covering this; larger items run alone (default `None`: up to the largest budget) | default | the engine's largest image | default |
 | `vision_modalities` | no | modalities run through the graphs; others go to upstream's `embed_multimodal` | `("image",)` | `("image",)`; video is rejected | `("image",)` |
 
@@ -365,9 +365,13 @@ upstream class when it implements the protocol (Gemma 3/4, Qwen-VL), else from t
 upstream Pixtral and CLIP do not, so their Spyre subclasses write them. Gemma 4
 overrides `postprocess_encoder_output` to run its tail on the host in fp32, as upstream does:
 the pooler's `sqrt(hidden_size)` scale can leave the fp16 range, so the scale, standardize and
-`embed_vision` never run on the card, and its graphs end at the pooled vision hidden size. The eager
-(`enforce_eager`) path runs the same hooks uncompiled. Upstream's processor, weight mapper,
-placeholders and `embed_input_ids` are inherited unchanged.
+`embed_vision` never run on the card, and its graphs end at the pooled vision hidden size. It
+also overrides `get_encoder_cudagraph_budget_range` to compile one budget, the largest image's
+(320 at `max_soft_tokens=280`): its processor scales every image to fill `max_soft_tokens`
+(235–276 tokens at 280), so a smaller budget would only spare some images their padding, at
+the cost of another encoder compile at warmup. The eager (`enforce_eager`) path runs the same
+hooks uncompiled. Upstream's processor, weight mapper, placeholders and `embed_input_ids` are
+inherited unchanged.
 
 Constraints the layout follows:
 
@@ -439,12 +443,12 @@ rather than lazily on first use: warmup records per-sequence variants from
 `max_model_len`; variants exceeding the allocated page count are skipped.
 When the per-sequence page count is dynamic (copied to the device with
 `tensor.to(dynamic=...)`), that kernel runs every page count up to it; otherwise every
-sequence pads to it. A sliding-window layer has no page range and records one variant per
-(power-of-two page count, query bucket) pair instead. When prefill gets its own range of
+sequence pads to it. A sliding-window layer records at the pages its window touches instead,
+fewer for decode than for the widest query bucket. When prefill gets its own range of
 multiples of 8 pages, a prefill variant is traced at that page count rounded up to a
 multiple of 8. Failed recordings are logged and compile on first use instead.
 For the batched-decode kernel, warmup enumerates its variants, one per num-sequences bucket at the page count of `max_model_len`, or
-at each power-of-two count up to its window for a sliding-window layer; variants that reach
+at the pages a one-token window touches for a sliding-window layer; variants that reach
 or exceed the allocated page count are skipped and declined at dispatch. When the chunk count is dynamic too, a num-sequences bucket records
 one dynamic variant, at the chunk count of `max_model_len`, that runs every batch, a
 single chunk included.
@@ -462,7 +466,8 @@ block slots into its output row, as the per-bucket kernel sums a sequence's bloc
 Output rows past the batch copy row 0, so they stay finite.
 
 One dynamic variant serves every batch of up to `S` sequences. Its chunk count runs from one
-chunk up to what `S` sequences at `max_model_len` need, so one call serves every such batch.
+chunk up to what `S` sequences at `max_model_len` need, or at the pages a one-token window
+touches for a sliding-window layer, so one call serves every such batch.
 `SPYRE_ATTN_SHARED_SLOT_MAX_CHUNKS` (32 by default; `0` or below for none) caps that range, at
 no less than one `max_model_len` sequence needs; a batch past it splits into grouped calls
 by trips: first fit, longest first, against every call count up to one past it with each
@@ -548,8 +553,7 @@ Key constraints:
 
 - **KV length**: not bucketed. Each sequence keeps its own block count within a page range
   up to `max_model_len`, or pads to that count where there is no range (see the
-  configuration guide). Sliding-window layers keep power-of-two block counts, capped at the
-  pages their window touches.
+  configuration guide). A sliding-window layer's range ends at the pages its window touches.
 - **Query length bucketing**: `[1] + multiples of min(512, max_num_batched_tokens)`
   (consistent tensor shapes for compilation)
 - **Num-sequences bucketing** (batched-decode kernel only): powers of two from 1 to

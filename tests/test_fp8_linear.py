@@ -30,6 +30,7 @@ from spyre_testing_plugin.pytest_plugin import spyre_available
 from spyre_inference.custom_ops import fp8_linear_kernel
 from spyre_inference.custom_ops.fp8_linear_kernel import (
     FP8_E4M3FN_MAX,
+    SpyreFp8BlockLinearKernel,
     SpyreFp8LinearKernel,
     _fp8_gemm_epilogue,
     register_spyre_fp8_linear_kernel,
@@ -82,6 +83,53 @@ def _make_kernel(*, granite_channel: bool = False):
         input_dtype=torch.float16,
         out_dtype=torch.float16,
         module_name="TestSpyreFp8",
+    )
+
+
+def _quantize_weight_fp8_block(weight_nk: torch.Tensor, block: int = 128):
+    """Quantize an ``[N, K]`` weight per ``block x block`` tile; scales are ``[N/b, K/b]``."""
+    n, k = weight_nk.shape
+    tiles = weight_nk.float().reshape(n // block, block, k // block, block)
+    scale = (tiles.abs().amax(dim=(1, 3)).clamp(min=1e-12) / FP8_E4M3FN_MAX).float()
+    scaled = tiles / scale[:, None, :, None]
+    weight_fp8 = scaled.clamp(FP8_E4M3FN_MIN, FP8_E4M3FN_MAX).to(torch.float8_e4m3fn)
+    return weight_fp8.reshape(n, k), scale
+
+
+def _dequant_block(weight_fp8: torch.Tensor, scale: torch.Tensor, block: int = 128):
+    expanded = scale.repeat_interleave(block, 0).repeat_interleave(block, 1)
+    return weight_fp8.float() * expanded
+
+
+def _block_config(weight_quant_key, weight_shape=(256, 128)):
+    from vllm.model_executor.kernels.linear.scaled_mm.ScaledMMLinearKernel import (
+        FP8ScaledMMLinearLayerConfig,
+    )
+    from vllm.model_executor.layers.quantization.utils.quant_utils import kFp8Dynamic128Sym
+
+    return FP8ScaledMMLinearLayerConfig(
+        weight_quant_key=weight_quant_key,
+        activation_quant_key=kFp8Dynamic128Sym,
+        weight_shape=weight_shape,
+        input_dtype=torch.float16,
+        out_dtype=torch.float16,
+    )
+
+
+def _make_block_kernel(weight_shape=(256, 128)):
+    from vllm.model_executor.kernels.linear import init_fp8_linear_kernel
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kFp8Dynamic128Sym,
+        kFp8Static128BlockSym,
+    )
+
+    return init_fp8_linear_kernel(
+        activation_quant_key=kFp8Dynamic128Sym,
+        weight_quant_key=kFp8Static128BlockSym,
+        weight_shape=weight_shape,
+        input_dtype=torch.float16,
+        out_dtype=torch.float16,
+        module_name="TestSpyreFp8Block",
     )
 
 
@@ -890,3 +938,124 @@ def test_per_tensor_qkv_loads_without_requant(scales, fused, tp_group, monkeypat
         expected = torch.tensor(scales, dtype=torch.float16).repeat_interleave(widths)
         assert torch.equal(weight_scale.flatten(), expected)
     assert cast(torch.Tensor, layer.input_scale).tolist() == [2.0]
+
+
+@pytest.mark.fp8
+class TestSpyreFp8BlockWise:
+    def test_kernel_selected_for_block_wise(self):
+        """vLLM finds the Spyre OOT kernel for block-wise FP8 instead of raising."""
+        register_spyre_fp8_linear_kernel()
+        assert isinstance(_make_block_kernel(), SpyreFp8BlockLinearKernel)
+
+    def test_can_implement(self):
+        from vllm.model_executor.layers.quantization.utils.quant_utils import (
+            kFp8Static128BlockSym,
+            kFp8StaticChannelSym,
+            kFp8StaticTensorSym,
+        )
+
+        ok, _ = SpyreFp8BlockLinearKernel.can_implement(_block_config(kFp8Static128BlockSym))
+        assert ok
+        for key in (kFp8StaticTensorSym, kFp8StaticChannelSym):
+            ok, reason = SpyreFp8BlockLinearKernel.can_implement(_block_config(key))
+            assert not ok and reason
+        ok, reason = SpyreFp8BlockLinearKernel.can_implement(
+            _block_config(kFp8Static128BlockSym, weight_shape=(192, 128))
+        )
+        assert not ok and reason
+
+    def test_block_scales_beat_per_tensor(self):
+        """Block-wise scales keep small-magnitude blocks accurate where one per-tensor
+        scale pushes them into FP8's subnormal range."""
+        torch.manual_seed(0)
+        weight = torch.randn(256, 256)
+        weight[128:] *= 1e-5  # four orders of magnitude below the first block row
+        small = weight[128:]
+        w_fp8, scale = _quantize_weight_fp8_block(weight)
+        block_rel = ((_dequant_block(w_fp8, scale)[128:] - small).norm() / small.norm()).item()
+
+        tensor_scale = weight.abs().amax() / FP8_E4M3FN_MAX
+        w_t = (weight / tensor_scale).clamp(FP8_E4M3FN_MIN, FP8_E4M3FN_MAX)
+        w_t = w_t.to(torch.float8_e4m3fn).float() * tensor_scale
+        tensor_rel = ((w_t[128:] - small).norm() / small.norm()).item()
+        assert block_rel < 0.1, f"block relative error {block_rel:.4f}"
+        assert block_rel < tensor_rel, f"block {block_rel:.4f} vs per-tensor {tensor_rel:.4f}"
+
+    def _prepare_layer(self, kernel, n, k, *, vary_blocks=False):
+        torch.manual_seed(42)
+        weight = torch.randn(n, k) * 0.05
+        if vary_blocks:
+            # One magnitude per 128x128 block, so a swapped or misaligned block scale
+            # changes the result by orders of magnitude.
+            factors = 10.0 ** torch.randint(-2, 1, (n // 128, k // 128)).float()
+            weight *= factors.repeat_interleave(128, 0).repeat_interleave(128, 1)
+        w_fp8, scale = _quantize_weight_fp8_block(weight)
+        layer = torch.nn.Module()
+        layer.weight = torch.nn.Parameter(w_fp8, requires_grad=False)
+        layer.weight_scale_inv = torch.nn.Parameter(scale, requires_grad=False)
+        kernel.process_weights_after_loading(layer)
+        return layer, w_fp8, scale
+
+    def test_process_weights_builds_one_weight(self):
+        if not spyre_available():
+            pytest.skip("Spyre device not available")
+        register_spyre_fp8_linear_kernel()
+        n, k = 256, 384
+        layer, _, _ = self._prepare_layer(_make_block_kernel((n, k)), n, k)
+
+        assert layer.weight.dtype == torch.float8_e4m3fn
+        assert layer.weight.device.type == "spyre"
+        assert layer.weight.shape == (k, n)
+        fp8_linear_kernel._require_qfp8wt(layer.weight)
+        assert not hasattr(layer, "weight_kb1")
+        assert layer.weight_scale_inv.shape == (k // 128, n)
+        assert layer.weight_scale_inv.dtype == torch.float16
+        assert layer.fp8_k_index.shape == (k, 32)
+        assert layer.fp8_k_index.dtype == torch.int32
+        assert layer.fp8_k_index[:, 0].tolist() == [kb for kb in range(3) for _ in range(128)]
+
+    def _check_apply(self, num_tokens, n, k, *, vary_blocks=False):
+        if not spyre_available():
+            pytest.skip("Spyre device not available")
+        from torch_spyre.ops.fallbacks import FallbackWarning
+
+        register_spyre_fp8_linear_kernel()
+        kernel = _make_block_kernel((n, k))
+        layer, w_fp8, scale = self._prepare_layer(kernel, n, k, vary_blocks=vary_blocks)
+
+        # Stands in for model.to("spyre"), which moves the scales and the index table.
+        for name, param in list(layer.named_parameters()):
+            if "scale" in name:
+                setattr(
+                    layer, name, torch.nn.Parameter(param.data.to("spyre"), requires_grad=False)
+                )
+        layer.fp8_k_index = layer.fp8_k_index.to("spyre")
+
+        x = torch.randn(num_tokens, k, dtype=torch.float16)
+        apply = torch.compile(
+            lambda inp: kernel.apply_weights(layer, inp),
+            backend="inductor",
+            fullgraph=True,
+            dynamic=False,
+        )
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", FallbackWarning)
+            actual = apply(x.to("spyre")).cpu().float()
+        expected = x.float() @ _dequant_block(w_fp8, scale).t()
+        assert actual.shape == (num_tokens, n)
+        assert torch.isfinite(actual).all(), "non-finite output (fp16 overflow?)"
+        rel = ((actual - expected).norm() / expected.norm()).item()
+        assert rel < 0.05, f"relative error {rel:.4f}"
+
+    @pytest.mark.parametrize("num_tokens", [1, 5, 128])
+    @pytest.mark.parametrize("n, k", [(256, 128), (256, 384)], ids=str)
+    def test_block_apply_matches_cpu_dequant(self, num_tokens, n, k):
+        self._check_apply(num_tokens, n, k)
+
+    # Llama-3.1-8B layer shapes (N, K): fused QKV, down_proj. Block magnitudes differ by up
+    # to 100x, so each block must use its own scale to pass.
+    @pytest.mark.parametrize(
+        "num_tokens, n, k", [(1, 512, 512), (7, 6144, 4096), (1, 4096, 14336)], ids=str
+    )
+    def test_block_apply_varied_block_scales(self, num_tokens, n, k):
+        self._check_apply(num_tokens, n, k, vary_blocks=True)

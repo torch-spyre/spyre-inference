@@ -141,6 +141,7 @@ def encoder_shape_tables(vllm_config: VllmConfig) -> EncoderShapeTables:
         int(vllm_config.scheduler_config.max_num_batched_tokens),
         max(1, int(vllm_config.scheduler_config.max_num_seqs)),
         envs.SPYRE_ATTN_QUERY_BUCKETS,
+        envs.SPYRE_ENCODER_RAGGED,
     )
 
 
@@ -150,6 +151,7 @@ def _encoder_shape_tables(
     max_num_batched_tokens: int,
     max_num_seqs: int,
     query_buckets_override: str | None,
+    ragged_only: bool = False,
 ) -> EncoderShapeTables:
     del query_buckets_override  # read from envs below; a cache key only
     lengths = _encoder_lengths(max_model_len)
@@ -174,9 +176,10 @@ def _encoder_shape_tables(
             and budget % length == 0
             and _extent_reaches_body(length, previous, max_num_seqs)
         )
-        rectangles.extend((length, budget // length) for length in usable)
+        if not ragged_only:
+            rectangles.extend((length, budget // length) for length in usable)
         tier_groups.append(
-            (budget, _encoder_groups(usable, budget, max_num_seqs) if usable else ())
+            (budget, _encoder_groups(usable, budget, max_num_seqs, ragged_only) if usable else ())
         )
         previous = budget
 
@@ -247,7 +250,7 @@ def _extent_reaches_body(length: int, previous: int, max_num_seqs: int) -> bool:
 
 
 def _encoder_groups(
-    lengths: tuple[int, ...], budget: int, max_num_seqs: int
+    lengths: tuple[int, ...], budget: int, max_num_seqs: int, ragged_only: bool = False
 ) -> tuple[tuple[int, int], ...]:
     """Ragged-path ``(width, extent)`` pairs, widths powers of two up to ``B(e)``.
 
@@ -259,9 +262,10 @@ def _encoder_groups(
 
     Several widths per extent, unlike the rectangular path's one: a ragged-path step has
     several groups, and padding each up to ``B(e)`` would cost ``budget`` rows per
-    group rather than per step.
+    group rather than per step. ``ragged_only`` (``SPYRE_ENCODER_RAGGED``) keeps the family
+    even then, since every batch takes it.
     """
-    if max_num_seqs <= budget // lengths[-1]:
+    if not ragged_only and max_num_seqs <= budget // lengths[-1]:
         return ()
     pairs: list[tuple[int, int]] = []
     for extent in lengths:

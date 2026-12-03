@@ -414,6 +414,13 @@ class TestEncoderGroupShapes:
         cfg = _pooling_vllm_config(max_model_len=512, max_num_seqs=4, max_num_batched_tokens=2048)
         assert encoder_group_shapes(cfg) == []
 
+    def test_ragged_only_declares_groups_and_no_rectangles(self, monkeypatch):
+        monkeypatch.setenv("SPYRE_ENCODER_RAGGED", "1")
+        cfg = _pooling_vllm_config(max_model_len=512, max_num_seqs=4, max_num_batched_tokens=2048)
+        assert encoder_rectangles(cfg) == []
+        assert (4, 512) in encoder_group_shapes(cfg)
+        assert encoder_rectangle_for_batch(4, 512, encoder_rectangles(cfg)) is None
+
     def test_declared_shape_count_matches_the_plan(self):
         cfg = _pooling_vllm_config(max_model_len=512, max_num_seqs=32, max_num_batched_tokens=2048)
         assert 1 + len(encoder_rectangles(cfg)) + len(encoder_group_shapes(cfg)) == 23

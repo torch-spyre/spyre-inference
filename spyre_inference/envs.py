@@ -34,6 +34,7 @@ if TYPE_CHECKING:
     SPYRE_ATTN_PROFILING: bool = False
     SPYRE_ATTN_QUERY_BUCKETS: str | None = None
     SPYRE_ENCODER_OWN_ATTN: bool = False
+    SPYRE_ENCODER_RAGGED: bool = False
     SPYRE_ATTN_NUM_SEQS_BUCKETS: str | None = None
     SPYRE_ATTN_MAX_CORES: int = 0
     SPYRE_JAGGED_DECODE: bool = True
@@ -88,6 +89,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Encoder rectangles attend with our own kernels instead of torch-spyre's SDPA and its
     # tiling planner: plain ops where the whole KV fits untiled, else a fixed 256-key loop.
     "SPYRE_ENCODER_OWN_ATTN": lambda: bool(int(os.getenv("SPYRE_ENCODER_OWN_ATTN", "0"))),
+    # When "1", encoder (pooling) steps never take the rectangular path: no rectangles are
+    # declared and every step runs the ragged groups, all of them warmed. For measuring the
+    # two paths on the same configuration; off by default.
+    "SPYRE_ENCODER_RAGGED": lambda: bool(int(os.getenv("SPYRE_ENCODER_RAGGED", "0"))),
     # Comma-separated num_seqs buckets for the batched decode kernel, unset uses the
     # default buckets of powers of two from 1 up to max_num_seqs.
     "SPYRE_ATTN_NUM_SEQS_BUCKETS": lambda: os.getenv("SPYRE_ATTN_NUM_SEQS_BUCKETS"),

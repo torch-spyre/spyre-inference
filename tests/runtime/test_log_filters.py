@@ -55,7 +55,6 @@ class _Collect(logging.Handler):
 
 
 _CAST = next(e.template for e in FILTERS if e.template.startswith("Attempted"))
-_TRITON = next(e.template for e in FILTERS if e.template.startswith("Triton"))
 
 
 def _emit(name: str, msg: str, *args) -> list[str]:
@@ -101,9 +100,3 @@ def test_unconditional_entries_drop(entry):
 def test_weight_cast_dropped_only_for_the_platform_cast(weight, param, dropped):
     out = _emit("vllm.model_executor.models.utils", _CAST, "w", weight, param)
     assert (out == []) is dropped
-
-
-@pytest.mark.parametrize("kernels, dropped", [("host", True), ("triton", False)])
-def test_triton_warning_kept_when_mrv2_runs_triton(monkeypatch, kernels, dropped):
-    monkeypatch.setenv("SPYRE_MRV2_KERNELS", kernels)
-    assert (_emit("vllm.platforms.cpu", _TRITON) == []) is dropped

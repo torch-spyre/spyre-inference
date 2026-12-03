@@ -42,12 +42,6 @@ def _platform_cast(record: logging.LogRecord) -> bool:
     )
 
 
-def _triton_unused(record: logging.LogRecord) -> bool:
-    from spyre_inference import envs
-
-    return envs.environment_variables["SPYRE_MRV2_KERNELS"]() != "triton"
-
-
 # Our banner names the vLLM version; register() sets VLLM_DISABLE_LOG_LOGO, so vLLM's
 # logo is this one line.
 _VLLM_VERSION_LINE = "vLLM server version %s, serving model %s"
@@ -68,16 +62,6 @@ FILTERS: tuple[LogFilter, ...] = (
     LogFilter(
         "vllm.config.kernel",
         "Final IR op priority after setting platform defaults: %s",
-    ),
-    LogFilter(
-        "vllm.platforms.cpu",
-        "Triton is not installed. triton-cpu is expected on x86 CPUs.",
-        _triton_unused,
-    ),
-    LogFilter(
-        "vllm.v1.worker.gpu.buffer_utils",
-        "Pinned memory is not available on this platform; falling back "
-        "to device memory for UVA buffers.",
     ),
     LogFilter(
         "vllm.config.vllm",

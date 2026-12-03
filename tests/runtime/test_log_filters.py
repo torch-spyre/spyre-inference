@@ -13,9 +13,9 @@
 # limitations under the License.
 
 import ast
-import importlib
-import inspect
+import importlib.util
 import logging
+from pathlib import Path
 
 import pytest
 import torch
@@ -24,9 +24,16 @@ from spyre_inference import log_filters
 from spyre_inference.log_filters import FILTERS
 
 
+def _source(module_name: str) -> str:
+    # Read, not imported: some logging modules (grpc_server) need optional dependencies.
+    spec = importlib.util.find_spec(module_name)
+    assert spec is not None and spec.origin, f"vLLM has no module {module_name}"
+    return Path(spec.origin).read_text()
+
+
 def _string_constants(module_name: str) -> set[str]:
     # Adjacent literals are one Constant in the AST, so a template split over lines matches.
-    tree = ast.parse(inspect.getsource(importlib.import_module(module_name)))
+    tree = ast.parse(_source(module_name))
     return {
         node.value
         for node in ast.walk(tree)
@@ -36,7 +43,7 @@ def _string_constants(module_name: str) -> set[str]:
 
 @pytest.mark.parametrize("entry", FILTERS, ids=lambda e: e.template[:40])
 def test_template_still_logged_by_vllm(entry):
-    importlib.import_module(entry.logger)
+    _source(entry.logger)
     source = entry.source or entry.logger
     assert entry.template in _string_constants(source), (
         f"{source} no longer logs {entry.template!r}. Find the message in the new vLLM "

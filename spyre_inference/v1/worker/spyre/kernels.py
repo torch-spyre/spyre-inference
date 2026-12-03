@@ -346,11 +346,24 @@ def use_triton() -> bool:
     return envs.SPYRE_MRV2_KERNELS == "triton"
 
 
-# Speculators the platform refuses (only DFlash/XPress run on Spyre): their kernels are
-# never reached, so the sweep leaves them out. The verifier's modules stay in.
-_REFUSED_SPECULATORS = re.compile(
-    r"gpu\.spec_decode\.(?!(rejection_sampler|rejection_sampler_utils|acceptance_estimator"
-    r"|adaptive_verification|draft_logits|dflash\.speculator|xpress\.kernels)$)"
+# Packages of the speculators the platform refuses: the sweep skips their modules, except
+# those swept code imports (DFlash uses eagle.eagle3_utils).
+_REFUSED_SPECULATORS = frozenset(
+    {
+        "autoregressive",
+        "dflash2",
+        "dspark",
+        "eagle",
+        "extract_hidden_states",
+        "gemma4",
+        "lilicorr",
+        "mtp",
+        "multi_module_mtp",
+        "ngram",
+        "standalone_ar",
+        "suffix",
+        "target_dependent_ar",
+    }
 )
 
 
@@ -359,38 +372,70 @@ def _is_jit(decorator: ast.expr) -> bool:
     return isinstance(target, ast.Attribute) and target.attr == "jit"
 
 
+def _imported(tree: ast.Module, modules: set[str]) -> set[str]:
+    prefix = f"{_WORKER}."
+    out = set()
+    for node in ast.walk(tree):
+        names = []
+        if isinstance(node, ast.ImportFrom) and node.module and node.module.startswith(prefix):
+            base = node.module.removeprefix(prefix)
+            names = [base, *(f"{base}.{a.name}" for a in node.names)]
+        elif isinstance(node, ast.Import):
+            names = [a.name.removeprefix(prefix) for a in node.names if a.name.startswith(prefix)]
+        out |= modules.intersection(names)
+    return out
+
+
+def _launched(target: ast.expr) -> str | None:
+    if isinstance(target, ast.Name):
+        return target.id
+    return target.attr if isinstance(target, ast.Attribute) else None
+
+
 @functools.cache
-def launch_sites() -> frozenset[str]:
-    """Every ``<module>.<kernel>`` launched with ``kernel[grid]`` under vllm/v1/worker."""
+def _sweep() -> tuple[frozenset[str], frozenset[str]]:
+    """(skipped modules, launch sites); the regexes only spare parsing modules that cannot match."""
     root = Path(importlib.util.find_spec(_WORKER).origin).parent  # ty: ignore
     sources = {
         ".".join(p.relative_to(root).with_suffix("").parts): p.read_text()
         for p in root.rglob("*.py")
     }
-    sources = {
-        m: src for m, src in sources.items() if "jit" in src and not _REFUSED_SPECULATORS.match(m)
-    }
-    trees = {module: ast.parse(source) for module, source in sources.items()}
+    tree = functools.cache(lambda module: ast.parse(sources[module]))
     jitted = {
         node.name
-        for tree in trees.values()
-        for node in tree.body
+        for module, source in sources.items()
+        if "jit" in source
+        for node in tree(module).body
         if isinstance(node, ast.FunctionDef) and any(_is_jit(d) for d in node.decorator_list)
     }
-    # Kernels can be launched from a module that imports them by name.
-    launch = re.compile(rf"\b(?:{'|'.join(map(re.escape, jitted))})\[")
-    return frozenset(
-        {
-            f"{module}.{node.func.value.id}"
-            for module, tree in trees.items()
-            if launch.search(sources[module])
-            for node in ast.walk(tree)
-            if isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Subscript)
-            and isinstance(node.func.value, ast.Name)
-            and node.func.value.id in jitted
-        }
-    )
+    skipped = {
+        m
+        for m in sources
+        if m.startswith("gpu.spec_decode.") and m.split(".")[2] in _REFUSED_SPECULATORS
+    }
+    names = re.compile(rf"spec_decode\.(?:{'|'.join(sorted(_REFUSED_SPECULATORS))})\b")
+    pending = list(set(sources) - skipped)
+    while pending:
+        module = pending.pop()
+        reached = _imported(tree(module), skipped) if names.search(sources[module]) else set()
+        skipped -= reached
+        pending += reached
+    launch = re.compile(rf"\b(?:{'|'.join(map(re.escape, jitted))})\s*\[")
+    sites = {
+        f"{module}.{name}"
+        for module, source in sources.items()
+        if module not in skipped and launch.search(source)
+        for node in ast.walk(tree(module))
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Subscript)
+        and (name := _launched(node.func.value)) in jitted
+    }
+    return frozenset(skipped), frozenset(sites)
+
+
+def launch_sites() -> frozenset[str]:
+    """Every ``<module>.<kernel>`` launched with ``kernel[grid]`` under vllm/v1/worker."""
+    return _sweep()[1]
 
 
 # name -> (the module holding it, the upstream kernel, the stand-in registered over it).

@@ -290,7 +290,7 @@ def test_every_speculator_the_kernel_sweep_skips_is_refused(
     for method, qualname in speculator_config._CONFIG_BY_METHOD.items():
         target = resolve_obj_by_qualname(qualname).speculator_class
         module = (target or "").rpartition(".")[0].removeprefix("vllm.v1.worker.")
-        if not kernels._REFUSED_SPECULATORS.match(module):
+        if module not in kernels._sweep()[0]:
             continue
         skipped.append(method)
         vllm_config.speculative_config = SimpleNamespace(  # ty: ignore[invalid-assignment]
@@ -299,3 +299,5 @@ def test_every_speculator_the_kernel_sweep_skips_is_refused(
         with pytest.raises(ValueError, match="speculative decoding other than DFlash"):
             TorchSpyrePlatform._reject_unsupported_v2_features(vllm_config)
     assert skipped and "dflash" not in skipped
+    # Modules DFlash imports from a refused speculator's package are swept.
+    assert "gpu.spec_decode.eagle.eagle3_utils" not in kernels._sweep()[0]

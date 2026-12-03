@@ -164,9 +164,7 @@ CMAKE_ARGS = "--fresh"
 BUILD_VERSION = "0.29.1"
 PYTORCH_VERSION = "2.14.1"
 
-# Disable the torch-spyre build-time profiler. This fixes long model load times on Z, but needs further investigation
 [tool.uv.extra-build-variables.torch-spyre]
-USE_SPYRE_PROFILER = "0"
 # Must equal [tool.spyre-rpms] bundle: a change makes uv rebuild a cached torch-spyre wheel against the new RPMs.
 SPYRE_RPM_BUNDLE = "main_snap_2026_12_02_00"
 

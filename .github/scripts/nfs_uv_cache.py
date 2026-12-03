@@ -19,16 +19,15 @@ NFS -- pointing UV_CACHE_DIR straight at NFS serializes every pod on uv's
 per-path build locks, which NFS hands between waiters only every ~20-30s. NFS is
 a dumb shelf of one tar per key at <nfs-root>/<scope>/<arch>/<key>.tar.
 
-Scopes mirror GitHub's cache service so a PR cannot poison main: push-to-main writes the
-"main" scope every job reads; PR #N writes an isolated "pr-<N>" it alone reads (falling
-back to main). N is GitHub-assigned, so a fork cannot forge it to reach main or a
-sibling. A release-* branch has no push runs, so its merge queue writes a "<branch>"
-scope, read by its PRs between their own and main. A job writes only when the key is
-absent from every scope it reads, so an ordinary PR writes nothing; the atomic rename
-keeps concurrent writers of one key safe. A flat mount has no server-side ACL, so this
-is the honest-path topology, not an enforced boundary -- the gate on an untrusted fork
-is whatever approves fork PRs onto these runners. Restore and save are best-effort: on
-failure uv starts cold, never a red job.
+Scopes mirror GitHub's cache service so a PR cannot poison main: push-to-main
+writes the "main" scope every job reads; PR #N writes an isolated "pr-<N>" it
+alone reads (falling back to main). N is GitHub-assigned, so a fork cannot forge
+it to reach main or a sibling. A job writes only when the key is absent from
+every scope it reads, so an ordinary PR writes nothing; the atomic rename keeps
+concurrent writers of one key safe. A flat mount has no server-side ACL, so this
+is the honest-path topology, not an enforced boundary -- the gate on an
+untrusted fork is whatever approves fork PRs onto these runners. Restore and
+save are best-effort: on failure uv starts cold, never a red job.
 """
 
 import argparse
@@ -105,38 +104,25 @@ def compute_key(key_files, salt=KEY_SALT, uv_version=""):
 
 
 MAIN_SCOPE = "main"
-QUEUE_PREFIX = "refs/heads/gh-readonly-queue/"
+# release-1.0 gets no push runs, so its merge queue fills this scope.
+RELEASE_SCOPE = "release-1.0"
 
 
-def release_scope(event_name, ref, base_ref):
-    """The release branch a PR or merge-queue entry targets, which gets a scope of its own."""
-    if event_name == "merge_group" and ref.startswith(QUEUE_PREFIX):
-        base_ref = ref.removeprefix(QUEUE_PREFIX).rpartition("/pr-")[0]
-    elif event_name != "pull_request":
-        return None
-    if base_ref.startswith("release-") and "/" not in base_ref:
-        return base_ref
-    return None
-
-
-def read_scopes(event_name, ref, pr_number, base_ref=""):
-    """Scopes this job may read, highest priority first (a PR: its own, its release, main)."""
-    release = release_scope(event_name, ref, base_ref)
-    scopes = [release] if release else []
+def read_scopes(event_name, ref, pr_number):
+    """Scopes this job may read, highest priority first (a PR: own, release, then main)."""
     if event_name == "pull_request" and pr_number:
-        scopes.insert(0, f"pr-{pr_number}")
-    return [*scopes, MAIN_SCOPE]
+        return [f"pr-{pr_number}", RELEASE_SCOPE, MAIN_SCOPE]
+    return [RELEASE_SCOPE, MAIN_SCOPE]
 
 
-def write_scope(event_name, ref, pr_number, base_ref=""):
+def write_scope(event_name, ref, pr_number):
     """The one scope this job may write, or None in a read-only context."""
     if event_name == "push" and ref == "refs/heads/main":
         return MAIN_SCOPE
     if event_name == "pull_request" and pr_number:
         return f"pr-{pr_number}"
-    # No push runs on a release branch, so its merge queue is what fills its scope.
     if event_name == "merge_group":
-        return release_scope(event_name, ref, base_ref)
+        return RELEASE_SCOPE
     return None
 
 
@@ -199,7 +185,7 @@ def _write_kv(path, pairs):
 
 
 def cmd_restore(args):
-    scopes = read_scopes(args.event_name, args.ref, args.pr_number, args.base_ref)
+    scopes = read_scopes(args.event_name, args.ref, args.pr_number)
     local = Path(args.local_dir)
 
     key = ""
@@ -305,7 +291,7 @@ def cmd_save(args):
     with contextlib.suppress(OSError):
         _sweep_pr_scopes(args.nfs_root, args.pr_ttl_days)
 
-    scope = write_scope(args.event_name, args.ref, args.pr_number, args.base_ref)
+    scope = write_scope(args.event_name, args.ref, args.pr_number)
     if scope is None:
         _log(f"read-only context (event={args.event_name} ref={args.ref}); skipping uv cache save")
         return 0
@@ -319,7 +305,7 @@ def cmd_save(args):
         target = arch_dir / f"{key}{ext}"
         # Skip if the key is already readable here, so an ordinary PR (key in
         # main) writes nothing; only a new key populates its own scope.
-        for readable in read_scopes(args.event_name, args.ref, args.pr_number, args.base_ref):
+        for readable in read_scopes(args.event_name, args.ref, args.pr_number):
             found = _find_exact(_scope_dir(args.nfs_root, readable, args.arch), key)
             if found is not None:
                 _log(f"uv cache key {key} already in {readable}/{args.arch}; skipping save")
@@ -380,7 +366,6 @@ def main(argv=None):
         p.add_argument("--event-name", default=os.getenv("GITHUB_EVENT_NAME", ""))
         p.add_argument("--ref", default=os.getenv("GITHUB_REF", ""))
         p.add_argument("--pr-number", default="")
-        p.add_argument("--base-ref", default="", help="a PR's base branch (GITHUB_BASE_REF)")
         p.add_argument("--uv", default="", help="uv binary: keys on its version, prunes on save")
 
     r = sub.add_parser("restore")

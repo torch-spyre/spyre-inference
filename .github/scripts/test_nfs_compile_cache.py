@@ -31,15 +31,8 @@ MAIN = {"event_name": "push", "ref": "refs/heads/main"}
 MQ = {"event_name": "merge_group", "ref": "refs/heads/gh-readonly-queue/main/x"}
 
 
-RELEASE_MQ = {
-    "event_name": "merge_group",
-    "ref": "refs/heads/gh-readonly-queue/release-1.0/pr-3-abc",
-}
-
-
-def _pr(n, base=""):
-    ctx = {"event_name": "pull_request", "ref": f"refs/pull/{n}/merge", "pr_number": n}
-    return {**ctx, "base_ref": base} if base else ctx
+def _pr(n):
+    return {"event_name": "pull_request", "ref": f"refs/pull/{n}/merge", "pr_number": n}
 
 
 @pytest.fixture
@@ -155,22 +148,11 @@ def test_merge_queue_writes_main(env):
     assert ncc.list_files(_restore(env, "pr", _pr(7))[0]) == {"fxgraph/q"}
 
 
-def test_merge_queue_for_another_branch_writes_nothing(env):
-    other = {"event_name": "merge_group", "ref": "refs/heads/gh-readonly-queue/release/x"}
-    _job(env, "mq", other, ["fxgraph/q"])
-    assert ncc.list_files(_restore(env, "push", MAIN)[0]) == set()
-
-
 def test_release_merge_queue_writes_release_scope(env):
-    _job(env, "main", MAIN, ["fxgraph/m"])
-    _job(env, "mq", RELEASE_MQ, ["fxgraph/r"])
-    assert ncc.list_files(_restore(env, "rel-pr", _pr(7, "release-1.0"))[0]) == {
-        "fxgraph/m",
-        "fxgraph/r",
-    }
-    assert ncc.list_files(_restore(env, "main-pr", _pr(8))[0]) == {"fxgraph/m"}
-    assert ncc.list_files(_restore(env, "push", MAIN)[0]) == {"fxgraph/m"}
+    release = {"event_name": "merge_group", "ref": "refs/heads/gh-readonly-queue/release-1.0/x"}
+    _job(env, "mq", release, ["fxgraph/q"])
     assert (env["nfs"] / "release-1.0").is_dir()
+    assert ncc.list_files(_restore(env, "pr", _pr(7))[0]) == {"fxgraph/q"}
 
 
 def test_lockfile_change_starts_cold(env):

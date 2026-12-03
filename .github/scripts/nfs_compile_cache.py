@@ -24,8 +24,7 @@ delta tar, and restore extracts every delta under the key:
 Key and scopes are nfs_uv_cache.py's, so a lockfile change starts a new key,
 except that the merge queue also writes `main`: its commit is exactly what lands
 there, and a lockfile bump otherwise compiles everything cold twice (queue, then
-the push). A release-* queue writes its branch's scope (see nfs_uv_cache.py).
-Best-effort: on any failure the job compiles cold.
+the push). Best-effort: on any failure the job compiles cold.
 """
 
 import argparse
@@ -120,7 +119,7 @@ def cmd_restore(args):
     key, restored = "", 0
     try:
         key = compute_key(args.key_file, salt=KEY_SALT)
-        for scope in read_scopes(args.event_name, args.ref, args.pr_number, args.base_ref):
+        for scope in read_scopes(args.event_name, args.ref, args.pr_number):
             for tar in _deltas(_key_dir(args.nfs_root, scope, args.arch, key)):
                 restored += _restore_delta(tar, local, scratch)
     except OSError as exc:
@@ -145,14 +144,14 @@ def cmd_restore(args):
     return 0
 
 
-def _write_scope(event_name, ref, pr_number, base_ref=""):
+def _write_scope(event_name, ref, pr_number):
     if event_name == "merge_group" and ref.startswith("refs/heads/gh-readonly-queue/main/"):
         return MAIN_SCOPE
-    return write_scope(event_name, ref, pr_number, base_ref)
+    return write_scope(event_name, ref, pr_number)
 
 
 def cmd_save(args):
-    scope = _write_scope(args.event_name, args.ref, args.pr_number, args.base_ref)
+    scope = _write_scope(args.event_name, args.ref, args.pr_number)
     if scope is None:
         _log(f"read-only context (event={args.event_name}); skipping compile cache save")
         return 0
@@ -233,7 +232,6 @@ def main(argv=None):
         p.add_argument("--event-name", default=os.getenv("GITHUB_EVENT_NAME", ""))
         p.add_argument("--ref", default=os.getenv("GITHUB_REF", ""))
         p.add_argument("--pr-number", default="")
-        p.add_argument("--base-ref", default="", help="a PR's base branch (GITHUB_BASE_REF)")
 
     r = sub.add_parser("restore")
     add_common(r)

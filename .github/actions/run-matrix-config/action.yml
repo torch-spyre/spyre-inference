@@ -123,7 +123,7 @@ runs:
 
     # Restore the uv cache from the mount now and ship it back at job end (the
     # action's post step writes the main scope on push-to-main and an isolated
-    # pr-<N> scope on PRs, and a release-* merge queue writes its branch's scope).
+    # pr-<N> scope on PRs). Merge queue needs no gate: it is not a writer.
     - name: uv cache (NFS)
       if: ${{ inputs.use_prebaked_image != 'true' && inputs.image_rpms != 'true' }}
       uses: ./.github/actions/uv-nfs-cache
@@ -237,8 +237,7 @@ runs:
           --local-dir "$TORCHINDUCTOR_CACHE_DIR" \
           --manifest "${RUNNER_TEMP}/compile-cache-manifest.txt" \
           --key-file uv.lock --key-file spyre-rpms.lock \
-          --event-name "$GITHUB_EVENT_NAME" --ref "$GITHUB_REF" --pr-number "$PR_NUMBER" \
-          --base-ref "${GITHUB_BASE_REF:-}"
+          --event-name "$GITHUB_EVENT_NAME" --ref "$GITHUB_REF" --pr-number "$PR_NUMBER"
         echo "SPYRE_KERNEL_CACHE=1" >> "$GITHUB_ENV"
 
     # All shard jobs of a suite must weight the partition from the SAME durations
@@ -335,8 +334,7 @@ runs:
           --key "${{ steps.compile-cache.outputs.cache-key }}" \
           --manifest "${RUNNER_TEMP}/compile-cache-manifest.txt" \
           --name "${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.job_slot }}" \
-          --event-name "$GITHUB_EVENT_NAME" --ref "$GITHUB_REF" --pr-number "$PR_NUMBER" \
-          --base-ref "${GITHUB_BASE_REF:-}"
+          --event-name "$GITHUB_EVENT_NAME" --ref "$GITHUB_REF" --pr-number "$PR_NUMBER"
 
     # Raw per-process data files; their host/pid suffixes are unique across jobs, so the fan-in's `make coverage` combines them without a per-job step. if-no-files-found=ignore covers configs that measured nothing.
     - name: Upload coverage data

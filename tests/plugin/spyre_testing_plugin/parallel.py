@@ -227,7 +227,7 @@ def check_collection(reports: dict[str, dict]) -> list[str]:
         selection = set(selections.pop())
         owner: dict[str, str] = {}
         for t in targets:
-            for node in selection.intersection(reports[t]["collected"]):
+            for node in reports[t]["collected"]:
                 if node in owner:
                     errors.append(f"{node}: in both {owner[node]} and {t}")
                 owner[node] = t

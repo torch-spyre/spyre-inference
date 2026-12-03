@@ -285,9 +285,11 @@ def test_check_collection_flags_shards_that_disagree_on_the_selection():
     assert rtp.check_collection(reports) == ["smoke: shards computed different selections"]
 
 
-def test_check_collection_ignores_tests_the_suite_does_not_shard():
-    # `select`-rejected items stay in every shard (sharding._apply_shard).
-    assert rtp.check_collection(_reports(["a", "c", "x"], ["b", "x"])) == []
+def test_check_collection_flags_a_test_every_shard_keeps():
+    # A test the shards collect but `select` rejects stays in every shard (sharding._apply_shard).
+    assert rtp.check_collection(_reports(["a", "c", "x"], ["b", "x"])) == [
+        "x: in both test-smoke-shard-0 and test-smoke-shard-1"
+    ]
 
 
 def test_check_collection_skips_a_subset_of_a_suites_shards():

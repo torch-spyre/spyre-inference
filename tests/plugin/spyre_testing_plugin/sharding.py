@@ -269,14 +269,12 @@ def _apply_shard(
         loads[target] += weights[item.nodeid]
 
     selected_nodeids = {it.nodeid for it in selected}
-    stash = getattr(config, "stash", None)  # absent on the stand-in configs of test_sharding.py
-    if stash is not None:
-        stash[_SHARD_REPORT] = {
-            "suite": label,
-            "num_shards": num_shards,
-            "shard_id": shard_id,
-            "selection": sorted(selected_nodeids),
-        }
+    config.stash[_SHARD_REPORT] = {
+        "suite": label,
+        "num_shards": num_shards,
+        "shard_id": shard_id,
+        "selection": sorted(selected_nodeids),
+    }
     kept, dropped = [], []
     for item in items:
         if item.nodeid in selected_nodeids and assigned[item.nodeid] != shard_id:

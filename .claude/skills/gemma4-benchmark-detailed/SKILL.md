@@ -200,8 +200,7 @@ only, so they are not environment findings.
 
 - **Profiler builds.** torch-spyre's `setup.py` defaults to `USE_SPYRE_PROFILER=1`, and
   neither spyre-inference nor hf-adapters overrides it, so both installs link `libaiupti`.
-  #1020 measured no ITL overhead on a decoder (granite-4.1-8B); prefill TTFT was not
-  measured. It is an INFO, so the report records which build was timed. With `--hf-python`, the
+  It is an INFO, so the report records which build was timed. With `--hf-python`, the
   two envs' INFOs show whether both were built alike.
 - **Threads.** The issue leaves `SPYRE_NUM_CPUS` unset. Without a cgroup CPU quota,
   spyre-inference then uses all physical cores, split across its TP workers, while every

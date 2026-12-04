@@ -62,22 +62,16 @@ def split_by_window(
     kernel_block_sizes: list[int | None],
 ) -> bool:
     """Split groups by sliding window in place; True when any group split."""
-    split_attn_groups_by_window(attn_groups, get_layers_from_vllm_config(vllm_config, Attention))
+    created = split_attn_groups_by_window(
+        attn_groups, get_layers_from_vllm_config(vllm_config, Attention)
+    )
     # Upstream builds builders before the split, so the groups it creates have none.
-    split = False
-    for kv_cache_group_id, groups in enumerate(attn_groups):
-        for group in groups:
-            if group.metadata_builders:
-                continue
-            split = True
-            group.create_metadata_builders(
-                vllm_config=vllm_config,
-                device=device,
-                kernel_block_size=(
-                    kernel_block_sizes[kv_cache_group_id]
-                    if kv_cache_group_id < len(kernel_block_sizes)
-                    else None
-                ),
-                num_metadata_builders=get_num_ubatches(vllm_config.parallel_config),
-            )
-    return split
+    for group in created:
+        gid = group.kv_cache_group_id
+        group.create_metadata_builders(
+            vllm_config=vllm_config,
+            device=device,
+            kernel_block_size=kernel_block_sizes[gid] if gid < len(kernel_block_sizes) else None,
+            num_metadata_builders=get_num_ubatches(vllm_config.parallel_config),
+        )
+    return bool(created)

@@ -50,15 +50,17 @@ def _group(names, spec) -> AttentionGroup:
     return AttentionGroup(object, list(names), spec, 0)
 
 
-def split(windows_by_layer: dict[str, int | None], groups) -> list[AttentionGroup]:
-    """Run the split over ``groups``, with each layer's window on a stub module."""
+def split(
+    windows_by_layer: dict[str, int | None], groups
+) -> tuple[list[AttentionGroup], list[AttentionGroup]]:
+    """The groups after the split and the ones it created."""
     layers = {
         name: types.SimpleNamespace(sliding_window=window)
         for name, window in windows_by_layer.items()
     }
     attn_groups = [list(groups)]
-    split_attn_groups_by_window(attn_groups, layers)
-    return attn_groups[0]
+    created = split_attn_groups_by_window(attn_groups, layers)
+    return attn_groups[0], created
 
 
 def test_splits_one_group_per_distinct_window() -> None:
@@ -67,19 +69,17 @@ def test_splits_one_group_per_distinct_window() -> None:
     windows = {n: (None if _index(n) in _FULL_IDX else _WINDOW) for n in names}
     merged = FullAttentionSpec(sliding_window=_WINDOW, **_SHAPE)
 
-    groups = split(windows, [_group(names, merged)])
+    groups, created = split(windows, [_group(names, merged)])
 
     assert len(groups) == 2
-    by_window = {g.kv_cache_spec.sliding_window: g for g in groups}
+    assert created == groups
+    by_window = {windows[g.layer_names[0]]: g for g in groups}
     assert sorted(_index(n) for n in by_window[None].layer_names) == list(_FULL_IDX)
     assert sorted(n for g in groups for n in g.layer_names) == sorted(names)
     for group in groups:
-        for name in group.layer_names:
-            assert group.kv_cache_spec.sliding_window == windows[name]
-        # Only the window may change: allocation and grouping must survive intact.
+        assert len({windows[name] for name in group.layer_names}) == 1
+        assert group.kv_cache_spec is merged
         assert (group.kv_cache_group_id, group.backend) == (0, object)
-        for field, value in _SHAPE.items():
-            assert getattr(group.kv_cache_spec, field) == value
 
 
 @pytest.mark.parametrize(
@@ -125,4 +125,4 @@ def test_single_window_groups_are_left_alone(windows, groups) -> None:
     Covers gemma-4, whose differing head shapes stop the merge, so vLLM hands the
     builders per-layer specs already: re-splitting those would be wrong.
     """
-    assert split(windows, groups) == groups
+    assert split(windows, groups) == (groups, [])

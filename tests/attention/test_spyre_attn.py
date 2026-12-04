@@ -25,6 +25,7 @@ from spyre_testing_plugin.attn_helpers import (
     drop_cpu_device_layouts,
     random_block_tables,
     ref_attn,
+    register_attn_layer,
     split_by_chunk,
     use_per_bucket_decode,
     use_python_for_each_tile,
@@ -32,6 +33,7 @@ from spyre_testing_plugin.attn_helpers import (
 )
 from spyre_testing_plugin.pytest_plugin import spyre_available
 from vllm.utils.torch_utils import set_random_seed
+from vllm.v1.attention.backend import AttentionType
 from vllm.v1.kv_cache_interface import AttentionSpec
 
 from spyre_inference import envs
@@ -782,6 +784,34 @@ def test_sliding_window_none_equivalence(default_vllm_config):
         "Masks differ when sliding_window >= seq_len. "
         f"Max diff: {(mask_none - mask_swa).abs().max().item()}"
     )
+
+
+def _builder_over(layers: dict[str, dict]) -> SpyreAttentionMetadataBuilder:
+    from vllm.config import get_current_vllm_config
+
+    vllm_config = get_current_vllm_config()
+    vllm_config.model_config.get_num_attention_heads = Mock(return_value=4)
+    vllm_config.cache_config.block_size = 64
+    for name, attrs in layers.items():
+        register_attn_layer(vllm_config, name, **attrs)
+    spec = AttentionSpec(block_size=64, num_kv_heads=4, head_size=64, dtype=torch.float16)
+    return SpyreAttentionMetadataBuilder(spec, list(layers), vllm_config, torch.device("cpu"))
+
+
+def test_builder_reads_window_and_attention_type_from_its_layers(default_vllm_config):
+    """vLLM 0.35 keeps the window and attention type only on the layers, not the spec."""
+    windowed = _builder_over({"a": {"sliding_window": 512}, "b": {"sliding_window": 512}})
+    assert (windowed.sliding_window, windowed._encoder_only) == (512, False)
+    encoder = _builder_over(
+        {"a": {"attn_type": AttentionType.ENCODER_ONLY}, "b": {"attn_type": AttentionType.ENCODER}}
+    )
+    assert (encoder.sliding_window, encoder._encoder_only) == (None, True)
+    mixed = _builder_over({"a": {"attn_type": AttentionType.ENCODER_ONLY}, "b": {}})
+    assert not mixed._encoder_only
+    # Upstream builds one for a mixed group before the window split replaces it.
+    mixed_windows = _builder_over({"a": {"sliding_window": 512}, "b": {}})
+    with pytest.raises(ValueError, match="disagree on sliding_window"):
+        mixed_windows.build(0, MagicMock())
 
 
 def test_sliding_window_boundary_conditions(default_vllm_config):

@@ -653,7 +653,7 @@ class SpyreAttnBucketer:
         return SharedSlotPlan(max(num_chunks, chunk_range["min"]), chunk_range, slots)
 
     def shared_slot_call_groups(
-        self, blocks: list[int], call_chunks: int
+        self, blocks: list[int], call_chunks: int, *, first_fit_only: bool = False
     ) -> list[list[int]] | None:
         """Split a decode batch into shared-slot calls that run as few chunks as possible.
 
@@ -671,7 +671,7 @@ class SpyreAttnBucketer:
         The split with the fewest chunks wins, counting ``call_chunks`` more for each call;
         first fit wins a tie. A sequence fits a call if the call, with it added, still runs
         within the chunk cap. A sequence on its own always fits: the cap is never below what
-        one max_model_len sequence needs.
+        one max_model_len sequence needs. With ``first_fit_only``, the first-fit split alone.
         """
         chunk_range = self._shared_slot_chunk_range
         if chunk_range is None or len(blocks) > self._shared_slot_seqs:
@@ -699,6 +699,8 @@ class SpyreAttnBucketer:
             else:
                 first_fit[c].append(i)
                 used[c] += need[i]
+        if first_fit_only:
+            return first_fit
         candidates = [first_fit]
         for num_calls in range(1, len(first_fit) + 2):
             balanced = self._balanced_calls(order, blocks, need, num_calls, fits)

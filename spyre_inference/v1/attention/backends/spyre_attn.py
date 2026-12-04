@@ -1415,8 +1415,10 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
                 groups.append(members)
                 continue
             # Past one shared-slot call's chunks (SPYRE_ATTN_SHARED_SLOT_MAX_CHUNKS).
+            # First fit, not the cheapest split: the merges below are greedy, so a cheaper part
+            # here can leave the batch costlier. The cheapest split is its own candidate.
             parts = bucketer.shared_slot_call_groups(
-                [decode_blocks[m] for m in members], _GROUP_DISPATCH_CHUNKS
+                [decode_blocks[m] for m in members], _GROUP_DISPATCH_CHUNKS, first_fit_only=True
             )
             if parts is None:
                 return None

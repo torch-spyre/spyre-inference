@@ -386,8 +386,9 @@ runs:
         CFG: ${{ inputs.cfg }}
         NEW_XML: junit-${{ inputs.test_target }}.xml
         REPLACED_XML: ${{ runner.temp }}/replaced-junit/junit-${{ inputs.test_target }}.xml
-        # Stdlib-only, so fetched by path rather than installed; @main, like the ingest that reads its marks.
-        MARK_RETRIED_URL: https://raw.githubusercontent.com/torch-spyre/torch-spyre/main/extensions/clickhouse-ingest/spyre_clickhouse_ingest/mark_retried.py
+        # Stdlib-only, so fetched by path rather than installed. Pinned with the
+        # ingest installs; test_torch_spyre_pins.py keeps them on one rev (#1541).
+        MARK_RETRIED_URL: https://raw.githubusercontent.com/torch-spyre/torch-spyre/910f2c028ed5fce9a0b0f3f45469524dc3c7b0cf/extensions/clickhouse-ingest/spyre_clickhouse_ingest/mark_retried.py
       run: |
         warn() {
           echo "::warning::$1"

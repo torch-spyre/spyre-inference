@@ -190,6 +190,11 @@ llm = LLM(
 `1` and `8` cover decode steps (one token per running sequence, up to 8); `512` is the
 prefill bucket.
 
+By default a decoder also gets `64`, `128` and `256`, with attention query buckets to match,
+so a short prompt pads to the next of these rather than to 512. Each adds a body compile and
+an attention recording at warmup; a `compile_sizes` list without them, plus
+`SPYRE_ATTN_QUERY_BUCKETS=1,512`, restores the shorter warmup.
+
 The default prefill bucket is 512 tokens, but larger ones compile. For prompts of many
 thousands of tokens, a 1024-token prefill chunk shortens time to first token, on dense
 models such as granite-3.3-8b as well as on MoE models such as gemma-4, where each
@@ -214,7 +219,7 @@ Each is clamped to its limit: entries above `--max-num-batched-tokens` (query) o
 schedulable length keeps a bucket.
 
 ```bash
-export SPYRE_ATTN_QUERY_BUCKETS=1,512         # 1 = decode; 512 = prefill chunk
+export SPYRE_ATTN_QUERY_BUCKETS=1,512         # 1 = decode; 512 = prefill chunk (default adds 64,128,256)
 export SPYRE_ATTN_NUM_SEQS_BUCKETS=1,4,8      # default: powers of two up to --max-num-seqs
 ```
 

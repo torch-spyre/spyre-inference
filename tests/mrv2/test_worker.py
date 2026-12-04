@@ -12,11 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""init_device installs the device shims and binds the kernels before building the runner.
+"""init_device installs the device shims and binds the kernels before building the runner,
+and compile_or_warm_up_model freezes the GC heap only after warming up.
 
-Checked on source rather than by running init_device: the real thing needs a card,
-and init_device is straight-line code with no branching around any of this, so
-source order is runtime order.
+Checked on source rather than by running either method: the real thing needs a card,
+and neither branches around any of this, so source order is runtime order.
 """
 
 import inspect

@@ -22,7 +22,7 @@ import torch
 import torch._functorch.config
 from vllm.config import VllmConfig
 from vllm.logger import init_logger
-from vllm.utils.gc_utils import freeze_gc_heap
+from vllm.utils.gc_utils import freeze_gc_heap, maybe_attach_gc_debug_callback
 from vllm.utils.math_utils import cdiv
 from vllm.utils.mem_utils import MemorySnapshot
 from vllm.utils.torch_utils import set_random_seed
@@ -363,6 +363,7 @@ class SpyreWorkerV2(Worker):
         compile_guard.arm(self._compile_guard_level)
         # Each gen-2 GC would otherwise rescan the whole static heap, stalling every TP rank.
         freeze_gc_heap()
+        maybe_attach_gc_debug_callback()
         return CompilationTimes(
             language_model=self.compilation_config.compilation_time,
             encoder=self.compilation_config.encoder_compilation_time,

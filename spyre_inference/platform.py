@@ -32,7 +32,7 @@ if sys.platform.startswith("darwin"):
     if sys.modules.get("triton"):
         del sys.modules["triton"]
 
-from vllm.logger import init_logger
+from vllm.logger import current_formatter_type, init_logger
 from vllm.platforms import PlatformEnum
 from vllm.platforms.cpu import CpuPlatform
 from vllm.v1.attention.backends.registry import AttentionBackendEnum, register_backend
@@ -138,7 +138,7 @@ def _maybe_uniproc(parallel_config, requested_backend) -> None:
         return
     if parallel_config.distributed_executor_backend != "mp":
         return
-    logger.info(
+    logger.info_once(
         "Using the uni executor at world_size 1; pass --distributed-executor-backend mp "
         "to run the worker in its own process."
     )
@@ -392,10 +392,30 @@ class TorchSpyrePlatform(CpuPlatform):
         except AttributeError:
             return int(os.environ.get("AIU_WORLD_SIZE", "0"))
 
+    _banner_models: set[str] = set()
+
     @classmethod
     def log_server_boot(cls, vllm_config: VllmConfig) -> None:
-        # Only log in main process (not in TP workers)
-        if multiprocessing.current_process().name != "MainProcess":
+        # Once per model, and only in the main process (not in the EngineCore or TP workers):
+        # this hook runs for every VllmConfig built, a bare one included.
+        model_config = vllm_config.model_config
+        if model_config is None or multiprocessing.current_process().name != "MainProcess":
+            return
+        if model_config.model in cls._banner_models:
+            return
+        cls._banner_models.add(model_config.model)
+
+        version = importlib.metadata.version("spyre_inference")
+        vllm_version = importlib.metadata.version("vllm")
+        # Like vLLM's logo: the art only on vLLM's own handler, one plain line elsewhere.
+        formatter = current_formatter_type(logger)
+        if formatter is None:
+            logger.info(
+                "spyre-inference version %s, vLLM %s, serving model %s",
+                version,
+                vllm_version,
+                model_config.model,
+            )
             return
 
         # yapf: disable
@@ -404,7 +424,7 @@ class TorchSpyrePlatform(CpuPlatform):
             "    ${red}▀▀▄▄▄${r}   ${orange}█▄▄▄█▀${r}  ${yellow}▀▄ ▄▀${r}  ${green}█▄▄▄█▀${r}  ${blue}█▄▄▄${r}     ${w}█  █ █  █  █▄▄▄  █▄▄▄   █▄▄▄█▀ █▄▄▄   █ █  █  █      █▄▄▄${r}\n" # noqa: E501
             "         ${red}█${r}  ${orange}█${r}        ${yellow}▀█▀${r}   ${green}█ ▀█▄${r}   ${blue}█${r}        ${w}█  █  █ █  █     █      █ ▀█▄  █      █  █ █  █      █${r}\n" # noqa: E501
             "    ${red}▀▄▄▄█▀${r}  ${orange}█${r}         ${yellow}█${r}    ${green}█   ▀█${r}  ${blue}█▄▄▄▄${r}    ${w}█  █   ▀█  █     █▄▄▄▄  █   ▀█ █▄▄▄▄  █   ▀█  ▀█▄▄█▀ █▄▄▄▄${r}\n" # noqa: E501
-            "\n    version ${w}%s${r}    model ${w}%s${r}\n"
+            "\n    version ${w}%s${r}    vllm ${w}%s${r}    model ${w}%s${r}\n"
         )
         # yapf: enable
         colors = {
@@ -419,13 +439,9 @@ class TorchSpyrePlatform(CpuPlatform):
             "blue": "\033[94m",  # blue (rainbow end)
         }
 
-        message = logo_template.substitute(colors)
-
-        version = importlib.metadata.version("spyre_inference")
-
-        model_name = vllm_config.model_config.model if vllm_config.model_config else "N/A"
-
-        print(message % (version, model_name), flush=True)
+        if formatter != "color":
+            colors = dict.fromkeys(colors, "")
+        logger.info(logo_template.substitute(colors), version, vllm_version, model_config.model)
 
     @classmethod
     def apply_config_platform_defaults(cls, vllm_config: VllmConfig) -> None:
@@ -512,11 +528,27 @@ class TorchSpyrePlatform(CpuPlatform):
             if compile_sizes:
                 max_capture_size = max(int(s) for s in compile_sizes)
                 # Scheduler must not send more tokens than the largest body bucket.
-                vllm_config.scheduler_config.max_num_batched_tokens = max_capture_size
-                logger.warning(
-                    "Capping max_num_batched_tokens to %d ",
-                    max_capture_size,
-                )
+                scheduler_config = vllm_config.scheduler_config
+                budget = scheduler_config.max_num_batched_tokens
+                if budget != max_capture_size:
+                    # Overriding the user's own value is worth a warning; vLLM's default is not.
+                    user_set = budget == cls._user_max_num_batched_tokens
+                    log = logger.warning if user_set else logger.info_once
+                    if max_capture_size < budget:
+                        log(
+                            "Capping max_num_batched_tokens from %d to %d, the largest body "
+                            "bucket.",
+                            budget,
+                            max_capture_size,
+                        )
+                    else:
+                        log(
+                            "Raising max_num_batched_tokens from %d to %d, the largest body "
+                            "bucket.",
+                            budget,
+                            max_capture_size,
+                        )
+                scheduler_config.max_num_batched_tokens = max_capture_size
 
         # In check_and_update_config we assert the dtype is one Spyre supports.
         # Set here so no usage (test fixtures included) has to pass a dtype. Unconditional: it
@@ -594,16 +626,17 @@ class TorchSpyrePlatform(CpuPlatform):
         if vllm_config.compilation_config.compile_sizes is None:
             vllm_config.compilation_config.compile_sizes = list(tables.budgets)
 
-        logger.info(
+        logger.info_once(
             "Pooling encoder shapes for max_model_len=%d, max_num_seqs=%d, "
             "max_num_batched_tokens=%d: bodies %s; rectangles (L, B) %s; "
             "ragged groups (width, extent) %s.",
             max_model_len,
             scheduler_config.max_num_seqs,
             tables.budget,
-            list(tables.budgets),
-            encoder_rectangles(vllm_config),
-            encoder_group_shapes(vllm_config) or "none reachable",
+            # str(): info_once dedupes on hashable args.
+            str(list(tables.budgets)),
+            str(encoder_rectangles(vllm_config)),
+            str(encoder_group_shapes(vllm_config) or "none reachable"),
         )
 
     @classmethod
@@ -813,7 +846,7 @@ class TorchSpyrePlatform(CpuPlatform):
 
         if not cache_config.user_specified_block_size:
             if cache_config.block_size != cls._DEFAULT_BLOCK_SIZE:
-                logger.info(
+                logger.debug(
                     "Setting kv cache block size to %d for the Spyre paged attention backend.",
                     cls._DEFAULT_BLOCK_SIZE,
                 )
@@ -881,7 +914,7 @@ class TorchSpyrePlatform(CpuPlatform):
 
         cfg = lookup_config(model_id, tp_size=tp_size, max_model_len=max_model_len, machine=machine)
         if cfg is None:
-            logger.warning(
+            logger.warning_once(
                 "Model %r with tp_size=%d max_model_len=%d platform=%s is not in the "
                 "Spyre model registry. The run may still succeed, but this "
                 "configuration has not been validated.",
@@ -1127,14 +1160,14 @@ class TorchSpyrePlatform(CpuPlatform):
 
         worker_class = "spyre_inference.v1.worker.spyre.worker.SpyreWorkerV2"
         if parallel_config.worker_cls == "auto":
-            logger.info("Loading worker from: %s", worker_class)
+            logger.debug("Loading worker from: %s", worker_class)
             parallel_config.worker_cls = worker_class
 
         # ---- scheduler ----
         scheduler_config = vllm_config.scheduler_config
         # Caps how many sequences prefill in one batch (SPYRE_MAX_NUM_PARTIAL_PREFILLS).
         scheduler_class = "spyre_inference.v1.core.scheduler.TorchSpyreScheduler"
-        logger.info("Loading scheduler from: %s", scheduler_class)
+        logger.debug("Loading scheduler from: %s", scheduler_class)
         scheduler_config.scheduler_cls = scheduler_class
 
         # The hybrid KV cache manager is off unless asked for (None is vLLM's unset

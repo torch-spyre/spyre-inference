@@ -490,7 +490,7 @@ class SpyreAttnBucketer:
                     envs.SPYRE_ATTN_SHARED_SLOT_MAX_CHUNKS,
                 )
         if self._shared_slot_chunk_range is not None:
-            logger.info(
+            logger.info_once(
                 "SpyreAttnBucketer: batched decode of up to %d sequences shares the %d block "
                 "slots of %d to %d chunks per call.",
                 self._shared_slot_seqs,
@@ -508,7 +508,7 @@ class SpyreAttnBucketer:
                 self._page_range, [n for n in self._num_seqs_buckets if n > served]
             )
 
-        logger.info(
+        logger.info_once(
             "SpyreAttnBucketer: %d query buckets [%d..%d], at most %d pages for decode, %d "
             "for prefill",
             len(self._query_buckets),

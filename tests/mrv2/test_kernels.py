@@ -98,6 +98,27 @@ def _placeholder_kernel_without_heuristics(n):
     pass
 
 
+@_placeholder.heuristics(values={"BLOCK_SIZE": lambda args: 64})
+@_placeholder.jit
+def _placeholder_kernel_keyword_heuristics(n, BLOCK_SIZE):
+    pass
+
+
+_VALUES = {"BLOCK_SIZE": lambda args: 64}
+
+
+@_placeholder.heuristics(_VALUES)
+@_placeholder.jit
+def _placeholder_kernel_unreadable_heuristics(n, BLOCK_SIZE):
+    pass
+
+
+def test_heuristics_in_a_form_the_source_read_misses_fail_at_bind_time() -> None:
+    assert kernels.kernel_heuristics(_placeholder_kernel_keyword_heuristics)["BLOCK_SIZE"]({}) == 64
+    with pytest.raises(RuntimeError, match="can't read its @heuristics values"):
+        kernels.kernel_heuristics(_placeholder_kernel_unreadable_heuristics)
+
+
 def test_heuristics_are_recovered_under_the_triton_placeholder() -> None:
     """The placeholder's ``heuristics`` drops its values, so they come from the source."""
     heuristics = kernels.kernel_heuristics(_placeholder_kernel)

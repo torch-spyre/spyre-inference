@@ -353,15 +353,21 @@ def kernel_heuristics(kernel: object) -> dict[str, Callable[[dict[str, Any]], An
         return heuristics
     tree = ast.parse(textwrap.dedent(inspect.getsource(fn)))
     for decorator in tree.body[0].decorator_list:  # ty: ignore[possibly-missing-attribute]
-        if (
-            isinstance(decorator, ast.Call)
-            and isinstance(decorator.func, ast.Attribute)
-            and decorator.func.attr == "heuristics"
-            and decorator.args
-            and isinstance(decorator.args[0], ast.Dict)
-        ):
-            code = compile(ast.Expression(decorator.args[0]), inspect.getfile(fn), "eval")
-            heuristics.update(eval(code, fn.__globals__))
+        target = decorator.func if isinstance(decorator, ast.Call) else decorator
+        name = target.attr if isinstance(target, ast.Attribute) else getattr(target, "id", None)
+        if name != "heuristics":
+            continue
+        values = None
+        if isinstance(decorator, ast.Call):
+            keyword = next((k.value for k in decorator.keywords if k.arg == "values"), None)
+            values = decorator.args[0] if decorator.args else keyword
+        if not isinstance(values, ast.Dict):
+            raise RuntimeError(
+                f"{fn.__qualname__}: can't read its @heuristics values from the source; "
+                "teach kernels.kernel_heuristics the new decorator form."
+            )
+        code = compile(ast.Expression(values), inspect.getfile(fn), "eval")
+        heuristics.update(eval(code, fn.__globals__))
     return heuristics
 
 

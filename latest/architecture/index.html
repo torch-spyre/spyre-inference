@@ -3194,8 +3194,11 @@ Output rows past the batch copy row 0, so they stay finite.</p>
 chunk up to what <code>S</code> sequences at <code>max_model_len</code> need, or at the pages a one-token window
 touches for a sliding-window layer, so one call serves every such batch.
 <code>SPYRE_ATTN_SHARED_SLOT_MAX_CHUNKS</code> (32 by default; <code>0</code> or below for none) caps that range, at
-no less than one <code>max_model_len</code> sequence needs; a batch past it splits into grouped calls,
-longest sequences first, each joining the first call it fits.</p>
+no less than one <code>max_model_len</code> sequence needs; a batch past it splits into grouped calls
+by trips: first fit, longest first, against every call count up to one past it with each
+sequence, longest first, joining the call with the fewest pages that still fits it, at the
+fewest chunks plus a dispatch's worth per call. Jagged grouping takes that split too when it
+runs fewer chunks than grouping by power-of-two block count.</p>
 <p>A single step can carry a mix of prefill and decode sequences; each sequence is padded to its
 own query bucket (decodes use the length-1 bucket) before dispatch.
 Only <code>--enforce-eager</code> skips the recording; each attention variant then compiles on first

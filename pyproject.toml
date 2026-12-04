@@ -121,9 +121,15 @@ override-dependencies = [
     # requests is used by many dependencies, make sure it's patched for CVEs
     "requests>=2.32.4",
 
-    # datasets 3.6.0 (the test plugin's pin, tracking vLLM v0.33.0 cuda.in) allows path
+    # datasets 3.6.0 (the test plugin's pin, mirroring vLLM v0.34.0 cuda.in, which still
+    # caps datasets>=3.3.0,<=3.6.0; only vLLM main has moved to >=5.0.0) allows path
     # traversal through file_name metadata in folder-based builders (CVE-2026-66007 /
-    # GHSA-379c-qx7v-6h59, fixed 5.0.1). vLLM main has since moved to datasets>=5.0.0.
+    # GHSA-379c-qx7v-6h59, fixed 5.0.1). Deliberate deviation from our pinned vLLM's
+    # test range: of the upstream tests we collect, only generation_ppl_test/test_qwen.py
+    # reaches datasets (module-level import in ppl_utils.py), it runs as mode: skip, and
+    # its collection plus the load_dataset("Salesforce/wikitext", ...) call and ds["text"]
+    # indexing were verified on 5.x. Drop once vLLM's pin passes a release carrying
+    # datasets>=5.0.0.
     "datasets>=5.0.1",
 
     # datasets 3.6.0 caps fsspec<=2025.3.0, which is vulnerable to the Jinja2 SSTI RCE in

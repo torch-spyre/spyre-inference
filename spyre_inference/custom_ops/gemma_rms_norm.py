@@ -12,7 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Compile upstream FP32 GemmaRMSNorm when it is outside a block graph.
+"""GemmaRMSNorm in the activation dtype, its ``1 + w`` folded once at load, for the models
+that opt in (``rms_norms_in_activation_dtype``); otherwise upstream's fp32 op.
 
 Gemma models (1/2/3) use GemmaRMSNorm for every normalization (input/post-attn/
 pre-post-feedforward layernorms and gemma-3's per-head q_norm/k_norm).
@@ -26,11 +27,26 @@ from vllm.model_executor.layers.layernorm import GemmaRMSNorm
 from vllm.model_executor.models.transformers.fusers.rms_norm import TPAwareGemmaRMSNorm
 
 from .lazy_compile import CompileOutermost, maybe_compile
+from .rms_norm import activation_dtype_rms_norm, norms_in_activation_dtype
+from .utils import convert
 
 
 @GemmaRMSNorm.register_oot(name="GemmaRMSNorm")
 class SpyreGemmaRMSNorm(CompileOutermost, GemmaRMSNorm):
     """Out-of-tree (OOT) GemmaRMSNorm implementation for IBM's Spyre."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.spyre_activation_dtype = norms_in_activation_dtype()
+        self.register_buffer("spyre_weight", None, persistent=False)
+
+    def process_weights_after_loading(self) -> None:
+        if not self.spyre_activation_dtype:
+            return
+        # Upstream builds 1 + w in fp32 on every call; one rounding of it to the weight's
+        # dtype here is the precision every other weight is stored at.
+        weight = convert(self.weight.detach(), device="cpu").float() + 1.0
+        self.spyre_weight = convert(weight.to(self.weight.dtype), device=self.weight.device)
 
     @maybe_compile(force=True)
     def forward_oot(
@@ -38,8 +54,9 @@ class SpyreGemmaRMSNorm(CompileOutermost, GemmaRMSNorm):
         x: torch.Tensor,
         residual: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-        """Run the unchanged vLLM native implementation."""
-        return super().forward_native(x, residual)
+        if not self.spyre_activation_dtype:
+            return super().forward_native(x, residual)
+        return activation_dtype_rms_norm(x, residual, self.spyre_weight, self.variance_epsilon)
 
 
 # The norm fuser instantiates TPAwareGemmaRMSNorm and OOT dispatch keys on the concrete

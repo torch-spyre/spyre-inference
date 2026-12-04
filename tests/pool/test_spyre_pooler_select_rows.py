@@ -19,8 +19,16 @@ import sys
 
 import pytest
 import torch
+from spyre_testing_plugin.pytest_plugin import spyre_available
 
 from spyre_inference.v1.pool.spyre_pooler import select_rows
+
+
+@pytest.fixture()
+def spyre_device():
+    if not spyre_available():
+        pytest.skip("Spyre device not available")
+    return torch.device("spyre")
 
 
 def test_select_rows_cpu_matches_index_select():
@@ -97,6 +105,35 @@ def test_select_rows_on_spyre_non_view_hidden_states():
 
     expected = torch.index_select(hidden, 0, row_indices)
     torch.testing.assert_close(actual.cpu(), expected)
+
+
+def test_select_rows_on_spyre_one_row_at_offset_zero_is_returned_as_is(spyre_device):
+    """The one-row gather is an identity op dbo-opt cannot schedule, so a row
+    already sitting at storage offset zero is its own gather result: no copy."""
+    row = torch.randn(1, 16, dtype=torch.float16).to(spyre_device)
+
+    out = select_rows(row, torch.tensor([0]))
+
+    assert out is row
+
+
+def test_select_rows_on_spyre_one_row_at_an_offset_clones_the_row(spyre_device):
+    """A one-row view at a nonzero storage offset (a persistent device buffer
+    trimmed to its last row) cannot double as the gather's output, so the fast
+    path clones it; the clone must carry the slice's row, not the buffer's first.
+
+    The offset is stick-aligned (a hidden_size-wide buffer, as in serving):
+    torch-spyre cannot re-inject an offset that lands inside a stick."""
+    width = 64
+    buffer = torch.arange(12 * width, dtype=torch.float32).reshape(12, width)
+    buffer = buffer.to(torch.float16)
+    sliced = buffer.to(spyre_device)[7:8]
+    assert sliced.storage_offset() != 0
+
+    out = select_rows(sliced, torch.tensor([0]))
+
+    assert out is not sliced
+    torch.testing.assert_close(out.cpu(), buffer[7:8])
 
 
 if __name__ == "__main__":

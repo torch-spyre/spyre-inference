@@ -52,16 +52,47 @@ from .lazy_compile import CompileOutermost, maybe_compile
 logger = init_logger(__name__)
 
 try:
-    from torch_spyre._inductor.constants import FP8_E4M3FN_MAX
+    from torch_spyre._inductor.constants import FP8_E4M3FN_MAX, FP8_E4M3FN_MIN
 except ImportError:
     FP8_E4M3FN_MAX = float(torch.finfo(torch.float8_e4m3fn).max)
+    FP8_E4M3FN_MIN = float(torch.finfo(torch.float8_e4m3fn).min)
 
 _REGISTERED = False
 
+# The smallest activation scale: its fp16 reciprocal stays finite, so the guard-free
+# quantize never sees a zero scale or an inf multiplier. Tensors whose amax is below
+# 448 * tiny no longer reach the top of the FP8 range, losing precision on tiny values only.
+FP8_MIN_ACTIVATION_SCALE = float(torch.finfo(torch.float16).tiny)
+
 
 def _per_tensor_activation_scale(x: torch.Tensor) -> torch.Tensor:
-    amax = x.abs().amax().clamp(min=1e-12)
-    return (amax / FP8_E4M3FN_MAX).to(dtype=torch.float16).reshape(1)
+    scale = (x.abs().amax() / FP8_E4M3FN_MAX).to(dtype=torch.float16)
+    return scale.clamp(min=FP8_MIN_ACTIVATION_SCALE).reshape(1)
+
+
+def _static_activation_scale(input_scale: torch.Tensor) -> torch.Tensor:
+    scale = input_scale.detach().max().to(torch.float16)
+    return scale.clamp(min=FP8_MIN_ACTIVATION_SCALE).reshape(1)
+
+
+def _quantize_with_scale(x: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+    """``spyre.quantize_fp8_with_scale`` without its scale==0 guard. Every scale is positive:
+    static and per-tensor ones are floored here, per-token ones by ``quantscalepertokenfp8``'s
+    clipMin. Callers always compile; an uncompiled call falls back to the op, since
+    ``spyre.clamp`` and ``spyre.qfp8ch`` have no eager kernel."""
+    if not torch.compiler.is_compiling():
+        return torch.ops.spyre.quantize_fp8_with_scale(
+            x,  # ty: ignore[invalid-argument-type]
+            scale,  # ty: ignore[invalid-argument-type]
+        )
+    inv_scale = torch.reciprocal(scale)
+    return torch.ops.spyre.qfp8ch(
+        torch.ops.spyre.clamp(
+            x * inv_scale,  # ty: ignore[invalid-argument-type]
+            FP8_E4M3FN_MIN,  # ty: ignore[invalid-argument-type]
+            FP8_E4M3FN_MAX,  # ty: ignore[invalid-argument-type]
+        )
+    )
 
 
 def _fp8_gemm_epilogue(
@@ -181,7 +212,7 @@ class SpyreFp8LinearKernel(CompileOutermost, FP8ScaledMMLinearKernel):
         input_scale = getattr(layer, "input_scale", None)
         if input_scale is not None:
             layer.input_scale = Parameter(
-                input_scale.detach().max().to(torch.float16).reshape(1), requires_grad=False
+                _static_activation_scale(input_scale), requires_grad=False
             )
 
     @maybe_compile(force=True)
@@ -209,12 +240,9 @@ class SpyreFp8LinearKernel(CompileOutermost, FP8ScaledMMLinearKernel):
             scale_a = cast(torch.Tensor, layer.input_scale)
         else:
             scale_a = _per_tensor_activation_scale(x2d)
-        x_fp8 = torch.ops.spyre.quantize_fp8_with_scale(
-            x2d,  # ty: ignore[invalid-argument-type]
-            scale_a,  # ty: ignore[invalid-argument-type]
-        )
+        x_fp8 = _quantize_with_scale(x2d, scale_a)
         y = torch.ops.spyre.scaled_mm(
-            x_fp8,
+            x_fp8,  # ty: ignore[invalid-argument-type]
             weight,  # ty: ignore[invalid-argument-type]
             # A bfloat16 model cannot use this kernel; `check_and_update_config` rejects
             # that pairing rather than let float16 output reach a bfloat16 graph.

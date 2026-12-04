@@ -268,15 +268,19 @@ PREFILL_PAGE_GRANULARITY = 8
 MIN_PREFILL_PAGES = 2
 
 
-def _prefill_page_range(page_range: DynamicRange) -> DynamicRange:
-    """Return ``page_range`` with its bounds rounded up to multiples of
-    ``PREFILL_PAGE_GRANULARITY``.
+def _prefill_page_range(
+    page_range: DynamicRange, granularity: int = PREFILL_PAGE_GRANULARITY
+) -> DynamicRange:
+    """Return ``page_range`` with its bounds rounded up to multiples of ``granularity``.
 
-    Returns ``page_range`` unchanged when the rounded range holds a single page count.
+    Returns ``page_range`` unchanged when the granularity is 1 or the rounded range holds a
+    single page count.
     """
     from torch_spyre._inductor import config as ts_config
 
-    g = PREFILL_PAGE_GRANULARITY
+    g = granularity
+    if g == 1:
+        return page_range
     min_pages = -(-page_range["min"] // g) * g
     max_pages = -(-page_range["max"] // g) * g
     if not min_pages < max_pages:
@@ -393,6 +397,7 @@ class SpyreAttnBucketer:
         vllm_config: VllmConfig,
         *,
         declare_pages: bool = False,
+        prefill_granularity: int = PREFILL_PAGE_GRANULARITY,
         sliding_window: int | None = None,
         kv_row: tuple[int, int] | None = None,
         kv_pages: int | None = None,
@@ -459,7 +464,9 @@ class SpyreAttnBucketer:
             self._page_range = _declared_page_range(decode_pages)
         if self._page_range is not None:
             if sliding_window is None:
-                self._prefill_page_range = _prefill_page_range(self._page_range)
+                self._prefill_page_range = _prefill_page_range(
+                    self._page_range, prefill_granularity
+                )
             else:
                 self._prefill_page_range = _declared_page_range(prefill_pages)
 

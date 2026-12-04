@@ -67,6 +67,7 @@ from spyre_inference.v1.attention.ops.reshape_and_cache import (
     reshape_and_cache_kernel,
 )
 from spyre_inference.v1.attention.spyre_attn_bucketer import (
+    PREFILL_PAGE_GRANULARITY,
     BatchedDecodePlan,
     DynamicRange,
     SharedSlotPlan,
@@ -635,6 +636,13 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
         self._attn_bucketer = SpyreAttnBucketer(
             vllm_config,
             declare_pages=not self._encoder_only,
+            # Prefill rounds its page counts to the page group it gathers per trip; a query too
+            # wide to group walks one page per trip, so its counts need no rounding.
+            prefill_granularity=(
+                PREFILL_PAGE_GRANULARITY
+                if self.num_heads * self.head_size <= _PAGE_GROUP_MAX_QUERY_WIDTH
+                else 1
+            ),
             sliding_window=self.sliding_window,
             kv_row=(self.num_kv_heads, self.head_size),
             # Set from the KV cache config before the builders exist. A layer's pages are this

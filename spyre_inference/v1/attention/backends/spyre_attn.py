@@ -592,7 +592,7 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
         self._mixed_windows = windows if len(windows) > 1 else None
         # No KV cache, so build() skips every block-, page- and tile-shaped field.
         self._encoder_only = bool(own_layers) and all(
-            getattr(layer, "attn_type", None) in (AttentionType.ENCODER_ONLY, AttentionType.ENCODER)
+            layer.attn_type in (AttentionType.ENCODER_ONLY, AttentionType.ENCODER)
             for layer in own_layers
         )
         # Real requests satisfy query_len == seq_len <= max_model_len; build()

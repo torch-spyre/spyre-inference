@@ -88,9 +88,12 @@ def split_attn_groups_by_window(
                 len(windows),
                 {w: len(n) for w, n in windows.items()},
             )
-            for layer_names in windows.values():
-                created.append(AttentionGroup(group.backend, layer_names, spec, kv_cache_group_id))
-                split_groups.append(created[-1])
+            new_groups = [
+                AttentionGroup(group.backend, layer_names, spec, kv_cache_group_id)
+                for layer_names in windows.values()
+            ]
+            created += new_groups
+            split_groups += new_groups
         attn_groups[kv_cache_group_id] = split_groups
     return created
 

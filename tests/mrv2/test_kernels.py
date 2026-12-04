@@ -93,15 +93,18 @@ def _placeholder_kernel(n, BLOCK_SIZE, EVEN):
     pass
 
 
+@_placeholder.jit
+def _placeholder_kernel_without_heuristics(n):
+    pass
+
+
 def test_heuristics_are_recovered_under_the_triton_placeholder() -> None:
     """The placeholder's ``heuristics`` drops its values, so they come from the source."""
     heuristics = kernels.kernel_heuristics(_placeholder_kernel)
     assert list(heuristics) == ["BLOCK_SIZE", "EVEN"]
     assert heuristics["BLOCK_SIZE"]({}) == 8192
     assert heuristics["EVEN"]({"n": 4}) is True
-    assert (
-        kernels.kernel_heuristics(test_heuristics_are_recovered_under_the_triton_placeholder) == {}
-    )
+    assert kernels.kernel_heuristics(_placeholder_kernel_without_heuristics) == {}
 
 
 def test_an_unlisted_launch_site_is_named(monkeypatch: pytest.MonkeyPatch) -> None:

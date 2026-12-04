@@ -120,6 +120,15 @@ def parse_args():
         help="comma-separated subset of latency,throughput,serve to run (empty = all)",
     )
     parser.add_argument(
+        "--tests",
+        type=str,
+        default="",
+        help="comma-separated test_names to run (empty = all), matched "
+        "case-insensitively like --models; a name with no entry in the selected "
+        "configs is an error, so a caller that names one case per invocation "
+        "cannot silently measure nothing",
+    )
+    parser.add_argument(
         "--suite",
         type=str,
         default="",
@@ -197,8 +206,10 @@ def _missing_dataset(config: dict) -> str | None:
     return None
 
 
-def _select_configs(configs: list, models: set[str], tps: set[int]) -> list:
-    """Keep configs whose model and TP are selected (empty selects all).
+def _select_configs(
+    configs: list, models: set[str], tps: set[int], tests: set[str] | None = None
+) -> list:
+    """Keep configs whose test name, model and TP are selected (empty selects all).
 
     A selected config whose dataset is absent is fatal, not skipped: skipping
     would let a serve-only model job report success while measuring nothing.
@@ -206,6 +217,8 @@ def _select_configs(configs: list, models: set[str], tps: set[int]) -> list:
     selected = []
     missing_datasets = []
     for config in configs:
+        if tests and str(config.get("test_name", "")).lower() not in tests:
+            continue
         model = _config_model(config)
         if models and not (model and model.lower() in models):
             log.info("Skipping %s (model %s not selected)", config.get("test_name"), model)
@@ -472,6 +485,48 @@ def _make_sampler() -> ContainerSampler:
         return _Noop()  # type: ignore[return-value]
 
 
+# The two shapes torch-spyre logs; its parse_model_ops_logs.py owns these patterns.
+FALLBACK_OP = re.compile(r"FallbackWarning:\s+(aten\.[\w.]+)\s+is falling back")
+FALLBACK_CAST = re.compile(
+    r"FallbackWarning:\s+conversion from\s+(torch\.\w+)\s+to\s+(torch\.\w+)\s+is falling back"
+)
+
+
+def scan_fallbacks(log_text: str) -> dict:
+    """Ops torch-spyre ran on the CPU instead of the device, which moves both the
+    numbers a benchmark reports and the time it took to get them."""
+    casts = {f"{src}->{dst}" for src, dst in FALLBACK_CAST.findall(log_text)}
+    return {
+        "count": log_text.count("FallbackWarning"),
+        "ops": sorted(set(FALLBACK_OP.findall(log_text)) | casts),
+    }
+
+
+def add_fallbacks(test_name: str, results_dir: Path, log_path: Path) -> str | None:
+    """Record a run's CPU fallbacks beside its result. Returns the failure text
+    when BENCH_FAIL_ON_FALLBACK=1 asks for a contaminated run to fail."""
+    if not log_path.exists():
+        return None
+    found = scan_fallbacks(log_path.read_text(errors="replace"))
+    result_file = results_dir / f"{test_name}.json"
+    try:
+        data = json.loads(result_file.read_text())
+        data["spyre_fallbacks"] = found
+        result_file.write_text(json.dumps(data, indent=2))
+    except (OSError, ValueError) as e:
+        log.warning("Could not add spyre_fallbacks to %s: %s", result_file.name, e)
+    if not found["count"]:
+        return None
+    summary = (
+        f"{test_name}: {found['count']} CPU fallback warning(s) in {log_path.name}: "
+        f"{', '.join(found['ops']) or 'see the log'}"
+    )
+    if os.environ.get("BENCH_FAIL_ON_FALLBACK") == "1":
+        return summary
+    log.warning("%s", summary)
+    return None
+
+
 def run_benchmark(
     bench_type: str,
     test_name: str,
@@ -514,6 +569,9 @@ def run_benchmark(
 
     if result.returncode != 0:
         return _bench_failure(test_name, result)
+    failure = add_fallbacks(test_name, results_dir, log_file)
+    if failure:
+        return failure
     log.info("Test %s passed", test_name)
     return None
 
@@ -831,6 +889,9 @@ def run_serve_benchmark(
         # The benchmark itself succeeded.
         log.warning("Could not add server_startup_sec to %s: %s", result_file.name, e)
 
+    failure = add_fallbacks(test_name, results_dir, server_log)
+    if failure:
+        return failure
     log.info("Serve test %s passed (server startup %.1fs)", test_name, server_startup_sec)
     return None
 
@@ -843,6 +904,7 @@ def run_benchmarks_from_file(
     aiu_world_size: str,
     models: set[str],
     tps: set[int],
+    tests: set[str] | None = None,
 ) -> list[BenchResult]:
     """Run every selected benchmark in a config file."""
     if not config_file.exists():
@@ -862,7 +924,7 @@ def run_benchmarks_from_file(
         log.error("%s", error)
         return [BenchResult(bench_type, config_file.name, "", 0.0, error)]
     results = []
-    for config in _select_configs(configs, models, tps):
+    for config in _select_configs(configs, models, tps, tests):
         test_name = config.get("test_name", "unknown")
         _pin_revision(config, pins)
         env_config = config.get("environment_variables", {})
@@ -1030,6 +1092,26 @@ def main():
         print(json.dumps(list_legs(files, models, tps)))
         return
 
+    # Lowercased both sides: a stored benchmark name is hashed case-insensitively, so a caller
+    # naming a case may legitimately spell it differently from the config's `test_name`.
+    tests = {t.strip().lower() for t in args.tests.split(",") if t.strip()}
+    if tests:
+        known = {
+            str(c.get("test_name", "")): str(c.get("test_name", "")).lower()
+            for _, f in files
+            if f.exists()
+            for c in (_load_configs(f) or [])
+        }
+        unknown_tests = sorted(tests - set(known.values()))
+        if unknown_tests:
+            log.error(
+                "No config for test(s) %s in %s; known: %s",
+                unknown_tests,
+                [f.name for _, f in files],
+                sorted(n for n in known if n),
+            )
+            sys.exit(2)
+
     results_dir = Path(args.results_dir)
     results_dir.mkdir(parents=True, exist_ok=True)
     results = []
@@ -1042,6 +1124,7 @@ def main():
             aiu_world_size=args.aiu_world_size,
             models=models,
             tps=tps,
+            tests=tests,
         )
     failed = sum(r.error is not None for r in results)
 

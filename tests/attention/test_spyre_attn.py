@@ -808,8 +808,10 @@ def test_builder_reads_window_and_attention_type_from_its_layers(default_vllm_co
     assert (encoder.sliding_window, encoder._encoder_only) == (None, True)
     mixed = _builder_over({"a": {"attn_type": AttentionType.ENCODER_ONLY}, "b": {}})
     assert not mixed._encoder_only
+    # Upstream builds one for a mixed group before the window split replaces it.
+    mixed_windows = _builder_over({"a": {"sliding_window": 512}, "b": {}})
     with pytest.raises(ValueError, match="disagree on sliding_window"):
-        _builder_over({"a": {"sliding_window": 512}, "b": {}})
+        mixed_windows.build(0, MagicMock())
 
 
 def test_sliding_window_boundary_conditions(default_vllm_config):

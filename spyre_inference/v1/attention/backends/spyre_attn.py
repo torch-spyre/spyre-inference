@@ -587,8 +587,9 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
         static_ctx = vllm_config.compilation_config.static_forward_context
         own_layers = [static_ctx[name] for name in layer_names if name in static_ctx]
         windows = {getattr(layer, "sliding_window", None) for layer in own_layers}
-        if len(windows) > 1:
-            raise ValueError(f"layers of one attention group disagree on sliding_window: {windows}")
+        # Upstream builds builders for a mixed-window group before our split replaces it,
+        # so such a builder is only an error once it builds.
+        self._mixed_windows = windows if len(windows) > 1 else None
         # No KV cache, so build() skips every block-, page- and tile-shaped field.
         self._encoder_only = bool(own_layers) and all(
             getattr(layer, "attn_type", None) in (AttentionType.ENCODER_ONLY, AttentionType.ENCODER)
@@ -598,7 +599,7 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
         # clamps to this when a pooling model's dummy warmup batch does not.
         self._is_pooling = vllm_config.model_config.runner_type == "pooling"
         self._max_model_len = vllm_config.model_config.max_model_len
-        self.sliding_window = windows.pop() if windows else None
+        self.sliding_window = windows.pop() if len(windows) == 1 else None
         # Set for a draft's groups: one KV group can hold both causal and non-causal
         # draft layers, so upstream's per-KV-group causality can't reach them.
         self.causal_override: bool | None = None
@@ -939,6 +940,10 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
         ``window_pages`` pads a sliding window's sequences to that many pages instead of
         their own count, as warmup records them.
         """
+        if self._mixed_windows is not None:
+            raise ValueError(
+                f"layers of one attention group disagree on sliding_window: {self._mixed_windows}"
+            )
 
         seq_lens = common_attn_metadata.seq_lens
         query_start_loc = common_attn_metadata.query_start_loc

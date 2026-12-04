@@ -559,7 +559,7 @@ def test_a_small_batch_uses_the_token_loop(monkeypatch, tokens):
 
 
 def test_a_single_token_whose_row_is_not_stick_addressable_takes_the_gathered_form(monkeypatch):
-    """A row narrower than a stick cannot be staged; one such token keeps the per-row region."""
+    """A row narrower than a stick cannot be staged; one such token takes the gathered region."""
     calls, resets = _dispatch_recorder(monkeypatch)
     layer = _dispatch_layer("full_softmax")
     layer.spyre_moe_stick = 64

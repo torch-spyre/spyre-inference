@@ -625,8 +625,8 @@ def _gathered_token_loop(
 ) -> torch.Tensor:
     """The one-token gathered form for every token of a batch, as one loop over the tokens.
 
-    ``x`` and ``router_logits`` arrive staged in buffers whose token axis is declared up to
-    ``SPYRE_MOE_GATHERED_MAX_TOKENS`` (``_staged``), so the token count is a symbolic dimension
+    ``x`` and ``router_logits`` arrive staged in buffers (``_token_stage``) whose token axis is
+    declared up to ``SPYRE_MOE_GATHERED_MAX_TOKENS``, so the token count is a symbolic dimension
     and every batch size runs the same graph. The checks restate the declared range in the trace.
     """
     from torch_spyre._inductor.wsr import for_each_tile
@@ -709,8 +709,9 @@ def _gathered_token_batch(
 
 
 def _rows_are_stick_addressable(x: torch.Tensor, router_logits: torch.Tensor, stick: int) -> bool:
-    # Staging copies a block's row block, and a device copy of a view needs a whole-stick offset;
-    # a row narrower than a stick (fewer experts than a stick holds) keeps the per-row forms.
+    # Staging copies the batch, and a device copy of a view needs a whole-stick offset. Rows that
+    # fail this (e.g. fewer experts than a stick holds) take the one-token gathered region when the
+    # batch is a single token and the all-expert form otherwise.
     return all(
         t.storage_offset() % stick == 0 and t.stride(0) % stick == 0 for t in (x, router_logits)
     )

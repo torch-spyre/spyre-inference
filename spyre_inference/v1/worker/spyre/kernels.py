@@ -340,10 +340,8 @@ def kernel_params(kernel: object) -> list[str]:
 
 
 def kernel_heuristics(kernel: object) -> dict[str, Callable[[dict[str, Any]], Any]]:
-    """The kernel's ``@triton.heuristics`` values, outermost first.
-
-    Triton's wrappers hold them; vLLM's placeholder ``heuristics`` is an identity
-    decorator, so without Triton they are read from the decorator's source."""
+    """``@triton.heuristics`` values; vLLM's placeholder decorator drops them, so they come
+    from the source."""
     heuristics: dict[str, Callable[[dict[str, Any]], Any]] = {}
     fn = kernel
     while hasattr(fn, "fn"):

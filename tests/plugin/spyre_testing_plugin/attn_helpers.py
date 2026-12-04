@@ -84,10 +84,8 @@ def register_attn_layer(
     sliding_window: int | None = None,
     attn_type: str = AttentionType.DECODER,
 ) -> None:
-    """Register a stand-in attention layer, which the builder reads its window and
-    attention type from, as upstream's ``registered_attention_layers`` does.
-
-    Without an ``impl`` it opts out of the traced KV write and encoder forward."""
+    """A stand-in layer the builder reads its window and attention type from; with no
+    ``impl`` it skips the traced KV write."""
     vllm_config.compilation_config.static_forward_context[name] = SimpleNamespace(
         sliding_window=sliding_window, attn_type=attn_type, impl=None, query_quant=None
     )

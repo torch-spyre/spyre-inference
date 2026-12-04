@@ -53,8 +53,7 @@ def _group(names, spec) -> AttentionGroup:
 def split(
     windows_by_layer: dict[str, int | None], groups
 ) -> tuple[list[AttentionGroup], list[AttentionGroup]]:
-    """Run the split over ``groups``, with each layer's window on a stub module; returns
-    the groups after it and the ones it created."""
+    """The groups after the split and the ones it created."""
     layers = {
         name: types.SimpleNamespace(sliding_window=window)
         for name, window in windows_by_layer.items()
@@ -79,7 +78,6 @@ def test_splits_one_group_per_distinct_window() -> None:
     assert sorted(n for g in groups for n in g.layer_names) == sorted(names)
     for group in groups:
         assert len({windows[name] for name in group.layer_names}) == 1
-        # The builder reads the window from its layers, so the spec stays the group's.
         assert group.kv_cache_spec is merged
         assert (group.kv_cache_group_id, group.backend) == (0, object)
 

@@ -60,11 +60,8 @@ def with_kv_sharing_layer_specs(
 def split_attn_groups_by_window(
     attn_groups: list[list[AttentionGroup]], layers: dict[str, Any]
 ) -> list[AttentionGroup]:
-    """Give each distinct per-layer sliding window its own attention group, in place.
-
-    Returns the groups it created. Their spec is the original group's: the builder reads
-    the window from its layers.
-    """
+    """Give each distinct per-layer sliding window its own attention group, in place;
+    returns the groups it created."""
     # `FullAttentionSpec.merge` collapses a hybrid decoder onto the one window it finds,
     # clamping its full-attention layers too (gemma-3-1b-it: 512 on all 26). Spyre masks
     # per group, not per layer as upstream does, so the group is what has to split.

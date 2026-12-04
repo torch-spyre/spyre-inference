@@ -90,8 +90,7 @@ cache-keys = [
 required-environments = [
     "sys_platform == 'linux' and platform_machine == 'x86_64'",
     "sys_platform == 'linux' and platform_machine == 'ppc64le'",
-    # torch has no cp315 s390x wheel yet.
-    "sys_platform == 'linux' and platform_machine == 's390x' and python_full_version < '3.15'",
+    "sys_platform == 'linux' and platform_machine == 's390x'",
 ]
 
 override-dependencies = [

@@ -33,6 +33,7 @@ import torch
 from vllm.config import CompilationMode, VllmConfig
 from vllm.distributed.ec_transfer import get_ec_transfer, has_ec_transfer
 from vllm.logger import init_logger
+from vllm.model_executor.layers.mamba.abstract import MambaBase
 from vllm.model_executor.models.interfaces_base import VllmModelForPooling
 from vllm.multimodal.encoder_budget import MultiModalBudget
 
@@ -40,6 +41,7 @@ from spyre_inference.models._vision_encoder import SpyreVisionEncoderMixin
 from spyre_inference.v1.attention import attn_layer
 from spyre_inference.v1.attention.backends.spyre_attn import (
     SpyreAttentionMetadataBuilder,
+    SpyrePagedKVCache,
     allocate_staging_buffers,
 )
 from spyre_inference.v1.attention.backends.spyre_encoder_attn import encoder_inline_active
@@ -244,11 +246,45 @@ def _record_attention(runner: "SpyreModelRunnerV2") -> None:
         causal_by_layer.update(
             zip(draft.get_draft_kv_cache_layer_names(), draft.get_draft_attn_causal(), strict=True)
         )
+    # Mamba layers hold a tuple of state tensors; only paged attention records graphs.
+    pages = {
+        name: cache
+        for name, cache in runner.spyre_kv_caches.items()
+        if isinstance(cache, SpyrePagedKVCache)
+    }
     record_attention_graphs(
         runner.compilation_config.static_forward_context,
-        runner.spyre_kv_caches,
+        pages,
         builders,
         causal_by_layer=causal_by_layer,
+    )
+
+
+def _warm_mamba(runner: "SpyreModelRunnerV2", body_buckets: list[int]) -> None:
+    """Compile every Mamba layer's decode and prefill kernels on the null state slot.
+
+    MRV2's dummy runs carry no Mamba metadata, so the layer bodies never run there.
+    """
+    if runner.compilation_config.mode is CompilationMode.NONE:
+        return
+    static_ctx = runner.compilation_config.static_forward_context
+    mixers = [layer for layer in static_ctx.values() if isinstance(layer, MambaBase)]
+    if not mixers:
+        return
+    unsupported = sorted({type(m).__name__ for m in mixers if not hasattr(m, "warm_kernels")})
+    if unsupported:
+        raise NotImplementedError(f"Spyre has no kernels for the Mamba layers {unsupported}.")
+    t0 = time.time()
+    for mixer in mixers:
+        mixer.warm_kernels(body_buckets)
+    logger.info(
+        "Mamba kernels warmed for %d layers (body buckets %s, decode buckets %s, "
+        "prefill chunk %d) in %.3fs.",
+        len(mixers),
+        body_buckets,
+        mixers[0].decode_buckets,
+        mixers[0].chunk_size,
+        time.time() - t0,
     )
 
 
@@ -326,6 +362,7 @@ def run(runner: "SpyreModelRunnerV2") -> None:
         # The bench tooling (vllm-bench-serve's collect.py) parses this line.
         logger.info("Warmup complete in %.3fs for %d buckets.", time.time() - t0, len(calls))
         if runner.spyre_kv_caches:
+            _warm_mamba(runner, [] if bucketer is None else bucketer.bucket_sizes)
             _record_attention(runner)
         if not runner.model_config.enforce_eager:
             _record_vision_graphs(runner, [c.num_tokens for c in calls])

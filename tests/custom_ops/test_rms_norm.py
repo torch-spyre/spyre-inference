@@ -14,13 +14,12 @@
 
 """Spyre RMSNorm and GemmaRMSNorm: OOT dispatch, and on-device agreement with the fp32 reference.
 
-Both compile upstream ``forward_native`` where no block graph encloses them. GemmaRMSNorm
-compiles even under enforce_eager: its trailing fp32 multiply against a STANDARD
-``[hidden]`` weight is a mixed-EA form the backend can neither broadcast nor de-stagger.
+Both compile where no block graph encloses them. GemmaRMSNorm runs upstream
+``forward_native`` and compiles even under enforce_eager: its trailing fp32 multiply against
+a STANDARD ``[hidden]`` weight is a mixed-EA form the backend can neither broadcast nor
+de-stagger. RMSNorm computes in the activation dtype instead of upstream's fp32.
 
-Since the op forwards to vLLM's ``forward_native``, the oracle is the fp32-accumulating
-upstream definition itself, so the tolerance is the device's own error rather than the
-fp16-vs-fp32 gap the pre-fp32 op had to allow.
+The oracle is the fp32-accumulating upstream definition, held to vLLM's own fp16 bound.
 """
 
 import sys
@@ -240,6 +239,88 @@ def test_spyre_rmsnorm_compiled_outermost_matches_reference(
     pairs = zip(actual, expected) if use_residual else [(actual, expected)]
     for got, want in pairs:
         torch.testing.assert_close(got.cpu().float(), want.float(), atol=_ATOL, rtol=_RTOL)
+
+
+@pytest.mark.rmsnorm
+@pytest.mark.parametrize("has_weight", [True, False])
+def test_spyre_rmsnorm_traces_no_fp32_round_trip(has_weight):
+    """The norm is six ops (five weightless) where vLLM's native one is eight: no casts."""
+    from torch.fx.experimental.proxy_tensor import make_fx
+
+    from spyre_inference.custom_ops.rms_norm import _rms_norm
+
+    x = torch.randn(4, 256, dtype=torch.float16)
+    weight = torch.randn(256, dtype=torch.float16) if has_weight else None
+    graph = make_fx(lambda x, weight: _rms_norm(x, weight, 1e-6))(x, weight).graph
+    ops = [node.target for node in graph.nodes if node.op == "call_function"]
+    assert torch.ops.aten._to_copy.default not in ops
+    assert len(ops) == (6 if has_weight else 5)
+
+
+@pytest.mark.rmsnorm
+@pytest.mark.parametrize("shape", [(4, 2816), (4, 16, 256), (4, 8, 512)])
+@pytest.mark.parametrize("has_weight", [True, False])
+def test_spyre_rmsnorm_matches_reference_at_gemma4_shapes(default_vllm_config, shape, has_weight):
+    """Gemma-4's hidden-state norms and its per-head q/k/v norms, the weightless ones too."""
+    from spyre_inference.custom_ops.rms_norm import SpyreRMSNorm
+
+    _install_worker_torch_wrap()
+
+    eps = 1e-6
+    torch.manual_seed(0)
+    x = torch.randn(*shape, dtype=torch.float16)
+    layer = SpyreRMSNorm(shape[-1], eps=eps, has_weight=has_weight).to(torch.float16)
+    if has_weight:
+        layer.weight.data = torch.randn(shape[-1], dtype=torch.float16)
+    expected = reference_rms_norm(x, layer.weight.data, eps)
+
+    layer.to("spyre")
+    actual = layer.forward_oot(x.to("spyre"))
+
+    torch.testing.assert_close(actual.cpu().float(), expected.float(), atol=_ATOL, rtol=_RTOL)
+
+
+@pytest.mark.rmsnorm
+def test_spyre_rmsnorm_squares_past_the_fp16_range(default_vllm_config):
+    """``x * x`` beyond 65504 stays finite on the device, whose DLFloat16 reaches ~8.6e9."""
+    from spyre_inference.custom_ops.rms_norm import SpyreRMSNorm
+
+    _install_worker_torch_wrap()
+
+    eps = 1e-6
+    torch.manual_seed(0)
+    x = (torch.randn(4, 512) * 300.0).half()
+    assert (x * x).isinf().any(), "no square overflows fp16; pick a larger scale"
+    layer = SpyreRMSNorm(512, eps=eps).to(torch.float16)
+    layer.weight.data = torch.randn(512, dtype=torch.float16)
+    expected = reference_rms_norm(x, layer.weight.data, eps)
+
+    layer.to("spyre")
+    actual = layer.forward_oot(x.to("spyre")).cpu().float()
+
+    torch.testing.assert_close(actual, expected.float(), atol=_ATOL, rtol=_RTOL)
+
+
+@pytest.mark.rmsnorm
+def test_spyre_rmsnorm_with_a_variance_size_runs_upstream(default_vllm_config):
+    """A variance taken over a prefix of the channels keeps vLLM's native op."""
+    from spyre_inference.custom_ops.rms_norm import SpyreRMSNorm
+
+    _install_worker_torch_wrap()
+
+    eps = 1e-6
+    torch.manual_seed(0)
+    x = torch.randn(4, 256, dtype=torch.float16)
+    layer = SpyreRMSNorm(256, eps=eps, var_hidden_size=128).to(torch.float16)
+    layer.weight.data = torch.randn(256, dtype=torch.float16)
+    xf = x.float()
+    variance = xf[..., :128].pow(2).mean(dim=-1, keepdim=True)
+    expected = (xf * torch.rsqrt(variance + eps)).half().float() * layer.weight.data.float()
+
+    layer.to("spyre")
+    actual = layer.forward_oot(x.to("spyre")).cpu().float()
+
+    torch.testing.assert_close(actual, expected, atol=_ATOL, rtol=_RTOL)
 
 
 if __name__ == "__main__":

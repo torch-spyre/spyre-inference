@@ -401,12 +401,53 @@ def encoder_rectangle_for_batch(
     return None
 
 
-def encoder_dense_row_indices(query_lens: Sequence[int], len_bucket: int) -> torch.Tensor:
-    """Dense row of every packed token: ``seq_idx * L + offset within the sequence``.
+def encoder_pack(
+    query_lens: Sequence[int], rectangles: Sequence[tuple[int, int]]
+) -> tuple[int, int, list[int]] | None:
+    """Bin-pack a batch into the narrowest declared rectangle: ``(extent, width, row_starts)``.
 
-    Both directions of the grid build these rows inline in Python; this is the
-    independent statement of the layout the round-trip test gathers with.
+    First-fit decreasing over the rectangle's ``width`` lanes of ``extent`` rows, trying
+    extents from the shortest that holds the longest request up. Several requests may share
+    a lane, kept apart by a block-diagonal mask, so a batch wider than the rectangle still
+    takes it. ``row_starts`` is in request order. ``None`` when no rectangle holds it.
     """
+    lens = list(query_lens)
+    if not lens or min(lens) < 1:
+        return None
+    order = sorted(range(len(lens)), key=lambda i: -lens[i])
+    for extent, width in sorted(rectangles):
+        if extent < lens[order[0]]:
+            continue
+        free = [extent] * width
+        starts = [0] * len(lens)
+        for i in order:
+            lane = next((b for b in range(width) if free[b] >= lens[i]), None)
+            if lane is None:
+                break
+            starts[i] = lane * extent + extent - free[lane]
+            free[lane] -= lens[i]
+        else:
+            return extent, width, starts
+    return None
+
+
+def encoder_lane_starts(num_seqs: int, extent: int) -> list[int]:
+    """Row starts of the one-request-per-lane grid."""
+    return [seq_idx * extent for seq_idx in range(num_seqs)]
+
+
+def encoder_dense_row_indices(
+    query_lens: Sequence[int], len_bucket: int, row_starts: Sequence[int] | None = None
+) -> torch.Tensor:
+    """Dense row of every packed token: ``row_starts[seq] + offset within the sequence``.
+
+    ``row_starts`` defaults to one request per lane (``seq_idx * L``). Both directions of
+    the grid build these rows inline in Python; this is the independent statement of the
+    layout the round-trip test gathers with.
+    """
+    if row_starts is not None:
+        rows = [r for start, n in zip(row_starts, query_lens) for r in range(start, start + n)]
+        return torch.tensor(rows, dtype=torch.int64)
     lens = torch.as_tensor(list(query_lens), dtype=torch.int64)
     if lens.numel() == 0:
         return torch.empty(0, dtype=torch.int64)
@@ -422,7 +463,7 @@ def encoder_dense_row_indices(query_lens: Sequence[int], len_bucket: int) -> tor
 
 def encoder_cls_rows(num_seqs: int, extent: int) -> list[int]:
     """CLS row of each sequence in a rectangular grid: sequence ``i`` starts at ``i * extent``."""
-    return [seq_idx * extent for seq_idx in range(num_seqs)]
+    return encoder_lane_starts(num_seqs, extent)
 
 
 def expand_packed_to_encoder_grid(
@@ -433,16 +474,20 @@ def expand_packed_to_encoder_grid(
     len_bucket: int,
     pad_token_id: int = 0,
     position_offset: int = 0,
+    row_starts: Sequence[int] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Pad each sequence to ``L`` and the batch to ``B``; return two ``[B*L]`` tensors.
+    """Lay each sequence out at its row start in the ``[B*L]`` grid; return two tensors.
 
-    Real pad tokens continue positions from the true length. Batch-pad sequences are
-    ``pad_token_id`` with positions ``0 .. L-1``. ``position_offset`` is RoBERTa's
-    ``padding_idx + 1``, added here while the values are still a Python list so the
-    embedding gather never round-trips them through the host.
+    ``row_starts`` defaults to one sequence per lane. Pad rows are ``pad_token_id`` with
+    position ``row % L`` (a lane's own offset), which continues a lane-leading sequence's
+    positions from its true length. ``position_offset`` is RoBERTa's ``padding_idx + 1``,
+    added here while the values are still a Python list so the embedding gather never
+    round-trips them through the host.
     """
-    if len(query_lens) > batch_bucket:
-        raise ValueError(f"num_seqs={len(query_lens)} exceeds batch_bucket={batch_bucket}")
+    if row_starts is None:
+        if len(query_lens) > batch_bucket:
+            raise ValueError(f"num_seqs={len(query_lens)} exceeds batch_bucket={batch_bucket}")
+        row_starts = encoder_lane_starts(len(query_lens), len_bucket)
 
     # Host Python, not tensor ops: every extra CPU aten op on the per-step path
     # lengthens the shared eager-op guard chain and costs more than the loop (#981).
@@ -450,21 +495,14 @@ def expand_packed_to_encoder_grid(
     pos_list = positions.tolist()
     total = batch_bucket * len_bucket
     padded_ids = [int(pad_token_id)] * total
-    padded_pos = [0] * total
+    padded_pos = [offset + position_offset for offset in range(len_bucket)] * batch_bucket
     src = 0
-    for seq_idx, length in enumerate(query_lens):
-        dst = seq_idx * len_bucket
+    for dst, length in zip(row_starts, query_lens):
         padded_ids[dst : dst + length] = id_list[src : src + length]
         padded_pos[dst : dst + length] = [
             int(pos) + position_offset for pos in pos_list[src : src + length]
         ]
-        for offset in range(length, len_bucket):
-            padded_pos[dst + offset] = offset + position_offset
         src += length
-    for seq_idx in range(len(query_lens), batch_bucket):
-        dst = seq_idx * len_bucket
-        for offset in range(len_bucket):
-            padded_pos[dst + offset] = offset + position_offset
     return (
         torch.tensor(padded_ids, dtype=input_ids.dtype),
         torch.tensor(padded_pos, dtype=positions.dtype),
@@ -476,6 +514,7 @@ def expand_packed_token_types(
     query_lens: Sequence[int],
     batch_bucket: int,
     len_bucket: int,
+    row_starts: Sequence[int] | None = None,
 ) -> torch.Tensor:
     """Scatter packed segment ids into the ``[B*L]`` grid; every pad slot is segment 0.
 
@@ -486,16 +525,20 @@ def expand_packed_token_types(
     """
     values = token_type_ids.tolist()
     grid = [0] * (batch_bucket * len_bucket)
+    if row_starts is None:
+        row_starts = encoder_lane_starts(len(query_lens), len_bucket)
     src = 0
-    for seq_idx, length in enumerate(query_lens):
-        dst = seq_idx * len_bucket
+    for dst, length in zip(row_starts, query_lens):
         grid[dst : dst + length] = values[src : src + length]
         src += length
     return torch.tensor(grid, dtype=token_type_ids.dtype)
 
 
 def encoder_grid_source_rows(
-    query_lens: Sequence[int], batch_bucket: int, len_bucket: int
+    query_lens: Sequence[int],
+    batch_bucket: int,
+    len_bucket: int,
+    row_starts: Sequence[int] | None = None,
 ) -> list[int]:
     """Packed row each ``[B*L]`` grid row reads from; every pad row reads row 0.
 
@@ -505,14 +548,15 @@ def encoder_grid_source_rows(
     carry a real token's embedding rather than zeros: they are masked out of attention
     and never pooled, so only finiteness matters.
     """
-    if len(query_lens) > batch_bucket:
-        raise ValueError(f"num_seqs={len(query_lens)} exceeds batch_bucket={batch_bucket}")
+    if row_starts is None:
+        if len(query_lens) > batch_bucket:
+            raise ValueError(f"num_seqs={len(query_lens)} exceeds batch_bucket={batch_bucket}")
+        row_starts = encoder_lane_starts(len(query_lens), len_bucket)
     rows = [0] * (batch_bucket * len_bucket)
     src = 0
-    for seq_idx, length in enumerate(query_lens):
+    for dst, length in zip(row_starts, query_lens):
         if length > len_bucket:
             raise ValueError(f"a query length exceeds len_bucket={len_bucket}: {list(query_lens)}")
-        dst = seq_idx * len_bucket
         rows[dst : dst + length] = range(src, src + length)
         src += length
     return rows

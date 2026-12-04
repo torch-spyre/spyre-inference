@@ -40,13 +40,15 @@ class EncoderPlan:
         return isinstance(self.attn_plan, EncoderRectPlan)
 
     @property
-    def grid(self) -> tuple[int, int, list[int]] | None:
-        """``(extent, width, query_lens)`` on the rectangular path; None on the ragged one.
+    def grid(self) -> tuple[int, int, list[int], list[int]] | None:
+        """``(extent, width, query_lens, row_starts)`` on the rectangular path; None on the
+        ragged one.
 
-        Real rows are ``encoder_dense_row_indices(query_lens, extent)``, the layout
+        Request ``i`` occupies grid rows ``row_starts[i] .. + query_lens[i]``: ``i * extent``
+        with one request per lane, anywhere in a lane when bin-packed. That is the layout
         ``unpad_encoder_grid`` unpads; the ragged body is already packed.
         """
         plan = self.attn_plan
         if not isinstance(plan, EncoderRectPlan):
             return None
-        return plan.extent, plan.width, plan.query_lens
+        return plan.extent, plan.width, plan.query_lens, plan.starts

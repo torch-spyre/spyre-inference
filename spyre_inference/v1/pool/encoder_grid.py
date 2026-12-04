@@ -14,8 +14,8 @@
 
 """Pooling over the encoder grid, shared by both model runners.
 
-``grid`` is ``(extent, width, query_lens)`` on the rectangular path, None on the
-ragged one.
+``grid`` is ``(extent, width, query_lens, row_starts)`` on the rectangular path, None on
+the ragged one.
 """
 
 import torch
@@ -30,9 +30,9 @@ from spyre_inference.v1.pool.spyre_pooler import (
     SpyrePoolingCursor,
     select_rows,
 )
-from spyre_inference.v1.worker.spyre_shape_bucketer import encoder_cls_rows
+from spyre_inference.v1.worker.spyre_shape_bucketer import encoder_lane_starts
 
-EncoderGrid = tuple[int, int, list[int]]
+EncoderGrid = tuple[int, int, list[int], list[int]]
 
 
 def unpad_encoder_grid(hidden_states: torch.Tensor, grid: EncoderGrid | None) -> torch.Tensor:
@@ -50,12 +50,11 @@ def unpad_encoder_grid(hidden_states: torch.Tensor, grid: EncoderGrid | None) ->
     """
     if grid is None:
         return hidden_states
-    extent, width, query_lens = grid
+    extent, width, query_lens, row_starts = grid
     # Host Python, not tensor ops: every extra CPU aten op on the per-step path
     # lengthens the shared eager-op guard chain and costs more than the loop (#981).
     rows_list: list[int] = []
-    for seq_idx, length in enumerate(query_lens):
-        start = seq_idx * extent
+    for start, length in zip(row_starts, query_lens):
         rows_list.extend(range(start, start + length))
     total = width * extent
     if len(rows_list) == total:
@@ -87,6 +86,12 @@ def rect_pooling_method(
     pooling = sub.pooling if isinstance(sub, SequencePooler) else sub
     if not isinstance(pooling, SpyreCLSPool | SpyreMeanPool):
         return None
+    # MEAN reduces whole lanes, so it needs one request per lane; CLS reads row starts.
+    extent, _width, query_lens, row_starts = grid
+    if isinstance(pooling, SpyreMeanPool) and row_starts != encoder_lane_starts(
+        len(query_lens), extent
+    ):
+        return None
     cursor = pooling_metadata.get_pooling_cursor()
     counts = cursor.num_scheduled_tokens_cpu if cursor is not None else None
     if counts is None or int(counts.numel()) != len(grid[2]):
@@ -104,9 +109,8 @@ def pool_rows_for(
     # ``first_token_indices_gpu`` stays a host tensor, like the rest of the cursor.
     rect_pooling = rect_pooling_method(pooler, pooling_metadata, grid)
     if grid is not None and isinstance(rect_pooling, SpyreCLSPool):
-        extent, _width, query_lens = grid
         pooling_metadata.get_pooling_cursor().first_token_indices_gpu = torch.tensor(
-            encoder_cls_rows(len(query_lens), extent), dtype=torch.int64
+            grid[3], dtype=torch.int64
         )
         return hidden_states
     if grid is not None and isinstance(rect_pooling, SpyreMeanPool):

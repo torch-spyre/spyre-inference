@@ -225,7 +225,7 @@ def test_a_real_text_row_keeps_the_text_tower():
 def test_mask_is_laid_out_like_the_grid():
     # Packed: text (2 rows), then image (1 row). Grid extent 4: request i starts at 4*i,
     # so the image row moves from packed row 2 to grid row 4.
-    model = _align(torch.tensor([False, False, True, False]), 3, grid=(4, 2, [2, 1]))
+    model = _align(torch.tensor([False, False, True, False]), 3, grid=(4, 2, [2, 1], [0, 4]))
     expected = torch.tensor([False, False, False, False, True, False, False, False])
     assert torch.equal(model._spyre_mm_token_mask, expected)
 

@@ -36,6 +36,7 @@ from vllm.logger import init_logger
 from vllm.model_executor.models.interfaces_base import VllmModelForPooling
 from vllm.multimodal.encoder_budget import MultiModalBudget
 
+from spyre_inference import envs
 from spyre_inference.models._vision_encoder import SpyreVisionEncoderMixin
 from spyre_inference.v1.attention import attn_layer
 from spyre_inference.v1.attention.backends.spyre_attn import (
@@ -151,6 +152,11 @@ def _warm_encoder_inline_paths(runner: "SpyreModelRunnerV2", bodies: set[int]) -
         if extent * width in bodies:
             with forced_plan(rect=(extent, width)):
                 _dummy_run(runner, extent * width, skip_attn=False)
+            # The bin-packed mask is [W, 1, E, E], a different block graph. The planner
+            # never packs into a one-lane rectangle.
+            if envs.SPYRE_ENCODER_BINPACK and width > 1:
+                with forced_plan(rect=(extent, width), packed=True):
+                    _dummy_run(runner, extent * width, skip_attn=False)
     for body, groups in tables.tier_groups:
         if groups and body in bodies:
             with forced_plan(ragged=True):

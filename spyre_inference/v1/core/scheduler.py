@@ -15,9 +15,11 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from vllm.v1.core.sched.output import SchedulerOutput
+from vllm.v1.core.sched.request_queue import FCFSRequestQueue
 from vllm.v1.core.sched.scheduler import Scheduler
 
 from spyre_inference import envs
+from spyre_inference.v1.worker.spyre_shape_bucketer import encoder_pack, encoder_shape_tables
 from spyre_inference.v1.core.vision_slices import SpyreVisionSliceConnector
 
 
@@ -38,6 +40,17 @@ class TorchSpyreScheduler(Scheduler):
             if self.vllm_config.model_config.runner_type == "pooling"
             else envs.SPYRE_MAX_NUM_PARTIAL_PREFILLS
         )
+        # Bin-packing admission (SPYRE_ENCODER_BINPACK): the rectangles a step may pack into.
+        self._pack_rectangles: list[tuple[int, int]] = []
+        import os  # EXPERIMENT ONLY: T16 admission ablation, remove before review
+
+        if (
+            self.vllm_config.model_config.runner_type == "pooling"
+            and envs.SPYRE_ENCODER_BINPACK
+            and os.getenv("T16_NO_ADMIT") != "1"
+        ):
+            tables = encoder_shape_tables(self.vllm_config)
+            self._pack_rectangles = [r for r in tables.rectangles if r[1] > 1]
         # Upstream builds the connector before it has a scheduler to hand it.
         if isinstance(self.ec_connector, SpyreVisionSliceConnector):
             self.ec_connector.bind_scheduler(self)
@@ -49,7 +62,35 @@ class TorchSpyreScheduler(Scheduler):
         if isinstance(self.ec_connector, SpyreVisionSliceConnector):
             self.ec_connector.reset()
 
+    def _packed_admission_cap(self) -> int | None:
+        """How many waiting requests, oldest first, still bin-pack into one rectangle.
+
+        Upstream admits by token budget alone, so a step can hold five 400-token requests:
+        2048 tokens, but no four 512-row lanes hold them, and the step would fall to the
+        ragged groups. Stopping at the first request that breaks the packing keeps every
+        step on the packed rectangle. Only for a fresh FCFS step: running requests
+        (chunked prefills) and other orderings keep upstream's admission.
+        """
+        if not self._pack_rectangles or self.running or not isinstance(self.waiting, FCFSRequestQueue):
+            return None
+        lens: list[int] = []
+        for request in self.waiting:
+            if len(lens) >= self.max_num_active_reqs:
+                break
+            lens.append(request.num_prompt_tokens - request.num_computed_tokens)
+            if len(lens) > 1 and encoder_pack(lens, self._pack_rectangles) is None:
+                return len(lens) - 1
+        return None
+
     def schedule(self, *args, **kwargs) -> SchedulerOutput:
+        cap = self._packed_admission_cap()
+        if cap is not None:
+            max_num_active_reqs = self.max_num_active_reqs
+            self.max_num_active_reqs = min(max_num_active_reqs, cap)
+            try:
+                return super().schedule(*args, **kwargs)
+            finally:
+                self.max_num_active_reqs = max_num_active_reqs
         if self.max_num_partial_prefills <= 0:
             return super().schedule(*args, **kwargs)
 

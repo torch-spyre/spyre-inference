@@ -88,6 +88,7 @@ class SpyreEncoderOnlyModelState(SpyreModelStateMixin, EncoderOnlyModelState):
         # Warmup only, set through forced_plan(); a forced rectangle wins over ragged.
         self._forced_rect: tuple[int, int] | None = None
         self._force_ragged = False
+        self._forced_packed = False
 
         self.encoder_plan: EncoderPlan | None = None
         # profile_run skips prepare_attn, so its batch must not inherit the last grid.
@@ -96,18 +97,19 @@ class SpyreEncoderOnlyModelState(SpyreModelStateMixin, EncoderOnlyModelState):
 
     @contextmanager
     def forced_plan(
-        self, rect: tuple[int, int] | None = None, ragged: bool = False
+        self, rect: tuple[int, int] | None = None, ragged: bool = False, packed: bool = False
     ) -> Generator[None]:
         """Warmup only: plan every step inside as ``rect``, a declared ``(extent, width)``
-        rectangle, or as ragged, whatever the dummy batch's own shape."""
+        rectangle (under its bin-packed mask when ``packed``), or as ragged, whatever the
+        dummy batch's own shape."""
         if rect is not None and rect not in self._rectangles:
             raise ValueError(f"{rect} is not a declared (extent, width): {self._rectangles}")
-        previous = self._forced_rect, self._force_ragged
-        self._forced_rect, self._force_ragged = rect, ragged
+        previous = self._forced_rect, self._force_ragged, self._forced_packed
+        self._forced_rect, self._force_ragged, self._forced_packed = rect, ragged, packed
         try:
             yield
         finally:
-            self._forced_rect, self._force_ragged = previous
+            self._forced_rect, self._force_ragged, self._forced_packed = previous
 
     def _width_caps_for(self, rows: int) -> dict[int, int]:
         """Caps of the body this step belongs to.
@@ -173,6 +175,7 @@ class SpyreEncoderOnlyModelState(SpyreModelStateMixin, EncoderOnlyModelState):
             dtype=self._mask_dtype,
             batched=self._batched,
             forced_rect=self._forced_rect,
+            forced_packed=self._forced_packed,
         )
         plan = None
         if attn_plan is not None:
@@ -240,9 +243,9 @@ class SpyreEncoderOnlyModelState(SpyreModelStateMixin, EncoderOnlyModelState):
         model_inputs["positions"] = pos
         token_types = model_inputs.get("token_type_ids")
         if token_types is not None:
-            extent, width, query_lens = grid
+            extent, width, query_lens, row_starts = grid
             model_inputs["token_type_ids"] = expand_packed_token_types(
-                token_types[: sum(query_lens)].cpu(), query_lens, width, extent
+                token_types[: sum(query_lens)].cpu(), query_lens, width, extent, row_starts
             ).to(token_types.device)
         return model_inputs
 

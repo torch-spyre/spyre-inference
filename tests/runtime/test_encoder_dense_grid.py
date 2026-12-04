@@ -34,6 +34,7 @@ from spyre_inference.v1.pool.spyre_pooler import SpyreCLSPool, SpyreLastPool, Sp
 from spyre_inference.v1.worker.encoder_grid import expand_body_to_grid
 from spyre_inference.v1.worker.spyre_shape_bucketer import (
     encoder_cls_rows,
+    encoder_lane_starts,
     encoder_dense_row_indices,
     encoder_grid_source_rows,
     expand_packed_to_encoder_grid,
@@ -98,7 +99,7 @@ def test_expand_body_to_grid_lays_out_ids_and_keeps_embeds():
     embeds = torch.zeros(1)
 
     grid_ids, grid_embeds, grid_pos = expand_body_to_grid(
-        ids, embeds, positions, (extent, width, query_lens), pad_token_id=9, position_offset=2
+        ids, embeds, positions, (extent, width, query_lens, encoder_lane_starts(len(query_lens), extent)), pad_token_id=9, position_offset=2
     )
 
     want_ids, want_pos = expand_packed_to_encoder_grid(
@@ -118,7 +119,7 @@ def test_expand_body_to_grid_gathers_embeds_without_ids():
     positions = torch.cat([torch.arange(n, dtype=torch.int64) for n in query_lens + [8]])
 
     grid_ids, grid_embeds, grid_pos = expand_body_to_grid(
-        None, embeds, positions, (extent, width, query_lens), pad_token_id=9, position_offset=0
+        None, embeds, positions, (extent, width, query_lens, encoder_lane_starts(len(query_lens), extent)), pad_token_id=9, position_offset=0
     )
 
     assert grid_ids is None
@@ -346,7 +347,7 @@ def test_rectangular_cls_matches_unpad_then_gather():
         torch.arange(width * extent, dtype=torch.float32).unsqueeze(1).expand(-1, 4).contiguous()
     )
     metadata = _pooling_metadata(query_lens)
-    grid = (extent, width, query_lens)
+    grid = (extent, width, query_lens, encoder_lane_starts(len(query_lens), extent))
 
     assert isinstance(
         rect_pooling_method(

@@ -118,7 +118,7 @@ def test_rectangle_lays_every_real_token_on_its_grid_row(query_lens):
 
     plan = state.encoder_plan
     assert plan is not None and plan.is_rectangular
-    assert plan.grid == (64, 8, query_lens)
+    assert plan.grid == (64, 8, query_lens, [i * 64 for i in range(len(query_lens))])
     assert inputs["input_ids"].shape[0] == _BUDGET
     rows = encoder_dense_row_indices(query_lens, 64)
     assert torch.equal(inputs["input_ids"][rows], batch.input_ids[: sum(query_lens)])
@@ -143,7 +143,7 @@ def test_rectangle_rows_follow_the_plan_not_the_body_order():
     """A longer request picks the 128-wide rectangle; the grid follows it."""
     state = _state()
     _, inputs = _step(state, make_input_batch([100, 5], num_tokens_after_padding=_BUDGET))
-    assert state.encoder_plan.grid == (128, 4, [100, 5])
+    assert state.encoder_plan.grid == (128, 4, [100, 5], [0, 128])
     assert inputs["input_ids"][128:133].tolist() == list(range(101, 106))
 
 
@@ -224,7 +224,7 @@ def test_multimodal_plans_a_fitting_batch_rectangular(monkeypatch):
     state = _mm_state(monkeypatch, torch.zeros(_BUDGET, 4))
     _step(state, make_input_batch([3, 2], num_tokens_after_padding=_BUDGET))
     assert state.encoder_plan.is_rectangular
-    assert state.encoder_plan.grid == (64, 8, [3, 2])
+    assert state.encoder_plan.grid == (64, 8, [3, 2], [0, 64])
 
 
 def test_multimodal_embeds_land_on_the_grid_rows_of_the_staging_buffer(monkeypatch):
@@ -318,7 +318,7 @@ class TestForcedWarmupPlan:
 
         plan = state.encoder_plan
         assert isinstance(plan.attn_plan, EncoderRectPlan)
-        assert plan.grid == (extent, width, [extent] * width)
+        assert plan.grid == (extent, width, [extent] * width, [i * extent for i in range(width)])
         # sum(query_lens) is the body, so the dummy's own buffers pass through.
         assert torch.equal(inputs["input_ids"], dummy.input_ids)
         assert torch.equal(inputs["positions"], dummy.positions)
@@ -341,7 +341,7 @@ class TestForcedWarmupPlan:
         state.encoder_cache = None  # ty: ignore[invalid-assignment]
         with state.forced_plan(rect=(64, 8)):
             _step(state, make_input_batch([_BUDGET // 8] * 8))
-        assert state.encoder_plan.grid == (64, 8, [64] * 8)
+        assert state.encoder_plan.grid == (64, 8, [64] * 8, [i * 64 for i in range(8)])
 
     def test_forced_rectangle_wins_over_forced_ragged(self):
         state = _state()
@@ -355,7 +355,7 @@ class TestForcedWarmupPlan:
         with pytest.raises(KeyError), state.forced_plan(rect=(64, 8), ragged=True):
             raise KeyError("warmup failed")
         _step(state, make_input_batch([100, 5], num_tokens_after_padding=_BUDGET))
-        assert state.encoder_plan.grid == (128, 4, [100, 5])
+        assert state.encoder_plan.grid == (128, 4, [100, 5], [0, 128])
 
 
 class _MaskedModel(nn.Module):
@@ -400,17 +400,17 @@ class TestLongContextBodyTiers:
     def test_a_short_step_uses_the_2048_rectangle(self):
         state = self._state()
         _step(state, make_input_batch([100], num_tokens_after_padding=2048))
-        assert state.encoder_plan.grid == (128, 16, [100])
+        assert state.encoder_plan.grid == (128, 16, [100], [0])
 
     def test_one_document_past_2k_uses_the_4k_rectangle(self):
         state = self._state()
         _step(state, make_input_batch([3000], num_tokens_after_padding=4096))
-        assert state.encoder_plan.grid == (4096, 1, [3000])
+        assert state.encoder_plan.grid == (4096, 1, [3000], [0])
 
     def test_one_document_past_4k_uses_the_8k_rectangle(self):
         state = self._state()
         _step(state, make_input_batch([5000], num_tokens_after_padding=8192))
-        assert state.encoder_plan.grid == (8192, 1, [5000])
+        assert state.encoder_plan.grid == (8192, 1, [5000], [0])
 
     def test_three_long_documents_stay_ragged(self):
         """Three sequences of extent 4096 do not fit that rectangle (width 2).
@@ -427,7 +427,7 @@ class TestLongContextBodyTiers:
         dummy = make_input_batch([128] * 16, num_tokens_after_padding=2048)
         with state.forced_plan(rect=(128, 16)):
             _step(state, dummy)
-        assert state.encoder_plan.grid == (128, 16, [128] * 16)
+        assert state.encoder_plan.grid == (128, 16, [128] * 16, [i * 128 for i in range(16)])
 
     def test_a_forced_smaller_tier_rejects_another_body(self):
         state = self._state()

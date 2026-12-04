@@ -461,8 +461,8 @@ class SpyreCLIPEmbeddingModel(SpyreVisionEncoderMixin, CLIPEmbeddingModel):
         mask = mask[:num_tokens]
         self._spyre_has_text_tokens = bool((~mask).any())
         if grid is not None:
-            extent, width, query_lens = grid
+            extent, width, query_lens, row_starts = grid
             grid_mask = torch.zeros(width * extent, dtype=torch.bool)
-            grid_mask[encoder_dense_row_indices(query_lens, extent)] = mask
+            grid_mask[encoder_dense_row_indices(query_lens, extent, row_starts)] = mask
             mask = grid_mask
         self._spyre_mm_token_mask = mask

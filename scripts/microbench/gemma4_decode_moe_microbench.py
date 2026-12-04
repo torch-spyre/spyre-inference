@@ -80,6 +80,7 @@ def _device_layer(seed: int) -> tuple[SimpleNamespace, dict[str, torch.Tensor]]:
         spyre_moe_up_alias=up_alias,
         spyre_moe_stick=stick,
         spyre_moe_route_dtype=_route_reduce_dtype(EXPERTS, DTYPE),
+        spyre_moe_biases=None,
         spyre_moe_regions={},
         top_k=TOP_K,
         spyre_moe_chunks=chunks,

@@ -27,7 +27,7 @@ from vllm.v1.pool.late_interaction_runner import LateInteractionRunner
 from vllm.v1.pool.metadata import PoolingStates
 
 from spyre_inference.v1.pool import warmup
-from spyre_inference.v1.pool.spyre_pooler import SpyreCLSPool, SpyreLastPool
+from spyre_inference.v1.pool.spyre_pooler import SpyreCLSPool, SpyreLastPool, SpyreMeanPool
 from spyre_inference.v1.worker.spyre.model_wrapper import _SpyreModelWrapper
 from spyre_inference.v1.worker.spyre.pool import pooling_runner
 from spyre_inference.v1.worker.spyre.pool.pooling_runner import SpyrePoolingRunner
@@ -217,6 +217,35 @@ def test_dummy_run_on_the_host_defers_to_upstream(monkeypatch) -> None:
 
     assert runner._dummy_pooler_run_task(torch.zeros(4, _HIDDEN), "embed") == "out"
     assert seen == [("cpu", "embed")]
+
+
+@pytest.mark.spyre_device
+def test_grid_mean_on_spyre_reduces_each_lane_in_place() -> None:
+    """The device MEAN path: ``pool_rows_for`` hands SpyreMeanPool a grid cursor, so
+    each lane reduces in place. The packed D2H crop instead would read each lane's
+    pad rows as the next sequence's tokens."""
+    if not spyre_available():
+        pytest.skip("Spyre device not available")
+    extent, query_lens = 8, [3, 1, 2]
+    grid = (extent, 3, query_lens)
+    torch.manual_seed(0)
+    hidden = torch.randn(3 * extent, 64, dtype=torch.float16)
+    runner = _with_state(_runner(SpyreMeanPool(), grid, device="spyre"))
+    batch, req_states = _batch(runner, query_lens)
+
+    pooled, finished = runner.pool(hidden, batch, req_states)
+
+    assert finished == [True, True, True]
+    assert all(t.device.type == "spyre" for t in pooled)
+    expected = torch.stack(
+        [
+            hidden[i * extent : i * extent + n].to(torch.float32).mean(0).to(torch.float16)
+            for i, n in enumerate(query_lens)
+        ]
+    )
+    torch.testing.assert_close(
+        torch.stack([t.cpu() for t in pooled]), expected, atol=1e-2, rtol=1e-3
+    )
 
 
 @pytest.mark.spyre_device

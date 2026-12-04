@@ -215,6 +215,34 @@ def test_plain_rmsnorm_oot_dispatch(default_vllm_config):
 
 
 @pytest.mark.rmsnorm
+def test_tpare_rmsnorm_oot_dispatch(default_vllm_config):
+    """The norm fuser instantiates TPAwareRMSNorm by concrete class name, which needs
+    its own OOT entry: without it the fused TP-aware norm stays upstream and never
+    reaches the Spyre compile path."""
+    from vllm.model_executor.models.transformers.fusers.rms_norm import TPAwareRMSNorm
+
+    from spyre_inference.custom_ops.rms_norm import SpyreTPAwareRMSNorm
+
+    layer = TPAwareRMSNorm(128, eps=1e-6)
+
+    assert isinstance(layer, SpyreTPAwareRMSNorm)
+    assert layer._forward_method == layer.forward_oot
+
+
+@pytest.mark.rmsnorm
+def test_tpare_gemma_rmsnorm_oot_dispatch(default_vllm_config):
+    """TPAwareGemmaRMSNorm swaps to the Spyre class the same way, per its own entry."""
+    from vllm.model_executor.models.transformers.fusers.rms_norm import TPAwareGemmaRMSNorm
+
+    from spyre_inference.custom_ops.gemma_rms_norm import SpyreTPAwareGemmaRMSNorm
+
+    layer = TPAwareGemmaRMSNorm(128, eps=1e-6)
+
+    assert isinstance(layer, SpyreTPAwareGemmaRMSNorm)
+    assert layer._forward_method == layer.forward_oot
+
+
+@pytest.mark.rmsnorm
 @pytest.mark.parametrize("hidden_size", [256, 4096])
 @pytest.mark.parametrize("use_residual", [False, True])
 def test_spyre_rmsnorm_compiled_outermost_matches_reference(
@@ -237,6 +265,64 @@ def test_spyre_rmsnorm_compiled_outermost_matches_reference(
     actual = layer.forward_oot(x.to("spyre"), residual.to("spyre") if use_residual else None)
 
     assert layer.spyre_compiled_kernels, "the outermost call did not compile"
+    pairs = zip(actual, expected) if use_residual else [(actual, expected)]
+    for got, want in pairs:
+        torch.testing.assert_close(got.cpu().float(), want.float(), atol=_ATOL, rtol=_RTOL)
+
+
+@pytest.mark.rmsnorm
+@pytest.mark.parametrize("use_residual", [False, True])
+def test_tpare_rmsnorm_forward_matches_reference(default_vllm_config, use_residual):
+    """The TP-aware mixin's forward still lands on the compiled Spyre op.
+
+    Calls ``layer(x)`` rather than ``forward_oot`` directly: the swap is only useful
+    if the mixin's dispatch chain reaches the compiled op, not just the method it
+    selects. With no model-parallel world in the test process the mixin is a
+    pass-through, which is also every TP1 run.
+    """
+    from spyre_inference.custom_ops.rms_norm import SpyreTPAwareRMSNorm
+
+    _install_worker_torch_wrap()
+
+    eps, hidden_size = 1e-6, 256
+    torch.manual_seed(0)
+    x = torch.randn(4, hidden_size, dtype=torch.float16)
+    residual = torch.randn(4, hidden_size, dtype=torch.float16) if use_residual else None
+    layer = SpyreTPAwareRMSNorm(hidden_size, eps=eps).to(torch.float16)
+    layer.weight.data = torch.randn(hidden_size, dtype=torch.float16)
+    expected = reference_rms_norm(x, layer.weight.data, eps, residual)
+
+    layer.to("spyre")
+    actual = layer(x.to("spyre"), residual.to("spyre") if use_residual else None)
+
+    assert layer.spyre_compiled_kernels, "the mixin's forward did not reach the compiled op"
+    pairs = zip(actual, expected) if use_residual else [(actual, expected)]
+    for got, want in pairs:
+        torch.testing.assert_close(got.cpu().float(), want.float(), atol=_ATOL, rtol=_RTOL)
+
+
+@pytest.mark.rmsnorm
+@pytest.mark.parametrize("use_residual", [False, True])
+def test_tpare_gemma_rmsnorm_forward_matches_reference(default_vllm_config, use_residual):
+    """Same for the zero-centered Gemma weight: (1 + w) applied after the norm."""
+    from spyre_inference.custom_ops.gemma_rms_norm import SpyreTPAwareGemmaRMSNorm
+
+    _install_worker_torch_wrap()
+
+    eps, hidden_size = 1e-6, 256
+    torch.manual_seed(0)
+    x = torch.randn(4, hidden_size, dtype=torch.float16)
+    residual = torch.randn(4, hidden_size, dtype=torch.float16) if use_residual else None
+    layer = SpyreTPAwareGemmaRMSNorm(hidden_size, eps=eps).to(torch.float16)
+    # The default weight is all zeros (Gemma's 1 + w == 1), which hides a dropped
+    # or wrongly shaped multiply.
+    layer.weight.data = torch.randn(hidden_size, dtype=torch.float16)
+    expected = reference_rms_norm(x, layer.weight.data, eps, residual, gemma=True)
+
+    layer.to("spyre")
+    actual = layer(x.to("spyre"), residual.to("spyre") if use_residual else None)
+
+    assert layer.spyre_compiled_kernels, "the mixin's forward did not reach the compiled op"
     pairs = zip(actual, expected) if use_residual else [(actual, expected)]
     for got, want in pairs:
         torch.testing.assert_close(got.cpu().float(), want.float(), atol=_ATOL, rtol=_RTOL)

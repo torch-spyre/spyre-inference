@@ -35,3 +35,8 @@ def test_init_device_installs_shims_and_binds_kernels_before_building_the_runner
     assert positions == sorted(positions), (
         f"expected {markers} in that order in SpyreWorkerV2.init_device"
     )
+
+
+def test_warmup_freezes_the_gc_heap_after_warming_up() -> None:
+    source = inspect.getsource(SpyreWorkerV2.compile_or_warm_up_model)
+    assert source.index("warming_up_model()") < source.index("freeze_gc_heap()")

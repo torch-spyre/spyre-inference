@@ -5,6 +5,17 @@ nav:
       - Installation: getting_started/installation.md
     - Architecture:
       - Plugin Overview: architecture/index.md
+      - Decisions:
+        - Index: architecture/adr/README.md
+        - "0001 Record ADRs": architecture/adr/0001-record-architecture-decisions.md
+        - "0002 OOT platform": architecture/adr/0002-out-of-tree-platform-on-cpu-platform.md
+        - "0003 Smallest plug points": architecture/adr/0003-smallest-plug-points.md
+        - "0004 Shapes known at startup": architecture/adr/0004-every-compiled-shape-known-at-startup.md
+        - "0005 Per-block compile": architecture/adr/0005-compiled-by-default-one-graph-per-block.md
+        - "0006 Host runner, model on Spyre": architecture/adr/0006-runner-on-host-model-on-spyre.md
+        - "0007 Host-side sampling": architecture/adr/0007-host-side-sampling-in-native-kernels.md
+        - "0008 Paged attention": architecture/adr/0008-one-pytorch-native-paged-attention-backend.md
+        - "0009 TP only": architecture/adr/0009-tensor-parallelism-only-lowered-collectives.md
     - Examples:
       - Offline Inference: examples/offline_inference
     - User Guide:
@@ -21,6 +32,17 @@ nav:
     - Installation: getting_started/installation.md
   - Architecture:
     - Plugin Overview: architecture/index.md
+    - Decisions:
+      - Index: architecture/adr/README.md
+      - "0001 Record ADRs": architecture/adr/0001-record-architecture-decisions.md
+      - "0002 OOT platform": architecture/adr/0002-out-of-tree-platform-on-cpu-platform.md
+      - "0003 Smallest plug points": architecture/adr/0003-smallest-plug-points.md
+      - "0004 Shapes known at startup": architecture/adr/0004-every-compiled-shape-known-at-startup.md
+      - "0005 Per-block compile": architecture/adr/0005-compiled-by-default-one-graph-per-block.md
+      - "0006 Host runner, model on Spyre": architecture/adr/0006-runner-on-host-model-on-spyre.md
+      - "0007 Host-side sampling": architecture/adr/0007-host-side-sampling-in-native-kernels.md
+      - "0008 Paged attention": architecture/adr/0008-one-pytorch-native-paged-attention-backend.md
+      - "0009 TP only": architecture/adr/0009-tensor-parallelism-only-lowered-collectives.md
   - Examples:
     - Offline Inference: examples/offline_inference
   - User Guide:

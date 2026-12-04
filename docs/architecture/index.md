@@ -469,8 +469,11 @@ One dynamic variant serves every batch of up to `S` sequences. Its chunk count r
 chunk up to what `S` sequences at `max_model_len` need, or at the pages a one-token window
 touches for a sliding-window layer, so one call serves every such batch.
 `SPYRE_ATTN_SHARED_SLOT_MAX_CHUNKS` (32 by default; `0` or below for none) caps that range, at
-no less than one `max_model_len` sequence needs; a batch past it splits into grouped calls,
-longest sequences first, each joining the first call it fits.
+no less than one `max_model_len` sequence needs; a batch past it splits into grouped calls
+by trips: first fit, longest first, against every call count up to one past it with each
+sequence, longest first, joining the call with the fewest pages that still fits it, at the
+fewest chunks plus a dispatch's worth per call. Jagged grouping takes that split too when it
+runs fewer chunks than grouping by power-of-two block count.
 
 A single step can carry a mix of prefill and decode sequences; each sequence is padded to its
 own query bucket (decodes use the length-1 bucket) before dispatch.

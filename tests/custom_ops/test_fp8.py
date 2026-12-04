@@ -102,3 +102,35 @@ def test_spyre_fp8_roundtrip_smoke():
         actual = spyre_roundtrip(x_cpu.to("spyre"), scale.to("spyre"))
 
     torch.testing.assert_close(actual.cpu(), expected, atol=0.5, rtol=0.1)
+
+
+@pytest.mark.fp8
+def test_guard_free_quantize_matches_upstream():
+    """``_quantize_with_scale`` is bit-identical to ``spyre.quantize_fp8_with_scale``.
+
+    The linear's guard-free path drops the upstream decomposition's ``scale == 0`` leg;
+    every scale the FP8 linear passes is positive (``quantscalepertokenfp8`` clamps to
+    its CLIP_MIN), so the two are the same arithmetic. A zero scale is outside the
+    contract and is not a case this covers.
+    """
+    if not spyre_available():
+        pytest.skip("Spyre device not available")
+
+    from spyre_inference.custom_ops.fp8_linear_kernel import _quantize_with_scale
+
+    torch.manual_seed(7)
+    for rows, hidden in ((8, 4096), (512, 3200)):
+        x = (torch.randn(rows, hidden, dtype=torch.float16) * 3.0).to("spyre")
+        scale = torch.ops.spyre.quantscalepertokenfp8(x, FP8_E4M3FN_MAX)
+
+        @torch.compile(backend="inductor", dynamic=False)
+        def upstream(x, s):
+            return torch.ops.spyre.quantize_fp8_with_scale(x, s)
+
+        @torch.compile(backend="inductor", dynamic=False)
+        def guard_free(x, s):
+            return _quantize_with_scale(x, s)
+
+        want = upstream(x, scale).cpu().view(torch.uint8)
+        got = guard_free(x, scale).cpu().view(torch.uint8)
+        torch.testing.assert_close(got, want, atol=0, rtol=0)

@@ -139,11 +139,13 @@ Three adaptations worth knowing:
   gathered, which reads only a token's routed experts but lowers one token at a time, and
   all-expert persistent. Dispatch looks only at the packed token count: up to
   `SPYRE_MOE_GATHERED_MAX_TOKENS` — a decode batch, or a prompt that buckets that short — the
-  gathered form is driven once per token, and above it the all-expert form takes the whole
-  batch in one call. A multi-token batch whose rows are not stick-addressable takes the
-  all-expert form whatever its size, since each row's storage offset has to span whole sticks
-  for the compiled loop to address it; a single token is handed to the gathered form whole, so
-  it never needs that.
+  gathered form runs once per token as one `for_each_tile` loop over the tokens, and above it
+  the all-expert form takes the whole batch in one call. The loop's token axis is a declared
+  dimension (torch-spyre's `dynamic=`): the batch is copied into staging buffers reserved at the
+  bound, so every batch size runs one compiled graph, and the result is copied back into the
+  canonical layout the block reads. A batch whose rows are not stick-addressable cannot be
+  staged and takes the all-expert form whatever its size; a single such token is handed to the
+  one-token gathered form whole, so it never needs that.
   Traced into a compiled block, the all-expert form is one `for_each_tile` loop over the
   experts, one expert per trip on all cores. A model's recipe can run G experts per trip
   (`SpyreMoERecipe.expert_group`, default 1) for the stick-aligned batch sizes in

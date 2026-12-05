@@ -27,7 +27,7 @@ import torch.nn.functional as F
 from torch.utils._pytree import tree_map
 from vllm.logger import init_logger
 
-from spyre_inference.custom_ops.utils import convert, convert_tensor_tree
+from spyre_inference.custom_ops.utils import convert, convert_tensor_tree, row_outermost_layout
 from spyre_inference.models._vision_encoder import SpyreVisionEncoderMixin
 from spyre_inference.models.mistral import reset_llama4_scale_cache
 from spyre_inference.v1.pool import select_rows
@@ -41,6 +41,17 @@ def model_dtype(model_config) -> torch.dtype:
     see ``TorchSpyrePlatform.apply_config_platform_defaults``)."""
     dtype = model_config.dtype
     return dtype if isinstance(dtype, torch.dtype) else torch.float16
+
+
+def mrope_positions_to_spyre(positions: torch.Tensor, device: torch.device) -> torch.Tensor:
+    """M-RoPE's ``[3, T]`` positions on Spyre, int64, with their rows outermost.
+
+    The rotary gathers its cache by each row. Under the default tiling (dim 0
+    second-innermost) a compiled gather by a row reads wrong indices once ``T`` is a whole
+    number of sticks, which is exactly when the rows-outermost layout exists.
+    """
+    layout = row_outermost_layout(tuple(positions.shape), torch.int64)
+    return convert(positions.contiguous(), device=device, dtype=torch.int64, device_layout=layout)
 
 
 def unwrap_model(model: Any) -> nn.Module:
@@ -189,6 +200,12 @@ class _SpyreModelWrapper:
         # ``0_add``). RoBERTa ``position_ids + padding_idx`` is applied on the
         # host in ``_preprocess``, before this copy.
         is_integer = lambda t: t.dtype in (torch.int32, torch.int64)
+        positions = kwargs.get("positions")
+        if isinstance(positions, torch.Tensor) and positions.ndim == 2:
+            kwargs = {
+                **kwargs,
+                "positions": mrope_positions_to_spyre(positions, self._spyre_device),
+            }
         args_converted = convert_tensor_tree(
             args, device=self._spyre_device, dtype=torch.int64, predicate=is_integer
         )

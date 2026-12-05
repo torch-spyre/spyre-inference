@@ -54,6 +54,11 @@ ALIGNED_HEAD_SIZES = [128, 256]
 # 64 adds a sub-stick half (32), which forward_oot routes to the split-free path.
 HEAD_SIZES = [64, *ALIGNED_HEAD_SIZES]
 
+# Neox partial rotary, (head_size, partial_rotary_factor), all on the split-free path:
+# 64 of 128 (GLM-4.x, MiniMax-M3), 64 of 256 (Qwen3-Next; Qwen3.5/Qwen4 attention), and 128 of
+# 256, whose half is stick-aligned but would still need a slice of each head for 2x2.
+PARTIAL_ROTARY = [(128, 0.5), (256, 0.25), (256, 0.5)]
+
 
 def _make_qk(num_tokens, num_q_heads, num_kv_heads, head_size, flatten):
     """Build (query, key) on CPU as 2D [T, H*D] (production) or 3D [T, H, D]."""
@@ -310,32 +315,83 @@ def test_rope_device_cache_gather_returns_spyre_slice(default_vllm_config, head_
 
 
 @pytest.mark.rotary
-@pytest.mark.parametrize(
-    "head_size,partial_rotary_factor",
-    [
-        (128, 0.5),  # partial AND unaligned: rotary_dim=64 -> inner dim 32
-        (256, 0.5),  # partial but inner-aligned: rotary_dim=128 -> rejected for being partial
-    ],
-)
-def test_rotary_partial_config_raises(default_vllm_config, head_size, partial_rotary_factor):
-    """Partial rotary raises NotImplementedError at construction (no CPU fallback),
-    whether or not its inner dim is stick-aligned."""
+@pytest.mark.parametrize("head_size,partial_rotary_factor", PARTIAL_ROTARY)
+def test_partial_rotation_matches_reference_cpu(
+    default_vllm_config, head_size, partial_rotary_factor
+):
+    """CPU-only: a partial rotary's identity-padded cache and rotate_half matrix rotate
+    the first rotary_dim dims as forward_native does and pass the rest through unchanged."""
     from vllm.model_executor.layers.rotary_embedding import get_rope
+    from vllm.model_executor.layers.rotary_embedding.base import RotaryEmbedding
 
-    with pytest.raises(NotImplementedError):
-        get_rope(
-            head_size=head_size,
-            max_position=2048,
-            is_neox_style=True,
-            rope_parameters={"partial_rotary_factor": partial_rotary_factor},
-            dtype=torch.float16,
-        )
+    from spyre_inference.custom_ops.rotary_embedding import _rotate_neox_split_free
+
+    torch.manual_seed(11)
+    max_position, num_tokens = 2048, 32
+    rope = get_rope(
+        head_size,
+        max_position,
+        is_neox_style=True,
+        rope_parameters={"partial_rotary_factor": partial_rotary_factor},
+        dtype=torch.float16,
+    )
+    rotary_dim = rope.rotary_dim
+    assert rotary_dim == int(head_size * partial_rotary_factor) and rope._rotate_half is not None
+
+    positions = torch.randint(0, max_position, (num_tokens,), dtype=torch.long)
+    query, key = _make_qk(num_tokens, 8, 2, head_size, flatten=False)
+
+    cos_sin = rope._get_device_rotation_cache().index_select(0, positions)
+    cos_sin = cos_sin.view(-1, 2, head_size).to(torch.float16)
+    actual_query = _rotate_neox_split_free(query, cos_sin, rope._rotate_half, head_size)
+    actual_key = _rotate_neox_split_free(key, cos_sin, rope._rotate_half, head_size)
+
+    expected_query, expected_key = RotaryEmbedding.forward_native(rope, positions, query, key)
+    torch.testing.assert_close(actual_query.float(), expected_query.float(), atol=1e-2, rtol=1e-2)
+    torch.testing.assert_close(actual_key.float(), expected_key.float(), atol=1e-2, rtol=1e-2)
+    assert torch.equal(actual_query[..., rotary_dim:], query[..., rotary_dim:])
+    assert torch.equal(actual_key[..., rotary_dim:], key[..., rotary_dim:])
+
+
+@pytest.mark.rotary
+@pytest.mark.parametrize("head_size,partial_rotary_factor", PARTIAL_ROTARY)
+@pytest.mark.parametrize("flatten", [True, False])
+def test_rotary_partial_forward_oot_on_spyre(
+    default_vllm_config, head_size, partial_rotary_factor, flatten
+):
+    """Neox partial rotary runs split-free on Spyre and matches forward_native, the dims
+    past rotary_dim included."""
+    from vllm.model_executor.layers.rotary_embedding import get_rope
+    from vllm.model_executor.layers.rotary_embedding.base import RotaryEmbedding
+
+    torch.manual_seed(42)
+    max_position, num_tokens = 2048, 32
+    rope = get_rope(
+        head_size=head_size,
+        max_position=max_position,
+        is_neox_style=True,
+        rope_parameters={"partial_rotary_factor": partial_rotary_factor},
+        dtype=torch.float16,
+    )
+    rope.to("spyre")
+
+    positions = torch.randint(0, max_position, (num_tokens,), dtype=torch.long)
+    query, key = _make_qk(num_tokens, 8, 2, head_size, flatten)
+    actual_query, actual_key = rope.forward_oot(
+        positions.to("spyre"), query.to("spyre"), key.to("spyre")
+    )
+
+    expected_query, expected_key = RotaryEmbedding.forward_native(rope, positions, query, key)
+    torch.testing.assert_close(
+        actual_query.cpu().float(), expected_query.float(), atol=1e-2, rtol=1e-2
+    )
+    torch.testing.assert_close(actual_key.cpu().float(), expected_key.float(), atol=1e-2, rtol=1e-2)
 
 
 @pytest.mark.rotary
 def test_rotary_non_neox_config_raises(default_vllm_config):
-    """gptj/interleaved (is_neox_style=False) full rotary is rejected at construction:
-    only the neox 2x2 kernel is implemented."""
+    """gptj/interleaved (is_neox_style=False) rotary is rejected at construction: only
+    neox rotary is implemented."""
     from vllm.model_executor.layers.rotary_embedding import get_rope
 
     with pytest.raises(NotImplementedError):

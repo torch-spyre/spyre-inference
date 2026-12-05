@@ -27,7 +27,7 @@ from pathlib import Path
 
 import pytest
 from vllm.model_executor.models import ModelRegistry
-from vllm.model_executor.models.registry import _VLLM_MODELS
+from vllm.model_executor.models.registry import _VLLM_MODELS, _resolve_module_name
 
 from spyre_inference.models import (
     _ADAPTED_ARCHS,
@@ -50,7 +50,8 @@ def _load(target: str) -> type:
 
 def _upstream_class(arch: str) -> type:
     module, cls_name = _VLLM_MODELS[arch]
-    return getattr(importlib.import_module(f"vllm.model_executor.models.{module}"), cls_name)
+    # Resolved as vLLM resolves it: an entry may name a fully qualified module (Qwen4Exp).
+    return getattr(importlib.import_module(_resolve_module_name(module)), cls_name)
 
 
 def test_every_spyre_arch_is_known_to_vllm():

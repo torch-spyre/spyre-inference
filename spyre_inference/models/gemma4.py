@@ -276,6 +276,12 @@ def _fused_ffn_forward(
     return hidden_states * self.layer_scalar, None  # ty: ignore[invalid-return-type]
 
 
+class SpyreGemma4FusedFFNDecoderLayer(Gemma4DecoderLayer):
+    # On the class, not bound per instance: the compile guard and direct dispatch follow
+    # ``type(block).forward``.
+    forward = _fused_ffn_forward
+
+
 def fuse_gemma4_ffn_allreduce(layers: Iterable[nn.Module]) -> int:
     fused = 0
     for decoder in layers:
@@ -283,7 +289,7 @@ def fuse_gemma4_ffn_allreduce(layers: Iterable[nn.Module]) -> int:
             continue
         decoder.mlp.down_proj.reduce_results = False
         decoder.experts.moe_config.skip_final_all_reduce = True
-        decoder.forward = _fused_ffn_forward.__get__(decoder)  # ty: ignore[invalid-assignment]
+        retype(decoder, SpyreGemma4FusedFFNDecoderLayer)
         fused += 1
     return fused
 

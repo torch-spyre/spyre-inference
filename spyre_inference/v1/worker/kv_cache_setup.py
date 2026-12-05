@@ -95,6 +95,19 @@ def split_attn_groups_by_window(
         attn_groups[kv_cache_group_id] = split_groups
 
 
+def extra_page_tensor_bytes(static_ctx: dict[str, Any], layer_specs: dict[str, Any]) -> list[int]:
+    """Bytes per block of each tensor a layer keeps beside its KV pages.
+
+    ``layer_specs`` maps a layer name to its own spec; layers without a Spyre impl add none.
+    """
+    tensors: list[int] = []
+    for layer_name, spec in layer_specs.items():
+        impl = getattr(static_ctx.get(layer_name), "impl", None)
+        if isinstance(impl, SpyreAttentionImpl) and isinstance(spec, AttentionSpec):
+            tensors += impl.extra_page_bytes(spec)
+    return tensors
+
+
 def allocate_spyre_kv_caches(
     kv_cache_config: KVCacheConfig,
     static_ctx: dict[str, Any],
@@ -155,6 +168,9 @@ def allocate_spyre_kv_caches(
             else:
                 pages_by_offset[offset] = impl_cls.allocate_pages(num_pages, kernel_spec, device)
                 kv_caches[layer_name] = pages_by_offset[offset]
+            # Per-layer tensors beside the pages, sized by extra_page_tensor_bytes.
+            if isinstance(impl, SpyreAttentionImpl):
+                impl.allocate_extra_pages(num_pages, kernel_spec, device)
 
     for layer_name, target in shared_layers.items():
         kv_caches[layer_name] = kv_caches[target]

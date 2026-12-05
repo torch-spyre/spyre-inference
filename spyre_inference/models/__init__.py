@@ -60,6 +60,10 @@ _ADAPTED_ARCHS: dict[str, str] = {
         "spyre_inference.models.muse_glimmer:SpyreMuseGlimmerForCausalLM"
     ),
     "MistralForCausalLM": "spyre_inference.models.mistral:SpyreMistralForCausalLM",
+    "Qwen4ExpForCausalLM": "spyre_inference.models.qwen4:SpyreQwen4ExpForCausalLM",
+    "Qwen4ExpForConditionalGeneration": (
+        "spyre_inference.models.qwen4:SpyreQwen4ExpForConditionalGeneration"
+    ),
     # Mistral-format Pixtral checkpoints, e.g. Ministral-3 with config_format="mistral".
     "PixtralForConditionalGeneration": (
         "spyre_inference.models.pixtral:SpyrePixtralForConditionalGeneration"

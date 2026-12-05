@@ -12,12 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""The Spyre EncoderRunner's staging buffer, and the model state that installs it."""
+"""The Spyre EncoderRunner's staging buffer, and the model state that installs it and
+upstream's M-RoPE positions state."""
 
 from types import SimpleNamespace
 
 import pytest
 import torch
+from vllm.v1.worker.gpu.mm.rope import RopeState
+from vllm.v1.worker.gpu.model_states import default as upstream_default
 from vllm.v1.worker.gpu.model_states import interface as upstream_interface
 
 from spyre_inference.v1.worker.spyre.mm.encoder_runner import SpyreEncoderRunner
@@ -129,3 +132,35 @@ def test_the_swap_is_undone_when_upstream_raises() -> None:
     with pytest.raises(RuntimeError, match="boom"):
         State(None, _wrapper(), object(), torch.device("cpu"), torch.device("meta"))
     assert upstream_interface.EncoderRunner is before
+
+
+class _MRoPEModel(FakeModel):
+    """A model implementing ``SupportsMRoPE``, as Qwen2-VL to Qwen4 do."""
+
+    supports_mrope = True
+
+    def get_mrope_input_positions(self, input_tokens, mm_features):
+        positions = torch.arange(len(input_tokens)).expand(3, -1)
+        return positions, 0
+
+
+def test_an_mrope_model_gets_upstreams_rope_state_through_the_wrapper() -> None:
+    """Upstream asserts ``isinstance(model, SupportsMRoPE)``, which a runtime-checkable
+    Protocol answers statically: the wrapper's ``__getattr__`` does not satisfy it."""
+    get_rope_state = upstream_default.get_rope_state
+    model_config = SimpleNamespace(uses_mrope=True, mrope_num_dims=3)
+    wrapper = _SpyreModelWrapper(_MRoPEModel(), torch.device("cpu"), model_dtype=torch.float16)
+    sizes = {"max_num_reqs": 2, "max_num_tokens": 16, "max_model_len": 32, "device": "cpu"}
+    with pytest.raises(AssertionError):
+        get_rope_state(model_config, wrapper, **sizes)
+
+    class Upstream:
+        def __init__(self, vllm_config, model, encoder_cache, device):
+            self.rope_state = upstream_default.get_rope_state(model_config, model, **sizes)
+
+    class State(SpyreModelStateMixin, Upstream):
+        pass
+
+    state = State(None, wrapper, None, torch.device("cpu"), torch.device("meta"))
+    assert isinstance(state.rope_state, RopeState)
+    assert upstream_default.get_rope_state is get_rope_state

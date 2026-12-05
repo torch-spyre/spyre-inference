@@ -2185,6 +2185,15 @@ class SpyreAttentionImpl(AttentionImpl[SpyreAttentionMetadata]):
 
         return SpyrePagedKVCache(_zeroed(), _zeroed())
 
+    def extra_page_bytes(self, spec: AttentionSpec) -> list[int]:
+        """Bytes per ``spec`` block of each tensor this layer keeps beside its KV pages."""
+        return []
+
+    def allocate_extra_pages(
+        self, num_pages: int, spec: AttentionSpec, device: torch.device
+    ) -> None:
+        """Allocate the tensors ``extra_page_bytes`` sizes, ``num_pages`` kernel pages each."""
+
     @classmethod
     def view_pages(
         cls, pages: SpyrePagedKVCache, num_blocks: int, spec: AttentionSpec

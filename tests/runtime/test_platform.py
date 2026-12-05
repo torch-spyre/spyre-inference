@@ -974,6 +974,34 @@ def test_engine_args_budget_reaches_the_scheduler(monkeypatch, flag, budget, siz
     assert vllm_config.compilation_config.compile_sizes[-len(sizes) :] == sizes
 
 
+@pytest.mark.parametrize(
+    ("usage_context", "performance_mode", "max_num_seqs", "want"),
+    [
+        ("LLM_CLASS", "balanced", None, 32),
+        ("OPENAI_API_SERVER", "balanced", None, 32),
+        ("LLM_CLASS", "throughput", None, 64),
+        # A context the table has no entry for gets upstream's SchedulerConfig default.
+        ("ENGINE_CONTEXT", "balanced", None, 128),
+        ("LLM_CLASS", "balanced", 8, 8),
+    ],
+)
+def test_engine_args_default_max_num_seqs_follows_upstream(
+    usage_context, performance_mode, max_num_seqs, want
+):
+    """An unset --max-num-seqs takes the Spyre table's default the way upstream does."""
+    from vllm.engine.arg_utils import EngineArgs
+    from vllm.usage.usage_lib import UsageContext
+
+    vllm_config = EngineArgs(
+        model="Qwen/Qwen3-0.6B",
+        max_model_len=2048,
+        max_num_seqs=max_num_seqs,
+        performance_mode=performance_mode,
+    ).create_engine_config(usage_context=UsageContext[usage_context])
+
+    assert vllm_config.scheduler_config.max_num_seqs == want
+
+
 def test_engine_args_honors_a_user_max_model_len_above_the_derived_cap():
     """``check_max_model_len`` caps only a derived length; a user's 128k passes through."""
     from vllm.engine.arg_utils import EngineArgs

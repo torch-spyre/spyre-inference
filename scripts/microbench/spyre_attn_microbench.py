@@ -1053,12 +1053,13 @@ def _infer_type(query_lens):
 
 
 def derive_lattice(entries, max_batched_tokens):
-    """The bucket lattice that makes the builder's padding the identity.
+    """The bucket lattice that makes the builder's query padding the identity.
 
-    One bucket per declared length, so ``find_*_bucket`` returns it unchanged. Page counts
-    are not bucketed: each sequence walks its own, and ``max_model_len`` is the longest
-    declared one, so one lattice holds for a whole ``block_sizes`` sweep, which ``envs``
-    caching on first read requires.
+    One query bucket per declared length, so ``find_query_bucket`` returns it unchanged.
+    Batch sizes round up onto production's num_seqs ladder, powers of two up to the
+    largest declared one. Page counts are not bucketed: each sequence walks its own, and
+    ``max_model_len`` is the longest declared one, so one lattice holds for a whole
+    ``block_sizes`` sweep, which ``envs`` caching on first read requires.
     """
     kv = sorted({s for e in entries for s in e["seq_lens"]})
     # max_num_batched_tokens is pinned, not derived: staging_rows is it plus one and
@@ -1067,13 +1068,11 @@ def derive_lattice(entries, max_batched_tokens):
     # ladder because _resolve_buckets appends a limit its ladder tops out below.
     # 1 is the decode rung, reached by a config that declares no wider query at all.
     query = sorted({q for e in entries for q in e["query_lens"]} | {1, max_batched_tokens})
-    num_seqs = sorted({len(e["query_lens"]) for e in entries})
     return {
         "max_model_len": kv[-1],
         "max_num_batched_tokens": max_batched_tokens,
-        "max_num_seqs": num_seqs[-1],
+        "max_num_seqs": max(len(e["query_lens"]) for e in entries),
         "SPYRE_ATTN_QUERY_BUCKETS": ",".join(map(str, query)),
-        "SPYRE_ATTN_NUM_SEQS_BUCKETS": ",".join(map(str, num_seqs)),
     }
 
 
@@ -1246,7 +1245,6 @@ def main():
     print(f"  variants   : {variants}")
     print(f"  shapes     : {len(entries)}")
     print(f"  q buckets  : {limits['SPYRE_ATTN_QUERY_BUCKETS']}")
-    print(f"  seq buckets: {limits['SPYRE_ATTN_NUM_SEQS_BUCKETS']}")
     print(f"  iterations : {cfg.get('iterations', 10)} (warmup {cfg.get('warmup', 2)})")
     print(f"  output     : {out_dir if not args.no_output else 'none'}\n", flush=True)
 

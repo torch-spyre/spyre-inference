@@ -125,7 +125,7 @@ state. Prefer a documented upstream extension point where one exists: `CustomOp.
 `PluggableLayer.register_oot` for a layer, and — for a MoE — the quant-method seam the
 unquantized oracle leaves open for an out-of-tree platform.
 
-Three adaptations worth knowing:
+Adaptations worth knowing:
 
 - **BERT / RoBERTa** (`models/_token_type.py`) carry `token_type_ids` in a side buffer
   owned by the embedding instead of vLLM's bit-pack into the high bits of `input_ids`,
@@ -184,6 +184,12 @@ Three adaptations worth knowing:
   attribute, so `models/gemma4_mm.py` re-registers it as a buffer that follows the model
   to the device; that runs even text-only, since the default load keeps the wrapper with
   every modality at 0.
+- **Qwen4** (`models/qwen4.py`, `Qwen4ExpForCausalLM` / `Qwen4ExpForConditionalGeneration`)
+  builds every QSA layer as `SpyreQsaAttention` (see
+  [Indexed attention](#indexed-attention)). Upstream constructs `Qwen4ExpQSAAttention`
+  inline, and its BF16 check fails on Spyre before there is an instance to retype, so the
+  model's constructor swaps that name in upstream's module for the duration of its own
+  `__init__` (`spyre_qsa_layers`).
 
 ### MoE expert weights
 
@@ -662,6 +668,18 @@ head-major kernels, buckets and recorder serve it unchanged
   `for_each_tile` loop, so a declared page count serves every walk length. The count is
   carried in fp16 as a multiple of 512 plus a remainder: the device's DLFloat16 holds
   integers exactly only up to 1024, and an fp32 carry sums wrongly.
+
+Qwen4's QSA (`v1/attention/qsa.py`, `ops/qsa_mask.py`) is Qwen3-Next's gated GQA plus an
+indexer that keeps the 512 best groups of 4 tokens and the open group's visible tokens.
+`SpyreQsaAttention` keeps upstream's weight names. Each token's raw 128-wide index key goes
+to a per-layer sidecar `[num_pages, block_size, 128]` addressed by the main attention's
+block table; the impl allocates it beside its pages (`allocate_extra_pages`) and the
+worker budgets it (`extra_page_bytes`). The mask kernel pools a page's keys with a matmul,
+RMS-norms them, ropes them at each group's first position and scores them against the
+staged index queries. Up to 2051 tokens QSA is exactly dense attention. Its q/k and
+indexer norms run in the activation dtype (`rms_norms_in_activation_dtype`): through the
+fp32 IR op, a per-head norm's output reaches the RoPE after it wrong. Text only: a group
+is roped at its first token's index, which M-RoPE positions equal without images.
 
 ## Encoder / embedding models: compile shape axes
 

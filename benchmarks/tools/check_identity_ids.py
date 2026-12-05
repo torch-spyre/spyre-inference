@@ -42,14 +42,20 @@ REPO = Path(__file__).resolve().parents[2]
 BENCH_TYPES = ("latency", "throughput", "serve")
 
 
+def config_files(configs_dir: Path, bench_type: str) -> list[Path]:
+    """The files one bench type is declared in, in the order the runner reads them."""
+    paths = [configs_dir / f"{bench_type}-tests.yaml"]
+    if bench_type == "serve":
+        paths.append(configs_dir / "multimodal-serve-tests.yaml")
+        # The long-context serving configs, one file per model family.
+        paths += sorted((configs_dir / "serve_tests/decoder").glob("*.yaml"))
+    return [p for p in paths if p.is_file()]
+
+
 def config_test_names(configs_dir: Path) -> set[str]:
-    """Every `test_name` the CI configs define, as spelled there."""
+    """Every `test_name` the configs define, as spelled there."""
     names = set()
-    files = [configs_dir / f"{b}-tests.yaml" for b in BENCH_TYPES]
-    files.append(configs_dir / "multimodal-serve-tests.yaml")
-    for path in files:
-        if not path.is_file():
-            continue
+    for path in [f for b in BENCH_TYPES for f in config_files(configs_dir, b)]:
         raw = yaml.safe_load(path.read_text()) or {}
         tests = raw.get("tests") if isinstance(raw, dict) else raw
         for entry in tests or []:

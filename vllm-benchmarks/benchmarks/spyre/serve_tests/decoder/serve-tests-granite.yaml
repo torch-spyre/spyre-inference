@@ -29,6 +29,7 @@ tests:
   # Granite 4.1 8B FP16 — text
   # ---------------------------------------------------------------------------
   - test_name: serve_granite41-8b_tp4_aiops
+    tier: ondemand
     server_parameters:
       model: ibm-granite/granite-4.1-8b
       tensor-parallel-size: 4
@@ -39,6 +40,7 @@ tests:
   # ---------------------------------------------------------------------------
   # Granite 4.1 8B FP8 — text
   # ---------------------------------------------------------------------------
+  # No tier: serve-tests.yaml already owns this name's stored series.
   - test_name: serve_granite41-8b-fp8_tp4_aiops
     server_parameters:
       model: ibm-granite/granite-4.1-8b-fp8
@@ -51,6 +53,7 @@ tests:
   # Granite 4.2 8B FP8 — text
   # ---------------------------------------------------------------------------
   - test_name: serve_granite42-8b-fp8_tp4_aiops
+    tier: ondemand
     server_parameters:
       model: ibm-granite/granite-4.2-8b-fp8
       tensor-parallel-size: 4
@@ -66,6 +69,7 @@ tests:
       model: ibm-granite/granite-vision-4.1-4b
       tensor-parallel-size: 4
       max-model-len: 32768
+      allowed-local-media-path: ${SPYRE_VISION_IMAGES_DATASET}
     parameters:
       dataset-path: ${SPYRE_VISION_DATASET}
       dataset-name: custom_image
@@ -74,3 +78,196 @@ tests:
       num-prompts: 166
       output-len: 256
       max-concurrency: 4
+
+  # ---------------------------------------------------------------------------
+  # Granite 4.2 8B FP16 - trace replays
+  # ---------------------------------------------------------------------------
+  - test_name: serve_granite42-8b_tp4_db2
+    tier: ondemand
+    server_parameters:
+      model: ibm-granite/granite-4.2-8b
+      tensor-parallel-size: 4
+      max-model-len: 32768
+    parameters:
+      dataset-path: ${SPYRE_DB2_DATASET}
+
+  - test_name: serve_granite42-8b_tp4_tls
+    tier: ondemand
+    server_parameters:
+      model: ibm-granite/granite-4.2-8b
+      tensor-parallel-size: 4
+      max-model-len: 32768
+    parameters:
+      dataset-path: ${SPYRE_TLS_DATASET}
+
+  - test_name: serve_granite42-8b_tp4_cics
+    tier: ondemand
+    server_parameters:
+      model: ibm-granite/granite-4.2-8b
+      tensor-parallel-size: 4
+      max-model-len: 32768
+    parameters:
+      dataset-path: ${SPYRE_CICS_DATASET}
+
+  - test_name: serve_granite42-8b_tp4_ims
+    tier: ondemand
+    server_parameters:
+      model: ibm-granite/granite-4.2-8b
+      tensor-parallel-size: 4
+      max-model-len: 32768
+    parameters:
+      dataset-path: ${SPYRE_IMS_DATASET}
+
+  - test_name: serve_granite42-8b_tp4_all
+    tier: ondemand
+    server_parameters:
+      model: ibm-granite/granite-4.2-8b
+      tensor-parallel-size: 4
+      max-model-len: 32768
+    parameters:
+      dataset-path: ${SPYRE_ALL_SEQUENCES_DATASET}
+
+  - test_name: serve_granite42-8b_tp4_aiops
+    tier: ondemand
+    server_parameters:
+      model: ibm-granite/granite-4.2-8b
+      tensor-parallel-size: 4
+      max-model-len: 32768
+    parameters:
+      dataset-path: ${SPYRE_AIOPS_DATASET}
+
+  # ---------------------------------------------------------------------------
+  # Granite 4.1 8B FP16 - trace replays
+  # ---------------------------------------------------------------------------
+  # No cics leg: serve-tests.yaml owns that name at another shape.
+  - test_name: serve_granite41-8b_tp4_db2
+    tier: ondemand
+    server_parameters:
+      model: ibm-granite/granite-4.1-8b
+      tensor-parallel-size: 4
+      max-model-len: 32768
+    parameters:
+      dataset-path: ${SPYRE_DB2_DATASET}
+
+  - test_name: serve_granite41-8b_tp4_tls
+    tier: ondemand
+    server_parameters:
+      model: ibm-granite/granite-4.1-8b
+      tensor-parallel-size: 4
+      max-model-len: 32768
+    parameters:
+      dataset-path: ${SPYRE_TLS_DATASET}
+
+  - test_name: serve_granite41-8b_tp4_ims
+    tier: ondemand
+    server_parameters:
+      model: ibm-granite/granite-4.1-8b
+      tensor-parallel-size: 4
+      max-model-len: 32768
+    parameters:
+      dataset-path: ${SPYRE_IMS_DATASET}
+
+  - test_name: serve_granite41-8b_tp4_all
+    tier: ondemand
+    server_parameters:
+      model: ibm-granite/granite-4.1-8b
+      tensor-parallel-size: 4
+      max-model-len: 32768
+    parameters:
+      dataset-path: ${SPYRE_ALL_SEQUENCES_DATASET}
+
+  # ---------------------------------------------------------------------------
+  # Granite 4.1 8B FP8 - trace replays
+  # ---------------------------------------------------------------------------
+  - test_name: serve_granite41-8b-fp8_tp4_db2
+    tier: ondemand
+    server_parameters:
+      model: ibm-granite/granite-4.1-8b-fp8
+      tensor-parallel-size: 4
+      max-model-len: 32768
+    parameters:
+      dataset-path: ${SPYRE_DB2_DATASET}
+
+  - test_name: serve_granite41-8b-fp8_tp4_tls
+    tier: ondemand
+    server_parameters:
+      model: ibm-granite/granite-4.1-8b-fp8
+      tensor-parallel-size: 4
+      max-model-len: 32768
+    parameters:
+      dataset-path: ${SPYRE_TLS_DATASET}
+
+  - test_name: serve_granite41-8b-fp8_tp4_cics
+    tier: ondemand
+    server_parameters:
+      model: ibm-granite/granite-4.1-8b-fp8
+      tensor-parallel-size: 4
+      max-model-len: 32768
+    parameters:
+      dataset-path: ${SPYRE_CICS_DATASET}
+
+  - test_name: serve_granite41-8b-fp8_tp4_ims
+    tier: ondemand
+    server_parameters:
+      model: ibm-granite/granite-4.1-8b-fp8
+      tensor-parallel-size: 4
+      max-model-len: 32768
+    parameters:
+      dataset-path: ${SPYRE_IMS_DATASET}
+
+  - test_name: serve_granite41-8b-fp8_tp4_all
+    tier: ondemand
+    server_parameters:
+      model: ibm-granite/granite-4.1-8b-fp8
+      tensor-parallel-size: 4
+      max-model-len: 32768
+    parameters:
+      dataset-path: ${SPYRE_ALL_SEQUENCES_DATASET}
+
+  # ---------------------------------------------------------------------------
+  # Granite 4.2 8B FP8 - trace replays
+  # ---------------------------------------------------------------------------
+  - test_name: serve_granite42-8b-fp8_tp4_db2
+    tier: ondemand
+    server_parameters:
+      model: ibm-granite/granite-4.2-8b-fp8
+      tensor-parallel-size: 4
+      max-model-len: 32768
+    parameters:
+      dataset-path: ${SPYRE_DB2_DATASET}
+
+  - test_name: serve_granite42-8b-fp8_tp4_tls
+    tier: ondemand
+    server_parameters:
+      model: ibm-granite/granite-4.2-8b-fp8
+      tensor-parallel-size: 4
+      max-model-len: 32768
+    parameters:
+      dataset-path: ${SPYRE_TLS_DATASET}
+
+  - test_name: serve_granite42-8b-fp8_tp4_cics
+    tier: ondemand
+    server_parameters:
+      model: ibm-granite/granite-4.2-8b-fp8
+      tensor-parallel-size: 4
+      max-model-len: 32768
+    parameters:
+      dataset-path: ${SPYRE_CICS_DATASET}
+
+  - test_name: serve_granite42-8b-fp8_tp4_ims
+    tier: ondemand
+    server_parameters:
+      model: ibm-granite/granite-4.2-8b-fp8
+      tensor-parallel-size: 4
+      max-model-len: 32768
+    parameters:
+      dataset-path: ${SPYRE_IMS_DATASET}
+
+  - test_name: serve_granite42-8b-fp8_tp4_all
+    tier: ondemand
+    server_parameters:
+      model: ibm-granite/granite-4.2-8b-fp8
+      tensor-parallel-size: 4
+      max-model-len: 32768
+    parameters:
+      dataset-path: ${SPYRE_ALL_SEQUENCES_DATASET}

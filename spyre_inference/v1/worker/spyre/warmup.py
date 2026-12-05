@@ -263,11 +263,13 @@ def _set_spyre_compilation_settings(config: VllmConfig):
         if inductor_config.get("max_autotune", False):
             # Freezing folds per-block weights into each block's graph, defeating
             # artifact sharing. Warn rather than override an explicit max_autotune.
-            if compile_granularity() == "block" and not config.model_config.enforce_eager:
+            granularity = compile_granularity()
+            if granularity in ("block", "group") and not config.model_config.enforce_eager:
                 logger.warning(
-                    "max_autotune enables Inductor freezing, which folds per-block "
-                    "weights into each block's graph and defeats per-block artifact "
-                    "sharing. Compile time will grow with layer count."
+                    "max_autotune enables Inductor freezing, which folds the weights into "
+                    "each %s's graph and defeats artifact sharing across them. Compile "
+                    "time will grow with layer count.",
+                    "block" if granularity == "block" else "run of blocks",
                 )
             torch_inductor_config.freezing = True
         yield

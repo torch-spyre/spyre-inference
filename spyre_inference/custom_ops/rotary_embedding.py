@@ -34,6 +34,9 @@ the split-free form too, over whole heads: the rotation acts on the first
 ``rotary_dim`` dims and the cache is cos 1, sin 0 past them, so no slice of a head is
 needed.
 
+M-RoPE (``MRotaryEmbedding``) gathers the same cache once per position axis and keeps,
+per frequency, the axis its sections assign, so it reuses either form unchanged.
+
 Only neox-style rotary is supported; interleaved (GPT-J style) configs raise
 ``NotImplementedError``.
 """
@@ -51,6 +54,7 @@ from vllm.model_executor.layers.rotary_embedding.gemma4_rope import (
 from vllm.model_executor.layers.rotary_embedding.llama3_rope import (
     Llama3RotaryEmbedding,
 )
+from vllm.model_executor.layers.rotary_embedding.mrope import MRotaryEmbedding
 from vllm.model_executor.layers.rotary_embedding.yarn_scaling_rope import (
     YaRNScalingRotaryEmbedding,
 )
@@ -210,10 +214,16 @@ class _SpyreRotaryMixin:
         key: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         # Cache was primed in _apply before compile, so only the index_select is traced.
-        cache = self._get_device_rotation_cache()
+        rows = self._get_device_rotation_cache().index_select(0, positions.flatten())
+        return self._rotate(rows, query, key)
+
+    def _rotate(
+        self, rows: torch.Tensor, query: torch.Tensor, key: torch.Tensor | None
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Rotate by ``rows``, one row of the device cache per token."""
         rotate_half = self._rotate_half
         if rotate_half is not None:
-            cos_sin = cache.index_select(0, positions.flatten()).view(-1, 2, self.head_size)
+            cos_sin = rows.view(-1, 2, self.head_size)
             out_query = _rotate_neox_split_free(query, cos_sin, rotate_half, self.head_size)
             out_key = (
                 _rotate_neox_split_free(key, cos_sin, rotate_half, self.head_size)
@@ -221,10 +231,29 @@ class _SpyreRotaryMixin:
                 else None
             )
             return out_query, out_key
-        rot = cache.index_select(0, positions.flatten()).view(-1, 2, 2, self._padded_inner)
+        rot = rows.view(-1, 2, 2, self._padded_inner)
         out_query = _rotate_neox_2x2(query, rot, self.head_size)
         out_key = _rotate_neox_2x2(key, rot, self.head_size) if key is not None else None
         return out_query, out_key
+
+
+def mrope_frequency_axes(
+    num_freqs: int, mrope_section: list[int], interleaved: bool
+) -> torch.Tensor:
+    """The position axis (0 T, 1 H, 2 W) each rotary frequency takes, as upstream's
+    ``MRotaryEmbedding.forward_native`` picks it.
+
+    Chunked sections give the first ``mrope_section[0]`` frequencies to T, the next
+    ``mrope_section[1]`` to H and the rest to W; interleaved ones cycle T H W while H and
+    W last, then T.
+    """
+    freq = torch.arange(num_freqs)
+    if interleaved:
+        axes = torch.zeros_like(freq)
+        axes[(freq % 3 == 1) & (freq < 3 * mrope_section[1])] = 1
+        axes[(freq % 3 == 2) & (freq < 3 * mrope_section[2])] = 2
+        return axes
+    return (freq >= mrope_section[0]).long() + (freq >= mrope_section[0] + mrope_section[1]).long()
 
 
 @RotaryEmbeddingBase.register_oot(name="RotaryEmbedding")
@@ -246,6 +275,64 @@ class SpyreYaRNScalingRotaryEmbedding(_SpyreRotaryMixin, YaRNScalingRotaryEmbedd
     """OOT YaRNScalingRotaryEmbedding that applies the rotation on Spyre."""
 
     pass
+
+
+@RotaryEmbeddingBase.register_oot(name="MRotaryEmbedding")
+class SpyreMRotaryEmbedding(_SpyreRotaryMixin, MRotaryEmbedding):
+    """OOT MRotaryEmbedding (M-RoPE: Qwen2-VL to Qwen4) that applies the rotation on Spyre.
+
+    ``[3, T]`` positions gather a row of the same device cache per axis; constant 0/1
+    column masks then keep, per frequency, the axis upstream takes it from, and the
+    rotation is the plain one. A partial rotary's identity columns are equal on every
+    axis. 1-D (text-only) positions take the plain path.
+    """
+
+    _axis_masks: torch.Tensor | None = None
+
+    def _apply(self, fn, recurse=True):
+        super()._apply(fn, recurse)
+        # Without sections upstream takes only 1-D positions, which need no masks.
+        if self.mrope_section:
+            self._axis_masks = fn(self._get_axis_masks())
+        return self
+
+    def _get_axis_masks(self) -> torch.Tensor:
+        """``[3, cache width]``: 1 where a column of the device cache takes that axis."""
+        if self._axis_masks is None:
+            assert self.mrope_section, "M-RoPE positions need mrope_section."
+            axes = mrope_frequency_axes(
+                self._padded_inner, self.mrope_section, self.mrope_interleaved
+            )
+            if self._rotate_half is not None:
+                # [cos | cos | identity] per half; the identity columns take any axis.
+                rest = torch.zeros(self.head_size - 2 * len(axes), dtype=axes.dtype)
+                half = torch.cat([axes, axes, rest])
+                columns = torch.cat([half, half])
+            else:
+                # The 2x2 cache is [[cos, -sin], [sin, cos]] flattened: four frequency runs.
+                columns = axes.repeat(4)
+            dtype = self._get_device_rotation_cache().dtype
+            self._axis_masks = torch.stack([columns == axis for axis in range(3)]).to(dtype)
+        return self._axis_masks
+
+    def forward_oot(
+        self,
+        positions: torch.Tensor,
+        query: torch.Tensor,
+        key: torch.Tensor | None = None,
+        offsets: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        assert offsets is None, "Spyre M-RoPE does not take position offsets."
+        if positions.ndim == 1:
+            return super().forward_oot(positions, query, key)
+        cache = self._get_device_rotation_cache()
+        masks = self._get_axis_masks()
+        # One gather per position row: at decode token counts a row fills only part of a
+        # stick, and a gather by the flattened [3 * T] positions does not lower. A row reads
+        # correctly once T fills whole sticks only with the rows outermost, which is how
+        # model_wrapper.mrope_positions_to_spyre uploads them.
+        mixed = sum(cache.index_select(0, positions[axis]) * masks[axis] for axis in range(3))
+        return self._rotate(mixed, query, key)
 
 
 @RotaryEmbeddingBase.register_oot(name="Gemma4RotaryEmbedding")

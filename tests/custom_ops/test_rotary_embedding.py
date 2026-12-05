@@ -59,6 +59,33 @@ HEAD_SIZES = [64, *ALIGNED_HEAD_SIZES]
 # 256, whose half is stick-aligned but would still need a slice of each head for 2x2.
 PARTIAL_ROTARY = [(128, 0.5), (256, 0.25), (256, 0.5)]
 
+# M-RoPE, (head_size, partial_rotary_factor, mrope_section, mrope_interleaved):
+# Qwen3.5/3.6 and Qwen4 (partial, interleaved: the split-free cache), Qwen2-VL/Qwen2.5-VL
+# (chunked) and Qwen3-VL (interleaved), both full rotary on the 2x2 cache.
+MROPE = [
+    (256, 0.25, [11, 11, 10], True),
+    (128, 1.0, [16, 24, 24], False),
+    (128, 1.0, [24, 20, 20], True),
+]
+
+
+def _mrope(head_size, partial_rotary_factor, mrope_section, mrope_interleaved, max_position):
+    from vllm.model_executor.layers.rotary_embedding import get_rope
+
+    return get_rope(
+        head_size,
+        max_position,
+        is_neox_style=True,
+        rope_parameters={
+            "rope_type": "default",
+            "partial_rotary_factor": partial_rotary_factor,
+            "mrope_section": mrope_section,
+            "mrope_interleaved": mrope_interleaved,
+        },
+        dtype=torch.float16,
+        mrope_positions_factor=1,
+    )
+
 
 def _make_qk(num_tokens, num_q_heads, num_kv_heads, head_size, flatten):
     """Build (query, key) on CPU as 2D [T, H*D] (production) or 3D [T, H, D]."""
@@ -401,6 +428,120 @@ def test_rotary_non_neox_config_raises(default_vllm_config):
             is_neox_style=False,
             dtype=torch.float16,
         )
+
+
+@pytest.mark.rotary
+def test_mrope_oot_registration(default_vllm_config):
+    """get_rope with an mrope_section resolves to SpyreMRotaryEmbedding."""
+    from spyre_inference.custom_ops.rotary_embedding import SpyreMRotaryEmbedding
+
+    rope = _mrope(*MROPE[0], max_position=2048)
+    assert isinstance(rope, SpyreMRotaryEmbedding), type(rope).__name__
+
+
+@pytest.mark.rotary
+def test_mrope_without_sections_moves_and_rotates_text(default_vllm_config):
+    """A config that names mrope_section but leaves it unset still builds an
+    MRotaryEmbedding: it must move without axis masks and rotate 1-D positions."""
+    from vllm.model_executor.layers.rotary_embedding import get_rope
+    from vllm.model_executor.layers.rotary_embedding.mrope import MRotaryEmbedding
+
+    rope = get_rope(
+        256,
+        2048,
+        is_neox_style=True,
+        rope_parameters={"partial_rotary_factor": 0.25, "mrope_section": None},
+        dtype=torch.float16,
+    )
+    assert not rope.mrope_section
+    rope.to("cpu")
+    positions = torch.randint(0, 2048, (8,))
+    query, key = _make_qk(8, 4, 1, 256, flatten=True)
+    actual_query, _ = rope.forward_oot(positions, query, key)
+    expected_query, _ = MRotaryEmbedding.forward_native(rope, positions, query, key)
+    torch.testing.assert_close(actual_query.float(), expected_query.float(), atol=1e-2, rtol=1e-2)
+
+
+@pytest.mark.rotary
+@pytest.mark.parametrize("head_size,partial,mrope_section,interleaved", MROPE)
+def test_mrope_rotation_matches_reference_cpu(
+    default_vllm_config, head_size, partial, mrope_section, interleaved
+):
+    """CPU-only: forward_oot's per-axis gather and column masks match upstream's M-RoPE
+    for distinct T/H/W positions, and 1-D positions match plain RoPE."""
+    from vllm.model_executor.layers.rotary_embedding.mrope import MRotaryEmbedding
+
+    torch.manual_seed(11)
+    max_position, num_tokens = 2048, 32
+    rope = _mrope(head_size, partial, mrope_section, interleaved, max_position)
+    query, key = _make_qk(num_tokens, 8, 2, head_size, flatten=True)
+    for positions in (
+        torch.randint(0, max_position, (3, num_tokens)),
+        torch.randint(0, max_position, (num_tokens,)),
+    ):
+        actual_query, actual_key = rope.forward_oot(positions, query, key)
+        expected_query, expected_key = MRotaryEmbedding.forward_native(rope, positions, query, key)
+        torch.testing.assert_close(
+            actual_query.float(), expected_query.float(), atol=1e-2, rtol=1e-2
+        )
+        torch.testing.assert_close(actual_key.float(), expected_key.float(), atol=1e-2, rtol=1e-2)
+
+
+@pytest.mark.rotary
+@pytest.mark.parametrize("head_size,partial,mrope_section,interleaved", MROPE)
+@pytest.mark.parametrize("flatten", [True, False])
+def test_mrope_forward_oot_on_spyre(
+    default_vllm_config, head_size, partial, mrope_section, interleaved, flatten
+):
+    """M-RoPE with distinct T/H/W positions runs on Spyre and matches upstream's."""
+    from vllm.model_executor.layers.rotary_embedding.mrope import MRotaryEmbedding
+
+    torch.manual_seed(42)
+    max_position, num_tokens = 2048, 32
+    rope = _mrope(head_size, partial, mrope_section, interleaved, max_position)
+    rope.to("spyre")
+
+    positions = torch.randint(0, max_position, (3, num_tokens))
+    query, key = _make_qk(num_tokens, 8, 2, head_size, flatten)
+    actual_query, actual_key = rope.forward_oot(
+        positions.to("spyre"), query.to("spyre"), key.to("spyre")
+    )
+
+    expected_query, expected_key = MRotaryEmbedding.forward_native(rope, positions, query, key)
+    torch.testing.assert_close(
+        actual_query.cpu().float(), expected_query.float(), atol=1e-2, rtol=1e-2
+    )
+    torch.testing.assert_close(actual_key.cpu().float(), expected_key.float(), atol=1e-2, rtol=1e-2)
+
+
+@pytest.mark.rotary
+@pytest.mark.parametrize("num_tokens", [4, 64])
+def test_mrope_compiled_on_spyre(default_vllm_config, num_tokens):
+    """Compiled, as a block graph runs it, with positions uploaded as the model wrapper
+    uploads them. 4 tokens: a gather by the flattened positions would not lower. 64: with
+    the default positions layout a gather by one row would read wrong indices."""
+    from vllm.model_executor.layers.rotary_embedding.mrope import MRotaryEmbedding
+
+    from spyre_inference.v1.worker.spyre.model_wrapper import mrope_positions_to_spyre
+
+    torch.manual_seed(42)
+    max_position = 2048
+    rope = _mrope(*MROPE[0], max_position=max_position)
+    rope.to("spyre")
+
+    positions = torch.randint(0, max_position, (3, num_tokens))
+    query, key = _make_qk(num_tokens, 8, 2, MROPE[0][0], flatten=True)
+    actual_query, actual_key = torch.compile(rope.forward_oot, dynamic=False)(
+        mrope_positions_to_spyre(positions, torch.device("spyre")),
+        query.to("spyre"),
+        key.to("spyre"),
+    )
+
+    expected_query, expected_key = MRotaryEmbedding.forward_native(rope, positions, query, key)
+    torch.testing.assert_close(
+        actual_query.cpu().float(), expected_query.float(), atol=1e-2, rtol=1e-2
+    )
+    torch.testing.assert_close(actual_key.cpu().float(), expected_key.float(), atol=1e-2, rtol=1e-2)
 
 
 @pytest.mark.rotary

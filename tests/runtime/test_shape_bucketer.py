@@ -21,33 +21,32 @@ import pytest
 
 from spyre_inference.v1.worker.spyre_shape_bucketer import (
     SpyreShapeBucketer,
+    encoder_bodies,
     encoder_body_budgets,
     encoder_budget_rows,
-    encoder_group_shapes,
     encoder_len_ladder,
-    encoder_rectangle_for_batch,
-    encoder_rectangles,
-    encoder_shape_tables,
-    encoder_width_for,
-    group_width_caps,
+    encoder_tile_rows,
     logits_row_buckets,
     next_bucket,
     pooling_default_max_num_seqs,
 )
 
 
-@pytest.mark.parametrize(
-    "max_model_len, want",
-    [(64, 32), (128, 16), (256, 8), (512, 4), (513, 2), (1024, 2), (2048, 1), (8192, 1)],
-)
-def test_pooling_default_max_num_seqs_never_reaches_the_ragged_path(max_model_len, want):
-    seqs = pooling_default_max_num_seqs(max_model_len)
-    assert seqs == want
+def test_pooling_default_max_num_seqs_is_one_request_per_tile():
+    """A request needs only its own tiles, so the fast body holds one per 64 rows."""
+    assert pooling_default_max_num_seqs() == 32
+
+
+def test_a_request_takes_its_length_in_whole_tiles():
+    assert encoder_tile_rows([1, 64, 65]) == 256
+
+
+def test_bodies_are_the_sorted_compile_sizes():
     cfg = MagicMock()
-    cfg.model_config.max_model_len = max_model_len
-    cfg.scheduler_config.max_num_batched_tokens = max(2048, max_model_len)
-    cfg.scheduler_config.max_num_seqs = seqs
-    assert encoder_group_shapes(cfg) == []
+    cfg.compilation_config.compile_sizes = [8192, 2048, 4096]
+    assert encoder_bodies(cfg) == (2048, 4096, 8192)
+    cfg.compilation_config.compile_sizes = None
+    assert encoder_bodies(cfg) == ()
 
 
 @pytest.fixture()
@@ -221,9 +220,8 @@ class TestEncoderLenLadder:
         assert encoder_len_ladder(cfg) == [64, 128, 256, 512]
 
     def test_top_entry_is_the_power_of_two_stick_count_above_max_model_len(self):
-        """Rounded *up*: an extent is a matmul dimension, and rounding down would
-        leave the longest requests with no covering bucket. To a power-of-two stick
-        count, not just a whole stick, so every entry divides the budget."""
+        """Rounded *up*: rounding down would leave the longest requests with no covering
+        bucket."""
         cfg = _pooling_vllm_config(max_model_len=500, max_num_batched_tokens=2048)
         assert encoder_len_ladder(cfg) == [64, 128, 256, 512]
         # 320 is a whole number of sticks (64*5) but not a power-of-two count.
@@ -231,8 +229,7 @@ class TestEncoderLenLadder:
         assert encoder_len_ladder(cfg) == [64, 128, 256, 512]
 
     def test_override_entries_are_power_of_two_stick_counts(self, monkeypatch):
-        """Same rounding as the derived ladder, or the documented knob would put the
-        non-dividing entry back."""
+        """Same rounding as the derived ladder."""
         monkeypatch.setenv("SPYRE_ATTN_QUERY_BUCKETS", "320")
         cfg = _pooling_vllm_config(max_model_len=512, max_num_batched_tokens=2048)
         assert encoder_len_ladder(cfg) == [512]
@@ -251,207 +248,37 @@ class TestEncoderLenLadder:
 class TestEncoderBudget:
     def test_floored_at_the_top_of_the_ladder(self):
         """Encoder prefill cannot be chunked, so a budget under max_model_len would
-        head-of-line block forever -- and no rectangle would hold one sequence."""
+        head-of-line block forever."""
         assert encoder_budget_rows(512, 256, 32) == 512
         assert encoder_budget_rows(500, 256, 32) == 512
         assert encoder_budget_rows(512, 2048, 32) == 2048
 
     def test_floored_to_a_multiple_of_the_longest_length(self):
-        """Every declared length divides the budget, so no rectangle truncates. An
-        awkward --max-num-batched-tokens costs rows, not correctness."""
+        """The body stays a whole number of tiles. An awkward --max-num-batched-tokens
+        costs rows, not correctness."""
         assert encoder_budget_rows(512, 1000, 32) == 512  # 1000 -> 1 * 512
         assert encoder_budget_rows(512, 1600, 32) == 1536  # 1600 -> 3 * 512
         assert encoder_budget_rows(320, 2048, 32) == 2048  # longest 512, 2048 = 4 * 512
 
     def test_capped_at_what_max_num_seqs_can_carry(self):
-        """A rectangle is always the whole buffer, so a narrow engine would otherwise
-        run the body on budget rows for one short request."""
+        """A narrow engine would otherwise run the body on budget rows for one short
+        request."""
         assert encoder_budget_rows(64, 2048, 1) == 64
         assert encoder_budget_rows(512, 2048, 2) == 1024
         assert encoder_budget_rows(512, 2048, 4) == 2048
 
 
-class TestEncoderRectangles:
-    def test_worked_example(self):
-        cfg = _pooling_vllm_config(max_model_len=512, max_num_seqs=32, max_num_batched_tokens=2048)
-        assert encoder_rectangles(cfg) == [(64, 32), (128, 16), (256, 8), (512, 4)]
-
-    @pytest.mark.parametrize("max_num_seqs", [1, 4, 32])
-    @pytest.mark.parametrize("max_model_len", [64, 100, 320, 384, 512, 576, 1024, 4096])
-    @pytest.mark.parametrize("max_num_batched_tokens", [512, 1000, 2048, 8192])
-    def test_every_rectangle_is_exactly_the_budget(
-        self, max_num_seqs, max_model_len, max_num_batched_tokens
-    ):
-        """Each rectangle reinterprets one body via ``view``, so its area is that body.
-
-        Parametrised past the power-of-two cases on purpose. A ``max_model_len`` that is
-        not a power-of-two stick count, or a ``max_num_batched_tokens`` that is not a
-        multiple of the longest length, both used to leave rectangles short of the body.
-        """
-        cfg = _pooling_vllm_config(
-            max_model_len=max_model_len,
-            max_num_seqs=max_num_seqs,
-            max_num_batched_tokens=max_num_batched_tokens,
-        )
-        tables = encoder_shape_tables(cfg)
-        # Each rectangle reinterprets one body via ``view``, so its area is that body.
-        # A long context has several bodies; a short one still has exactly one.
-        areas = {length * batch for length, batch in encoder_rectangles(cfg)}
-        assert areas == set(tables.budgets)
-        assert tables.budget == tables.budgets[-1]
-
-    @pytest.mark.parametrize("max_model_len", [64, 100, 320, 384, 512, 576, 1024])
-    def test_ladder_declares_every_extent_a_request_can_take(self, max_model_len):
-        """``_alignment_units_for`` rounds a request's extent to a power-of-two stick
-        count, so the ladder has to contain exactly those -- an extent it omits is a
-        group width of 1 that warmup never traced, and one it adds is warmed for nothing.
-        """
-        from spyre_inference.v1.attention.backends.spyre_encoder_attn import (
-            ENCODER_LEN_ALIGNMENT,
-            _alignment_units_for,
-        )
-
-        cfg = _pooling_vllm_config(max_model_len=max_model_len, max_num_batched_tokens=2048)
-        ladder = set(encoder_len_ladder(cfg))
-        assignable = {
-            _alignment_units_for(n) * ENCODER_LEN_ALIGNMENT for n in range(1, max_model_len + 1)
-        }
-        assert assignable <= ladder, f"undeclared extents: {sorted(assignable - ladder)}"
-
-    def test_width_for_is_capped_by_max_num_seqs(self):
-        cfg = _pooling_vllm_config(max_model_len=512, max_num_seqs=4, max_num_batched_tokens=2048)
-        assert encoder_width_for(64, cfg) == 4  # 2048 // 64 = 32, capped
-        assert encoder_width_for(512, cfg) == 4
-
-
 class TestLongContextBodyTiers:
-    """bge-reranker-v2-m3 is an 8K model. The fast rectangle stays at 2048 rows;
-    longer documents step up one tier instead of dragging every request to 8K."""
-
-    def _tables(self):
-        return encoder_shape_tables(
-            _pooling_vllm_config(max_model_len=8192, max_num_seqs=4, max_num_batched_tokens=8192)
-        )
-
-    def _rects(self, rows: int) -> list[tuple[int, int]]:
-        return [
-            (length, batch) for length, batch in self._tables().rectangles if length * batch == rows
-        ]
+    """bge-reranker-v2-m3 is an 8K model. The fast body stays at 2048 rows; longer
+    documents step up one tier instead of dragging every request to 8K."""
 
     def test_bodies_step_from_the_fast_budget_up_to_max_model_len(self):
-        assert self._tables().budgets == (2048, 4096, 8192)
-
-    def test_capping_batched_tokens_at_2k_does_not_change_the_8k_tables(self):
-        """The platform caps ``max_num_batched_tokens`` at 2048, then writes the
-        largest body back. Both reads have to describe the same rectangles."""
-        capped = encoder_shape_tables(
-            _pooling_vllm_config(max_model_len=8192, max_num_seqs=4, max_num_batched_tokens=2048)
-        )
-        assert capped.budgets == self._tables().budgets
-        assert capped.rectangles == self._tables().rectangles
-
-    def test_a_short_request_stays_on_the_fast_rectangle(self):
-        assert encoder_rectangle_for_batch(1, 100, self._rects(2048)) == (128, 16)
-
-    def test_one_document_past_2k_uses_a_4k_rectangle(self):
-        """(4096, 1), not an 8192-row body with a padded twin sequence."""
-        assert encoder_rectangle_for_batch(1, 3000, self._rects(4096)) == (4096, 1)
-
-    def test_one_8k_document_and_two_4k_documents_stay_rectangular(self):
-        long = self._rects(8192)
-        assert encoder_rectangle_for_batch(1, 5000, long) == (8192, 1)
-        assert encoder_rectangle_for_batch(2, 3000, long) == (4096, 2)
-
-    def test_width_for_uses_the_largest_body(self):
-        """A short length can be packed up to the scheduler cap, not just the 2048 body."""
-        cfg = _pooling_vllm_config(
-            max_model_len=8192, max_num_seqs=128, max_num_batched_tokens=8192
-        )
-        assert encoder_width_for(100, cfg) == 8192 // 100
-        assert encoder_width_for(100, cfg) != 2048 // 100
-
-    def test_three_long_documents_still_miss_the_rectangle(self):
-        """B(4096) on the 8192 body is 2. A wider batch stays ragged; a 16K body
-        is the regression the 2048 cap exists to avoid."""
-        assert encoder_rectangle_for_batch(3, 3000, self._rects(8192)) is None
-
-    def test_a_larger_body_omits_extents_that_cannot_reach_it(self):
-        """The 8192 body is only used above 4096 tokens. With four sequences an
-        extent of 1024 holds at most 4096, so that rectangle never dispatches."""
-        long = self._rects(8192)
-        assert (1024, 8) not in long
-        assert (2048, 4) in long
-        assert (4096, 2) in long
-        assert (8192, 1) in long
-        groups = dict(self._tables().tier_groups)[8192]
-        assert all(extent > 1024 for _width, extent in groups)
+        assert encoder_body_budgets(8192, 8192, 4) == (2048, 4096, 8192)
 
     def test_the_largest_body_stops_at_the_model_length(self):
         """16384 tokens on an 8192 model must not declare a 16K body."""
         assert encoder_body_budgets(8192, 16384, 4) == (2048, 4096, 8192)
         assert encoder_body_budgets(512, 8192, 32) == (2048,)
-
-
-class TestEncoderGroupShapes:
-    def test_worked_example_is_eighteen_pairs(self):
-        cfg = _pooling_vllm_config(max_model_len=512, max_num_seqs=32, max_num_batched_tokens=2048)
-        groups = encoder_group_shapes(cfg)
-        assert len(groups) == 18
-        assert group_width_caps(encoder_shape_tables(cfg).groups) == {
-            64: 32,
-            128: 16,
-            256: 8,
-            512: 4,
-        }
-        # Powers of two only, never wider than the cap.
-        for width, extent in groups:
-            assert width & (width - 1) == 0
-            assert width <= encoder_width_for(extent, cfg)
-
-    def test_empty_when_the_rectangle_cannot_miss(self):
-        """``max_num_seqs`` at or below ``R // longest length`` means every batch fits a
-        rectangle, so the group family is unreachable and warming it is pure cost."""
-        cfg = _pooling_vllm_config(max_model_len=512, max_num_seqs=4, max_num_batched_tokens=2048)
-        assert encoder_group_shapes(cfg) == []
-
-    def test_declared_shape_count_matches_the_plan(self):
-        cfg = _pooling_vllm_config(max_model_len=512, max_num_seqs=32, max_num_batched_tokens=2048)
-        assert 1 + len(encoder_rectangles(cfg)) + len(encoder_group_shapes(cfg)) == 23
-
-
-class TestEncoderDispatch:
-    @pytest.fixture()
-    def rectangles(self):
-        return encoder_rectangles(
-            _pooling_vllm_config(max_model_len=512, max_num_seqs=32, max_num_batched_tokens=2048)
-        )
-
-    @pytest.mark.parametrize(
-        ("num_seqs", "max_len", "expected"),
-        [
-            (1, 10, (64, 32)),
-            (32, 64, (64, 32)),
-            (16, 128, (128, 16)),
-            (8, 256, (256, 8)),
-            (4, 512, (512, 4)),
-            # One too wide for the length it needs: ragged path, not an error.
-            (33, 64, None),
-            (17, 128, None),
-            (9, 256, None),
-            (5, 512, None),
-            # The plan's go/no-go case: ~100-token prompts fill to num_seqs 20 while
-            # B(128) is 16.
-            (20, 100, None),
-        ],
-    )
-    def test_selection(self, rectangles, num_seqs, max_len, expected):
-        assert encoder_rectangle_for_batch(num_seqs, max_len, rectangles) == expected
-
-    def test_empty_batch_returns_none(self, rectangles):
-        assert encoder_rectangle_for_batch(0, 0, rectangles) is None
-
-    def test_no_rectangles_is_the_ragged_path(self):
-        assert encoder_rectangle_for_batch(1, 64, []) is None
 
 
 class TestLogitsRowBuckets:

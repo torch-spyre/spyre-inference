@@ -406,7 +406,6 @@ markers = [
     "multimodal: VLM tests. Local (tests/e2e/test_multimodal.py) is slow and needs a card; the upstream ones are host-side processor tests and need neither",
     "rmsnorm: RMSNorm and GemmaRMSNorm custom-op tests (tests/custom_ops/test_rms_norm.py)",
     "granite_vision_e2e: End-to-end Granite Vision 4.1 tests (tests/e2e/test_granite_vision.py); slow, needs a card",
-    "runtime: encoder inline-dispatch tests (tests/runtime/test_encoder_inline_dispatch.py); CPU-only",
     "triton_cpu: MRV2 host-kernel parity against triton-cpu (tests/mrv2); opt-in, collected only when -m names it; skipped off x86, an error on x86 without the triton-cpu group",
 ]
 # --8<-- [end:test-markers-definition]

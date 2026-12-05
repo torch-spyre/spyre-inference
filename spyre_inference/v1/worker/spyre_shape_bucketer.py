@@ -20,23 +20,10 @@ the nearest bucket ``>=`` actual ``num_tokens``. Linear / LN compile on ``[T, â€
 Pooling pads each step to a body of ``R`` rows (see ``encoder_body_budgets``). A model
 whose context fits in 2048 rows has one body, the token budget. A longer model (bge-m3
 at 8K) keeps that 2048-row body for steps that fit it and adds a body per larger
-power of two up to ``max_model_len``. One 8K body would pad a short request out to
-8192 rows and shrink the long rectangles until a multi-document batch missed them.
-
-Each body is its own buffer size, so a rectangle and a ragged group are compiled per
-body: both kernels take the buffer as an argument. Steps pick the smallest body that
-holds their token count, then a rectangle of that body or the ragged path inside it.
-
-On top of each body sit two shape families, both derived from a single power-of-two
-length ladder:
-
-* ``encoder_rectangles`` -- the rectangular path. One ``(L, B)`` per length a step
-  on that body can reach, ``B = R // L``, so the grid is exactly that body and a
-  batch needs no per-layer movement. A short length on a larger body is left out:
-  the step pads to the smallest body that holds it, and never gets there.
-* ``encoder_group_shapes`` -- the ragged path of the largest body, for batches too wide
-  for a rectangle. One ``(width, extent)`` per group of equal-extent requests. The other
-  bodies' groups are on ``EncoderShapeTables.tier_groups``.
+power of two up to ``max_model_len``, so a short request never pads out to 8192 rows.
+Each request starts on a 64-row tile boundary of its body (``EncoderRows``): encoder
+attention runs the decoder's kernels over those tiles, and its shapes depend on the
+body alone.
 """
 
 from __future__ import annotations
@@ -44,7 +31,6 @@ from __future__ import annotations
 import bisect
 from collections.abc import Sequence
 from dataclasses import dataclass
-from functools import lru_cache
 
 import torch
 from vllm.config import VllmConfig
@@ -55,7 +41,7 @@ from spyre_inference import envs
 
 logger = init_logger(__name__)
 
-# Spyre stick (64 fp16 elements), and the encoder attention KV block width.
+# Spyre stick (64 fp16 elements), and the encoder's tile and page height.
 ENCODER_SEQ_ALIGNMENT = 64
 
 # Measured throughput peak for a pooling body. The platform caps
@@ -64,11 +50,139 @@ ENCODER_SEQ_ALIGNMENT = 64
 # platform reads it from here, so the cap and the tier ladder cannot drift.
 POOLING_FAST_BODY_ROWS = 2048
 
+# The rows of one encoder query tile and of one K/V page. Every request starts on a tile
+# boundary of the body.
+ENCODER_TILE_ROWS = ENCODER_SEQ_ALIGNMENT
 
-def pooling_default_max_num_seqs(max_model_len: int) -> int:
-    """The max-length sequences the fast body holds: a full step fills the body and always
-    fits the rectangle at the longest extent, so the ragged path is unreachable."""
-    return max(1, POOLING_FAST_BODY_ROWS // _align_up_pow2(max_model_len))
+
+def pooling_default_max_num_seqs() -> int:
+    """One request per tile of the fast body: a request needs only its own tiles."""
+    return POOLING_FAST_BODY_ROWS // ENCODER_TILE_ROWS
+
+
+def encoder_tile_rows(query_lens: Sequence[int]) -> int:
+    """Body rows ``query_lens`` take with every request starting on a tile boundary."""
+    return sum(cdiv(n, ENCODER_TILE_ROWS) for n in query_lens) * ENCODER_TILE_ROWS
+
+
+def encoder_bodies(vllm_config: VllmConfig) -> tuple[int, ...]:
+    """The body row counts a pooling step pads to, ascending: ``compile_sizes``, which the
+    platform sets to ``encoder_body_budgets`` unless the user gave a list."""
+    return tuple(sorted(int(s) for s in vllm_config.compilation_config.compile_sizes or ()))
+
+
+@dataclass(frozen=True)
+class EncoderRows:
+    """Where an encoder step's requests sit in its body: request ``i`` holds rows
+    ``starts[i] : starts[i] + query_lens[i]`` of ``rows``, and each starts on the next tile
+    boundary, so its span is its length rounded up to a tile. Every other body row is
+    padding: its output is finite and never read.
+    """
+
+    starts: tuple[int, ...]
+    query_lens: tuple[int, ...]
+    rows: int
+
+    @classmethod
+    def tiles(cls, query_lens: Sequence[int], rows: int) -> EncoderRows:
+        used = encoder_tile_rows(query_lens)
+        if used > rows:
+            raise ValueError(
+                f"requests of {list(query_lens)} tokens need {used} rows, body has {rows}"
+            )
+        starts, row = [], 0
+        for n in query_lens:
+            starts.append(row)
+            row += cdiv(n, ENCODER_TILE_ROWS) * ENCODER_TILE_ROWS
+        return cls(tuple(starts), tuple(query_lens), rows)
+
+    @property
+    def num_tokens(self) -> int:
+        return sum(self.query_lens)
+
+    def span_ends(self) -> list[int]:
+        return [
+            s + cdiv(n, ENCODER_TILE_ROWS) * ENCODER_TILE_ROWS
+            for s, n in zip(self.starts, self.query_lens)
+        ]
+
+    def dense_rows(self) -> list[int]:
+        """Body row of every packed token."""
+        return [s + j for s, n in zip(self.starts, self.query_lens) for j in range(n)]
+
+    def is_packed(self) -> bool:
+        """Whether every token already sits at its packed row, so laying out is a no-op."""
+        packed = 0
+        for s, n in zip(self.starts, self.query_lens):
+            if s != packed:
+                return False
+            packed += n
+        return True
+
+    def source_rows(self) -> list[int]:
+        """Packed row each body row reads from; every pad row reads row 0."""
+        rows = [0] * self.rows
+        src = 0
+        for s, n in zip(self.starts, self.query_lens):
+            rows[s : s + n] = range(src, src + n)
+            src += n
+        return rows
+
+
+def expand_packed_to_rows(
+    input_ids: torch.Tensor,
+    positions: torch.Tensor,
+    layout: EncoderRows,
+    pad_token_id: int = 0,
+    position_offset: int = 0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Lay packed ids and positions out as ``layout``; return two ``[layout.rows]`` tensors.
+
+    A request's pad rows continue its positions from its true length. Rows past the last
+    request are ``pad_token_id`` with positions counting up from 0 every tile.
+    ``position_offset`` is RoBERTa's ``padding_idx + 1``, added here while the values are
+    still a Python list so the embedding gather never round-trips them through the host.
+    """
+    # Host Python, not tensor ops: every extra CPU aten op on the per-step path
+    # lengthens the shared eager-op guard chain and costs more than the loop (#981).
+    id_list = input_ids.tolist()
+    pos_list = positions.tolist()
+    padded_ids = [int(pad_token_id)] * layout.rows
+    padded_pos = [0] * layout.rows
+    src = 0
+    free = 0
+    for start, length, end in zip(layout.starts, layout.query_lens, layout.span_ends()):
+        padded_ids[start : start + length] = id_list[src : src + length]
+        padded_pos[start : start + length] = [
+            int(pos) + position_offset for pos in pos_list[src : src + length]
+        ]
+        for offset in range(length, end - start):
+            padded_pos[start + offset] = offset + position_offset
+        src += length
+        free = end
+    for row in range(free, layout.rows):
+        padded_pos[row] = (row - free) % ENCODER_TILE_ROWS + position_offset
+    return (
+        torch.tensor(padded_ids, dtype=input_ids.dtype),
+        torch.tensor(padded_pos, dtype=positions.dtype),
+    )
+
+
+def expand_token_types_to_rows(token_type_ids: torch.Tensor, layout: EncoderRows) -> torch.Tensor:
+    """Scatter packed segment ids into ``layout``'s rows; every pad row is segment 0.
+
+    One value per packed token, so it takes the same layout as ``input_ids``. Left packed
+    it would pair each sequence's segment ids with another sequence's tokens, and
+    silently: the buffer still matches ``input_ids`` in shape, so the all-zeros fallback
+    in ``spyre_token_type_ids_for`` never fires.
+    """
+    values = token_type_ids.tolist()
+    rows = [0] * layout.rows
+    src = 0
+    for start, length in zip(layout.starts, layout.query_lens):
+        rows[start : start + length] = values[src : src + length]
+        src += length
+    return torch.tensor(rows, dtype=token_type_ids.dtype)
 
 
 def _align_up(n: int, align: int = ENCODER_SEQ_ALIGNMENT) -> int:
@@ -78,20 +192,10 @@ def _align_up(n: int, align: int = ENCODER_SEQ_ALIGNMENT) -> int:
 def _align_up_pow2(n: int) -> int:
     """Round up to a whole *power-of-two* number of sticks, not just a whole stick.
 
-    Every declared length and the budget are rounded this way, which is what makes each
-    length divide the budget: all of them are ``64 * 2**k``, so the smaller always
-    divides the larger, and ``budget // length`` never truncates. A rectangle reinterprets
-    the body buffer via ``view``, so a truncated width would not cover it.
-
-    ``_alignment_units_for`` rounds a request's own extent the same way, so the ladder
-    declares exactly the extents a request can be assigned -- no dead entry, and none
-    missing.
+    Every declared length and the body are rounded this way: all of them are
+    ``64 * 2**k``, so the smaller always divides the larger.
     """
     return ENCODER_SEQ_ALIGNMENT * next_power_of_2(cdiv(n, ENCODER_SEQ_ALIGNMENT))
-
-
-def _floor_pow2(n: int) -> int:
-    return 1 << (max(1, int(n)).bit_length() - 1)
 
 
 def next_bucket(n: int, buckets: list[int]) -> int:
@@ -105,108 +209,16 @@ def next_bucket(n: int, buckets: list[int]) -> int:
     return _align_up(n)
 
 
-@dataclass(frozen=True)
-class EncoderShapeTables:
-    """Every encoder shape a pooling run can reach, derived from the engine limits."""
-
-    budget: int
-    """Largest body: one max-length sequence has to fit, and the scheduler token cap."""
-    lengths: tuple[int, ...]
-    """The length ladder: powers of two from one stick up to ``max_model_len``."""
-    rectangles: tuple[tuple[int, int], ...]
-    """Rectangular path ``(L, B)`` across every body. ``L * B`` is that rectangle's body."""
-    groups: tuple[tuple[int, int], ...]
-    """Ragged-path ``(width, extent)`` pairs for the largest body.
-
-    A *group* is the unit the ragged path splits a batch into: the requests that share one
-    padded extent, dispatched together as a single ``width``-wide kernel call. So one
-    ragged step usually has several groups, and these pairs are every group shape it can
-    produce. Empty when no batch can miss the rectangular path.
-    """
-    budgets: tuple[int, ...]
-    """Body row counts, ascending. A step pads to the smallest one that holds it."""
-    tier_groups: tuple[tuple[int, tuple[tuple[int, int], ...]], ...]
-    """``(body rows, ragged groups)`` for every body, including ones with no groups."""
-
-
-def encoder_shape_tables(vllm_config: VllmConfig) -> EncoderShapeTables:
-    """Resolve the length ladder and both shape families for this config.
-
-    The platform hook, the runner and every attention layer re-derive these from the same
-    config, so a 12-layer model paid for the derivation 14 times at startup. Cached on the
-    limits it actually reads (env override included) rather than on the unhashable config.
-    """
-    return _encoder_shape_tables(
-        int(vllm_config.model_config.max_model_len),
-        int(vllm_config.scheduler_config.max_num_batched_tokens),
-        max(1, int(vllm_config.scheduler_config.max_num_seqs)),
-        envs.SPYRE_ATTN_QUERY_BUCKETS,
-    )
-
-
-@lru_cache(maxsize=8)
-def _encoder_shape_tables(
-    max_model_len: int,
-    max_num_batched_tokens: int,
-    max_num_seqs: int,
-    query_buckets_override: str | None,
-) -> EncoderShapeTables:
-    del query_buckets_override  # read from envs below; a cache key only
-    lengths = _encoder_lengths(max_model_len)
-    budgets = encoder_body_budgets(max_model_len, max_num_batched_tokens, max_num_seqs)
-
-    # `budget // length`, not `min(max_num_seqs, budget // length)`: the rectangle is
-    # the *physical* grid of that body. Where `max_num_seqs` is the smaller of the two,
-    # the surplus lanes are batch padding -- one attendable key each, output never read.
-    # They cost only attention rows, and only at the short lengths where attention is cheapest.
-    rectangles: list[tuple[int, int]] = []
-    tier_groups: list[tuple[int, tuple[tuple[int, int], ...]]] = []
-    previous = 0
-    for budget in budgets:
-        # A step reaches this body only once its token count passes the previous
-        # one. An extent whose fullest batch (``max_num_seqs`` sequences of that
-        # length) still fits below stays on the smaller body, so its rectangle
-        # and ragged groups here would compile and never dispatch.
-        usable = tuple(
-            length
-            for length in lengths
-            if length <= budget
-            and budget % length == 0
-            and _extent_reaches_body(length, previous, max_num_seqs)
-        )
-        rectangles.extend((length, budget // length) for length in usable)
-        tier_groups.append(
-            (budget, _encoder_groups(usable, budget, max_num_seqs) if usable else ())
-        )
-        previous = budget
-
-    return EncoderShapeTables(
-        budget=budgets[-1],
-        lengths=lengths,
-        rectangles=tuple(rectangles),
-        groups=tier_groups[-1][1],
-        budgets=budgets,
-        tier_groups=tuple(tier_groups),
-    )
-
-
 def _encoder_lengths(max_model_len: int) -> tuple[int, ...]:
-    """Stick-aligned powers of two from one stick up to ``max_model_len``.
+    """Stick-aligned powers of two from one stick up to ``max_model_len``: the widths token
+    pooling (``SpyreAllPool``) rounds a request onto.
 
     ``SPYRE_ATTN_QUERY_BUCKETS`` overrides, clamped the same way the decoder's
     ladders are: entries above ``max_model_len`` are dropped as unreachable and the
     limit is appended when missing, so every schedulable length has a bucket.
 
-    It is the only knob over either shape family, because both are derived from this
-    ladder: one rectangle per entry, and one group width family per entry. Fewer, coarser
-    entries mean a shorter warmup and more padding per request; there is deliberately no
-    separate override for the groups, which would let the two families disagree.
-
-    The limit is rounded *up*, to a power-of-two stick count (``_align_up_pow2``). An
-    extent is a matmul dimension, so it cannot be the raw ``max_model_len`` when that is
-    not a whole number of sticks, and rounding down would leave the longest requests
-    uncovered. Power-of-two rather than merely stick-aligned so that every entry divides
-    the budget -- see ``_align_up_pow2``.
+    The limit is rounded *up*, to a power-of-two stick count (``_align_up_pow2``):
+    rounding down would leave the longest requests uncovered.
     """
     limit = _align_up_pow2(max_model_len)
     override = envs.SPYRE_ATTN_QUERY_BUCKETS
@@ -234,45 +246,6 @@ def _encoder_lengths(max_model_len: int) -> tuple[int, ...]:
     return tuple(ladder)
 
 
-def _extent_reaches_body(length: int, previous: int, max_num_seqs: int) -> bool:
-    """Whether a batch of extent ``length`` can be padded onto this body.
-
-    The smallest body has no previous tier, so every length that divides it is
-    reachable. A later body is used only above ``previous`` tokens, and a batch
-    of this extent holds at most ``max_num_seqs * length``.
-    """
-    if previous <= 0:
-        return True
-    return max_num_seqs * length > previous
-
-
-def _encoder_groups(
-    lengths: tuple[int, ...], budget: int, max_num_seqs: int
-) -> tuple[tuple[int, int], ...]:
-    """Ragged-path ``(width, extent)`` pairs, widths powers of two up to ``B(e)``.
-
-    Empty when the rectangular path cannot miss. Dispatch takes the ragged path only when
-    ``num_seqs > budget // L``, and ``L`` is largest -- so ``budget // L`` smallest --
-    at the top of the ladder; if ``max_num_seqs`` does not exceed that, no schedulable
-    batch reaches this family and warming it would compile the most expensive graphs
-    in the run for nothing.
-
-    Several widths per extent, unlike the rectangular path's one: a ragged-path step has
-    several groups, and padding each up to ``B(e)`` would cost ``budget`` rows per
-    group rather than per step.
-    """
-    if max_num_seqs <= budget // lengths[-1]:
-        return ()
-    pairs: list[tuple[int, int]] = []
-    for extent in lengths:
-        cap = _floor_pow2(min(max_num_seqs, budget // extent))
-        width = 1
-        while width <= cap:
-            pairs.append((width, extent))
-            width *= 2
-    return tuple(pairs)
-
-
 def encoder_body_budgets(
     max_model_len: int, max_num_batched_tokens: int, max_num_seqs: int
 ) -> tuple[int, ...]:
@@ -284,13 +257,9 @@ def encoder_body_budgets(
     When the result is within ``POOLING_FAST_BODY_ROWS`` there is one body, which
     is what every pooling model at 512 context already runs.
 
-    Past that, a single body of ``max_model_len`` rows is what makes bge-reranker-v2-m3
-    miss the rectangle at long context. vLLM raises ``max_num_batched_tokens`` to the
-    model length (8K), the floor above then makes every step an 8K buffer, and ``B =
-    R / L`` at ``L`` of 4096 or 8192 is 2 or 1, so a batch of long documents is wider
-    than the rectangle and takes the ragged path. Shorter bodies keep a request that
-    fits in 2K on the fast rectangle, and a single document in (2K, 4K] on a 4K
-    rectangle instead of an 8K buffer with a padded twin sequence.
+    Past that, one body per power of two: vLLM raises ``max_num_batched_tokens`` to the
+    model length (8K for bge-m3), and a single 8K body would run every step, short queries
+    included, through 8192 rows of linears.
     """
     full = encoder_budget_rows(max_model_len, max_num_batched_tokens, max_num_seqs)
     # One max-length sequence already fits in the aligned model length. A body
@@ -319,22 +288,18 @@ def encoder_body_budgets(
 def encoder_budget_rows(max_model_len: int, max_num_batched_tokens: int, max_num_seqs: int) -> int:
     """``R``: the pooling body's row count, and the cap on one attention dispatch.
 
-    Floored at the top of the length ladder: encoder prefill cannot be chunked, so a
-    budget below the longest declared length head-of-line blocks the scheduler forever
-    -- and no rectangle would hold even one max-length sequence.
+    Floored at ``max_model_len`` rounded to a power-of-two stick count: encoder prefill
+    cannot be chunked, so a budget below the longest request head-of-line blocks the
+    scheduler forever.
 
     Capped at ``max_num_seqs`` sequences of that length, which is the most tokens a
     step can carry. Without it a narrow engine pays the full budget in body rows on
     every step: one 64-token request against a 2048-token budget would run the body on
-    2048 rows, since a rectangle is always the whole buffer.
+    2048 rows.
 
-    Floored to a whole multiple of that longest length, so every declared length divides
-    it and no rectangle's ``length * batch`` truncates below the body. That is the only
-    place a user-supplied ``max_num_batched_tokens`` is rounded, so an awkward one costs
-    rows rather than correctness.
-
-    A formula rather than a field on the tables because ``check_and_update_config``
-    needs it before the config the tables memoise on is final.
+    Floored to a whole multiple of that longest length, which keeps the body a whole
+    number of tiles. That is the only place a user-supplied ``max_num_batched_tokens`` is
+    rounded, so an awkward one costs rows rather than correctness.
     """
     longest = _align_up_pow2(max_model_len)
     rows = min(int(max_num_batched_tokens), max(1, int(max_num_seqs)) * longest)
@@ -342,176 +307,8 @@ def encoder_budget_rows(max_model_len: int, max_num_batched_tokens: int, max_num
 
 
 def encoder_len_ladder(vllm_config: VllmConfig) -> list[int]:
-    """The declared prompt lengths."""
-    return list(encoder_shape_tables(vllm_config).lengths)
-
-
-def encoder_width_for(length: int, vllm_config: VllmConfig) -> int:
-    """Widest batch of ``length``-token sequences the largest body allows.
-
-    Divides ``tables.budget``, the scheduler token cap, not the smaller body a short
-    step pads to. A length of 100 on tiers ``(2048, 4096, 8192)`` is ``8192 // 100``
-    here; the 2048-row rectangle for that length is ``2048 // 100``.
-    """
-    tables = encoder_shape_tables(vllm_config)
-    return min(int(vllm_config.scheduler_config.max_num_seqs), tables.budget // max(1, length))
-
-
-def encoder_rectangles(vllm_config: VllmConfig) -> list[tuple[int, int]]:
-    """Rectangular-path ``(L, B)`` table."""
-    return list(encoder_shape_tables(vllm_config).rectangles)
-
-
-def encoder_group_shapes(vllm_config: VllmConfig) -> list[tuple[int, int]]:
-    """Ragged-path ``(width, extent)`` table; empty when the rectangular path cannot miss."""
-    return list(encoder_shape_tables(vllm_config).groups)
-
-
-def group_width_caps(groups: Sequence[tuple[int, int]]) -> dict[int, int]:
-    """Widest declared group width per extent -- what a group is chunked down to."""
-    caps: dict[int, int] = {}
-    for width, extent in groups:
-        caps[extent] = max(caps.get(extent, 1), width)
-    return caps
-
-
-def encoder_rectangle_for_batch(
-    num_seqs: int,
-    max_len: int,
-    rectangles: Sequence[tuple[int, int]],
-) -> tuple[int, int] | None:
-    """The ``(extent, width)`` this batch runs in, or ``None`` to take the ragged path.
-
-    Takes the shortest declared length that covers ``max_len``, and only if the batch is
-    no wider than that length's rectangle -- a longer length would pad every sequence
-    further, and a wider batch has no lane to put the extra sequences in.
-
-    ``None`` is a routine outcome, not an error: the scheduler is upstream's, so the
-    backend cannot refuse a batch and must have a path for every one it can form.
-    """
-    if num_seqs < 1 or max_len < 1:
-        return None
-    for length, batch in rectangles:
-        if length >= max_len:
-            return (length, batch) if num_seqs <= batch else None
-    return None
-
-
-def encoder_dense_row_indices(query_lens: Sequence[int], len_bucket: int) -> torch.Tensor:
-    """Dense row of every packed token: ``seq_idx * L + offset within the sequence``.
-
-    Both directions of the grid build these rows inline in Python; this is the
-    independent statement of the layout the round-trip test gathers with.
-    """
-    lens = torch.as_tensor(list(query_lens), dtype=torch.int64)
-    if lens.numel() == 0:
-        return torch.empty(0, dtype=torch.int64)
-    if int(lens.max()) > len_bucket:
-        raise ValueError(f"a query length exceeds len_bucket={len_bucket}: {list(query_lens)}")
-    # Each sequence's rows shift by a constant, so one `repeat_interleave` of the
-    # per-sequence shift beats gathering a start per token.
-    packed_starts = torch.cumsum(lens, 0) - lens
-    shifts = torch.arange(lens.numel(), dtype=torch.int64) * len_bucket - packed_starts
-    packed = torch.arange(int(lens.sum()), dtype=torch.int64)
-    return packed + torch.repeat_interleave(shifts, lens)
-
-
-def encoder_cls_rows(num_seqs: int, extent: int) -> list[int]:
-    """CLS row of each sequence in a rectangular grid: sequence ``i`` starts at ``i * extent``."""
-    return [seq_idx * extent for seq_idx in range(num_seqs)]
-
-
-def expand_packed_to_encoder_grid(
-    input_ids: torch.Tensor,
-    positions: torch.Tensor,
-    query_lens: Sequence[int],
-    batch_bucket: int,
-    len_bucket: int,
-    pad_token_id: int = 0,
-    position_offset: int = 0,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Pad each sequence to ``L`` and the batch to ``B``; return two ``[B*L]`` tensors.
-
-    Real pad tokens continue positions from the true length. Batch-pad sequences are
-    ``pad_token_id`` with positions ``0 .. L-1``. ``position_offset`` is RoBERTa's
-    ``padding_idx + 1``, added here while the values are still a Python list so the
-    embedding gather never round-trips them through the host.
-    """
-    if len(query_lens) > batch_bucket:
-        raise ValueError(f"num_seqs={len(query_lens)} exceeds batch_bucket={batch_bucket}")
-
-    # Host Python, not tensor ops: every extra CPU aten op on the per-step path
-    # lengthens the shared eager-op guard chain and costs more than the loop (#981).
-    id_list = input_ids.tolist()
-    pos_list = positions.tolist()
-    total = batch_bucket * len_bucket
-    padded_ids = [int(pad_token_id)] * total
-    padded_pos = [0] * total
-    src = 0
-    for seq_idx, length in enumerate(query_lens):
-        dst = seq_idx * len_bucket
-        padded_ids[dst : dst + length] = id_list[src : src + length]
-        padded_pos[dst : dst + length] = [
-            int(pos) + position_offset for pos in pos_list[src : src + length]
-        ]
-        for offset in range(length, len_bucket):
-            padded_pos[dst + offset] = offset + position_offset
-        src += length
-    for seq_idx in range(len(query_lens), batch_bucket):
-        dst = seq_idx * len_bucket
-        for offset in range(len_bucket):
-            padded_pos[dst + offset] = offset + position_offset
-    return (
-        torch.tensor(padded_ids, dtype=input_ids.dtype),
-        torch.tensor(padded_pos, dtype=positions.dtype),
-    )
-
-
-def expand_packed_token_types(
-    token_type_ids: torch.Tensor,
-    query_lens: Sequence[int],
-    batch_bucket: int,
-    len_bucket: int,
-) -> torch.Tensor:
-    """Scatter packed segment ids into the ``[B*L]`` grid; every pad slot is segment 0.
-
-    One value per packed token, so it takes the same layout as ``input_ids``. Left packed
-    it would pair each sequence's segment ids with another sequence's tokens, and
-    silently: the buffer still matches ``input_ids`` in shape, so the all-zeros fallback
-    in ``spyre_token_type_ids_for`` never fires.
-    """
-    values = token_type_ids.tolist()
-    grid = [0] * (batch_bucket * len_bucket)
-    src = 0
-    for seq_idx, length in enumerate(query_lens):
-        dst = seq_idx * len_bucket
-        grid[dst : dst + length] = values[src : src + length]
-        src += length
-    return torch.tensor(grid, dtype=token_type_ids.dtype)
-
-
-def encoder_grid_source_rows(
-    query_lens: Sequence[int], batch_bucket: int, len_bucket: int
-) -> list[int]:
-    """Packed row each ``[B*L]`` grid row reads from; every pad row reads row 0.
-
-    The inverse of ``encoder_dense_row_indices``, as a gather index rather than a
-    scatter, so a multimodal pooling model (e.g. CLIP) whose preprocessing produces
-    embeddings can build its grid with one ``index_select`` on the device. Pad rows
-    carry a real token's embedding rather than zeros: they are masked out of attention
-    and never pooled, so only finiteness matters.
-    """
-    if len(query_lens) > batch_bucket:
-        raise ValueError(f"num_seqs={len(query_lens)} exceeds batch_bucket={batch_bucket}")
-    rows = [0] * (batch_bucket * len_bucket)
-    src = 0
-    for seq_idx, length in enumerate(query_lens):
-        if length > len_bucket:
-            raise ValueError(f"a query length exceeds len_bucket={len_bucket}: {list(query_lens)}")
-        dst = seq_idx * len_bucket
-        rows[dst : dst + length] = range(src, src + length)
-        src += length
-    return rows
+    """The declared prompt lengths token pooling (``SpyreAllPool``) rounds a request onto."""
+    return list(_encoder_lengths(int(vllm_config.model_config.max_model_len)))
 
 
 def logits_row_buckets(

@@ -16,37 +16,24 @@
 
 MRV2 expects per-step state on the model state, not the runner. Built by
 encoder_only.py, which publishes it as ``SpyreEncoderOnlyModelState.encoder_plan``
-for pooling to read. Warmup forces a
-plan through ``SpyreEncoderOnlyModelState.forced_plan()``, not here.
+for pooling to read. Warmup forces a plan through
+``SpyreEncoderOnlyModelState.forced_plan()``, not here.
 """
 
 from dataclasses import dataclass
 
-from spyre_inference.v1.attention.backends.spyre_encoder_attn import (
-    EncoderGroupPlan,
-    EncoderRectPlan,
-)
+from spyre_inference.v1.attention.backends.spyre_encoder_attn import EncoderAttnPlan
+from spyre_inference.v1.worker.spyre_shape_bucketer import EncoderRows
 
 
-# eq=False: the generated __eq__/__hash__ would compare the plan's tensors and lists.
+# eq=False: the generated __eq__/__hash__ would compare the plan's tensors.
 @dataclass(frozen=True, eq=False)
 class EncoderPlan:
-    """The current step's encoder dispatch: a dense rectangle or ragged rows."""
+    """The current step's encoder attention plan."""
 
-    attn_plan: EncoderRectPlan | list[EncoderGroupPlan]
-
-    @property
-    def is_rectangular(self) -> bool:
-        return isinstance(self.attn_plan, EncoderRectPlan)
+    attn_plan: EncoderAttnPlan
 
     @property
-    def grid(self) -> tuple[int, int, list[int]] | None:
-        """``(extent, width, query_lens)`` on the rectangular path; None on the ragged one.
-
-        Real rows are ``encoder_dense_row_indices(query_lens, extent)``, the layout
-        ``unpad_encoder_grid`` unpads; the ragged body is already packed.
-        """
-        plan = self.attn_plan
-        if not isinstance(plan, EncoderRectPlan):
-            return None
-        return plan.extent, plan.width, plan.query_lens
+    def layout(self) -> EncoderRows:
+        """Where each request sits in the body: on the next 64-row tile boundary."""
+        return self.attn_plan.layout

@@ -69,8 +69,8 @@ RERANKER_MODELS = [
     "BAAI/bge-reranker-large",
 ]
 
-# Pairs of 513-1024 tokens at the default-derived max_model_len (2048) batch onto the
-# (1024, 2) rectangle, whose fused-QKV attention needs torch-spyre#5069 (#4893).
+# Pairs of 513-1024 tokens at the default-derived max_model_len (2048): each query tile walks
+# up to 16 of its request's pages on block slots.
 LONG_RERANK_MODEL = "BAAI/bge-reranker-v2-m3"
 LONG_RERANK_QUERY = "What is the performance of the Spyre accelerator for reranking tasks?"
 LONG_RERANK_DOCUMENTS = [

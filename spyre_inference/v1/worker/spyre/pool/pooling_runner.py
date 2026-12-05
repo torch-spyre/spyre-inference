@@ -15,7 +15,7 @@
 """MRV2: pooling (vllm/v1/worker/gpu/pool/pooling_runner.py:PoolingRunner).
 
 Host cursor instead of a device one, no dim-0 slice of the hidden states, and the
-encoder grid handled through the shared encoder_grid helpers. The grid comes
+encoder layout handled through the shared encoder_grid helpers. The layout comes
 from the encoder model state's EncoderPlan, read through ``encoder_plan_source``;
 load.py sets that, ``pooling_on_spyre`` and ``spyre_device`` once both the state and
 the wrapper exist.
@@ -33,7 +33,7 @@ from vllm.v1.worker.gpu.pool.pooling_runner import PoolingRunner
 from vllm.v1.worker.gpu.states import RequestState
 
 from spyre_inference.custom_ops.utils import convert
-from spyre_inference.v1.pool.encoder_grid import pool_rows_for, unpad_encoder_grid
+from spyre_inference.v1.pool.encoder_grid import pool_rows_for, unpad_encoder_rows
 from spyre_inference.v1.pool.warmup import dummy_pooling_metadata
 from spyre_inference.v1.worker.spyre.model_states.encoder_plan import EncoderPlan
 from spyre_inference.v1.worker.spyre.model_wrapper import unwrap_model
@@ -62,10 +62,10 @@ class SpyrePoolingRunner(PoolingRunner):
         req_states: RequestState,
     ) -> tuple[PoolerOutput, list[bool]]:
         plan = self.encoder_plan_source()
-        grid = plan.grid if plan is not None else None
+        layout = plan.layout if plan is not None else None
         if not self.pooling_on_spyre:
             # FP32 linear heads keep the pooler on the host.
-            hidden_states = unpad_encoder_grid(convert(hidden_states, "cpu"), grid)
+            hidden_states = unpad_encoder_rows(convert(hidden_states, "cpu"), layout)
             return super().pool(hidden_states, input_batch, req_states)
 
         # A host cursor: upstream's last_token_indices is an offset-1 view that isn't
@@ -80,7 +80,7 @@ class SpyrePoolingRunner(PoolingRunner):
         )
         # A no-op on Spyre, and the Spyre heads need a Spyre input.
         hidden_states = convert(hidden_states, self.spyre_device)
-        hidden_states = pool_rows_for(hidden_states, self.model.pooler, pooling_metadata, grid)
+        hidden_states = pool_rows_for(hidden_states, self.model.pooler, pooling_metadata, layout)
         pooler_output = self.model.pooler(hidden_states, pooling_metadata)
         finished_mask = pooling_metadata.get_pooling_cursor().get_finished_mask()
         pooler_output = self.late_interaction_runner.postprocess_pooler_output(

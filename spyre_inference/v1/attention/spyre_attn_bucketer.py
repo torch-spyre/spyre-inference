@@ -426,7 +426,7 @@ class SpyreAttnBucketer:
         # a decoder's chunked-prefill step). Without this cap, warmup could record
         # a query bucket with no matching num_blocks bucket, crashing with
         # "num_blocks=N exceeds the largest recorded bucket". Stick-aligned via
-        # _align_up_pow2 to match the encoder shape ladder's padding (CLIP: 77 -> 128).
+        # _align_up_pow2, as the encoder bodies are (CLIP: 77 -> 128).
         if vllm_config.model_config.runner_type == "pooling":
             max_batched = min(max_batched, _align_up_pow2(max_model_len))
 

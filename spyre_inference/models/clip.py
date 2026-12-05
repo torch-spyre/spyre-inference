@@ -65,7 +65,6 @@ from spyre_inference.models._vision_encoder import (
     unbind_items,
 )
 from spyre_inference.multimodal.utils import align_up, padded_sdpa
-from spyre_inference.v1.worker.spyre_shape_bucketer import encoder_dense_row_indices
 
 if TYPE_CHECKING:
     from transformers import CLIPVisionConfig, PretrainedConfig
@@ -450,8 +449,8 @@ class SpyreCLIPEmbeddingModel(SpyreVisionEncoderMixin, CLIPEmbeddingModel):
         text = self.get_text_features(input_ids, positions, text_embeds)
         return merge_text_and_vision(text, inputs_embeds, self._spyre_mm_token_mask)
 
-    def spyre_align_token_mask(self, num_tokens: int, grid) -> None:
-        """Trim the mask to the step's real rows, then lay it out as the grid, if any.
+    def spyre_align_token_mask(self, num_tokens: int, layout) -> None:
+        """Trim the mask to the step's real rows, then lay it out as the step's body, if any.
 
         Padding rows are not text: an image-only step then skips the text tower.
         """
@@ -460,9 +459,8 @@ class SpyreCLIPEmbeddingModel(SpyreVisionEncoderMixin, CLIPEmbeddingModel):
             return
         mask = mask[:num_tokens]
         self._spyre_has_text_tokens = bool((~mask).any())
-        if grid is not None:
-            extent, width, query_lens = grid
-            grid_mask = torch.zeros(width * extent, dtype=torch.bool)
-            grid_mask[encoder_dense_row_indices(query_lens, extent)] = mask
-            mask = grid_mask
+        if layout is not None:
+            laid_out = torch.zeros(layout.rows, dtype=torch.bool)
+            laid_out[layout.dense_rows()] = mask
+            mask = laid_out
         self._spyre_mm_token_mask = mask

@@ -31,9 +31,11 @@ def make_config(
     max_num_batched_tokens: int = 512,
     hf_config: Any = None,
     compiled: bool = True,
+    compile_sizes: list[int] | None = None,
 ) -> SimpleNamespace:
     """The fields ModelState, DefaultModelState and EncoderOnlyModelState read,
-    plus what the Spyre states and the encoder shape tables read."""
+    plus what the Spyre states read; the encoder bodies are ``compile_sizes``, by default
+    one of ``max_num_batched_tokens`` rows."""
     hidden = 64
     model_config = SimpleNamespace(
         max_model_len=max_model_len,
@@ -58,6 +60,7 @@ def make_config(
         compilation_config=SimpleNamespace(
             mode=CompilationMode.STOCK_TORCH_COMPILE if compiled else CompilationMode.NONE,
             static_forward_context={},
+            compile_sizes=[max_num_batched_tokens] if compile_sizes is None else compile_sizes,
         ),
     )
 

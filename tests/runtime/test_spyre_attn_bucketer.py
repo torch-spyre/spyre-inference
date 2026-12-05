@@ -754,11 +754,39 @@ class TestSharedSlotChunkCap:
         assert (variant.num_blocks, variant.num_chunks) == (2 * cap, cap)
         blocks = [512] * 32
         assert b.shared_slot_plan(blocks) is None
-        groups = b.shared_slot_call_groups(blocks)
+        groups = b.shared_slot_call_groups(blocks, 0)
         assert sorted(i for g in groups for i in g) == list(range(32))
         # A call covers cap * 64 pages: cap // 8 sequences of 512.
         assert {len(g) for g in groups} == {cap // 8}
         assert all(b.shared_slot_plan([blocks[i] for i in g]).num_chunks <= cap for g in groups)
+
+    def test_a_split_spreads_long_sequences_over_the_calls(self, monkeypatch):
+        envs.clear_env_cache()
+        # 32 slots of 128 pages, at most 32 chunks per call.
+        b = SpyreAttnBucketer(
+            make_config(max_model_len=8192, max_num_seqs=32),
+            declare_pages=True,
+            kv_row=WIDE_KV_ROW,
+        )
+        assert b.shared_slots == 32
+        blocks = [128] * 3 + [8] * 29
+        assert b.shared_slot_plan(blocks) is None
+
+        def cost(groups):
+            plans = [b.shared_slot_plan([blocks[i] for i in g]) for g in groups]
+            assert all(p is not None for p in plans)
+            return sum(p.num_chunks for p in plans) + 2 * len(groups)
+
+        groups = b.shared_slot_call_groups(blocks, 2)
+        assert sorted(i for g in groups for i in g) == list(range(32))
+        # First fit packs two long sequences with 21 short ones into a 32-chunk call and runs
+        # 32 + 3 chunks. The trip split spreads the long ones and runs 13 + 11.
+        assert sorted(b.shared_slot_plan([blocks[i] for i in g]).num_chunks for g in groups) == [
+            11,
+            13,
+        ]
+        assert cost(groups) == 28
+        assert all(any(i < 3 for i in g) for g in groups)
 
     def test_a_cap_above_the_derived_range_leaves_it(self, monkeypatch):
         b = self._bucketer(monkeypatch, 1000)

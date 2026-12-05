@@ -351,7 +351,7 @@ budgets and `EncoderItemSpec.output_tokens`, and host inputs hold one entry per 
 | `vision_taps` | no | intermediate hidden states passed to `vision_project` | none | none | none |
 | `vision_pad_groups`, `vision_patch_multiple` | no | padding layout and alignment (default: one group per merge offset, 64-wide sticks) | default | default (576 patches at `k = 3`) | 1; the slot (`class`) or 64 (`full`) |
 | `vision_max_items_per_call` | no | layout bound on items per encoder call | 1 (so the mask only hides padding) | 63 (one-hot width) | 63: one-hot width (`full`), bound on the largest budget (`class`) |
-| `vision_items_limited_by_tokens` | no | limit items per call by budget tokens and `vision_max_items_per_call` (then required) instead of upstream's smallest budget | `False` | `False` | `True` |
+| `vision_items_limited_by_tokens` | no | limit items per call by budget tokens and `vision_max_items_per_call` (then required) instead of upstream's smallest budget | `False` | `True` | `True` |
 | `vision_pack_tokens` | no | packing stops at the budget covering this; larger items run alone (default `None`: up to the largest budget) | default | the engine's largest image | default |
 | `vision_modalities` | no | modalities run through the graphs; others go to upstream's `embed_multimodal` | `("image",)` | `("image",)`; video is rejected | `("image",)` |
 
@@ -365,9 +365,13 @@ upstream class when it implements the protocol (Gemma 3/4, Qwen-VL), else from t
 upstream Pixtral and CLIP do not, so their Spyre subclasses write them. Gemma 4
 overrides `postprocess_encoder_output` to run its tail on the host in fp32, as upstream does:
 the pooler's `sqrt(hidden_size)` scale can leave the fp16 range, so the scale, standardize and
-`embed_vision` never run on the card, and its graphs end at the pooled vision hidden size. The eager
-(`enforce_eager`) path runs the same hooks uncompiled. Upstream's processor, weight mapper,
-placeholders and `embed_input_ids` are inherited unchanged.
+`embed_vision` never run on the card, and its graphs end at the pooled vision hidden size. It
+also overrides `get_encoder_cudagraph_budget_range` to compile one budget, the largest image's
+(320 at `max_soft_tokens=280`): its processor scales every image to fill `max_soft_tokens`
+(235–276 tokens at 280), so a smaller budget would only spare some images their padding, at
+the cost of another encoder compile at warmup. The eager (`enforce_eager`) path runs the same
+hooks uncompiled. Upstream's processor, weight mapper, placeholders and `embed_input_ids` are
+inherited unchanged.
 
 Constraints the layout follows:
 
@@ -465,8 +469,11 @@ One dynamic variant serves every batch of up to `S` sequences. Its chunk count r
 chunk up to what `S` sequences at `max_model_len` need, or at the pages a one-token window
 touches for a sliding-window layer, so one call serves every such batch.
 `SPYRE_ATTN_SHARED_SLOT_MAX_CHUNKS` (32 by default; `0` or below for none) caps that range, at
-no less than one `max_model_len` sequence needs; a batch past it splits into grouped calls,
-longest sequences first, each joining the first call it fits.
+no less than one `max_model_len` sequence needs; a batch past it splits into grouped calls
+by trips: first fit, longest first, against every call count up to one past it with each
+sequence, longest first, joining the call with the fewest pages that still fits it, at the
+fewest chunks plus a dispatch's worth per call. Jagged grouping takes that split too when it
+runs fewer chunks than grouping by power-of-two block count.
 
 A single step can carry a mix of prefill and decode sequences; each sequence is padded to its
 own query bucket (decodes use the length-1 bucket) before dispatch.

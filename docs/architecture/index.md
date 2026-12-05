@@ -640,6 +640,29 @@ a mask per ragged group); and SDPA's
 decomposition does `amax` then `exp(scores - max)`, which NaNs a fully masked row — hence
 the `finfo.min / 2` mask fill and the single attendable key a batch-pad lane gets.
 
+### Indexed attention
+
+A sparse attention whose indexer keeps a top-k of the cached tokens per query runs as the
+dense paged walk under an additive mask ("masked MHA"): no page is skipped, but the
+head-major kernels, buckets and recorder serve it unchanged
+(`v1/attention/indexed.py`).
+
+- The block graph writes the indexer's per-token inputs to constant-shaped
+  `IndexStaging` buffers; `attn_layer` hands them to the opaque attention as
+  `extra_inputs` (op `spyre_attention_with_extra_inputs`), which orders those writes
+  before the read. A per-token row to store beside the KV pages goes in as `extra_kv`,
+  written at the slot itself (`SlotMapping.rows`, published for an impl that sets
+  `uses_slot_rows`).
+- `SpyreIndexedAttentionImpl` builds each sequence's mask stack (`index_mask`) in
+  `_run_page_attn`. A walk no longer than `dense_up_to` tokens keeps every token and skips
+  it; batched decode, which builds its mask on the host, runs only while every decode is
+  that short. Warmup traces the mask kernel too.
+- `ops/topk_threshold.py` finds the k-th score per query row by bisection: `torch.topk`
+  takes k <= 128 on Spyre (torch-spyre#5854). Every reduction over the walk is a
+  `for_each_tile` loop, so a declared page count serves every walk length. The count is
+  carried in fp16 as a multiple of 512 plus a remainder: the device's DLFloat16 holds
+  integers exactly only up to 1024, and an fp32 carry sums wrongly.
+
 ## Encoder / embedding models: compile shape axes
 
 The body always runs at `R` rows. Attention adds one rectangle per declared length on the

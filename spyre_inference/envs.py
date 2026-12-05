@@ -63,8 +63,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     #    installed by the opt-in triton-cpu dependency group)
     "SPYRE_MRV2_KERNELS": lambda: os.getenv("SPYRE_MRV2_KERNELS") or "host",
     # Granularity of the decoder's torch.compile graph:
-    #  - "block": compile one transformer block at a time (default)
-    #  - "model": compile the whole model as a single graph
+    #  - "block" or "1": compile one transformer block at a time (default)
+    #  - "model" or "-1": compile the whole model as a single graph
+    #  - N >= 2: compile runs of N consecutive blocks, each run as one graph shared by
+    #    all equal runs. Fewer graph boundaries cut host time per step; compile time
+    #    grows about N-fold. Not used with speculative decoding (falls back to "block").
     "SPYRE_COMPILE_GRANULARITY": lambda: os.getenv("SPYRE_COMPILE_GRANULARITY") or "block",
     # What to do when a model block, attention kernel or the lm_head compiles *after*
     # warmup, which costs a full Inductor compile mid-request:

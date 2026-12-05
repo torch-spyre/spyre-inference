@@ -20,7 +20,9 @@ spec:
   default_environment: spyre-1card
   visibility: public
   groupings:
-    - {name: tier, ordered: true, cardinality: one, values: [sanity, core, extended]}
+    # `ondemand` is ordered last, so `at_most: extended` excludes the long
+    # parity sweeps while `eq: ondemand` selects exactly them.
+    - {name: tier, ordered: true, cardinality: one, values: [sanity, core, extended, ondemand]}
     - {name: suite, ordered: false, cardinality: many}
   # A one-card and a four-card run of the same benchmark are different series, not noise in one.
   series_labels: [env.label.device.count]
@@ -38,32 +40,73 @@ spec:
           run:
             command: [make, bench-case, "CASE={case}", "BENCH_TYPES={case.flags.bench_type}", "RESULTS_DIR={raw_repeat_dir}"]
       slots:
-          decoder_latency:
-            - {name: latency_granite33-8b_tp1_in64_out64, system: granite-3.3-8b-instruct-tp1, tier: core, environment: spyre-1card, est_hours: 0.25, input_len: 64, output_len: 64}
-            - {name: latency_granite8b_tp1_in64_out64, system: micro-g3.3-8b-instruct-1b-tp1, tier: sanity, environment: spyre-1card, est_hours: 0.25, input_len: 64, output_len: 64}
-          decoder_throughput:
-            - {name: throughput_granite33-8b_tp1_in64_out64, system: granite-3.3-8b-instruct-tp1, tier: core, environment: spyre-1card, est_hours: 0.25, input_len: 64, output_len: 64, prompts: 16}
-            - {name: throughput_granite8b_tp1_in64_out64, system: micro-g3.3-8b-instruct-1b-tp1, tier: sanity, environment: spyre-1card, est_hours: 0.25, input_len: 64, output_len: 64, prompts: 16}
-          decoder_serve_cics:
-            - {name: serve_gemma4-26b-a4b_tp1_cics, system: gemma-4-26b-a4b-tp1, tier: extended, environment: spyre-1card, est_hours: 0.5}
-            - {name: serve_gemma4-26b-a4b_tp4_cics, system: gemma-4-26b-a4b-tp4, tier: extended, environment: spyre-4card, est_hours: 0.5}
-            - {name: serve_granite33-8b_tp1_cics, system: granite-3.3-8b-instruct-tp1, tier: core, environment: spyre-1card, est_hours: 0.5}
-            - {name: serve_granite33-8b_tp4_cics, system: granite-3.3-8b-instruct-tp4, tier: core, environment: spyre-4card, est_hours: 0.5}
-            - {name: serve_granite41-8b_tp1_cics, system: granite-4.1-8b-tp1, tier: core, environment: spyre-1card, est_hours: 0.5}
-            - {name: serve_granite41-8b_tp4_cics, system: granite-4.1-8b-tp4, tier: core, environment: spyre-4card, est_hours: 0.5}
-          decoder_serve_aiops:
-            - {name: serve_granite33-8b-fp8_tp4_aiops, system: granite-3.3-8b-instruct-fp8-tp4, tier: extended, environment: spyre-4card, est_hours: 0.5}
-            - {name: serve_granite41-8b-fp8_tp4_aiops, system: granite-4.1-8b-fp8-tp4, tier: extended, environment: spyre-4card, est_hours: 0.5}
-          pooling_serve:
-            - {name: serve_all-roberta-large-v1_tp1_in64, system: all-roberta-large-v1-tp1, tier: extended, environment: spyre-1card, est_hours: 0.5, endpoint: "/v1/embeddings", input_len: 256, id_input_len: 64}
-            - {name: serve_bge-reranker-large_tp1_in64, system: bge-reranker-large-tp1, tier: extended, environment: spyre-1card, est_hours: 0.5, endpoint: "/rerank", input_len: 512, id_input_len: 64}
-            - {name: serve_bge-reranker-v2-m3_tp1_in64, system: bge-reranker-v2-m3-tp1, tier: extended, environment: spyre-1card, est_hours: 0.5, endpoint: "/rerank", input_len: 512, id_input_len: 64}
-            - {name: serve_granite-embedding-125m-english_tp1_in64, system: granite-embedding-125m-english-tp1, tier: extended, environment: spyre-1card, est_hours: 0.5, endpoint: "/v1/embeddings", input_len: 512, id_input_len: 64}
-            - {name: serve_granite-embedding-278m-multilingual_tp1_in64, system: granite-embedding-278m-multilingual-tp1, tier: extended, environment: spyre-1card, est_hours: 0.5, endpoint: "/v1/embeddings", input_len: 512, id_input_len: 64}
-            - {name: serve_multilingual-e5-large_tp1_in64, system: multilingual-e5-large-tp1, tier: extended, environment: spyre-1card, est_hours: 0.5, endpoint: "/v1/embeddings", input_len: 512, id_input_len: 64}
-          multimodal_serve:
-            - {name: serve_gemma4-26b-a4b-it_tp4_mm_random, system: gemma-4-26b-a4b-it-tp4, tier: extended, environment: spyre-4card, est_hours: 0.5, input_len: 8192, output_len: 128}
-            - {name: serve_ministral3-14b_tp4_mm_random, system: ministral-3-14b-instruct-bf16-tp4, tier: extended, environment: spyre-4card, est_hours: 0.5, input_len: 8192, output_len: 128}
+        decoder_latency:
+          - {name: latency_granite33-8b_tp1_in64_out64, system: granite-3.3-8b-instruct-tp1, tier: core, environment: spyre-1card, est_hours: 0.25, input_len: 64, output_len: 64}
+          - {name: latency_granite8b_tp1_in64_out64, system: micro-g3.3-8b-instruct-1b-tp1, tier: sanity, environment: spyre-1card, est_hours: 0.25, input_len: 64, output_len: 64}
+        decoder_serve_aiops:
+          - {name: serve_gemma4-26b-a4b-it_tp4_aiops, system: gemma-4-26b-a4b-it-tp4, tier: extended, environment: spyre-4card, est_hours: 0.5, concurrency: 5, requests: 200}
+          - {name: serve_gemma4-26b-a4b_tp4_aiops, system: gemma-4-26b-a4b-tp4, tier: extended, environment: spyre-4card, est_hours: 0.5, concurrency: 5, requests: 200}
+          - {name: serve_granite33-8b-fp8_tp4_aiops, system: granite-3.3-8b-instruct-fp8-tp4, tier: extended, environment: spyre-4card, est_hours: 0.5, concurrency: 4, requests: 50}
+          - {name: serve_granite41-8b-fp8_tp4_aiops, system: granite-4.1-8b-fp8-tp4, tier: extended, environment: spyre-4card, est_hours: 0.5, concurrency: 4, requests: 50}
+          - {name: serve_granite41-8b_tp4_aiops, system: granite-4.1-8b-tp4, tier: extended, environment: spyre-4card, est_hours: 0.5, concurrency: 5, requests: 200}
+          - {name: serve_granite42-8b-fp8_tp4_aiops, system: granite-4.2-8b-fp8-tp4, tier: extended, environment: spyre-4card, est_hours: 0.5, concurrency: 5, requests: 200}
+          - {name: serve_granite42-8b_tp4_aiops, system: granite-4.2-8b-tp4, tier: ondemand, environment: spyre-4card, est_hours: 0.5, concurrency: 5, requests: 200}
+          - {name: serve_llama31-8b_tp4_aiops, system: llama-3.1-8b-instruct-tp4, tier: extended, environment: spyre-4card, est_hours: 0.5, concurrency: 5, requests: 200}
+          - {name: serve_ministral3-14b_tp4_aiops, system: ministral-3-14b-instruct-bf16-tp4, tier: extended, environment: spyre-4card, est_hours: 0.5, concurrency: 5, requests: 200}
+          - {name: serve_mistral-small32-24b_tp4_aiops, system: mistral-small-3.2-24b-instruct-tp4, tier: extended, environment: spyre-4card, est_hours: 0.5, concurrency: 5, requests: 200}
+        decoder_serve_all_sequences:
+          - {name: serve_granite41-8b-fp8_tp4_all, system: granite-4.1-8b-fp8-tp4, tier: ondemand, environment: spyre-4card, est_hours: 0.5, concurrency: 5, requests: 200}
+          - {name: serve_granite41-8b_tp4_all, system: granite-4.1-8b-tp4, tier: ondemand, environment: spyre-4card, est_hours: 0.5, concurrency: 5, requests: 200}
+          - {name: serve_granite42-8b-fp8_tp4_all, system: granite-4.2-8b-fp8-tp4, tier: ondemand, environment: spyre-4card, est_hours: 0.5, concurrency: 5, requests: 200}
+          - {name: serve_granite42-8b_tp4_all, system: granite-4.2-8b-tp4, tier: ondemand, environment: spyre-4card, est_hours: 0.5, concurrency: 5, requests: 200}
+          - {name: serve_llama31-8b_tp4_all, system: llama-3.1-8b-instruct-tp4, tier: ondemand, environment: spyre-4card, est_hours: 0.5, concurrency: 5, requests: 200}
+        decoder_serve_cics:
+          - {name: serve_gemma4-26b-a4b_tp1_cics, system: gemma-4-26b-a4b-tp1, tier: extended, environment: spyre-1card, est_hours: 0.5, concurrency: 4, requests: 50}
+          - {name: serve_gemma4-26b-a4b_tp4_cics, system: gemma-4-26b-a4b-tp4, tier: extended, environment: spyre-4card, est_hours: 0.5, concurrency: 4, requests: 50}
+          - {name: serve_granite33-8b_tp1_cics, system: granite-3.3-8b-instruct-tp1, tier: core, environment: spyre-1card, est_hours: 0.5, concurrency: 4, requests: 100}
+          - {name: serve_granite33-8b_tp4_cics, system: granite-3.3-8b-instruct-tp4, tier: core, environment: spyre-4card, est_hours: 0.5, concurrency: 4, requests: 100}
+          - {name: serve_granite41-8b-fp8_tp4_cics, system: granite-4.1-8b-fp8-tp4, tier: ondemand, environment: spyre-4card, est_hours: 0.5, concurrency: 5, requests: 200}
+          - {name: serve_granite41-8b_tp1_cics, system: granite-4.1-8b-tp1, tier: core, environment: spyre-1card, est_hours: 0.5, concurrency: 4, requests: 100}
+          - {name: serve_granite41-8b_tp4_cics, system: granite-4.1-8b-tp4, tier: core, environment: spyre-4card, est_hours: 0.5, concurrency: 4, requests: 100}
+          - {name: serve_granite42-8b-fp8_tp4_cics, system: granite-4.2-8b-fp8-tp4, tier: ondemand, environment: spyre-4card, est_hours: 0.5, concurrency: 5, requests: 200}
+          - {name: serve_granite42-8b_tp4_cics, system: granite-4.2-8b-tp4, tier: ondemand, environment: spyre-4card, est_hours: 0.5, concurrency: 5, requests: 200}
+          - {name: serve_llama31-8b_tp4_cics, system: llama-3.1-8b-instruct-tp4, tier: ondemand, environment: spyre-4card, est_hours: 0.5, concurrency: 5, requests: 200}
+        decoder_serve_db2:
+          - {name: serve_granite41-8b-fp8_tp4_db2, system: granite-4.1-8b-fp8-tp4, tier: ondemand, environment: spyre-4card, est_hours: 0.5, concurrency: 5, requests: 200}
+          - {name: serve_granite41-8b_tp4_db2, system: granite-4.1-8b-tp4, tier: ondemand, environment: spyre-4card, est_hours: 0.5, concurrency: 5, requests: 200}
+          - {name: serve_granite42-8b-fp8_tp4_db2, system: granite-4.2-8b-fp8-tp4, tier: ondemand, environment: spyre-4card, est_hours: 0.5, concurrency: 5, requests: 200}
+          - {name: serve_granite42-8b_tp4_db2, system: granite-4.2-8b-tp4, tier: ondemand, environment: spyre-4card, est_hours: 0.5, concurrency: 5, requests: 200}
+          - {name: serve_llama31-8b_tp4_db2, system: llama-3.1-8b-instruct-tp4, tier: ondemand, environment: spyre-4card, est_hours: 0.5, concurrency: 5, requests: 200}
+        decoder_serve_ims:
+          - {name: serve_granite41-8b-fp8_tp4_ims, system: granite-4.1-8b-fp8-tp4, tier: ondemand, environment: spyre-4card, est_hours: 0.5, concurrency: 5, requests: 200}
+          - {name: serve_granite41-8b_tp4_ims, system: granite-4.1-8b-tp4, tier: ondemand, environment: spyre-4card, est_hours: 0.5, concurrency: 5, requests: 200}
+          - {name: serve_granite42-8b-fp8_tp4_ims, system: granite-4.2-8b-fp8-tp4, tier: ondemand, environment: spyre-4card, est_hours: 0.5, concurrency: 5, requests: 200}
+          - {name: serve_granite42-8b_tp4_ims, system: granite-4.2-8b-tp4, tier: ondemand, environment: spyre-4card, est_hours: 0.5, concurrency: 5, requests: 200}
+          - {name: serve_llama31-8b_tp4_ims, system: llama-3.1-8b-instruct-tp4, tier: ondemand, environment: spyre-4card, est_hours: 0.5, concurrency: 5, requests: 200}
+        decoder_serve_tls:
+          - {name: serve_granite41-8b-fp8_tp4_tls, system: granite-4.1-8b-fp8-tp4, tier: ondemand, environment: spyre-4card, est_hours: 0.5, concurrency: 5, requests: 200}
+          - {name: serve_granite41-8b_tp4_tls, system: granite-4.1-8b-tp4, tier: ondemand, environment: spyre-4card, est_hours: 0.5, concurrency: 5, requests: 200}
+          - {name: serve_granite42-8b-fp8_tp4_tls, system: granite-4.2-8b-fp8-tp4, tier: ondemand, environment: spyre-4card, est_hours: 0.5, concurrency: 5, requests: 200}
+          - {name: serve_granite42-8b_tp4_tls, system: granite-4.2-8b-tp4, tier: ondemand, environment: spyre-4card, est_hours: 0.5, concurrency: 5, requests: 200}
+          - {name: serve_llama31-8b_tp4_tls, system: llama-3.1-8b-instruct-tp4, tier: ondemand, environment: spyre-4card, est_hours: 0.5, concurrency: 5, requests: 200}
+        decoder_throughput:
+          - {name: throughput_granite33-8b_tp1_in64_out64, system: granite-3.3-8b-instruct-tp1, tier: core, environment: spyre-1card, est_hours: 0.25, input_len: 64, output_len: 64, prompts: 16}
+          - {name: throughput_granite8b_tp1_in64_out64, system: micro-g3.3-8b-instruct-1b-tp1, tier: sanity, environment: spyre-1card, est_hours: 0.25, input_len: 64, output_len: 64, prompts: 16}
+        multimodal_serve:
+          - {name: serve_gemma4-26b-a4b-it_tp4_mm_random, system: gemma-4-26b-a4b-it-tp4, tier: extended, environment: spyre-4card, est_hours: 0.5, concurrency: 4, requests: 200, input_len: 8192, output_len: 128}
+          - {name: serve_ministral3-14b_tp4_mm_random, system: ministral-3-14b-instruct-bf16-tp4, tier: extended, environment: spyre-4card, est_hours: 0.5, concurrency: 4, requests: 200, input_len: 8192, output_len: 128}
+        multimodal_serve_vision:
+          - {name: serve_gemma4-26b-a4b-it_tp4_vision, system: gemma-4-26b-a4b-it-tp4, tier: extended, environment: spyre-4card, est_hours: 0.5, concurrency: 4, requests: 166, output_len: 256}
+          - {name: serve_gemma4-26b-a4b_tp4_vision, system: gemma-4-26b-a4b-tp4, tier: extended, environment: spyre-4card, est_hours: 0.5, concurrency: 4, requests: 166, output_len: 256}
+          - {name: serve_ministral3-14b_tp4_vision, system: ministral-3-14b-instruct-bf16-tp4, tier: extended, environment: spyre-4card, est_hours: 0.5, concurrency: 4, requests: 166, output_len: 256}
+          - {name: serve_mistral-small32-24b_tp4_vision, system: mistral-small-3.2-24b-instruct-tp4, tier: extended, environment: spyre-4card, est_hours: 0.5, concurrency: 4, requests: 166, output_len: 256}
+        pooling_serve:
+          - {name: serve_all-roberta-large-v1_tp1_in64, system: all-roberta-large-v1-tp1, tier: extended, environment: spyre-1card, est_hours: 0.5, endpoint: "/v1/embeddings", input_len: 256, id_input_len: 64}
+          - {name: serve_bge-reranker-large_tp1_in64, system: bge-reranker-large-tp1, tier: extended, environment: spyre-1card, est_hours: 0.5, endpoint: "/rerank", input_len: 512, id_input_len: 64}
+          - {name: serve_bge-reranker-v2-m3_tp1_in64, system: bge-reranker-v2-m3-tp1, tier: extended, environment: spyre-1card, est_hours: 0.5, endpoint: "/rerank", input_len: 512, id_input_len: 64}
+          - {name: serve_granite-embedding-125m-english_tp1_in64, system: granite-embedding-125m-english-tp1, tier: extended, environment: spyre-1card, est_hours: 0.5, endpoint: "/v1/embeddings", input_len: 512, id_input_len: 64}
+          - {name: serve_granite-embedding-278m-multilingual_tp1_in64, system: granite-embedding-278m-multilingual-tp1, tier: extended, environment: spyre-1card, est_hours: 0.5, endpoint: "/v1/embeddings", input_len: 512, id_input_len: 64}
+          - {name: serve_multilingual-e5-large_tp1_in64, system: multilingual-e5-large-tp1, tier: extended, environment: spyre-1card, est_hours: 0.5, endpoint: "/v1/embeddings", input_len: 512, id_input_len: 64}
 ---
 # The Selections the scheduled legs name. Cadence is not declared here: a Selection says what to
 # run, and the job that invokes it says when (its `purpose` is recorded on the rows).
@@ -88,6 +131,12 @@ spec:
 ---
 apiVersion: bench/v1alpha1
 kind: Selection
-metadata: {name: weekly-full, description: "every declared case, including the quantized, MoE, pooling and image ones"}
+metadata: {name: weekly-full, description: "every scheduled case up to tier extended: quantized, MoE, pooling and image"}
 spec:
   selector: {types: [perf], groupings: {tier: {at_most: extended}}}
+---
+apiVersion: bench/v1alpha1
+kind: Selection
+metadata: {name: parity-serving, description: "every on-demand case: the long-context TP4 serving comparisons"}
+spec:
+  selector: {types: [perf], groupings: {tier: {eq: ondemand}}}

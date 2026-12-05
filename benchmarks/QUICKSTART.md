@@ -12,7 +12,7 @@ serving are the same measurements for anything that serves a model.
 | File | What it holds |
 |---|---|
 | `project.yaml` | which bundles we adopt, the command that runs a case, the ingest identity, and one row per case |
-| `systems.yaml` | the 17 Systems: a model, its precision, its card count |
+| `systems.yaml` | the 21 Systems: a model, its precision, its card count |
 | `tools/check_identity_ids.py` | checks every case's stored id against the ingest's own derivation |
 | `tools/report.py` | renders one HTML comparison of several legs of results |
 
@@ -35,7 +35,7 @@ No device needed:
 
 ```bash
 make bench-validate                       # is the catalog valid?
-make bench-list                           # all 20 cases, with their stored ids
+make bench-list                           # all 56 cases, with their stored ids
 make bench-explain CASE=latency_granite8b_tp1_in64_out64
 make bench-check-ids                      # do our ids match what the ingest writes?
 ```
@@ -61,7 +61,8 @@ scheduled run can be told from an ad-hoc one.
 | `smoke` | 1 | a fast signal that needs no long compile |
 | `nightly-f1` | 8 | **nightly** — the offline pair plus the granite trace replays |
 | `perf-core` | 8 | the default perf set across every suite |
-| `weekly-full` | 20 | **weekly** — every declared case, including quantized, MoE, pooling and image |
+| `weekly-full` | 31 | **weekly** — up to tier `extended`: quantized, MoE, pooling, image |
+| `parity-serving` | 25 | **on-demand** — the long-context TP4 serving comparisons |
 
 ```bash
 make bench-plan BENCH_SELECTION=nightly-f1  BENCH_PURPOSE=nightly   # what tonight would run
@@ -85,9 +86,9 @@ measures:
 |---|---|
 | `decoder_latency` | one batch end to end |
 | `decoder_throughput` | an offline batch |
-| `decoder_serve_cics`, `decoder_serve_aiops` | replay of that trace against a server |
+| `decoder_serve_cics`, `_aiops`, `_db2`, `_ims`, `_tls`, `_all_sequences` | replay of that trace against a server |
 | `pooling_serve` | embedding or reranker requests |
-| `multimodal_serve` | image-and-text requests |
+| `multimodal_serve`, `multimodal_serve_vision` | image-and-text requests |
 
 Then:
 

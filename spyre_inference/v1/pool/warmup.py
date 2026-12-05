@@ -23,17 +23,13 @@ from vllm.pooling_params import PoolingParams
 from vllm.tasks import PoolingTask
 from vllm.v1.pool.metadata import PoolingMetadata, PoolingStates
 
-from spyre_inference.custom_ops.utils import convert
 from spyre_inference.v1.pool.spyre_pooler import (
     SpyreAllPool,
     SpyreClassifierLinear,
     SpyreEmbeddingPoolerHead,
-    SpyreMeanPool,
     SpyreRobertaClassificationHead,
     SpyreTokenPooler,
     _iter_modules,
-    _mean_pool_grid_reduce,
-    _mean_pool_row_mask_mul,
     select_rows,
 )
 
@@ -82,7 +78,6 @@ def dummy_pooling_metadata(
 def warm_pooler_row_widths(
     pooler: nn.Module,
     hidden_states: torch.Tensor,
-    rectangles: list[tuple[int, int]],
     max_num_seqs: int,
 ) -> None:
     """Compile the pooler's row gather at every row count serving can present.
@@ -95,14 +90,11 @@ def warm_pooler_row_widths(
     to a power of two (``pad_row_count_to_bucket``), so this sweep is short.
 
     ``SpyreSequencePooler`` trims only after the classifier/embed head, so the head
-    sees these same bucket widths and is warmed at each. ``SpyreMeanPool``'s
-    rectangle reduce specializes on ``(extent, rows)`` and is warmed per declared
-    rectangle.
+    sees these same bucket widths and is warmed at each.
     """
     rows = hidden_states.shape[0]
     # poolers_by_task is a plain dict; nn.Module.modules() doesn't descend into it.
     pooler_modules = list(_iter_modules(pooler))
-    mean_pooling = any(isinstance(m, SpyreMeanPool) for m in pooler_modules)
     classifier_types = SpyreRobertaClassificationHead | SpyreClassifierLinear
     classifier_heads = [
         m for m in pooler_modules if isinstance(getattr(m, "classifier", None), classifier_types)
@@ -113,17 +105,7 @@ def warm_pooler_row_widths(
     # 6 sequences round up to 8 rows, so stopping at the limit misses that width.
     limit = 1 << max(0, max_num_seqs - 1).bit_length()
     widths = [1 << i for i in range(limit.bit_length()) if 1 << i <= rows]
-    # MEAN on a rectangle reduces its first min(bucket, lanes) lanes; a grid with a
-    # non-power-of-two lane count hands the head that count instead of the bucket.
-    grid_shapes: set[tuple[int, int]] = set()
-    if mean_pooling:
-        grid_shapes = {
-            (extent, min(width, lanes))
-            for extent, lanes in rectangles
-            if extent * lanes == rows
-            for width in widths
-        }
-    for width in sorted(set(widths) | {lanes for _, lanes in grid_shapes}):
+    for width in widths:
         pooled = select_rows(hidden_states, torch.zeros(width, dtype=torch.int64))
         for head in classifier_heads:
             logits = head.classifier(pooled)
@@ -133,13 +115,6 @@ def warm_pooler_row_widths(
             embeddings = head.projector(pooled) if head.projector is not None else pooled
             if head.activation is not None:
                 head.activation(embeddings)
-    if grid_shapes:
-        device = hidden_states.device
-        mask = convert(torch.zeros(rows, 1, dtype=torch.float16), device)
-        prod = _mean_pool_row_mask_mul(hidden_states, mask).clone()
-        for extent, lanes in grid_shapes:
-            lens = convert(torch.ones(lanes, 1, dtype=torch.float32), device)
-            _mean_pool_grid_reduce(prod, lens, extent)
     for token_pooler in token_poolers:
         warm_token_pool_widths(token_pooler, hidden_states)
 

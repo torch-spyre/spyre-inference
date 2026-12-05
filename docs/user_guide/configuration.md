@@ -87,6 +87,20 @@ needs chunked MM input, so `--disable-chunked-mm-input` with it fails at startup
 Raising the engine-wide `--mm-processor-kwargs '{"max_soft_tokens": 560}'` instead makes
 every image that size.
 
+## Default batch size
+
+An unset `--max-num-seqs` comes from vLLM's own table of memory tiers per usage context,
+on a Spyre card's 96 GiB rather than the host's RAM, capped at 32. That gives 32 for `LLM`
+and `vllm serve` alike. `--performance-mode throughput` doubles it, and any other entry point
+gets vLLM's own default of 128. A pooling model instead defaults to 32, one request per
+64-row tile of its 2048-row body (see below).
+
+The cap keeps decode on the shared-slot kernels described below, which run every batch of up
+to 32 sequences (64 for most layer groups) in one kernel. Larger batches run per-bucket
+kernels that are far slower per step: granite-4.2-8b at TP1 ran its decode steps about ten
+times slower above 64 running sequences than at 38. Pass a larger `--max-num-seqs` only after
+measuring it on your model.
+
 ## Decoder compile buckets
 
 The body pads the packed token count to the next `compile_sizes` bucket, and warmup
@@ -107,61 +121,42 @@ auxiliary hidden-state outputs, and in the V2 model runner.
 ## Encoder / pooling compile buckets
 
 Spyre compile is on by default (`STOCK_TORCH_COMPILE`, `dynamic=False`). Pass
-`--enforce-eager` to disable it.
+`--enforce-eager` to disable it; the bodies and attention kernels below apply either way.
 
-Everything derives from one number, `R` — the token budget. It is
-`--max-num-batched-tokens`, capped at 2048 (the measured throughput argmax across
-pooling models), floored at `--max-model-len` rounded up to a power-of-two multiple of
-64, and capped again at what `--max-num-seqs` sequences of that length could carry, then
-floored to a whole multiple of it so that every length divides `R`. `--max-num-seqs` is
-then lowered to `R / 64` if it was higher, since no batch wider than that fits.
+A pooling step runs on a *body*, a fixed row count that its packed requests pad to. Every
+request starts on a 64-row *tile* boundary of the body, so it takes its length rounded up
+to whole tiles, and the rows after the last request are padding.
 
-- **Body** (Linear / LN): one shape, `R` rows. Every pooling step pads to it.
-  Fixing it is what keeps the attention kernels keyed on sequence shapes alone.
-- **Lengths**: powers of two from 64 (one Spyre stick) up to `--max-model-len`, rounded
-  up to a power-of-two multiple of 64. Every length is then `64 * 2^k`, so each divides
-  `R` and each rectangle covers the body exactly. `SPYRE_ATTN_QUERY_BUCKETS` overrides the
-  ladder, rounded the same way.
-- **Attention, rectangular path**: for each length `L`, one rectangle `B = R / L`. The
-  runner pads every sequence to `L` and the batch to `B`, so Q/K/V *are* the grid:
-  one reshape, one `F.scaled_dot_product_attention`, one store, no data movement
-  inside the layer. Taken whenever `num_seqs <= B`.
-- **Attention, ragged path**: for a batch too wide for any rectangle, Q/K/V stay
-  packed and requests are split into *groups* — the requests sharing one padded
-  length. Each group is one fused gather/attend/scatter keyed on `(group width,
-  extent)`, so a ragged step makes one kernel call per group rather than per
-  request. Widths are powers of two up to `B`; a wider group is chunked into
-  descending powers of two.
+- **Bodies** (`compile_sizes`): one body when `--max-model-len` fits in 2048 rows. It is
+  `--max-num-batched-tokens` capped at 2048, and at what `--max-num-seqs` sequences of the
+  longest length could carry. A longer model gets one body per power of two from 2048 up
+  to `--max-model-len` (2048, 4096 and 8192 at 8K), and a step pads to the smallest that
+  holds its tokens. A user-set `compile_sizes` is kept, but every entry must be a whole
+  number of tiles.
+- **Batch width**: `--max-num-seqs` defaults to 32 and is lowered to one request per tile
+  of the largest body. The scheduler admits a step's requests only as far as they fit the
+  body on tile boundaries.
+- **Attention, block slots**: every request runs on the decoder's batched decode kernel.
+  The layer cuts Q into 64-row query tiles and K/V into 64-row head-major pages, and one
+  kernel call walks each tile's own request, one page per loop trip, at most 32 tiles per
+  call. The trip count is declared as a range up to the longest request's pages, so a body
+  compiles one such kernel for every batch. A tile reads every page of its request, so a
+  request's attention cost grows with the square of its length: long documents run slower
+  here than the dense SDPA of earlier releases.
 
-With `--max-model-len 512 --max-num-seqs 32 --max-num-batched-tokens 2048` that is
-23 shapes: one body, four rectangles (`(64,32) (128,16) (256,8) (512,4)`, each
-exactly 2048 rows), and 18 group pairs. At `--max-num-seqs 4` the group family is
-empty — no batch that narrow can miss the rectangular path — leaving five shapes.
-Those counts assume the rectangular path is opaque; traced into the block graph (see
-below), each rectangle is a block graph of its own rather than an attention kernel.
-
-The choice is made once per step from the step's metadata, before the forward, and the
-runner counts it in `spyre_encoder_stats` (`rect_steps` / `ragged_steps`). The
-ragged path always runs behind the opaque attention op. When compiled and the head size
-fills whole 64-element sticks, the rectangular path is traced into the block graph
-instead, so each rectangle is its own block graph. In eager mode both paths stay
-opaque, with no block graph; a compiled, unpadded sub-stick head size also keeps
-both paths opaque, sharing one block graph. Pooling models such as granite-30m
-pad their native 32-wide heads to 64 before construction.
-
-Compiled pooling warmup runs one dummy at the body shape. With the rectangular path
-opaque, the first attention call in it traces every declared rectangle and group pair,
-against that call's own tensors (a Spyre tensor's device layout is part of its cache
-key). With it traced in, warmup adds one dummy per rectangle, plus one forced onto the
-ragged path (when any group is reachable) that traces the group pairs. A multimodal
-pooling model (CLIP) also warms its embeddings-to-grid gather once per rectangle body.
-Eager pooling uses one short dummy and always takes the packed path.
+The kernel sits behind the opaque attention op, so a body is one block graph. Warmup runs
+one dummy per body, its attention planned at the most work the body's kernel runs (every
+tile walking the longest request's pages) whatever lengths the dummy batch has. With `--max-model-len 512 --max-num-seqs 32` that is one block graph and one
+attention kernel. A multimodal pooling model (CLIP) also warms its embeddings-to-rows
+gather once per body. The layers need whole 64-element heads and query heads that divide
+over the KV heads; the platform pads sub-stick heads such as granite-30m's to 64 before
+construction.
 
 Example:
 
 ```bash
 vllm serve ibm-granite/granite-embedding-125m-english \
-  --runner pooling --max-num-seqs 4 --max-model-len 512
+  --runner pooling --max-model-len 512
 ```
 
 ## Tuning buckets for padding
@@ -169,8 +164,8 @@ vllm serve ibm-granite/granite-embedding-125m-english \
 Bucketing trades warmup time for per-request padding. A request is padded up to the next
 bucket on each axis and the padding is masked out, so buckets far above your real shapes
 waste compute, while buckets that hug your workload cut that waste but add graphs to
-compile at warmup. Full-attention layers have no KV-length buckets (see below); their query and
-num-sequences buckets each add recorded variants, so keep those lists short.
+compile at warmup. Full-attention layers have no KV-length buckets (see below); their query
+buckets each add recorded variants, so keep that list short.
 
 **Decoder body (packed token count).** Override the defaults with `compile_sizes`; the
 platform clamps `--max-num-batched-tokens` to the largest entry. A decode-heavy run at
@@ -208,18 +203,17 @@ can get slightly slower. At a long `--max-model-len`, a 2048-token bucket can pu
 largest attention variants past torch-spyre's 60 s backend compile limit at warmup, so
 they are left to compile on first use (torch-spyre#5250 makes that limit configurable).
 
-**Attention (query length and batch size).** Set the buckets as comma-separated lists.
-Each is clamped to its limit: entries above `--max-num-batched-tokens` (query) or
-`--max-num-seqs` (num-sequences) are dropped, and the limit is appended if missing, so every
+**Attention (query length).** Set the query buckets as a comma-separated list. Entries
+above `--max-num-batched-tokens` are dropped, and that limit is appended if missing, so every
 schedulable length keeps a bucket.
 
 ```bash
 export SPYRE_ATTN_QUERY_BUCKETS=1,512         # 1 = decode; 512 = prefill chunk
-export SPYRE_ATTN_NUM_SEQS_BUCKETS=1,4,8      # default: powers of two up to --max-num-seqs
 ```
 
-Warmup records one per-sequence kernel per query bucket and one batched-decode kernel per
-num-sequences bucket.
+Warmup records one per-sequence kernel per query bucket. Batched decode's num-sequences
+buckets are not configurable: they are powers of two up to `--max-num-seqs`, and only the
+batches the shared-slot kernels below do not run get a kernel per bucket.
 
 ### One per-sequence kernel for every page count
 

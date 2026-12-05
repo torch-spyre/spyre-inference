@@ -76,12 +76,12 @@ def cap_max_model_len_for_position_offset(model_config: Any) -> None:
     them, so the usable context is ``max_position_embeddings - pad_token_id - 1`` --
     512 for the 514-row table, not the 514 vLLM derives.
 
-    Rectangular padding also indexes the position table. Its extent depends on the
-    selected rectangle; the largest declared extent must fit the usable context.
+    A request's padding to whole tiles also indexes the position table, continuing its
+    positions to the next 64-row boundary, which the aligned usable context still holds.
 
     Called from ``TorchSpyrePlatform.apply_config_platform_defaults`` rather than from
     this module's model classes, which are not imported until load: the cap has to land
-    before the encoder shape tables derive from ``max_model_len`` and before vLLM's
+    before the encoder bodies derive from ``max_model_len`` and before vLLM's
     ``SchedulerConfig`` validation. No-op for every other architecture.
     """
     hf_config = model_config.hf_config
@@ -112,7 +112,7 @@ def offset_host_positions(positions: torch.Tensor, delta: int) -> torch.Tensor:
 
     Python rather than ``aten::add``. This runs on the per-step preprocess path,
     and every extra CPU aten op there lengthens the eager guard chain (#981).
-    The rectangular path adds the same offset inside ``expand_packed_to_encoder_grid``.
+    A laid-out step adds the same offset inside ``expand_packed_to_rows``.
     """
     if delta == 0:
         return positions

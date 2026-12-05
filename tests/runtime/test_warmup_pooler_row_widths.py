@@ -36,7 +36,7 @@ def _swept_widths(monkeypatch, max_num_seqs: int) -> list[int]:
     # No classifier/embed head, so the real-width sweep (which needs one to warm)
     # stays a no-op and only the plain gather below runs.
     warm_pooler_row_widths(
-        torch.nn.Module(), torch.zeros(ROWS, HIDDEN, dtype=torch.float16), [], max_num_seqs
+        torch.nn.Module(), torch.zeros(ROWS, HIDDEN, dtype=torch.float16), max_num_seqs
     )
     return widths
 

@@ -293,8 +293,8 @@ and full attention, giving four. A fresh `num_tokens` bucket then costs one bloc
 rather than a whole-model one. For decoder attention, `num_tokens` is the block graph's
 only shape dependence: kv-cache length and its block-count buckets live inside
 `unified_attention_with_output`, which is opaque to this graph and compiles its own
-kernels (see [Kineto profiling](../user_guide/kineto_profiling.md)). Inline rectangular
-encoder attention also specializes the block graph by rectangle.
+kernels (see [Kineto profiling](../user_guide/kineto_profiling.md)). Encoder attention
+sits behind the same op, so a pooling model compiles one block graph per body.
 
 Depth independence relies on vLLM hoisting the per-layer attention name out of the graph,
 which needs torch >= 2.11 and `VLLM_USE_LAYERNAME=1`. Without it each block bakes in its
@@ -557,7 +557,7 @@ Key constraints:
 - **Query length bucketing**: `[1] + multiples of min(512, max_num_batched_tokens)`
   (consistent tensor shapes for compilation)
 - **Num-sequences bucketing** (batched-decode kernel only): powers of two from 1 to
-  `max_num_seqs` (`SPYRE_ATTN_NUM_SEQS_BUCKETS`); eligible `(num_blocks, num_seqs)` combinations
+  `max_num_seqs`, not configurable; eligible `(num_blocks, num_seqs)` combinations
   are recorded during warmup. With the shared-slot kernels, only the buckets above `E` (64, or
   32 for a wide KV row) sequences are, since those kernels serve every batch of up to `E`
 - **Head size**: Must be a multiple of 64 (128-byte Spyre stick ÷ 2-byte float16)
@@ -573,98 +573,62 @@ Key constraints:
 
 ### Encoder-only attention
 
-Encoder-only (embedding) models take a separate path. For `ENCODER`/`ENCODER_ONLY`
-layers, `TorchSpyrePlatform.get_attn_backend_cls` selects `SpyreEncoderAttentionBackend`
-→ `SpyreEncoderAttentionImpl` (both subclass the decoder backend/impl in
-`spyre_encoder_attn.py`). This path has **no KV cache** — attention is bidirectional over
-the full sequence — so it skips the paged-cache machinery. There is no online-softmax
-loop either: a sequence's whole K/V fits one tensor, so nothing forces the block-wise walk
-the decoder needs.
+For `ENCODER`/`ENCODER_ONLY` layers, `TorchSpyrePlatform.get_attn_backend_cls` selects
+`SpyreEncoderAttentionBackend` → `SpyreEncoderAttentionImpl` (both subclass the decoder
+backend/impl, in `spyre_encoder_attn.py`). There is no KV cache: a step's K/V live for one
+layer call, in staging buffers that every layer shares. Short requests run on the
+decoder's batched decode kernel (`ops/batched_decode.py`), unchanged.
 
-Everything hangs off one number, `R = encoder_budget_rows(...)`: the token budget, capped
-at 2048, floored at `max_model_len` rounded up to a power-of-two multiple of 64, capped at
-what `max_num_seqs` sequences of that length could carry, and finally floored to a whole
-multiple of that longest length — which is what makes every declared length divide `R`. **The pooling body is always `R` rows.** Fixing it
-is what reduces the attention kernels' cache keys to the sequence shapes alone — both
-kernels take the body buffer as an argument, so a varying buffer size would multiply every
-attention graph.
+A pooling step runs on a *body* of `R` rows, one of `compile_sizes` (`encoder_bodies`).
+The platform sets them from `encoder_body_budgets`: one 2048-row body for a model that
+fits, one per power of two up to `max_model_len` past that. The runner lays the step's
+requests out as `EncoderRows`: each starts on a 64-row tile boundary, so request `i` holds
+rows `starts[i] : starts[i] + len[i]`, and the rows after the last request are padding.
+`input_ids`, positions and token types are expanded onto those rows on the host
+(`expand_packed_to_rows`); a multimodal pooling model's `inputs_embeds` (CLIP's) are
+gathered onto them on the device with a host-built row index (`expand_body_to_rows`). CLS
+pooling reads each request's start row; the other poolers compact the rows first
+(`unpad_encoder_rows`).
 
-On top of that one buffer sit two paths over a single power-of-two length ladder
-(`ENCODER_LEN_ALIGNMENT = 64` doubling up to `max_model_len`, rounded up to a power-of-two
-multiple of 64 — the same rounding a request's own extent gets, so the ladder declares
-exactly the extents a request can be assigned):
+The traced forward (`_spyre_encoder_attention_forward`) writes Q as `[N+1, H·64, D]` query
+tiles and K/V as `[N+1, KV, 64, D]` head-major pages into the staging buffers, `N = R/64`,
+with one spare tile past the body (a gather whose index spans its whole source faults,
+torch-spyre#4033). Inductor folds those relayouts into the projection matmuls. The forward
+then calls the opaque `unified_attention_with_output` and turns the output tiles back into
+rows. Inside the op, every request runs on **block slots**: `batched_decode_kernel` in
+per-bucket mode with one slot per query tile, `blocks_per_chunk = 1`, `block_size = 64` and
+`num_queries_per_kv = (H/KV)·64`. Each tile walks its own request's pages with the online
+softmax, one page per loop trip. The trip count is a declared range up to the longest
+request's pages (`_compile_with_dynamic_count`), so one kernel serves every batch the body
+holds. A body over 32 tiles runs in 32-tile groups, each scattered into the output tiles,
+because one call over more slots runs far slower than the groups together. A pad tile reads
+one fully masked page (`finfo.min`, not `-inf`), so its output stays finite. A tile reads
+every page of its request, so a request's K/V reads grow with the square of its length;
+long documents are the slow case of this path.
 
-1. **Rectangular path** — one rectangle per length, `B = R / L`, so a rectangle is exactly the
-   body buffer. The runner pads each sequence to `L` and the batch to `B` in `_preprocess`
-   (host-side integer tensors for `input_ids`; a multimodal pooling model's `inputs_embeds`,
-   CLIP's, are gathered onto the grid on the device with a host-built index, in MRV2's
-   `prepare_inputs_embeds`), so Q/K/V *are* the grid: `_encoder_rect_kernel`
-   reshapes, runs one `F.scaled_dot_product_attention`, and stores — no data movement
-   inside the layer. For packed-order pooling, `unpad_encoder_grid` compacts the grid
-   at a fixed row count so the gather does not specialise per token total. Homogeneous
-   CLS pooling instead reads each sequence's first grid row and skips the gather.
-2. **Ragged path** — for a batch too wide for any rectangle. Q/K/V stay packed and requests
-   are grouped by their own padded extent; `_encoder_fused_kernel` does gather, attend and
-   scatter for one group in a single graph, keyed on `(width, extent)`. Request boundaries
-   ride in int32 row-index tables, so a card never does offset arithmetic on *shapes* —
-   offsets are data. A group wider than the widest declared width is chunked into
-   descending powers of two, so every dispatch lands on a warmed pair.
+`plan_encoder_step` builds the kernel's tables once per step in
+`_build_attention_metadata`, as `attn_metadata.encoder_plan` (`EncoderAttnPlan`). It has
+to run there rather than in `forward`: its H2D conversions would become graph nodes inside
+a traced region. Upstream's scheduler counts tokens, which tile-aligned rows exceed, so
+`TorchSpyreScheduler` admits waiting requests only as far as they fit, rounded up to
+whole tiles, in the body their token count pads to. A causal encoder layer (CLIP's text
+tower) masks within each request's own pages. `install_encoder` refuses a layer whose head
+size is not whole sticks or whose query heads do not divide over its KV heads; pooling
+models such as granite-30m and MiniLM pad their 32-wide heads to 64 before construction.
 
-The runner picks between them once per step in `_build_attention_metadata`, through
-`plan_encoder_step`, and records the choice as the *type* of `attn_metadata.encoder_plan`
-(`EncoderRectPlan` versus a list of `EncoderGroupPlan`). It has to run there rather than
-in `forward`: the builder does a D2H read and H2D conversions, which inside a traced
-region become graph nodes.
-
-The ragged path always stays behind the opaque `unified_attention_with_output`: it
-dispatches once per group, so tracing it in would make the block graph's structure depend on
-the step's group multiset. The rectangular path is traced *into* the block graph instead
-whenever every encoder layer qualifies — attention compiled, and a head size that fills whole
-sticks (`install_encoder` is the only gate). The runner publishes the rectangle's mask
-(`publish_encoder_grid`), and the layer's forward reads `(width, extent)` off that mask's
-shape, so inductor fuses attention with the projections and the FFN. The rectangle then is
-part of the block graph's shape: one block graph per declared rectangle, plus the
-opaque-attention one the ragged path runs. An unpadded 32-wide encoder layer and any eager
-run keep both paths opaque; pooling models such as granite-30m and MiniLM pad their original
-32-wide heads to 64 before construction. Either way path selection is never a branch inside a
-compiled region: it is decided before the forward, and the traced graph only sees the shape
-it was handed.
-
-Three torch-spyre constraints shape the rest: a compile input's `storage_offset` is a
-Dynamo guard (torch-spyre#4449, which closed #3770) and for int32 is still dropped
-outright, so rows are gathered with `index_select` rather than sliced — a slice would
-either recompile per offset or read the wrong rows; there is no on-device `arange` or `full`, so every index and mask
-tensor is host-built and converted separately (one mask for a rectangle, a row table and
-a mask per ragged group); and SDPA's
-decomposition does `amax` then `exp(scores - max)`, which NaNs a fully masked row — hence
-the `finfo.min / 2` mask fill and the single attendable key a batch-pad lane gets.
+There is no on-device `arange` or `full` in torch-spyre, so every page-id table, mask and
+row index is host-built and converted.
 
 ## Encoder / embedding models: compile shape axes
 
-The body always runs at `R` rows. Attention adds one rectangle per declared length on the
-rectangular path and one `(width, extent)` pair per group on the ragged one (a *group* being
-the requests that share one padded extent, attended together in one call). With
-`max_model_len=512`, `max_num_seqs=32` and a 2048-token budget that is four rectangles and
-18 group pairs; at `max_num_seqs=4` the group family is empty, since no batch that narrow can
-miss the rectangular path.
+Each body is one block graph and one block-slot kernel, compiled over the declared trip
+range. With `max_model_len=512`, `max_num_seqs=32` and a 2048-token budget that is one block
+graph and one attention kernel. At 8K context there are three bodies (2048, 4096 and 8192
+rows), each with a block graph and a block-slot kernel.
 
-Where those shapes are compiled depends on whether the rectangular path is traced in (see
-above). Opaque, the body compiles once and each rectangle and group pair is its own attention
-kernel — 23 shapes in the example above. Traced in, each rectangle is instead its own block
-graph, warmed by one dummy run per rectangle (`_warm_encoder_inline_paths`), plus the
-opaque-attention block graph whenever a group is reachable; the 18 group pairs remain
-attention kernels.
-
-<figure markdown="span">
-  ![Encoder target state](encoder-ideal-state.svg){: style="width: 140%; max-width: 1400px; margin-left: -20%" }
-  <figcaption>
-    Encoder / embedding models under <code>STOCK_TORCH_COMPILE</code>, <strong>ragged path
-    only</strong>: attention over the packed list, grouped by each request's padded
-    extent. Predates the rectangular path and the single <code>R</code>-row body, so read the
-    body bucketing and the warmup sweep as historical; the grouping and the row-index
-    tables are still current. Regenerating it needs the <code>d2</code> toolchain.
-  </figcaption>
-</figure>
+Warmup runs one dummy per body. `EncoderOnlyModelState.forced_plan` plans each at the most
+work the body's kernel runs: every tile walking the longest request's pages. The dummy
+batch's own lengths need not land on tile boundaries.
 
 ## Device Placement Strategy
 

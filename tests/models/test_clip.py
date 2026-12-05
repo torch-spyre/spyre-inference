@@ -36,7 +36,11 @@ from spyre_inference.models.clip import (
     has_text_tokens,
     merge_text_and_vision,
 )
-from spyre_inference.v1.attention.backends.spyre_encoder_attn import build_encoder_plan
+from spyre_inference.v1.attention.backends.spyre_encoder_attn import (
+    encoder_body_shapes,
+    plan_encoder_step,
+)
+from spyre_inference.v1.worker.spyre_shape_bucketer import EncoderRows
 
 
 def _fake_engine_args(enable_chunked_prefill=None):
@@ -141,18 +145,17 @@ def test_text_attention_mask_is_causal_whatever_the_runner_passes(
         ),
     )
 
-    plans = build_encoder_plan(
-        metadata,
-        rectangles=(),
-        width_cap_for={},
+    plan = plan_encoder_step(
+        [metadata],
+        shapes=encoder_body_shapes(128, 512),
         device=torch.device("cpu"),
         dtype=torch.float16,
-        batched=False,
     )
-    assert [tuple(p.mask.shape) for p in plans] == [(1, 1, 64, 64)] * 2
-    for plan in plans:
-        assert plan.mask[0, 0, 0, 1] < 0, "query 0 sees key 1"
-        assert plan.mask[0, 0, 1, 0] == 0, "query 1 does not see key 0"
+    (group,) = plan.slot_groups
+    # [chunk, 1, tile, kv, query row, key]: both requests' first tiles are causal.
+    for tile in (0, 1):
+        assert group.mask_by_chunk[0, 0, tile, 0, 0, 1] < 0, "query 0 sees key 1"
+        assert group.mask_by_chunk[0, 0, tile, 0, 1, 0] == 0, "query 1 does not see key 0"
 
 
 def test_text_only_step_runs_text_tower():
@@ -204,9 +207,9 @@ def test_merge_output_keeps_the_standard_device_layout():
     assert out.device_tensor_layout().stride_map == text.device_tensor_layout().stride_map
 
 
-def _align(mask: torch.Tensor, num_tokens: int, grid=None) -> types.SimpleNamespace:
+def _align(mask: torch.Tensor, num_tokens: int, layout=None) -> types.SimpleNamespace:
     model = types.SimpleNamespace(_spyre_mm_token_mask=mask, _spyre_has_text_tokens=True)
-    SpyreCLIPEmbeddingModel.spyre_align_token_mask(model, num_tokens, grid)
+    SpyreCLIPEmbeddingModel.spyre_align_token_mask(model, num_tokens, layout)
     return model
 
 
@@ -222,11 +225,14 @@ def test_a_real_text_row_keeps_the_text_tower():
     assert model._spyre_has_text_tokens is True
 
 
-def test_mask_is_laid_out_like_the_grid():
-    # Packed: text (2 rows), then image (1 row). Grid extent 4: request i starts at 4*i,
-    # so the image row moves from packed row 2 to grid row 4.
-    model = _align(torch.tensor([False, False, True, False]), 3, grid=(4, 2, [2, 1]))
-    expected = torch.tensor([False, False, False, False, True, False, False, False])
+def test_mask_is_laid_out_like_the_body():
+    # Packed: text (2 rows), then image (1 row). Each request starts on a 64-row tile, so
+    # the image row moves from packed row 2 to body row 64.
+    model = _align(
+        torch.tensor([False, False, True, False]), 3, layout=EncoderRows.tiles([2, 1], 128)
+    )
+    expected = torch.zeros(128, dtype=torch.bool)
+    expected[64] = True
     assert torch.equal(model._spyre_mm_token_mask, expected)
 
 

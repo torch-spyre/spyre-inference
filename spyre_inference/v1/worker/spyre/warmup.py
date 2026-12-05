@@ -25,7 +25,7 @@ already-bucketed token counts itself.
 """
 
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast
 
@@ -42,7 +42,6 @@ from spyre_inference.v1.attention.backends.spyre_attn import (
     SpyreAttentionMetadataBuilder,
     allocate_staging_buffers,
 )
-from spyre_inference.v1.attention.backends.spyre_encoder_attn import encoder_inline_active
 from spyre_inference.v1.attention.warmup import record_attention_graphs
 from spyre_inference.v1.core.vision_slices import SpyreVisionSliceConnector
 from spyre_inference.v1.pool import select_rows
@@ -56,7 +55,6 @@ from spyre_inference.v1.worker.spyre.spec_decode import SpyreDFlashSpeculator
 from spyre_inference.v1.worker.spyre_encoder_graph import SpyreEncoderGraphManager
 from spyre_inference.v1.worker.spyre_shape_bucketer import (
     SpyreShapeBucketer,
-    encoder_shape_tables,
     logits_row_buckets,
 )
 
@@ -80,7 +78,7 @@ def plan(runner: "SpyreModelRunnerV2") -> list[DummyCall]:
     max_reqs = runner.max_num_reqs
     is_pooling = runner.is_pooling_model
     bucketer = SpyreShapeBucketer.for_config(runner.vllm_config)
-    if bucketer is None or (is_pooling and runner.model_config.enforce_eager):
+    if bucketer is None:
         sizes = [min(max(16, max_reqs), runner.max_num_tokens)]
     else:
         # Largest first: Inductor's caches benefit from seeing the most complex shape first.
@@ -122,50 +120,20 @@ def _warm_pooling(runner: "SpyreModelRunnerV2", hidden_states: torch.Tensor) -> 
     runner.pooling_runner.dummy_pooler_run(hidden_states)
     if not runner.pooling_on_spyre:
         return
-    rectangles = list(encoder_shape_tables(runner.vllm_config).rectangles)
     pooler = cast(VllmModelForPooling, runner.get_model()).pooler
-    warm_pooler_row_widths(
-        pooler,
-        hidden_states,
-        rectangles,
-        runner.max_num_reqs,
-    )
-    if rectangles:
-        # pool_rows_for's re-compaction gather keeps the buffer's row count.
-        packed = select_rows(hidden_states, torch.zeros(hidden_states.shape[0], dtype=torch.int64))
-        # LAST and token poolers read the re-compacted output, whose layout can differ.
-        warm_pooler_row_widths(pooler, packed, rectangles, runner.max_num_reqs)
-
-
-def _warm_encoder_inline_paths(runner: "SpyreModelRunnerV2", bodies: set[int]) -> None:
-    """One block graph per rectangle of a warmed body, plus the opaque-attention one.
-
-    With attention traced into the block graph, it specialises on the rectangle, so a
-    body-shape dummy only covers whichever rectangle its own batch landed on.
-    """
-    forced_plan = getattr(runner.model_state, "forced_plan", None)
-    if forced_plan is None or not encoder_inline_active():
-        return
-    tables = encoder_shape_tables(runner.vllm_config)
-    for extent, width in sorted(tables.rectangles, reverse=True):
-        if extent * width in bodies:
-            with forced_plan(rect=(extent, width)):
-                _dummy_run(runner, extent * width, skip_attn=False)
-    for body, groups in tables.tier_groups:
-        if groups and body in bodies:
-            with forced_plan(ragged=True):
-                _dummy_run(runner, body, skip_attn=False)
+    warm_pooler_row_widths(pooler, hidden_states, runner.max_num_reqs)
+    # pool_rows_for's re-compaction gather keeps the buffer's row count.
+    packed = select_rows(hidden_states, torch.zeros(hidden_states.shape[0], dtype=torch.int64))
+    # LAST and token poolers read the re-compacted output, whose layout can differ.
+    warm_pooler_row_widths(pooler, packed, runner.max_num_reqs)
 
 
 def _warm_encoder_embed_gather(runner: "SpyreModelRunnerV2", bodies: set[int]) -> None:
-    """prepare_inputs_embeds' grid gather, which no dummy run reaches."""
+    """prepare_inputs_embeds' layout gather, which no dummy run reaches."""
     if not runner.supports_mm_inputs:
         return
-    rects = {
-        extent * width for extent, width in encoder_shape_tables(runner.vllm_config).rectangles
-    }
     buffer = runner.model_state.encoder_runner.inputs_embeds
-    for rows in sorted(rects & bodies):
+    for rows in sorted(bodies):
         buffer[:rows].copy_(select_rows(buffer[:rows], torch.zeros(rows, dtype=torch.int64)))
 
 
@@ -291,12 +259,19 @@ def run(runner: "SpyreModelRunnerV2") -> None:
             bucketer.bucket_sizes, runner.max_num_reqs, runner.num_speculative_steps
         )
     )
+    # One encoder dummy per body warms its block graph and its attention kernel: neither
+    # depends on the batch. Forced to the most work the body's kernels run, whatever
+    # lengths the dummy batch has, which need not fit on tile boundaries.
+    forced_plan = (
+        None if runner.pooling_runner is None else getattr(runner.model_state, "forced_plan", None)
+    )
     with _set_spyre_compilation_settings(runner.vllm_config), torch.inference_mode():
         widest = None
         for call in calls:
-            hidden_states, sample_hidden_states = _dummy_run(
-                runner, call.num_tokens, call.skip_attn
-            )
+            with forced_plan() if forced_plan is not None else nullcontext():
+                hidden_states, sample_hidden_states = _dummy_run(
+                    runner, call.num_tokens, call.skip_attn
+                )
             if runner.pooling_runner is not None:
                 _warm_pooling(runner, hidden_states)
                 continue
@@ -307,8 +282,7 @@ def run(runner: "SpyreModelRunnerV2") -> None:
                 widest = sample_hidden_states
         if isinstance(runner.speculator, SpyreDFlashSpeculator):
             runner.speculator.warm_draft_batches()
-        if runner.pooling_runner is not None and not runner.model_config.enforce_eager:
-            _warm_encoder_inline_paths(runner, {c.num_tokens for c in calls})
+        if runner.pooling_runner is not None:
             _warm_encoder_embed_gather(runner, {c.num_tokens for c in calls})
         if not runner.model_config.enforce_eager:
             _warm_multimodal(runner, [c.num_tokens for c in calls])

@@ -19,7 +19,8 @@ What the benchmarks depend on and a typo would silently break: tests merge over
 SPYRE_DEVICES/AIU_WORLD_SIZE and server_health_timeout drives
 VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS, the bench side inherits the server's model,
 `dataset-path` expands from the environment, and a selected test whose dataset is
-absent aborts the run instead of being skipped.
+absent aborts the run instead of being skipped. A run whose log shows a CPU
+fallback carries that beside its result, and fails only when asked to.
 
 All checked-in configs are loaded as-is at the end, so a config edit that
 breaks these invariants fails here.
@@ -307,6 +308,43 @@ def test_missing_dataset_of_a_deselected_test_is_not_fatal(monkeypatch, tmp_path
 
     assert runner._select_configs([config], {"other-model"}, set()) == []
     assert runner._select_configs([config], set(), {4}) == []
+
+
+# ── --tests: selecting one case by name, for a caller that runs them one at a time ──
+
+
+def _named(test_name: str) -> dict:
+    config = {
+        "test_name": test_name,
+        "parameters": {"model": "ibm-granite/x", "tensor_parallel_size": 1},
+    }
+    runner._derive_config(config)
+    return config
+
+
+def test_tests_filter_selects_only_the_named_case():
+    configs = [_named("latency_a_tp1_in64_out64"), _named("latency_b_tp1_in64_out64")]
+
+    selected = runner._select_configs(configs, set(), set(), {"latency_b_tp1_in64_out64"})
+
+    assert [c["test_name"] for c in selected] == ["latency_b_tp1_in64_out64"]
+
+
+def test_tests_filter_matches_case_insensitively():
+    """A stored benchmark name hashes case-insensitively, so a caller may spell a case in lower
+    case while the config spells the model `granite8B`."""
+    configs = [_named("latency_granite8B_tp1_in64_out64")]
+
+    selected = runner._select_configs(configs, set(), set(), {"latency_granite8b_tp1_in64_out64"})
+
+    assert [c["test_name"] for c in selected] == ["latency_granite8B_tp1_in64_out64"]
+
+
+@pytest.mark.parametrize("tests", [None, set()])
+def test_no_tests_filter_keeps_every_config(tests):
+    configs = [_named("latency_a_tp1_in64_out64"), _named("latency_b_tp1_in64_out64")]
+
+    assert len(runner._select_configs(configs, set(), set(), tests)) == 2
 
 
 # ── vision dataset: server_parameters expansion and archive defaults ──
@@ -1043,3 +1081,48 @@ def test_cache_counts_are_the_max_across_workers():
         "Compile cache: fxgraph 0 hit 0 miss, aotautograd 0 hit 0 miss, spyre kernel 0 hit 0 miss"
     )
     assert runner.cache_state(runner.parse_cache_counts(no_lookup)) == "unknown"
+
+
+def test_fallbacks_are_recorded_beside_the_result(tmp_path):
+    (tmp_path / "t.json").write_text(json.dumps({"output_throughput": 1.5}))
+    (tmp_path / "t.log").write_text(
+        "FallbackWarning: aten.cos.default is falling back to cpu\n"
+        "FallbackWarning: conversion from torch.int64 to torch.float32 is falling back\n"
+        "FallbackWarning: aten.cos.default is falling back to cpu\n"
+    )
+
+    assert runner.add_fallbacks("t", tmp_path, tmp_path / "t.log") is None
+
+    data = json.loads((tmp_path / "t.json").read_text())
+    assert data["spyre_fallbacks"]["count"] == 3
+    assert data["spyre_fallbacks"]["ops"] == [
+        "aten.cos.default",
+        "torch.int64->torch.float32",
+    ]
+    assert data["output_throughput"] == 1.5
+
+
+def test_a_clean_run_records_no_fallbacks(tmp_path):
+    (tmp_path / "t.json").write_text("{}")
+    (tmp_path / "t.log").write_text("Application startup complete\n")
+
+    assert runner.add_fallbacks("t", tmp_path, tmp_path / "t.log") is None
+    assert json.loads((tmp_path / "t.json").read_text())["spyre_fallbacks"] == {
+        "count": 0,
+        "ops": [],
+    }
+
+
+def test_fail_on_fallback_makes_a_contaminated_run_fail(monkeypatch, tmp_path):
+    monkeypatch.setenv("BENCH_FAIL_ON_FALLBACK", "1")
+    (tmp_path / "t.json").write_text("{}")
+    (tmp_path / "t.log").write_text("FallbackWarning: aten.cos.default is falling back to cpu\n")
+
+    failure = runner.add_fallbacks("t", tmp_path, tmp_path / "t.log")
+
+    assert failure is not None and "aten.cos.default" in failure
+
+
+def test_a_missing_log_is_not_a_fallback_failure(tmp_path):
+    assert runner.add_fallbacks("t", tmp_path, tmp_path / "absent.log") is None
+    assert not (tmp_path / "t.json").exists()

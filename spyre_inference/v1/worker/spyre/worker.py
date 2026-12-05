@@ -46,7 +46,7 @@ from spyre_inference.custom_ops import register_all
 from spyre_inference.models import register_models
 from spyre_inference.platform import _raise_dynamo_recompile_limits
 from spyre_inference.threading_config import apply_in_process_threading
-from spyre_inference.v1.worker import compile_guard
+from spyre_inference.v1.worker import compile_guard, direct_dispatch
 from spyre_inference.v1.worker.spyre import device_shims, kernels, triton_gate
 from spyre_inference.v1.worker.spyre.model_runner import SpyreModelRunnerV2
 
@@ -183,6 +183,7 @@ class SpyreWorkerV2(Worker):
     # Resolved in init_device, before the weights load, so an invalid
     # SPYRE_COMPILE_GUARD fails there rather than after warmup.
     _compile_guard_level = compile_guard.CompileGuardLevel.OFF
+    _direct_dispatch = False
 
     def __init__(self, *args, **kwargs) -> None:
         with triton_gate.v2_worker_init():
@@ -241,6 +242,7 @@ class SpyreWorkerV2(Worker):
         # warmup that costs the minutes the model just spent compiling. init_device
         # runs before the weights load, so an invalid value fails in seconds.
         self._compile_guard_level = compile_guard.parse_level(envs.SPYRE_COMPILE_GUARD)
+        self._direct_dispatch = envs.SPYRE_DIRECT_DISPATCH
 
         # Register all the custom ops and Spyre model architectures here when a
         # worker is created. This has to happen before the model is loaded, so
@@ -360,6 +362,7 @@ class SpyreWorkerV2(Worker):
         logger.info("%s", format_compile_cache_line(cache_counts, compile_cache_counts()))
         # Arm right after warm-up, at the level init_device already validated.
         compile_guard.arm(self._compile_guard_level)
+        direct_dispatch.enable(self._direct_dispatch)
         return CompilationTimes(
             language_model=self.compilation_config.compilation_time,
             encoder=self.compilation_config.encoder_compilation_time,

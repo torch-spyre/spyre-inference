@@ -74,7 +74,7 @@ from spyre_inference.v1.attention.spyre_attn_bucketer import (
     SpyreAttnBucket,
     SpyreAttnBucketer,
 )
-from spyre_inference.v1.worker import compile_guard
+from spyre_inference.v1.worker import compile_guard, direct_dispatch
 
 if TYPE_CHECKING:
     from spyre_inference.v1.attention.backends.spyre_encoder_attn import (
@@ -312,6 +312,8 @@ def _compile_with_dynamic_count(
     traces size-obliviously: the count starts at 0 and only the range's own checks bound
     it. The count is the only size these kernels leave dynamic. The inductor caches do not
     key on this setting, so an artifact traced without it keeps the floor.
+
+    The setting only matters while Dynamo traces, so direct dispatch skips it.
     """
     compiled = torch.compile(fn, dynamic=False, fullgraph=True)
 
@@ -322,7 +324,7 @@ def _compile_with_dynamic_count(
         with fx_config.patch(backed_size_oblivious=True):
             return compiled(**kwargs)
 
-    return run
+    return direct_dispatch.wrap(run, fn, f"{fn.__name__} kernel")
 
 
 # Attention compiles separately from the model's fullgraph capture, which can't

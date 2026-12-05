@@ -46,6 +46,8 @@ from typing import Any
 
 from vllm.logger import init_logger
 
+from spyre_inference.v1.worker import direct_dispatch
+
 logger = init_logger(__name__)
 
 
@@ -243,13 +245,18 @@ class _CompileGuard:
 
     @contextmanager
     def allow_compile(self, reason: str) -> Generator[None, None, None]:
-        """Permit compiles on this thread, for a phase that compiles on purpose."""
+        """Permit compiles on this thread, for a phase that compiles on purpose.
+
+        Direct dispatch is suspended too, so every call inside evaluates its guards and
+        whatever retraces replaces the entry direct dispatch would otherwise keep running.
+        """
         depth = getattr(self._suppressed, "depth", 0)
         self._suppressed.depth = depth + 1
         if self._armed and depth == 0:
             logger.debug("Compile guard suspended: %s", reason)
         try:
-            yield
+            with direct_dispatch.suspended():
+                yield
         finally:
             # Restore the saved depth rather than decrementing whatever is there
             # now: `reset()` inside the block sets it to 0, and decrementing that

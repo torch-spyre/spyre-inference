@@ -479,7 +479,7 @@ def test_configure_accepts_tensor_parallel_experts():
 
     layer = _generic_layer(moe_config={"tp_size": 2})
     configure_spyre_moe_layer(layer, SpyreMoERecipe(*_STANDARD))
-    assert layer.spyre_moe_regions == {}
+    assert layer.spyre_moe_recipe.routing == "topk_softmax"
 
 
 def test_configure_claims_an_unquantized_layer_of_a_quantized_model():
@@ -491,6 +491,17 @@ def test_configure_claims_an_unquantized_layer_of_a_quantized_model():
     assert layer.spyre_moe_recipe.routing == "topk_softmax"
 
 
+_REGIONS = (
+    "_gathered_region",
+    "_gathered_tokens_region",
+    "_probs_region",
+    "_topk_probs_region",
+    "_route_region",
+    "_route_selected_region",
+    "_experts_region",
+)
+
+
 def _dispatch_recorder(monkeypatch, fail_on=None):
     """Swap the compiled regions for recorders: dispatch order, without the device."""
     from contextlib import nullcontext
@@ -499,16 +510,17 @@ def _dispatch_recorder(monkeypatch, fail_on=None):
 
     calls, resets = [], []
 
-    def fake_region(layer, name, fn):
-        def run(*args):
-            calls.append((name, fn.__name__))
-            if name == fail_on:
+    def recorder(region):
+        def run(self, *args):
+            calls.append(region)
+            if region == fail_on:
                 raise RuntimeError("region blew up")
-            return torch.zeros(args[1].shape[0] if name == "gathered_batch" else 1)
+            return torch.zeros(args[1].shape[0] if region == "_gathered_tokens_region" else 1)
 
         return run
 
-    monkeypatch.setattr(moe_module, "_region", fake_region)
+    for region in _REGIONS:
+        monkeypatch.setattr(moe_module.SpyreUnquantizedFusedMoEMethod, region, recorder(region))
     monkeypatch.setattr(moe_module, "_compiler_scopes", lambda: (nullcontext(), nullcontext()))
     monkeypatch.setattr(moe_module, "_name_persistent_dims", lambda *args: None)
     monkeypatch.setattr(moe_module, "_reset_named_dims", lambda: resets.append(1))
@@ -545,7 +557,7 @@ def test_single_token_dispatches_to_the_gathered_form(monkeypatch):
     """One token takes the gathered region, whose combine is the only legal layout there."""
     calls, resets = _dispatch_recorder(monkeypatch)
     _apply(_dispatch_layer("full_softmax"), tokens=1)
-    assert calls == [("gathered", "_gathered")]
+    assert calls == ["_gathered_region"]
     assert resets == [], "the gathered form declares no persistent dims to reset"
 
 
@@ -554,7 +566,7 @@ def test_a_small_batch_uses_the_compiled_gathered_loop(monkeypatch):
     monkeypatch.setenv("SPYRE_MOE_GATHERED_MAX_TOKENS", "4")
     calls, resets = _dispatch_recorder(monkeypatch)
     out = _apply(_dispatch_layer("full_softmax"), tokens=3)
-    assert calls == [("gathered_batch", "_gathered_tokens")]
+    assert calls == ["_gathered_tokens_region"]
     assert out.shape[0] == 3, "the per-token results must be reassembled into one batch"
     assert resets == [], "the gathered form declares no persistent dims to reset"
 
@@ -566,7 +578,7 @@ def test_a_batch_whose_rows_are_not_stick_addressable_takes_the_all_expert_form(
     layer = _dispatch_layer("full_softmax")
     layer.spyre_moe_stick = 64
     _apply(layer, tokens=2)
-    assert calls == [("probs", "_probs"), ("route", "_route"), ("experts", "_experts")]
+    assert calls == ["_probs_region", "_route_region", "_experts_region"]
     assert resets == [1]
 
 
@@ -585,7 +597,7 @@ def test_a_batch_at_an_unaddressable_storage_offset_takes_the_all_expert_form(mo
     assert logits.shape[-1] % layer.spyre_moe_stick == 0, "the widths must be stick multiples"
 
     method.apply_monolithic(layer, x, logits)
-    assert calls == [("probs", "_probs"), ("route", "_route"), ("experts", "_experts")]
+    assert calls == ["_probs_region", "_route_region", "_experts_region"]
     assert resets == [1]
 
 
@@ -594,7 +606,7 @@ def test_above_the_gathered_bound_the_all_expert_form_takes_the_batch(monkeypatc
     monkeypatch.setenv("SPYRE_MOE_GATHERED_MAX_TOKENS", "2")
     calls, resets = _dispatch_recorder(monkeypatch)
     _apply(_dispatch_layer("full_softmax"), tokens=3)
-    assert calls == [("probs", "_probs"), ("route", "_route"), ("experts", "_experts")]
+    assert calls == ["_probs_region", "_route_region", "_experts_region"]
     assert resets == [1]
 
 
@@ -605,31 +617,32 @@ def test_single_chunk_layout_uses_gathered_dispatch(monkeypatch):
 
     _apply(layer, tokens=1)
 
-    assert calls == [("gathered", "_gathered")]
+    assert calls == ["_gathered_region"]
     assert resets == []
 
 
 @pytest.mark.parametrize(
-    ("routing", "routing_fn", "route_fn"),
-    [("full_softmax", "_probs", "_route"), ("topk_softmax", "_topk_probs", "_route_selected")],
+    ("routing", "routing_region", "route_region"),
+    [
+        ("full_softmax", "_probs_region", "_route_region"),
+        ("topk_softmax", "_topk_probs_region", "_route_selected_region"),
+    ],
 )
-def test_multi_token_dispatch_picks_the_recipe_routing(monkeypatch, routing, routing_fn, route_fn):
+def test_multi_token_dispatch_picks_the_recipe_routing(
+    monkeypatch, routing, routing_region, route_region
+):
     """The persistent form runs routing -> route -> experts for the selected recipe."""
     monkeypatch.setenv("SPYRE_MOE_GATHERED_MAX_TOKENS", "4")
     calls, resets = _dispatch_recorder(monkeypatch)
     _apply(_dispatch_layer(routing), tokens=8)
-    assert calls == [
-        ("probs" if routing == "full_softmax" else "topk_probs", routing_fn),
-        ("route" if routing == "full_softmax" else "route_selected", route_fn),
-        ("experts", "_experts"),
-    ]
+    assert calls == [routing_region, route_region, "_experts_region"]
     assert resets == [1]
 
 
 def test_named_dims_are_reset_when_a_region_raises(monkeypatch):
     """Unconditional reset: on an Inductor cache hit stale names leak into the next graph."""
     monkeypatch.setenv("SPYRE_MOE_GATHERED_MAX_TOKENS", "4")
-    calls, resets = _dispatch_recorder(monkeypatch, fail_on="experts")
+    calls, resets = _dispatch_recorder(monkeypatch, fail_on="_experts_region")
     with pytest.raises(RuntimeError, match="region blew up"):
         _apply(_dispatch_layer("topk_softmax"), tokens=8)
     assert resets == [1], "the reset must survive a failing region"
@@ -649,7 +662,12 @@ def test_traced_dispatch_inlines_the_persistent_form_without_compiled_regions(
     from spyre_inference import moe as moe_module
 
     monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
-    monkeypatch.setattr(moe_module, "_region", lambda *args: pytest.fail("entered a region"))
+    for region in _REGIONS:
+        monkeypatch.setattr(
+            moe_module.SpyreUnquantizedFusedMoEMethod,
+            region,
+            lambda *args: pytest.fail("entered a region"),
+        )
     calls = []
     for name in ("_gathered", "_gathered_tokens", "_probs", "_topk_probs", "_route"):
         monkeypatch.setattr(
@@ -941,7 +959,6 @@ def test_gathered_loop_matches_dense_reference(stick_aligned_moe_weights, num_to
         spyre_moe_stick=get_elem_in_stick(torch.float16),
         # The transport dtype, so the routing softmax matches the reference exactly.
         spyre_moe_route_dtype=torch.float16,
-        spyre_moe_regions={},
         top_k=TOP_K,
         spyre_moe_chunks=device["chunks"],
         spyre_moe_chunk_scale=device["chunk_scale"],

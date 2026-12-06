@@ -207,9 +207,10 @@ def test_a_batch_without_prepare_attn_does_not_inherit_the_last_layout():
 @pytest.mark.parametrize("forced", [False, True], ids=["real", "forced"])
 def test_the_mask_follows_the_groups_causality(causal, forced):
     """A bidirectional encoder must not get a causal mask, and CLIP text's causal one must
-    not lose it, on real steps and on warmup's forced plans alike."""
+    not lose it, on real steps and on warmup's forced plans alike. The 100-token request keeps
+    the real step off the one-tile graph."""
     state = _state(causal=causal)
-    batch = make_input_batch([3, 1, 2], num_tokens_after_padding=_BUDGET)
+    batch = make_input_batch([3, 100, 2], num_tokens_after_padding=_BUDGET)
     if forced:
         with state.forced_plan():
             _step(state, make_input_batch([_BUDGET // 8] * 8))
@@ -240,8 +241,8 @@ def test_a_long_request_plans_block_slots_on_a_long_context_body():
     state = _state(max_model_len=2048, max_num_batched_tokens=2048)
     _step(state, make_input_batch([1000, 60], num_tokens_after_padding=2048))
     plan = state.encoder_plan.attn_plan
-    (group,) = plan.slot_groups
-    assert group.chunk_page_ids.shape[0] == 16
+    assert [g.shared for g in plan.slot_groups] == [True, False]
+    assert plan.slot_groups[0].chunk_page_ids.shape[0] == 8
 
 
 class _MaskedModel(nn.Module):

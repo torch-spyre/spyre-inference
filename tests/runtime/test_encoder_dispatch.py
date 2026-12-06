@@ -28,6 +28,7 @@ from vllm.v1.attention.backend import AttentionType
 
 from spyre_inference.v1.attention.backends.spyre_encoder_attn import (
     SpyreEncoderAttentionImpl,
+    _inline_steps,
     encoder_body_shapes,
     install_encoder,
     plan_encoder_step,
@@ -117,18 +118,39 @@ class TestPlanEncoderStep:
 
     def test_each_group_gets_its_own_causality(self):
         bidirectional, causal = _encoder_md([5, 7]), _encoder_md([5, 7], causal=True)
-        self._step([bidirectional, causal])
+        self._step([bidirectional, causal], max_model_len=2048)
         assert bidirectional.encoder_plan is not causal.encoder_plan
         (group,) = bidirectional.encoder_plan.slot_groups
         assert group.mask_by_chunk.shape[-2] == 1
         (group,) = causal.encoder_plan.slot_groups
         assert group.mask_by_chunk.shape[-2] == 64
 
-    def test_a_long_request_walks_all_its_pages_on_block_slots(self):
+    def test_an_inline_body_refuses_mixed_causality(self):
+        """Its block graph reads one record of the step's tables, not one per group."""
+        with pytest.raises(NotImplementedError, match="one causality"):
+            self._step([_encoder_md([5, 7]), _encoder_md([5, 7], causal=True)])
+
+    @pytest.mark.parametrize("causal", [False, True], ids=["bidirectional", "causal"])
+    def test_a_one_tile_step_plans_only_its_own_page_mask(self, causal):
+        """No call tables: each tile attends its own request's keys, and a tile without a
+        request its own pad keys, so no row of it is fully masked."""
+        plan = self._step([_encoder_md([5, 64], causal=causal)])
+        assert plan.slot_groups == []
+        own = _inline_steps[2048].own_mask
+        assert own.shape == (32, 1, 64 if causal else 1, 64)
+        last = own[:, 0, -1]
+        assert (last[0, :5] == 0).all() and (last[0, 5:] == float("-inf")).all()
+        assert (last[1] == 0).all() and (last[2] == 0).all()
+        if causal:
+            assert own[1, 0, 0, 1] == float("-inf"), "query 0 does not see key 1"
+
+    def test_a_long_request_runs_on_shared_pages_and_the_rest_on_its_own_call(self):
         md = _encoder_md([1000, 60])
         plan = self._step([md], max_model_len=2048)
-        (group,) = plan.slot_groups
-        assert group.chunk_page_ids.shape[0] == 16, "the 1000-token request's 16 pages"
+        long, short = plan.slot_groups
+        assert long.shared and not short.shared
+        assert long.chunk_page_ids.shape[0] == 8, "16 pages, two per chunk"
+        assert short.chunk_page_ids.shape[0] == 1
 
     def test_a_forced_plan_ignores_the_batch(self):
         md = _encoder_md([2048])

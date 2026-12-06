@@ -23,7 +23,12 @@ import torch.nn as nn
 from vllm.model_executor.layers.pooler.seqwise.poolers import SequencePooler
 from vllm.v1.pool.metadata import PoolingMetadata
 
-from spyre_inference.v1.pool.spyre_pooler import SpyreCLSPool, SpyreDispatchPooler, select_rows
+from spyre_inference.v1.pool.spyre_pooler import (
+    SpyreCLSPool,
+    SpyreDispatchPooler,
+    SpyreMeanPool,
+    select_rows,
+)
 from spyre_inference.v1.worker.spyre_shape_bucketer import EncoderRows
 
 
@@ -48,6 +53,20 @@ def unpad_encoder_rows(hidden_states: torch.Tensor, layout: EncoderRows | None) 
     rows_list = layout.dense_rows()
     rows_list = rows_list + [0] * (layout.rows - len(rows_list))
     return select_rows(hidden_states, torch.tensor(rows_list, dtype=torch.int64, device="cpu"))
+
+
+def _single_task_pooling(pooler: nn.Module, pooling_metadata: PoolingMetadata, kind: type) -> bool:
+    tasks = list(pooling_metadata.tasks)
+    if len(set(tasks)) != 1:
+        return False
+    sub = pooler
+    if isinstance(pooler, SpyreDispatchPooler):
+        sub = pooler.poolers_by_task.get(tasks[0])
+        if sub is None:
+            return False
+    pooling = sub.pooling if isinstance(sub, SequencePooler) else sub
+    cursor = pooling_metadata.get_pooling_cursor()
+    return isinstance(pooling, kind) and cursor is not None
 
 
 def direct_cls_pooling(
@@ -82,7 +101,11 @@ def pool_rows_for(
     pooling_metadata: PoolingMetadata,
     layout: EncoderRows | None,
 ) -> torch.Tensor:
-    """Point the CLS cursor at the requests' start rows, or unpad the layout."""
+    """Point the CLS cursor at the requests' start rows, hand MEAN the layout, or unpad it."""
+    if layout is not None and _single_task_pooling(pooler, pooling_metadata, SpyreMeanPool):
+        # MEAN reduces each tile on device (SpyreMeanPool), so the body stays laid out.
+        pooling_metadata.get_pooling_cursor().spyre_tile_layout = layout
+        return hidden_states
     if layout is not None and direct_cls_pooling(pooler, pooling_metadata, layout):
         # ``first_token_indices_gpu`` stays a host tensor, like the rest of the cursor.
         pooling_metadata.get_pooling_cursor().first_token_indices_gpu = torch.tensor(

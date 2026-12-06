@@ -587,8 +587,9 @@ rows `starts[i] : starts[i] + len[i]`, and the rows after the last request are p
 `input_ids`, positions and token types are expanded onto those rows on the host
 (`expand_packed_to_rows`); a multimodal pooling model's `inputs_embeds` (CLIP's) are
 gathered onto them on the device with a host-built row index (`expand_body_to_rows`). CLS
-pooling reads each request's start row; the other poolers compact the rows first
-(`unpad_encoder_rows`).
+pooling reads each request's start row. MEAN sums each tile's valid rows on the device and
+weights the tile means per request on the host (`SpyreMeanPool._tile_mean`). The other
+poolers compact the rows first (`unpad_encoder_rows`).
 
 The traced forward (`_spyre_encoder_attention_forward`) writes Q as `[N+1, H·64, D]` query
 tiles and K/V as `[N+1, KV, 64, D]` head-major pages into the staging buffers, `N = R/64`,
@@ -598,13 +599,30 @@ then calls the opaque `unified_attention_with_output` and turns the output tiles
 rows. Inside the op, every request runs on **block slots**: `batched_decode_kernel` in
 per-bucket mode with one slot per query tile, `blocks_per_chunk = 1`, `block_size = 64` and
 `num_queries_per_kv = (H/KV)·64`. Each tile walks its own request's pages with the online
-softmax, one page per loop trip. The trip count is a declared range up to the longest
-request's pages (`_compile_with_dynamic_count`), so one kernel serves every batch the body
-holds. A body over 32 tiles runs in 32-tile groups, each scattered into the output tiles,
-because one call over more slots runs far slower than the groups together. A pad tile reads
-one fully masked page (`finfo.min`, not `-inf`), so its output stays finite. A tile reads
-every page of its request, so a request's K/V reads grow with the square of its length;
-long documents are the slow case of this path.
+softmax over a declared trip range (`_compile_with_dynamic_count`), so one kernel serves
+every batch the body holds. A call covers at most 32 tiles, because one call over more slots
+runs far slower than several of 32.
+
+Requests of up to `ENCODER_LONG_PAGES = 8` pages share calls and walk one page per trip.
+A longer request gets 32-tile calls of its own in the kernel's shared-page mode: all their
+tiles read the same `ENCODER_SHARED_PAGES = 2` pages per trip, gathered once and laid along
+the key axis, where per-tile gathers fetched 32 copies of one page. A call is filled with the
+body's free tiles, then the spare one; a call over a narrow body's tiles in order writes the
+output tiles in place, any other is scattered into place. A filler or pad tile reads one
+fully masked page (`finfo.min`, not `-inf`), so its output stays finite.
+
+**Inline bodies.** On a body of at most 32 tiles that no request passes eight pages of
+(`inline_body`, so `max_model_len <= 512`), every step is one in-place call. Its block graph
+calls the kernel itself (`_inline_attention`) on views of Q, K and V, without the op or the
+staging buffers, so a layer runs as one device program instead of the three split around
+the op. A step whose requests all fit one tile runs a second block graph.
+There, each tile attends its own page densely (`_own_page_state`), under a mask of its
+request's keys broadcast over the KV heads, the only table such a step uploads. The resulting
+(max, sum, output) is the kernel's `init_state`. The walk then continues over a static empty
+table, so the kernel runs no loop: torch-spyre's `for_each_tile` returns its init over zero
+tiles. Both graphs run the same kernel code. `plan_encoder_step` hands an inline body's
+tables to its graph through `_inline_steps`, one record per body whose tensors it replaces
+every step.
 
 `plan_encoder_step` builds the kernel's tables once per step in
 `_build_attention_metadata`, as `attn_metadata.encoder_plan` (`EncoderAttnPlan`). It has
@@ -621,14 +639,18 @@ row index is host-built and converted.
 
 ## Encoder / embedding models: compile shape axes
 
-Each body is one block graph and one block-slot kernel, compiled over the declared trip
-range. With `max_model_len=512`, `max_num_seqs=32` and a 2048-token budget that is one block
-graph and one attention kernel. At 8K context there are three bodies (2048, 4096 and 8192
-rows), each with a block graph and a block-slot kernel.
+Each body is one block graph, a block-slot kernel for short requests and, on a model whose
+requests can pass eight pages, one for a long request's calls, each over its declared trip
+range. An inline body has the short-request kernel inside its block graph instead, and a
+second block graph for one-tile steps. With `max_model_len=512`, `max_num_seqs=32` and a
+2048-token budget that is two block graphs. At 8K context there are three bodies (2048,
+4096 and 8192 rows), each with a block graph and two attention kernels.
 
-Warmup runs one dummy per body. `EncoderOnlyModelState.forced_plan` plans each at the most
-work the body's kernel runs: every tile walking the longest request's pages. The dummy
-batch's own lengths need not land on tile boundaries.
+Warmup runs one dummy per body. `EncoderOnlyModelState.forced_plan` plans each with a short
+request at its most pages and, where one fits, a long request, so both kernels compile. An
+inline body runs a second dummy under `forced_plan(one_tile=True)`. The dummy batch's own
+lengths need not land on tile boundaries. MEAN pooling warms its two tile kernels per body
+(`warm_pooler_row_widths`).
 
 ## Device Placement Strategy
 

@@ -121,7 +121,7 @@ encoder_attn: "SpyreEncoderAttentionImpl (per-step K/V, no KV cache)\nHeads padd
     style.stroke: "#1b5e20"
     style.font-color: "#ffffff"
   }
-  E2: "Block slots: the decoder's batched\ndecode kernel, one slot per query tile\nover its request's 64-row pages,\n32 tiles per call" {
+  E2: "Block slots: the decoder's batched\ndecode kernel, one slot per query tile\nover its request's 64-row pages,\n32 tiles per call; a long request's\ncalls read two shared pages per trip" {
     style.fill: "#1565c0"
     style.stroke: "#0d47a1"
     style.font-color: "#ffffff"

@@ -226,12 +226,35 @@ class SpyreLastPool(LastPool):
         return pooled[:n_rows] if pooled.shape[0] != n_rows else pooled
 
 
-class SpyreMeanPool(MeanPool):
-    """MEAN as one packed D2H and the upstream reduce on the host.
+@torch.compile(backend="inductor", dynamic=False)
+def _mean_pool_row_mask_mul(hidden_states: torch.Tensor, row_mask: torch.Tensor) -> torch.Tensor:
+    """``[R, H]`` hidden states times a ``[R, 1]`` 0/1 mask, zeroing the body's pad rows.
 
-    The runner hands over the body re-compacted to packed order (``pool_rows_for``); the
-    trailing pad is cropped after the D2H, since on the device a real-length crop would be
-    specialized per prompt length.
+    Chaining the reduce directly onto this product crashes the backend compiler
+    (``dbo-opt``), so ``.contiguous()`` and the caller's ``.clone()`` keep a real boundary.
+    """
+    return (hidden_states * row_mask).contiguous()
+
+
+@torch.compile(backend="inductor", dynamic=False)
+def _mean_pool_tile_reduce(prod: torch.Tensor, counts: torch.Tensor) -> torch.Tensor:
+    """fp32 round-trip mean (torch-spyre#2619) of every 64-row tile of the body: ``[tiles, H]``."""
+    tiles = prod.view(-1, _TILE_ROWS, prod.shape[-1])
+    return (tiles.to(torch.float32).sum(dim=1) / counts).to(prod.dtype)
+
+
+compile_guard.watch(_mean_pool_row_mask_mul, "mean-pool row mask")
+compile_guard.watch(_mean_pool_tile_reduce, "mean-pool tile fp32 sum")
+_TILE_ROWS = 64
+
+
+class SpyreMeanPool(MeanPool):
+    """MEAN per 64-row tile on device, combined per request on the host.
+
+    On an encoder step every request starts on a tile boundary of the body, so the device
+    reduces each tile over its valid rows and only ``[tiles, H]`` comes back; the host
+    weights each request's tile means by their valid rows. Without a layout (a profile run)
+    the packed body goes to the host for the upstream reduce.
     """
 
     def __init__(self, defer_trim: bool = False) -> None:
@@ -243,6 +266,10 @@ class SpyreMeanPool(MeanPool):
         prompt_lens = cursor.prompt_lens_cpu.to(torch.int64)
         num_seqs = prompt_lens.numel()
         row_idx, _ = pad_row_count_to_bucket(torch.arange(num_seqs, dtype=torch.int64))
+        layout = getattr(cursor, "spyre_tile_layout", None)
+        if layout is not None and num_seqs and hidden_states.device.type == "spyre":
+            pooled = self._tile_mean(hidden_states, layout)
+            return pooled[row_idx] if self.defer_trim else pooled
         # Upstream MeanPool assumes hidden_states.shape[0] == sum(prompt_lens).
         hidden_states = convert(hidden_states, "cpu")
         total = int(prompt_lens.sum().item()) if num_seqs else 0
@@ -251,6 +278,26 @@ class SpyreMeanPool(MeanPool):
         pooled = super().forward(hidden_states, pooling_metadata)
         # Pad on the host too, so a device head still sees only bucket widths.
         return pooled[row_idx] if self.defer_trim and num_seqs else pooled
+
+    @staticmethod
+    def _tile_mean(hidden_states: torch.Tensor, layout) -> torch.Tensor:
+        rows = hidden_states.shape[0]
+        n_tiles = rows // _TILE_ROWS
+        valid = torch.zeros(rows, dtype=torch.bool)
+        for start, n in zip(layout.starts, layout.query_lens):
+            valid[start : start + n] = True
+        per_tile = valid.view(n_tiles, _TILE_ROWS).sum(dim=1)
+        device = hidden_states.device
+        mask = convert(valid.to(hidden_states.dtype).unsqueeze(1), device)
+        counts = convert(per_tile.clamp(min=1).to(torch.float32).unsqueeze(1), device)
+        prod = _mean_pool_row_mask_mul(hidden_states, mask).clone()
+        means = convert(_mean_pool_tile_reduce(prod, counts), "cpu").to(torch.float32)
+        weighted = means * per_tile.to(torch.float32).unsqueeze(1)
+        pooled = [
+            weighted[start // _TILE_ROWS : (start + n - 1) // _TILE_ROWS + 1].sum(dim=0) / n
+            for start, n in zip(layout.starts, layout.query_lens)
+        ]
+        return torch.stack(pooled).to(hidden_states.dtype)
 
 
 class SpyreSequencePooler(SequencePooler):

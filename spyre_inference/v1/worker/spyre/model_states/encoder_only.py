@@ -42,6 +42,7 @@ from spyre_inference.models.roberta import offset_host_positions, roberta_positi
 from spyre_inference.v1.attention.backends.spyre_encoder_attn import (
     encoder_body_shapes,
     forced_encoder_lens,
+    inline_body,
     plan_encoder_step,
 )
 from spyre_inference.v1.worker.encoder_grid import (
@@ -80,8 +81,8 @@ class SpyreEncoderOnlyModelState(SpyreModelStateMixin, EncoderOnlyModelState):
             getattr(self.model_config, "hf_config", None)
         )
         self._pad_token_id = encoder_pad_token_id(self.model_config)
-        # Warmup only, set through forced_plan().
-        self._forced = False
+        # Warmup only, set through forced_plan(): None, "work" or "one_tile".
+        self._forced: str | None = None
 
         self.encoder_plan: EncoderPlan | None = None
         # profile_run skips prepare_attn, so its batch must not inherit the last layout.
@@ -89,14 +90,21 @@ class SpyreEncoderOnlyModelState(SpyreModelStateMixin, EncoderOnlyModelState):
         self.dispatch_stats = EncoderDispatchStats()
 
     @contextmanager
-    def forced_plan(self) -> Generator[None]:
+    def forced_plan(self, *, one_tile: bool = False) -> Generator[None]:
         """Warmup only: plan every step inside at the most work its body's kernels run
-        (``forced_encoder_lens``), whatever the dummy batch's own shape."""
-        previous, self._forced = self._forced, True
+        (``forced_encoder_lens``), whatever the dummy batch's own shape. ``one_tile``: a request
+        per tile instead, the inline body's second block graph."""
+        previous, self._forced = self._forced, "one_tile" if one_tile else "work"
         try:
             yield
         finally:
             self._forced = previous
+
+    def has_one_tile_graph(self, rows: int) -> bool:
+        """Whether a ``rows`` body compiles a block graph of its own for steps of one-tile
+        requests (``inline_body``), which warmup reaches with ``forced_plan(one_tile=True)``."""
+        shapes = self._shapes.get(rows)
+        return shapes is not None and inline_body(shapes)
 
     def prepare_attn(
         self,
@@ -134,7 +142,9 @@ class SpyreEncoderOnlyModelState(SpyreModelStateMixin, EncoderOnlyModelState):
                 shapes=shapes,
                 device=self.spyre_device,
                 dtype=self._mask_dtype,
-                forced_lens=forced_encoder_lens(self._max_model_len, rows)
+                forced_lens=forced_encoder_lens(
+                    self._max_model_len, rows, one_tile=self._forced == "one_tile"
+                )
                 if self._forced
                 else None,
             )

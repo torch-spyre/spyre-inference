@@ -121,6 +121,7 @@ def _uncompiled(monkeypatch) -> None:
         encoder_attn, "_to_tiles_and_pages_compiled", encoder_attn._to_tiles_and_pages
     )
     monkeypatch.setattr(encoder_attn, "_from_tiles_compiled", encoder_attn._from_tiles)
+    monkeypatch.setattr(encoder_attn, "_inline_attention_compiled", encoder_attn._inline_attention)
 
 
 def _run_forward(query_lens, *, rows, heads, kv_heads, max_model_len, causal=False, device="cpu"):
@@ -178,6 +179,9 @@ def _reference(q, k, v, start, n, heads, kv_heads, causal):
         ([300, 120, 45], 1024, 4, 4, 512, False),
         ([500, 64, 1, 129], 1024, 4, 4, 512, False),
         ([64] * 16, 1024, 4, 4, 512, False),
+        ([40, 64, 7, 1], 1024, 4, 4, 512, False),
+        ([40, 64, 7], 1024, 4, 4, 512, True),
+        ([50, 64], 1024, 8, 2, 512, False),
         ([77, 77, 50, 128], 1024, 4, 4, 512, True),
         ([300, 45], 1024, 8, 2, 512, False),
         ([77, 50], 1024, 8, 2, 512, True),
@@ -185,12 +189,16 @@ def _reference(q, k, v, start, n, heads, kv_heads, causal):
         ([1500, 300, 64], 2048, 4, 4, 2048, False),
         ([2048], 2048, 4, 4, 2048, False),
         ([700, 900, 64], 2048, 8, 2, 2048, False),
+        ([700, 100], 2048, 4, 4, 2048, True),
         ([3000, 100], 4096, 8, 2, 4096, False),
     ],
     ids=[
         "mixed",
         "page-boundaries",
         "full-body",
+        "one-tile",
+        "one-tile-causal",
+        "one-tile-gqa",
         "causal",
         "gqa",
         "gqa-causal",
@@ -198,6 +206,7 @@ def _reference(q, k, v, start, n, heads, kv_heads, causal):
         "long-with-short",
         "long-fills-body",
         "two-long-gqa",
+        "causal-long",
         "long-gqa-wide-body",
     ],
 )
@@ -227,9 +236,15 @@ def test_block_slot_tables_walk_each_request_once_per_tile() -> None:
     """A tile reads its own request's pages in order, one per chunk, and the chunk count is
     the longest request's page count; a tile no request owns stays finite on page 0."""
     layout = EncoderRows.tiles([130, 64], 512)
-    ((tiles, ids, mask),) = encoder_slot_tables(layout, 2, 1, False, torch.float16)
+    (call,) = encoder_slot_tables(layout, 2, 1, False, torch.float16)
+    tiles, ids, mask = call.tiles, call.ids, call.mask
 
-    assert tiles == list(range(8)) and ids.shape == (3, 8) and mask.shape == (3, 8, 2, 1, 64)
+    assert (
+        not call.shared
+        and tiles == list(range(8))
+        and ids.shape == (3, 8)
+        and mask.shape == (3, 8, 2, 1, 64)
+    )
     assert ids[:, :3].tolist() == [[0, 0, 0], [1, 1, 1], [2, 2, 2]]
     assert ids[:, 3].tolist() == [3, 0, 0]
     # The 130-token request's last page holds two real keys.
@@ -238,15 +253,25 @@ def test_block_slot_tables_walk_each_request_once_per_tile() -> None:
     assert (mask[0, 4:] == torch.finfo(torch.float16).min).all(), "pad tiles stay finite"
 
 
-def test_a_wide_body_runs_only_the_tile_groups_holding_a_request() -> None:
-    """32 tiles per call: on a 4096-row body each group walks as many chunks as its longest
-    tile, and a group of padding only is not run at all."""
+def test_a_long_request_gets_shared_page_calls_of_its_own() -> None:
+    """Past eight pages a request's tiles run in calls of their own, 32 tiles each, that read
+    the same two pages per chunk; the short requests share a call that walks only their pages,
+    and filler entries stay finite."""
     layout = EncoderRows.tiles([2500, 100], 4096)
-    groups = encoder_slot_tables(layout, 2, 1, False, torch.float16)
+    calls = encoder_slot_tables(layout, 2, 1, False, torch.float16)
 
-    assert [g[0][0] for g in groups] == [0, 32], "tiles 42-63 are padding"
-    assert groups[0][1].shape == (40, 32) and groups[1][1].shape == (40, 32)
-    assert groups[1][1][:2, 8:10].tolist() == [[40, 40], [41, 41]], "the short request's pages"
+    assert [c.shared for c in calls] == [True, True, False]
+    first, second, short = calls
+    assert first.tiles == list(range(32)) and second.tiles[:8] == list(range(32, 40))
+    assert first.ids.shape == (20, 2) and first.ids[0].tolist() == [0, 1]
+    assert first.ids[19].tolist() == [38, 39]
+    assert first.mask.shape == (20, 32, 2, 1, 128)
+    # 2500 tokens leave 4 real keys on page 39, the second page of chunk 19.
+    assert (first.mask[19, 0, :, 0, 64:68] == 0).all()
+    assert torch.isinf(first.mask[19, 0, :, 0, 68:]).all()
+    assert (second.mask[0, 8:] == torch.finfo(torch.float16).min).all(), "fillers stay finite"
+    assert short.ids.shape == (2, 32) and short.tiles[:2] == [40, 41]
+    assert short.ids[:, :2].tolist() == [[40, 40], [41, 41]]
 
 
 @pytest.mark.parametrize(
@@ -254,13 +279,15 @@ def test_a_wide_body_runs_only_the_tile_groups_holding_a_request() -> None:
     [
         (512, 2048, [512] * 4),
         (300, 2048, [320] * 6 + [128]),
-        (2048, 2048, [2048]),
-        (8192, 4096, [4096]),
+        (2048, 2048, [512, 1536]),
+        (8192, 4096, [512, 3584]),
+        (1024, 1024, [64, 960]),
         (64, 64, [64]),
     ],
 )
 def test_warmup_lens_fill_the_body_at_the_most_work(max_model_len, rows, want) -> None:
-    """The longest block-slot walk the body runs."""
+    """Short requests at their most chunks, and a long request where one fits, so both kinds of
+    call compile."""
     lens = forced_encoder_lens(max_model_len, rows)
     assert lens == want
     assert EncoderRows.tiles(lens, rows).is_packed()
@@ -287,11 +314,13 @@ def test_a_sub_stick_head_is_refused(default_vllm_config) -> None:
     "query_lens, rows, max_model_len",
     [
         ([300, 120, 45], 2048, 512),
+        ([40, 64, 10, 33, 1], 2048, 512),
+        ([64] * 32, 2048, 512),
         ([1500, 300, 64], 2048, 2048),
         ([900, 700, 300], 2048, 2048),
         ([3000, 100], 4096, 4096),
     ],
-    ids=["short", "long-with-short", "two-long", "long-wide-body"],
+    ids=["short", "one-tile", "one-tile-full", "long-with-short", "two-long", "long-wide-body"],
 )
 def test_encoder_forward_on_device(default_vllm_config, query_lens, rows, max_model_len) -> None:
     """The compiled kernels on the card, against per-sequence attention."""

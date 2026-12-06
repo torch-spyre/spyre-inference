@@ -137,18 +137,23 @@ to whole tiles, and the rows after the last request are padding.
   of the largest body. The scheduler admits a step's requests only as far as they fit the
   body on tile boundaries.
 - **Attention, block slots**: every request runs on the decoder's batched decode kernel.
-  The layer cuts Q into 64-row query tiles and K/V into 64-row head-major pages, and one
-  kernel call walks each tile's own request, one page per loop trip, at most 32 tiles per
-  call. The trip count is declared as a range up to the longest request's pages, so a body
-  compiles one such kernel for every batch. A tile reads every page of its request, so a
-  request's attention cost grows with the square of its length: long documents run slower
-  here than the dense SDPA of earlier releases.
+  The layer cuts Q into 64-row query tiles and K/V into 64-row head-major pages, and a
+  kernel call of at most 32 tiles walks each tile's own request, with the trip count
+  declared as a range, so one kernel serves every batch. Requests of up to 512 tokens share
+  calls and walk one page per trip. A longer request gets calls of its own, in which every
+  tile reads the same two pages per trip, gathered once. A tile still reads every page of
+  its request, so a request's attention cost grows with the square of its length.
 
-The kernel sits behind the opaque attention op, so a body is one block graph. Warmup runs
-one dummy per body, its attention planned at the most work the body's kernel runs (every
-tile walking the longest request's pages) whatever lengths the dummy batch has. With `--max-model-len 512 --max-num-seqs 32` that is one block graph and one
-attention kernel. A multimodal pooling model (CLIP) also warms its embeddings-to-rows
-gather once per body. The layers need whole 64-element heads and query heads that divide
+Up to `--max-model-len 512`, the block graph calls the kernel itself, and a step whose
+requests all fit one 64-row tile runs a second block graph, which attends each tile to its
+own page and walks no further page. A longer model calls the kernels behind the opaque
+attention op, one block graph per body. Warmup runs one dummy per body, planned at the most
+work the body's kernels run (short requests at their most pages, and a long request where
+one fits) whatever lengths the dummy batch has, and a one-tile dummy where that graph
+exists. With `--max-model-len 512 --max-num-seqs 32` that is two block graphs; a longer
+model compiles a block graph and two attention kernels per body. MEAN pooling sums each
+tile on the device, one pair of kernels per body. A multimodal pooling model (CLIP) also
+warms its embeddings-to-rows gather once per body. The layers need whole 64-element heads and query heads that divide
 over the KV heads; the platform pads sub-stick heads such as granite-30m's to 64 before
 construction.
 

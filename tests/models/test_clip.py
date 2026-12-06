@@ -117,7 +117,8 @@ def test_text_attention_mask_is_causal_whatever_the_runner_passes(
     default_vllm_config, monkeypatch, runner_causal
 ):
     """CLIP text gets a causal ``[N, 1, L, L]`` mask from its own builder, so a change to
-    vLLM's ``causal=True`` default cannot make it bidirectional."""
+    vLLM's ``causal=True`` default cannot make it bidirectional. The 70-token request keeps
+    the step off the one-tile graph, so the step has a slot-group call."""
     layer = CausalEncoderOnlyAttention(4, 64, 64**-0.5, prefix="text_model.layers.0.attn")
     cfg = get_current_vllm_config()
     monkeypatch.setattr(cfg.model_config, "get_num_attention_heads", lambda *a: 4)
@@ -128,19 +129,19 @@ def test_text_attention_mask_is_causal_whatever_the_runner_passes(
     )
     builder_cls = layer.get_attn_backend().get_builder_cls()
     builder = builder_cls(spec, [layer.layer_name], cfg, torch.device("cpu"))
-    cu = torch.tensor([0, 9, 39], dtype=torch.int32)
+    cu = torch.tensor([0, 9, 79], dtype=torch.int32)
     metadata = builder.build(
         0,
         CommonAttentionMetadata(
             query_start_loc=cu,
             query_start_loc_cpu=cu,
-            seq_lens=torch.tensor([9, 30], dtype=torch.int32),
+            seq_lens=torch.tensor([9, 70], dtype=torch.int32),
             num_reqs=2,
-            num_actual_tokens=39,
-            max_query_len=30,
-            max_seq_len=30,
+            num_actual_tokens=79,
+            max_query_len=70,
+            max_seq_len=70,
             block_table_tensor=torch.zeros(2, 1, dtype=torch.int32),
-            slot_mapping=torch.arange(39, dtype=torch.int64),
+            slot_mapping=torch.arange(79, dtype=torch.int64),
             causal=runner_causal,
         ),
     )

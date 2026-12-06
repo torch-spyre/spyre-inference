@@ -27,11 +27,13 @@ from spyre_inference.v1.pool.spyre_pooler import (
     SpyreAllPool,
     SpyreClassifierLinear,
     SpyreEmbeddingPoolerHead,
+    SpyreMeanPool,
     SpyreRobertaClassificationHead,
     SpyreTokenPooler,
     _iter_modules,
     select_rows,
 )
+from spyre_inference.v1.worker.spyre_shape_bucketer import ENCODER_TILE_ROWS, EncoderRows
 
 
 def dummy_pooling_metadata(
@@ -117,6 +119,14 @@ def warm_pooler_row_widths(
                 head.activation(embeddings)
     for token_pooler in token_poolers:
         warm_token_pool_widths(token_pooler, hidden_states)
+    # MEAN reduces each tile of the body on the device (SpyreMeanPool._tile_mean): one pair of
+    # kernels per body, whatever its requests.
+    is_body = hidden_states.device.type == "spyre" and rows % ENCODER_TILE_ROWS == 0
+    if is_body and any(isinstance(m, SpyreMeanPool) for m in pooler_modules):
+        tiles = rows // ENCODER_TILE_ROWS
+        SpyreMeanPool._tile_mean(
+            hidden_states, EncoderRows.tiles([ENCODER_TILE_ROWS] * tiles, rows)
+        )
 
 
 @torch.inference_mode()

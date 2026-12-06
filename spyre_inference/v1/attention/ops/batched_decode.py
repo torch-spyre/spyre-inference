@@ -139,6 +139,8 @@ def batched_decode_kernel(
     sinks=None,
     entry_local,
     slot_onehot=None,
+    shared_pages=0,
+    init_state=None,
 ):
     """Read head-major pages and compute one decode output per sequence/query head.
 
@@ -161,13 +163,25 @@ def batched_decode_kernel(
     Shared-slot mode: ``slot_onehot`` [E, R, 1, 1, 1] (see ``_merge_shared_slots``), with
     num_seqs=1, blocks_per_chunk=E and entry_local, since only the merge assigns the slots
     to sequences. The output is [R, num_heads, head_size].
+
+    Shared pages (``shared_pages`` P > 0, entry_local, J = 1): every entry reads the same P
+    pages in a chunk, ids [C, P, 1] and mask [C, 1, B, num_kv_heads, rows, P * block_size].
+    They are gathered once and laid along the key axis, so a chunk holds P pages of keys and
+    the entries do not each fetch a copy.
+
+    ``init_state`` (max, sum, weighted output), in the per-slot state's shapes
+    ``[J, B, num_kv_heads, num_queries_per_kv, 1]`` and ``[..., head_size]``, is the online
+    softmax of keys the caller has already attended; the walk continues from it, so the
+    chunks hold only the rest. None starts from no keys.
     """
     from torch_spyre._inductor.wsr import for_each_tile
 
     shared = slot_onehot is not None
     assert not shared or (num_seqs == 1 and entry_local)
+    assert not shared_pages or (entry_local and blocks_per_chunk == 1 and not shared)
     num_heads = num_kv_heads * num_queries_per_kv
     entries = num_seqs * blocks_per_chunk
+    keys = block_size * shared_pages if shared_pages else block_size
     q = query.index_select(0, rep_row_ids).reshape(
         entries, num_kv_heads, num_queries_per_kv, head_size
     )
@@ -193,8 +207,17 @@ def batched_decode_kernel(
         # Subscripting, not index_select: behind a 1-D index the entry axis splits only in
         # whole 32-entry sticks, and flattening the int32 tile first needs an unsupported
         # staging layout. Costs the eager path, which the preconditions decline.
-        k_page = k_pages[page_ids].reshape(entries, num_kv_heads, block_size, head_size)
-        v_page = v_pages[page_ids].reshape(entries, num_kv_heads, block_size, head_size)
+        if shared_pages:
+            k_page, v_page = (
+                pages[page_ids]
+                .reshape(shared_pages, num_kv_heads, block_size, head_size)
+                .transpose(0, 1)
+                .reshape(1, num_kv_heads, keys, head_size)
+                for pages in (k_pages, v_pages)
+            )
+        else:
+            k_page = k_pages[page_ids].reshape(entries, num_kv_heads, block_size, head_size)
+            v_page = v_pages[page_ids].reshape(entries, num_kv_heads, block_size, head_size)
         if k_page.dtype != q.dtype:
             k_page = k_page.to(q.dtype)
             v_page = v_page.to(q.dtype)
@@ -205,9 +228,7 @@ def batched_decode_kernel(
             scores = torch.tanh(scores / logits_soft_cap) * logits_soft_cap
         # Leading-axis split only: torch-spyre rejects merging a permuted axis pair, and
         # the mask's advancing read window must stay unflattened.
-        sc = scores.reshape(
-            blocks_per_chunk, num_seqs, num_kv_heads, num_queries_per_kv, block_size
-        )
+        sc = scores.reshape(blocks_per_chunk, num_seqs, num_kv_heads, num_queries_per_kv, keys)
         sc = sc + mask_rows
         if entry_local:
             return (
@@ -220,7 +241,7 @@ def batched_decode_kernel(
                     num_seqs,
                     num_kv_heads,
                     num_queries_per_kv,
-                    block_size,
+                    keys,
                     head_size,
                 ),
                 None,
@@ -249,16 +270,18 @@ def batched_decode_kernel(
     state_shape = (*slots, 1)
     out_shape = (*slots, head_size)
     state_kwargs = {"dtype": q.dtype, "device": q.device}
+    if init_state is None:
+        init_state = (
+            torch.full(state_shape, float("-inf"), **state_kwargs),
+            torch.zeros(state_shape, **state_kwargs),
+            torch.zeros(out_shape, **state_kwargs),
+        )
     carry, _ = for_each_tile(
         chunk_body,
         (chunk_page_ids, mask_by_chunk, k_pages, v_pages, q),
         dims=(0, 0, None, None, None),
         tile_size=1,
-        init=(
-            torch.full(state_shape, float("-inf"), **state_kwargs),
-            torch.zeros(state_shape, **state_kwargs),
-            torch.zeros(out_shape, **state_kwargs),
-        ),
+        init=init_state,
     )
     tile_max, tile_sum, tile_output = carry
     out_rows = num_seqs

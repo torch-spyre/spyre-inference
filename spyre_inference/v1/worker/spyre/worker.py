@@ -20,8 +20,10 @@ import os
 from contextlib import AbstractContextManager, nullcontext
 
 import torch
+import torch._functorch.config
 from vllm.config import VllmConfig
 from vllm.logger import init_logger
+from vllm.utils.gc_utils import freeze_gc_heap, maybe_attach_gc_debug_callback
 from vllm.utils.math_utils import cdiv
 from vllm.utils.mem_utils import MemorySnapshot
 from vllm.utils.torch_utils import get_dtype_size, set_random_seed
@@ -56,6 +58,39 @@ logger = init_logger(__name__)
 # flex's MAX_REGION_SIZE: the allocator splits device memory into regions of this size
 # (six on a 96 GiB card), and never splits a tensor across two.
 _SPYRE_REGION_BYTES = 16 << 30
+
+
+def compile_cache_counts() -> dict[str, tuple[int, int]]:
+    """In-process ``(hits, misses)`` of each compile cache layer so far."""
+    from torch._dynamo.utils import counters
+    from torch_spyre.execution.kernel_cache import get_kernel_registry
+
+    kernels = get_kernel_registry().all_entries().values()
+    return {
+        "fxgraph": (
+            counters["inductor"]["fxgraph_cache_hit"],
+            counters["inductor"]["fxgraph_cache_miss"],
+        ),
+        "aotautograd": (
+            counters["aot_autograd"]["autograd_cache_hit"],
+            counters["aot_autograd"]["autograd_cache_miss"],
+        ),
+        "spyre kernel": (
+            sum(e["hit_count"] for e in kernels),
+            sum(e["miss_count"] for e in kernels),
+        ),
+    }
+
+
+def format_compile_cache_line(
+    before: dict[str, tuple[int, int]], after: dict[str, tuple[int, int]]
+) -> str:
+    """``Compile cache: fxgraph 600 hit 0 miss, ...``, the counts between two snapshots."""
+    parts = [
+        f"{layer} {hits - before[layer][0]} hit {misses - before[layer][1]} miss"
+        for layer, (hits, misses) in after.items()
+    ]
+    return "Compile cache: " + ", ".join(parts)
 
 
 def _kv_block_layout(
@@ -190,6 +225,10 @@ class SpyreWorkerV2(Worker):
         # torch_spyre's autoload sets cache_size_limit=1024, undoing the limits
         # platform.py raised at import.
         _raise_dynamo_recompile_limits()
+        # The aliasing check runs a graph's first call under a dispatch mode, so a region compiled
+        # inside that call (the MoE region) gets guards no later call matches and compiles again.
+        # Off for the worker's lifetime: off only for warmup, the first request would compile it.
+        torch._functorch.config.check_custom_op_aliasing = False  # ty: ignore[invalid-assignment]
 
         # Pin this worker to its assigned card before the spyreccl
         # backend is constructed in `init_process_group`.
@@ -242,9 +281,7 @@ class SpyreWorkerV2(Worker):
         device_shims.install()  # torch.cuda Stream/Event placeholders
         kernels.bind_or_raise()  # host ops in place of MRV2's Triton kernels
 
-        # Worker.model_runner is typed to V1's GPUModelRunner; upstream's gpu_worker.py
-        # carries the same ignore for its V2 runner.
-        self.model_runner = SpyreModelRunnerV2(  # ty: ignore[invalid-assignment]
+        self.model_runner = SpyreModelRunnerV2(
             self.vllm_config,
             torch.device("spyre"),
         )
@@ -319,11 +356,17 @@ class SpyreWorkerV2(Worker):
                 )
                 torch._inductor.decomposition.decompositions[op] = impl
 
+        cache_counts = compile_cache_counts()
         warmup_start_time = time.perf_counter()
         self.model_runner.warming_up_model()
         self.compilation_config.compilation_time = time.perf_counter() - warmup_start_time
+        # Tells a warm, cold or partly warm start apart; benchmarks parse this line.
+        logger.info("%s", format_compile_cache_line(cache_counts, compile_cache_counts()))
         # Arm right after warm-up, at the level init_device already validated.
         compile_guard.arm(self._compile_guard_level)
+        # Each gen-2 GC would otherwise rescan the whole static heap, stalling every TP rank.
+        freeze_gc_heap()
+        maybe_attach_gc_debug_callback()
         return CompilationTimes(
             language_model=self.compilation_config.compilation_time,
             encoder=self.compilation_config.encoder_compilation_time,

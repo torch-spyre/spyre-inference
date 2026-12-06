@@ -245,17 +245,18 @@ def test_item_tokens_count_valid_patches_only():
     assert model.vision_item_tokens(_mm_kwargs(_images())) == [6, 2]
 
 
-def _manager(model, budgets=()):
+def _manager(model, budgets=(), max_model_len=4096):
     from spyre_inference.v1.worker.spyre_encoder_graph import SpyreEncoderGraphManager
 
     vllm_config = SimpleNamespace(
         compilation_config=SimpleNamespace(
             encoder_cudagraph_token_budgets=list(budgets),
+            encoder_cudagraph_max_token_budget=5120,
             encoder_cudagraph_max_vision_items_per_batch=0,
             encoder_cudagraph_max_frames_per_batch=None,
         ),
         model_config=SimpleNamespace(
-            max_model_len=4096,
+            max_model_len=max_model_len,
             multimodal_config=SimpleNamespace(
                 get_limit_per_prompt=lambda modality: 0 if modality == "video" else 2,
                 mm_encoder_tp_mode="weights",
@@ -268,12 +269,43 @@ def _manager(model, budgets=()):
 
 @pytest.mark.parametrize(
     ("budgets", "larger"),
-    [((), []), ((64, 128, 256, 280, 576), [576]), ((64, 128, 256, 280, 576, 1152), [576, 1152])],
+    [((64, 128, 256, 280, 576), [576]), ((64, 128, 256, 280, 576, 1152), [576, 1152])],
 )
 def test_user_budgets_round_up_to_whole_patch_groups(budgets, larger):
     model = _spyre_model(_tower_config(num_layers=1))
     model.max_tokens_per_item = 280
     assert _manager(model, budgets).token_budgets == [64, 128, 256, 320, *larger]
+
+
+def test_listed_budgets_replace_the_single_default():
+    """Smaller budgets stay available by listing them, e.g. 256 for square images at 280."""
+    model = _spyre_model(_tower_config(num_layers=1))
+    model.max_tokens_per_item = 280
+    assert _manager(model).token_budgets == [320]
+    assert _manager(model, (256, 280)).token_budgets == [256, 320]
+    # Main's default list.
+    assert _manager(model, (64, 128, 256, 280)).token_budgets == [64, 128, 256, 320]
+
+
+@pytest.mark.parametrize(
+    ("max_soft_tokens", "max_model_len", "expected"),
+    [
+        (280, 4096, [320]),
+        (70, 4096, [128]),
+        (560, 4096, [576]),
+        (1120, 4096, [1152]),
+        # max_model_len caps the largest item.
+        (280, 200, [256]),
+    ],
+)
+def test_default_is_one_budget_for_the_largest_item(max_soft_tokens, max_model_len, expected):
+    from spyre_inference.models._vision_encoder import SEGMENT_ITEMS
+
+    model = _spyre_model(_tower_config(num_layers=1))
+    model.max_tokens_per_item = max_soft_tokens
+    manager = _manager(model, max_model_len=max_model_len)
+    assert manager.token_budgets == expected
+    assert manager.max_batch_size == SEGMENT_ITEMS
 
 
 def test_every_max_soft_tokens_has_a_budget_once_opted_in():
@@ -295,7 +327,7 @@ def test_a_large_image_runs_alone_and_the_small_ones_pack():
     config = _tower_config(num_layers=1)
     config.position_embedding_size = 64  # room for the 42x42 grid
     model = _spyre_model(config)
-    model.max_tokens_per_item = 192  # three items per call, packed up to 192 tokens
+    model.max_tokens_per_item = 192  # items packed up to 192 tokens per call
     manager = _manager(model, (64, 128, 192, 280))
     assert manager.token_budgets == [64, 128, 192, 320]
     for budget in (64, 320):
@@ -598,12 +630,27 @@ def test_only_the_spyre_model_may_carry_the_tower():
     from spyre_inference import multimodal
 
     config = _tower_config(num_layers=1)
-    multimodal.apply_multimodal_patches(_spyre_model(config), torch.device("cpu"))
+    multimodal.check_multimodal_towers(_spyre_model(config))
 
     other = nn.Module()
     other.vision_tower = _stock_modules(config)[0]
     with pytest.raises(NotImplementedError, match="Gemma4ForConditionalGeneration"):
-        multimodal.apply_multimodal_patches(other, torch.device("cpu"))
+        multimodal.check_multimodal_towers(other)
+
+
+def test_a_stage_missing_stock_tower_is_not_rejected():
+    """With image and video at 0 (EmbeddingGemma2, DiffusionGemma), vLLM builds the tower on
+    meta behind a `StageMissingLayer`; a text-only run must not hit the rejection."""
+    from vllm.model_executor.models.utils import StageMissingLayer
+
+    from spyre_inference import multimodal
+
+    class Gemma4VisionModel(nn.Module):
+        pass
+
+    model = nn.Module()
+    model.vision_tower = StageMissingLayer("vision_tower", Gemma4VisionModel())
+    multimodal.check_multimodal_towers(model)
 
 
 @pytest.mark.parametrize("padded_to", [None, PADDED_HEAD_DIM + 128])
@@ -1106,3 +1153,21 @@ def test_compiled_pipeline_matches_stock_on_spyre():
     for got, want in zip(actual, expected, strict=True):
         assert got is not None
         assert _cosine(got, want) > 0.99
+
+
+def test_layer_zero_reads_the_layout_every_block_returns_on_spyre():
+    """Layer 0 reads vision_embed's output, the others a block's. In two layouts the block's
+    layout guard fails at layer 1, and every budget compiles the block twice."""
+    if not spyre_available():
+        pytest.skip("Spyre device not available")
+    from spyre_inference.custom_ops.utils import convert
+
+    model = _spyre_model(_tower_config(num_layers=1)).to("spyre")
+    # 64 tokens of patches; the two layouts differ at any size.
+    values = {k: convert(v, device="spyre") for k, v in model._vision_empty(64 * POOL**2).items()}
+    with torch.inference_mode():
+        model.compile_vision_graphs()
+        x, block_kwargs = model._spyre_vision_embed(values)
+        out = model.vision_call_block(model.vision_blocks()[0], x, block_kwargs)
+
+    assert x.device_tensor_layout() == out.device_tensor_layout()

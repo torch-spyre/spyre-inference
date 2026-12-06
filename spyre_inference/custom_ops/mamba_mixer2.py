@@ -41,7 +41,6 @@ from __future__ import annotations
 
 import inspect
 from collections.abc import Callable
-from functools import cache, lru_cache
 from typing import Any, cast
 
 import torch
@@ -64,6 +63,12 @@ from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from spyre_inference.custom_ops.linear import (
     SpyrePaddedRowsLinearMethod,
     SpyreUnquantizedLinearMethod,
+)
+from spyre_inference.custom_ops.mamba_utils import (
+    SpyreMambaBase,
+    cached_upload,
+    decode_buckets,
+    output_staging,
 )
 from spyre_inference.custom_ops.utils import convert
 from spyre_inference.v1.worker import compile_guard
@@ -199,36 +204,6 @@ compile_guard.watch(_decode_step, "Mamba2 decode kernel")
 compile_guard.watch(_prefill_chunk, "Mamba2 prefill chunk kernel")
 
 
-@lru_cache(maxsize=4096)
-def _upload(values: tuple[float, ...], dtype: torch.dtype, device: torch.device) -> torch.Tensor:
-    """A kernel's index or flag input. Every layer of a step reads the same ones, and each
-    upload blocks the host, so a value is uploaded once rather than per layer.
-
-    An alternative is to build these tensors once per step in upstream's Mamba2 metadata
-    builder (``Mamba2AttentionMetadataBuilder``), which hands them to every layer.
-    """
-    return convert(torch.tensor(values, dtype=dtype), device=device)
-
-
-@cache
-def _out_staging(rows: int, width: int, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
-    """``[rows + 1, width]``: the kernels write their rows here in-graph, and padded rows to
-    the extra last one. Copied whole into the op's output once per step, so serving does no
-    eager row-range copy, whose shape would change with every request. Shared by every
-    layer, each of which copies it out before the next one runs."""
-    return torch.zeros(rows + 1, width, dtype=dtype, device=device)
-
-
-def decode_buckets(max_num_seqs: int) -> list[int]:
-    """Decode batch sizes the kernel compiles at: powers of two, and ``max_num_seqs``."""
-    sizes = {max_num_seqs}
-    size = 1
-    while size < max_num_seqs:
-        sizes.add(size)
-        size *= 2
-    return sorted(sizes)
-
-
 def replicates_groups(n_groups: int, tp_size: int) -> bool:
     """Whether ``tp_size`` shards past ``n_groups``: a multiple of it that upstream refuses.
 
@@ -325,7 +300,7 @@ class SpyreMixer2RMSNormGated(Mixer2RMSNormGated):
 
 
 @MambaMixer2.register_oot(name="MambaMixer2")
-class SpyreMambaMixer2(MambaMixer2):
+class SpyreMambaMixer2(SpyreMambaBase, MambaMixer2):
     def __init__(self, *args, **kwargs) -> None:
         bound = inspect.signature(MambaMixer2.__init__).bind(self, *args, **kwargs)
         bound.apply_defaults()
@@ -390,14 +365,6 @@ class SpyreMambaMixer2(MambaMixer2):
             self.tp_size // n_groups,
         )
 
-    def bind_kv_cache(self, kv_cache: Any) -> None:
-        # Spyre allocates each state as its own tensor (kv_cache_setup), not as a raw
-        # page that upstream would re-view per state.
-        if isinstance(kv_cache, tuple):
-            self.kv_cache = tuple(kv_cache)
-            return
-        super().bind_kv_cache(kv_cache)
-
     def _consts(self, device: torch.device, dtype: torch.dtype) -> dict[str, torch.Tensor]:
         if self._spyre_consts is not None:
             return self._spyre_consts
@@ -447,10 +414,6 @@ class SpyreMambaMixer2(MambaMixer2):
             self._spyre_staging = {"pad": convert(pad, device=device)}
         return self._spyre_staging["pad"]
 
-    def _flush_output(self, output: torch.Tensor) -> None:
-        rows, width = output.shape
-        output.copy_(_out_staging(rows, width, output.dtype, output.device)[:rows])
-
     def _dims(self) -> tuple[int, int, int]:
         return (
             self.tped_intermediate_size,
@@ -496,17 +459,17 @@ class SpyreMambaMixer2(MambaMixer2):
         total = projected_states.shape[0]
         # Padded rows read the first pad row, write the scratch output row, and update
         # the null block, which no request reads.
-        row_ids = _upload((*range(bs), *[total] * (padded - bs)), torch.int64, device)
+        row_ids = cached_upload((*range(bs), *[total] * (padded - bs)), torch.int64, device)
         intermediate, group_state, head_dim = self._dims()
         _decode_compiled(
             projected_states,
             pad,
             row_ids,
             row_ids,
-            _out_staging(total, intermediate, dtype, device),
+            output_staging(total, intermediate, dtype, device),
             self.kv_cache[0],
             self.kv_cache[1],
-            _upload((*slots.tolist(), *[NULL_BLOCK_ID] * (padded - bs)), torch.int64, device),
+            cached_upload((*slots.tolist(), *[NULL_BLOCK_ID] * (padded - bs)), torch.int64, device),
             consts["conv_w"],
             consts["conv_b"],
             consts["dt_bias_d"],
@@ -540,14 +503,14 @@ class SpyreMambaMixer2(MambaMixer2):
             _prefill_compiled(
                 projected_states,
                 pad,
-                _upload((*real, *range(total + n, total + chunk)), torch.int64, device),
-                _upload((*real, *[total] * (chunk - n)), torch.int64, device),
-                _out_staging(total, intermediate, dtype, device),
+                cached_upload((*real, *range(total + n, total + chunk)), torch.int64, device),
+                cached_upload((*real, *[total] * (chunk - n)), torch.int64, device),
+                output_staging(total, intermediate, dtype, device),
                 self.kv_cache[0],
                 self.kv_cache[1],
-                _upload((slot,), torch.int64, device),
-                _upload((init,), dtype, device),
-                _upload(tuple(range(n, n + taps)), torch.int64, device),
+                cached_upload((slot,), torch.int64, device),
+                cached_upload((init,), dtype, device),
+                cached_upload(tuple(range(n, n + taps)), torch.int64, device),
                 consts["conv_w"],
                 consts["conv_b"],
                 consts["dt_bias"],

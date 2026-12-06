@@ -98,7 +98,6 @@ class _Mixer:
         for name in (
             "_consts",
             "_pad_rows",
-            "_out_staging",
             "_flush_output",
             "_dims",
             "_decode",
@@ -108,7 +107,7 @@ class _Mixer:
             setattr(self, name, getattr(cls, name).__get__(self))
         self.chunk_size = chunk
         self.decode_buckets = m.decode_buckets(max_num_seqs)
-        self._spyre_consts = self._spyre_staging = self._spyre_out = None
+        self._spyre_consts = self._spyre_staging = None
         self.A, self.D, self.dt_bias = p["A"], p["D"].float(), p["dt_bias"]
         self.conv1d = torch.nn.Module()
         self.conv1d.weight = torch.nn.Parameter(p["conv_w"].float()[:, None, :])

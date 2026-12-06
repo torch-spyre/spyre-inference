@@ -90,7 +90,7 @@ def _rotate_half_matrix(
     With ``rotary_dim < head_size`` it rotates the first ``rotary_dim`` dims and maps the
     rest to zero.
     """
-    half = (rotary_dim or head_size) // 2
+    half = (head_size if rotary_dim is None else rotary_dim) // 2
     idx = torch.arange(half)
     r = torch.zeros(head_size, head_size, dtype=dtype)
     r[idx + half, idx] = -1.0
@@ -136,6 +136,11 @@ class _SpyreRotaryMixin:
                 f"{self.is_neox_style}, rotary_dim={self.rotary_dim}, "
                 f"head_size={self.head_size}."
             )
+        if self.rotary_dim > self.head_size:
+            raise ValueError(
+                f"SpyreRoPE needs rotary_dim <= head_size; got rotary_dim={self.rotary_dim}, "
+                f"head_size={self.head_size}."
+            )
         self._partial = self.rotary_dim != self.head_size
         # A model may request its cache at a wider dtype than it runs in.
         # For example gpt-oss models ask for fp32.
@@ -172,9 +177,18 @@ class _SpyreRotaryMixin:
             # Derive inner from the cache actually present, not rotary_dim: when a
             # head is padded (e.g. head_size=96 -> 128), fix_padded_rope injects the
             # original narrower cos_sin_cache so the real frequencies survive; the
-            # trailing dims are then zero-padded to _padded_inner (harmless because
-            # the matching x pair dims are zero from weight padding).
+            # trailing dims are then zero-padded to _padded_inner. For a full rotary that
+            # is harmless: the head padding puts zeros in x exactly there. A partial
+            # rotary pairs dims at its padded rotary_dim, not the original one, so the
+            # rotation would be wrong; platform.py already refuses to pad such a model's
+            # head_dim (reduced_rotary_dim_reason).
             inner = self.cos_sin_cache.shape[-1] // 2
+            if self._partial and inner != self._padded_inner:
+                raise NotImplementedError(
+                    "SpyreRoPE does not support a partial rotary with a padded head_dim: "
+                    f"the injected cache holds {2 * inner} rotary dims, the padded rope "
+                    f"rotates {self.rotary_dim}."
+                )
             cos, sin = self.cos_sin_cache.chunk(2, dim=-1)
             cache = torch.stack([cos, -sin, sin, cos], dim=1).view(
                 self.cos_sin_cache.shape[0], 2, 2, inner

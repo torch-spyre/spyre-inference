@@ -316,11 +316,14 @@ def test_rope_device_cache_gather_returns_spyre_slice(default_vllm_config, head_
 
 @pytest.mark.rotary
 @pytest.mark.parametrize("head_size,partial_rotary_factor", PARTIAL_ROTARY)
+@pytest.mark.parametrize("flatten", [True, False])
+@pytest.mark.parametrize("scaling", [{}, YARN_ROPE_PARAMS], ids=["default", "yarn"])
 def test_partial_rotation_matches_reference_cpu(
-    default_vllm_config, head_size, partial_rotary_factor
+    default_vllm_config, head_size, partial_rotary_factor, flatten, scaling
 ):
     """CPU-only: a partial rotary's identity-padded cache and rotate_half matrix rotate
-    the first rotary_dim dims as forward_native does and pass the rest through unchanged."""
+    the first rotary_dim dims as forward_native does and pass the rest through unchanged,
+    with and without YaRN's rescaled frequencies."""
     from vllm.model_executor.layers.rotary_embedding import get_rope
     from vllm.model_executor.layers.rotary_embedding.base import RotaryEmbedding
 
@@ -332,14 +335,14 @@ def test_partial_rotation_matches_reference_cpu(
         head_size,
         max_position,
         is_neox_style=True,
-        rope_parameters={"partial_rotary_factor": partial_rotary_factor},
+        rope_parameters={**scaling, "partial_rotary_factor": partial_rotary_factor},
         dtype=torch.float16,
     )
     rotary_dim = rope.rotary_dim
     assert rotary_dim == int(head_size * partial_rotary_factor) and rope._rotate_half is not None
 
     positions = torch.randint(0, max_position, (num_tokens,), dtype=torch.long)
-    query, key = _make_qk(num_tokens, 8, 2, head_size, flatten=False)
+    query, key = _make_qk(num_tokens, 8, 2, head_size, flatten)
 
     cos_sin = rope._get_device_rotation_cache().index_select(0, positions)
     cos_sin = cos_sin.view(-1, 2, head_size).to(torch.float16)
@@ -349,8 +352,9 @@ def test_partial_rotation_matches_reference_cpu(
     expected_query, expected_key = RotaryEmbedding.forward_native(rope, positions, query, key)
     torch.testing.assert_close(actual_query.float(), expected_query.float(), atol=1e-2, rtol=1e-2)
     torch.testing.assert_close(actual_key.float(), expected_key.float(), atol=1e-2, rtol=1e-2)
-    assert torch.equal(actual_query[..., rotary_dim:], query[..., rotary_dim:])
-    assert torch.equal(actual_key[..., rotary_dim:], key[..., rotary_dim:])
+    for actual, x in ((actual_query, query), (actual_key, key)):
+        heads = (num_tokens, -1, head_size)
+        assert torch.equal(actual.view(heads)[..., rotary_dim:], x.view(heads)[..., rotary_dim:])
 
 
 @pytest.mark.rotary
@@ -359,8 +363,8 @@ def test_partial_rotation_matches_reference_cpu(
 def test_rotary_partial_forward_oot_on_spyre(
     default_vllm_config, head_size, partial_rotary_factor, flatten
 ):
-    """Neox partial rotary runs split-free on Spyre and matches forward_native, the dims
-    past rotary_dim included."""
+    """Neox partial rotary runs split-free on Spyre and matches forward_native; the dims
+    past rotary_dim pass through bit for bit."""
     from vllm.model_executor.layers.rotary_embedding import get_rope
     from vllm.model_executor.layers.rotary_embedding.base import RotaryEmbedding
 
@@ -374,18 +378,52 @@ def test_rotary_partial_forward_oot_on_spyre(
         dtype=torch.float16,
     )
     rope.to("spyre")
+    assert rope._rotate_half is not None, "a partial rotary takes the split-free path"
 
     positions = torch.randint(0, max_position, (num_tokens,), dtype=torch.long)
     query, key = _make_qk(num_tokens, 8, 2, head_size, flatten)
-    actual_query, actual_key = rope.forward_oot(
-        positions.to("spyre"), query.to("spyre"), key.to("spyre")
-    )
+    device_query, device_key = query.to("spyre"), key.to("spyre")
+    actual_query, actual_key = rope.forward_oot(positions.to("spyre"), device_query, device_key)
+
+    # Compared on the card: the copy there rounds fp16 to DLFloat16's 9 fraction bits, so
+    # the host input and the device output differ by an ulp in about half the elements.
+    rotary_dim, heads = rope.rotary_dim, (num_tokens, -1, head_size)
+    for actual, x in ((actual_query, device_query), (actual_key, device_key)):
+        passed = actual.view(heads)[..., rotary_dim:] - x.view(heads)[..., rotary_dim:]
+        assert passed.abs().max().item() == 0
 
     expected_query, expected_key = RotaryEmbedding.forward_native(rope, positions, query, key)
     torch.testing.assert_close(
         actual_query.cpu().float(), expected_query.float(), atol=1e-2, rtol=1e-2
     )
     torch.testing.assert_close(actual_key.cpu().float(), expected_key.float(), atol=1e-2, rtol=1e-2)
+
+
+@pytest.mark.rotary
+def test_partial_rotary_with_padded_head_raises(default_vllm_config):
+    """fix_padded_rope's narrower original-frequency cache only lines up with a full
+    rotary; a partial one pairs dims at its padded rotary_dim, so its rotation would be
+    wrong. The platform refuses to pad such a model; the rope refuses too."""
+    padded = _fresh_rope(
+        head_size=128,
+        max_position=2048,
+        is_neox_style=True,
+        rope_parameters={"partial_rotary_factor": 0.5},
+        dtype=torch.float16,
+    )
+    original = _fresh_rope(
+        head_size=96,
+        max_position=2048,
+        is_neox_style=True,
+        rope_parameters={"partial_rotary_factor": 0.5},
+        dtype=torch.float16,
+    )
+    # As fix_padded_rope injects it.
+    padded.cos_sin_cache = original.cos_sin_cache.to(padded.cos_sin_cache.dtype)
+    padded._rotation_cache = padded._device_rotation_cache = None
+
+    with pytest.raises(NotImplementedError, match="partial rotary with a padded head_dim"):
+        padded._get_device_rotation_cache()
 
 
 @pytest.mark.rotary
@@ -715,21 +753,27 @@ GPT_OSS_ROPE_PARAMS = {
 
 
 @pytest.mark.rotary
-@pytest.mark.parametrize("head_size", [64, 128])
-def test_fp32_requested_cache_follows_model_dtype(default_vllm_config, head_size):
+@pytest.mark.parametrize(
+    "head_size,partial_rotary_factor",
+    [(64, 1.0), (128, 1.0), (128, 0.5)],
+    ids=["split_free", "2x2", "partial"],
+)
+def test_fp32_requested_cache_follows_model_dtype(
+    default_vllm_config, head_size, partial_rotary_factor
+):
     """A rope built with dtype=torch.float32 keeps its cache and rotate_half matrix in the
     model dtype, so the baked rotation cannot promote fp16 q/k to fp32 in the graph.
-    64 takes the split-free path, 128 the 2x2 path."""
+    64 and a partial rotary take the split-free path, a full 128 the 2x2 path."""
     rope = _fresh_rope(
         head_size=head_size,
         max_position=4096,
         is_neox_style=True,
-        rope_parameters=GPT_OSS_ROPE_PARAMS,
+        rope_parameters={**GPT_OSS_ROPE_PARAMS, "partial_rotary_factor": partial_rotary_factor},
         dtype=torch.float32,
     )
 
     assert rope.cos_sin_cache.dtype == torch.float16
-    assert (rope._rotate_half is not None) == (head_size == 64)
+    assert (rope._rotate_half is not None) == (head_size == 64 or partial_rotary_factor < 1)
     if rope._rotate_half is not None:
         assert rope._rotate_half.dtype == torch.float16
     assert rope._get_device_rotation_cache().dtype == torch.float16

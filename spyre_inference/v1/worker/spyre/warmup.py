@@ -33,10 +33,10 @@ import torch
 from vllm.config import CompilationMode, VllmConfig
 from vllm.distributed.ec_transfer import get_ec_transfer, has_ec_transfer
 from vllm.logger import init_logger
+from vllm.model_executor.layers.mamba.abstract import MambaBase
 from vllm.model_executor.models.interfaces_base import VllmModelForPooling
 from vllm.multimodal.encoder_budget import MultiModalBudget
 
-from spyre_inference.custom_ops.mamba_mixer2 import SpyreMambaMixer2
 from spyre_inference.models._vision_encoder import SpyreVisionEncoderMixin
 from spyre_inference.v1.attention import attn_layer
 from spyre_inference.v1.attention.backends.spyre_attn import (
@@ -263,14 +263,17 @@ def _record_attention(runner: "SpyreModelRunnerV2") -> None:
 def _warm_mamba(runner: "SpyreModelRunnerV2", body_buckets: list[int]) -> None:
     """Compile every Mamba layer's decode and prefill kernels on the null state slot.
 
-    MRV2's dummy runs carry no Mamba metadata, so the mixer body never runs there.
+    MRV2's dummy runs carry no Mamba metadata, so the layer bodies never run there.
     """
     if runner.compilation_config.mode is CompilationMode.NONE:
         return
     static_ctx = runner.compilation_config.static_forward_context
-    mixers = [layer for layer in static_ctx.values() if isinstance(layer, SpyreMambaMixer2)]
+    mixers = [layer for layer in static_ctx.values() if isinstance(layer, MambaBase)]
     if not mixers:
         return
+    unsupported = sorted({type(m).__name__ for m in mixers if not hasattr(m, "warm_kernels")})
+    if unsupported:
+        raise NotImplementedError(f"Spyre has no kernels for the Mamba layers {unsupported}.")
     t0 = time.time()
     for mixer in mixers:
         mixer.warm_kernels(body_buckets)

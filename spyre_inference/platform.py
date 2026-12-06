@@ -1196,42 +1196,20 @@ class TorchSpyrePlatform(CpuPlatform):
             cls._set_vision_token_limit(vllm_config)
             cls._install_vision_slicing(vllm_config)
 
-    @classmethod
-    def _install_vision_slicing(cls, vllm_config: VllmConfig) -> None:
-        """Install the connector that spreads encoder passes (SPYRE_VISION_BLOCKS_PER_STEP)."""
-        from dataclasses import asdict
-
-        from vllm.config import ECTransferConfig
-
-        from spyre_inference.v1.core.vision_slices import SpyreVisionSliceConnector, vision_slicing
-
-        slicing = vision_slicing(vllm_config)
-        cls._sliced_modalities = slicing.modalities if slicing is not None else ()
-        if slicing is None:
-            return
-        cls._sliced_pixels_key = slicing.pixels_key
-        # As a consumer, vLLM also lets requests carry pre-computed embeddings or none at
-        # all; validate_request turns those away.
-        vllm_config.ec_transfer_config = ECTransferConfig(
-            ec_connector=SpyreVisionSliceConnector.__name__,
-            ec_connector_module_path=SpyreVisionSliceConnector.__module__,
-            ec_role="ec_consumer",
-            ec_connector_extra_config={**asdict(slicing), "modalities": list(slicing.modalities)},
-        )
-
     @staticmethod
     def _apply_mamba_defaults(vllm_config: VllmConfig) -> None:
-        """Mamba state settings the Spyre ``MambaMixer2`` supports.
+        """Mamba state settings the Spyre state-space layers support.
 
         Upstream's model hooks run before any platform hook and pick the ``align`` cache
-        mode under prefix caching and, for NemotronH, an fp32 SSM state.
+        mode under prefix caching and, for NemotronH and the Qwen GDN models, an fp32
+        SSM state.
         """
         from vllm.model_executor.models.config import MambaModelConfig
 
         cache_config = vllm_config.cache_config
         if cache_config.enable_prefix_caching:
             # Prefix caching needs the `align` mode's per-block state checkpoints,
-            # which the Spyre mixer does not write.
+            # which the Spyre layers do not write.
             # TODO: Enable prefix caching
             logger.info(
                 "Disabling prefix caching: Mamba state caching is not yet supported on Spyre."
@@ -1281,6 +1259,29 @@ class TorchSpyrePlatform(CpuPlatform):
         # Mamba block per request, which is all the `none` cache mode's block table holds.
         if cache_config.mamba_block_size is not None and cache_config.mamba_block_size < aligned:
             cache_config.mamba_block_size = aligned
+
+    @classmethod
+    def _install_vision_slicing(cls, vllm_config: VllmConfig) -> None:
+        """Install the connector that spreads encoder passes (SPYRE_VISION_BLOCKS_PER_STEP)."""
+        from dataclasses import asdict
+
+        from vllm.config import ECTransferConfig
+
+        from spyre_inference.v1.core.vision_slices import SpyreVisionSliceConnector, vision_slicing
+
+        slicing = vision_slicing(vllm_config)
+        cls._sliced_modalities = slicing.modalities if slicing is not None else ()
+        if slicing is None:
+            return
+        cls._sliced_pixels_key = slicing.pixels_key
+        # As a consumer, vLLM also lets requests carry pre-computed embeddings or none at
+        # all; validate_request turns those away.
+        vllm_config.ec_transfer_config = ECTransferConfig(
+            ec_connector=SpyreVisionSliceConnector.__name__,
+            ec_connector_module_path=SpyreVisionSliceConnector.__module__,
+            ec_role="ec_consumer",
+            ec_connector_extra_config={**asdict(slicing), "modalities": list(slicing.modalities)},
+        )
 
     @staticmethod
     def _is_pooling_model(vllm_config: VllmConfig) -> bool:

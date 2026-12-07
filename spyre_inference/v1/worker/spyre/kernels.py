@@ -106,8 +106,8 @@ if _missing := sorted(
     op for op in (*HOST_KERNELS.values(), *_TOP_K_TOP_P_OPS) if not hasattr(torch.ops._spyre_C, op)
 ):
     raise ImportError(
-        f"The loaded spyre_inference._C is a stale build without {_missing}. "
-        f"To fix it, {sampling_kernels.REBUILD}."
+        f"The loaded spyre_inference.{sampling_kernels.EXTENSION} is a stale build without "
+        f"{_missing}. To fix it, {sampling_kernels.REBUILD}."
     )
 
 # Launch sites behind a feature the platform rejects -> that feature.

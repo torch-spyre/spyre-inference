@@ -54,19 +54,16 @@ def sampling_extension_name(machine: str, *, avx512: bool, avx2_fma: bool) -> st
 
 REBUILD = "rebuild spyre-inference; see the csrc/ prerequisites in the installation guide"
 
+# A CPU the build cannot run raises here as it is: no rebuild fixes that.
+_avx512, _avx2_fma = isa_from_capabilities(torch.cpu.get_capabilities())
+EXTENSION = sampling_extension_name(platform.machine(), avx512=_avx512, avx2_fma=_avx2_fma)
 try:
-    _avx512, _avx2_fma = isa_from_capabilities(torch.cpu.get_capabilities())
-    _extension = sampling_extension_name(
-        platform.machine(),
-        avx512=_avx512,
-        avx2_fma=_avx2_fma,
-    )
-    if _extension == "_C_AVX2":
+    if EXTENSION == "_C_AVX2":
         import spyre_inference._C_AVX2  # noqa: F401  # ty: ignore[unresolved-import]
     else:
         import spyre_inference._C  # noqa: F401  # ty: ignore[unresolved-import]
-except (ImportError, AttributeError) as e:
+except ImportError as e:
     raise ImportError(
-        f"The V2 model runner requires the csrc/ host kernels (spyre_inference._C), "
+        f"The V2 model runner requires the csrc/ host kernels (spyre_inference.{EXTENSION}), "
         f"which failed to import: {e}. To fix it, {REBUILD}."
     ) from e

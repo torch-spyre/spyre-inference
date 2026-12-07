@@ -272,8 +272,7 @@ def test_avx2_build_filters_match_pytorch() -> None:
     if platform.machine() != "x86_64":
         pytest.skip("the AVX2 extension is built on x86_64 only")
     root = Path(spyre_inference.__file__).resolve().parent
-    if not any(root.glob("_C_AVX2*")):
-        pytest.skip("the AVX2 extension is not installed")
+    assert any(root.glob("_C_AVX2*")), "setup.py builds _C_AVX2 on every x86_64 install"
     script = (
         "import sys\n"
         "import torch\n"

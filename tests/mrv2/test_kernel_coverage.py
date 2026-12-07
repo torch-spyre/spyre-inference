@@ -16,6 +16,11 @@
 with each host op taking its kernel's arguments, so a new, renamed or re-signed
 kernel fails here on the bump, not mid-serving."""
 
+import ast
+import importlib.util
+import re
+from pathlib import Path
+
 import pytest
 
 from spyre_inference.v1.worker.spyre import kernels

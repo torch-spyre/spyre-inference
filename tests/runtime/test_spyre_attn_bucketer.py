@@ -15,6 +15,7 @@
 """Unit tests for SpyreAttnBucketer. No hardware required."""
 
 from dataclasses import FrozenInstanceError
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest

@@ -74,7 +74,6 @@ from spyre_inference.v1.attention.spyre_attn_bucketer import (
     SpyreAttnBucket,
     SpyreAttnBucketer,
     calls_cost,
-    batched_decode_chunking,
     speculative_verify_len,
 )
 from spyre_inference.v1.worker import compile_guard
@@ -644,7 +643,7 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
             # Set from the KV cache config before the builders exist. A layer's pages are this
             # many blocks times its kernel blocks per block, so never fewer.
             kv_pages=vllm_config.cache_config.num_gpu_blocks,
-        self._attn_bucketer = SpyreAttnBucketer(vllm_config)
+        )
 
         # A Gemma-4 MTP verify row (1 + num_speculative_tokens queries) is a decode too:
         # build() runs each of its query tokens as its own batched-decode row.
@@ -653,7 +652,7 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
             supports_spec_as_decode=speculative_verify_len(vllm_config) > 1,
         )
 
-        self._init_reorder_batch_threshold(reorder_batch_threshold=1)
+        # self._init_reorder_batch_threshold(reorder_batch_threshold=1)
 
     @property
     def attn_bucketer(self) -> SpyreAttnBucketer:
@@ -1225,6 +1224,15 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
                 )
                 if envs.SPYRE_JAGGED_DECODE and decode_uniformity < 1.0 and may_split:
                     decode_groups = self._batched_decode_groups(decode_blocks, *rest)
+                else:
+                    decode_groups = None
+                (
+                    padded_num_seqs,
+                    blocks_per_chunk,
+                    padded_batch_blocks,
+                    rep_row_ids_cpu,
+                    chunk_page_ids_cpu,
+                    mask_by_chunk_cpu,
                 ) = self._batched_decode_tensors(
                     row_seqs,
                     b_seqs,

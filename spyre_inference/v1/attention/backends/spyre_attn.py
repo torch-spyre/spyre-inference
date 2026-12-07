@@ -1562,7 +1562,11 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
                 part = members[start : start + split]
                 calls = [part]
                 if self._batched_decode_call_plan([decode_blocks[m] for m in part]) is None:
-                    idx = bucketer.shared_slot_call_groups([decode_blocks[m] for m in part])
+                    idx = bucketer.shared_slot_call_groups(
+                        [decode_blocks[m] for m in part],
+                        _GROUP_DISPATCH_CHUNKS,
+                        first_fit_only=True,
+                    )
                     if idx is None:
                         return groups
                     calls = [sorted(part[j] for j in call) for call in idx]

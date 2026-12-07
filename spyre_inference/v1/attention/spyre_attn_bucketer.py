@@ -130,6 +130,15 @@ def batched_decode_chunking(b_seqs: int, b_blocks: int) -> tuple[int, int]:
     return blocks_per_chunk, num_chunks
 
 
+def batched_decode_query_len(vllm_config: VllmConfig) -> int:
+    """Query rows per sequence the batched decode kernel serves: 1, or the widest
+    verification. A per-batch-size k has no single width, so it stays on 1."""
+    spec = vllm_config.speculative_config
+    if spec is None or not spec.num_speculative_tokens:
+        return 1
+    return 1 if spec.num_speculative_tokens_per_batch_size else max_decode_query_len(vllm_config)
+
+
 def share_block_slots(blocks: list[int], slots: int) -> tuple[int, list[int]]:
     """The fewest chunks C with ``sum(ceil(b / C)) <= slots``, and each sequence's block slots.
 
@@ -204,6 +213,8 @@ class SpyreAttnBatchedDecodeBucket:
     # A shared-slot kernel: num_seqs is its output row count, blocks_per_chunk its block slots,
     # and it serves every batch of up to num_seqs sequences.
     shared_slots: bool = False
+    # Query rows per sequence: 1, or 1 + k under speculative decoding.
+    verify_len: int = 1
 
 
 class BatchedDecodePlan(NamedTuple):
@@ -465,6 +476,9 @@ class SpyreAttnBucketer:
             lambda: sorted({1, verify_len, *range(step, max_batched + 1, step), max_batched}),
         )
 
+        self._batched_decode_query_len = batched_decode_query_len(vllm_config)
+        self._max_num_batched_tokens = max_batched
+
         # num_blocks is what the kernel specializes on: the most pages a sequence walks,
         # those of max_model_len, or under a sliding window those its widest query's
         # windows touch. A decode sequence's one-token window touches fewer.
@@ -493,11 +507,11 @@ class SpyreAttnBucketer:
         # Up to this many decode sequences share a chunk's block slots by length, so the one
         # kernel that runs them does not depend on the batch size. Per layer group, so the
         # builder that dispatches and the recorder that walks this instance agree on every
-        # group's chunks.
+        # group's chunks. Off under speculative decoding: the merge takes one row per sequence.
         self._shared_slots: int | None = None
         self._shared_slot_seqs = 0
         self._shared_slot_chunk_range: DynamicRange | None = None
-        if self._page_range is not None:
+        if self._page_range is not None and self._batched_decode_query_len == 1:
             assert kv_row is not None
             slots = shared_block_slots(*kv_row, num_pages=kv_pages)
             if kv_pages is not None and slots >= kv_pages:
@@ -557,6 +571,10 @@ class SpyreAttnBucketer:
     @property
     def num_seqs_buckets(self) -> list[int]:
         return self._num_seqs_buckets
+
+    @property
+    def batched_decode_query_len(self) -> int:
+        return self._batched_decode_query_len
 
     def find_query_bucket(self, query_len: int) -> int | None:
         return self._round_up(query_len, self._query_buckets)
@@ -796,6 +814,9 @@ class SpyreAttnBucketer:
             pairs.extend((nb, num_seqs) for nb in self.batched_blocks_buckets(num_seqs))
         out: list[SpyreAttnBatchedDecodeBucket] = []
         for num_blocks, num_seqs in sorted(pairs, reverse=True):
+            # Wider than a step can schedule.
+            if num_seqs * self._batched_decode_query_len > self._max_num_batched_tokens:
+                continue
             plan = self.batched_decode_plan(num_seqs, num_blocks)
             assert plan is not None
             out.append(
@@ -805,6 +826,7 @@ class SpyreAttnBucketer:
                     blocks_per_chunk=plan.blocks_per_chunk,
                     num_chunks=plan.num_chunks,
                     dynamic_chunks=plan.chunk_range is not None,
+                    verify_len=self._batched_decode_query_len,
                 )
             )
         return out

@@ -37,6 +37,54 @@ import torch
 from spyre_inference.v1.attention.ops.sinks import normalize
 
 
+def gather_query(
+    query, rep_row_ids, entries, num_kv_heads, num_queries_per_kv, head_size, verify_len
+):
+    """Each entry's query rows as [entries, KV, verify_len * qpk, D].
+
+    The verify tokens fold into the matmul's row axis: lower_bmm takes only the
+    (entries, KV) batch axes. Merging the permuted pair needs the copy. A verification's
+    ``rep_row_ids`` is padded to whole int32 sticks; the padding rows are dropped here.
+    """
+    q = query.index_select(0, rep_row_ids)
+    if verify_len == 1:
+        return q.reshape(entries, num_kv_heads, num_queries_per_kv, head_size)
+    return (
+        q[: entries * verify_len]
+        .reshape(entries, verify_len, num_kv_heads, num_queries_per_kv, head_size)
+        .permute(0, 2, 1, 3, 4)
+        .contiguous()
+        .reshape(entries, num_kv_heads, verify_len * num_queries_per_kv, head_size)
+    )
+
+
+def fold_sinks(sinks, verify_len):
+    """Per-head sinks [KV, qpk, 1] tiled to ``gather_query``'s [KV, verify_len * qpk, 1]."""
+    if sinks is None or verify_len == 1:
+        return sinks
+    num_kv_heads, num_queries_per_kv, _ = sinks.shape
+    return (
+        sinks.unsqueeze(1)
+        .expand(num_kv_heads, verify_len, num_queries_per_kv, 1)
+        .reshape(num_kv_heads, verify_len * num_queries_per_kv, 1)
+    )
+
+
+def token_major_output(attn, num_seqs, num_kv_heads, num_queries_per_kv, verify_len):
+    """[num_seqs * verify_len, num_heads, D] from per-(seq, KV head) rows, undoing
+    ``gather_query``'s fold so row s * verify_len + t is sequence s's token t."""
+    head_size = attn.shape[-1]
+    num_heads = num_kv_heads * num_queries_per_kv
+    if verify_len == 1:
+        return attn.reshape(num_seqs, num_heads, head_size)
+    return (
+        attn.reshape(num_seqs, num_kv_heads, verify_len, num_queries_per_kv, head_size)
+        .permute(0, 2, 1, 3, 4)
+        .contiguous()
+        .reshape(num_seqs * verify_len, num_heads, head_size)
+    )
+
+
 def _entry_local_update(
     carry,
     sc,
@@ -139,6 +187,7 @@ def batched_decode_kernel(
     sinks=None,
     entry_local,
     slot_onehot=None,
+    verify_len=1,
 ):
     """Read head-major pages and compute one decode output per sequence/query head.
 
@@ -158,18 +207,25 @@ def batched_decode_kernel(
     defer. A dynamic chunk count must keep it, since branching on the count would be a
     guard.
 
+    Each sequence has verify_len query rows, 1 + k when verifying k drafts, folded with
+    the query group into M = verify_len * num_queries_per_kv. The mask is then
+    [C, J, B, 1, verify_len, block_size], and row s * verify_len + t of the result is
+    sequence s's token t.
+
     Shared-slot mode: ``slot_onehot`` [E, R, 1, 1, 1] (see ``_merge_shared_slots``), with
     num_seqs=1, blocks_per_chunk=E and entry_local, since only the merge assigns the slots
-    to sequences. The output is [R, num_heads, head_size].
+    to sequences. The output is [R, num_heads, head_size]. Verification does not take it.
     """
     from torch_spyre._inductor.wsr import for_each_tile
 
     shared = slot_onehot is not None
-    assert not shared or (num_seqs == 1 and entry_local)
+    assert not shared or (num_seqs == 1 and entry_local and verify_len == 1)
     num_heads = num_kv_heads * num_queries_per_kv
     entries = num_seqs * blocks_per_chunk
-    q = query.index_select(0, rep_row_ids).reshape(
-        entries, num_kv_heads, num_queries_per_kv, head_size
+    m = verify_len * num_queries_per_kv
+    sinks = fold_sinks(sinks, verify_len)
+    q = gather_query(
+        query, rep_row_ids, entries, num_kv_heads, num_queries_per_kv, head_size, verify_len
     )
 
     def reduce_chunk(probs, v_page):
@@ -177,9 +233,9 @@ def batched_decode_kernel(
         chunk_sum = torch.sum(torch.sum(probs, dim=-1, keepdim=True), dim=0, keepdim=True)
         chunk_out = torch.sum(
             torch.matmul(
-                probs.reshape(entries, num_kv_heads, num_queries_per_kv, block_size),
+                probs.reshape(entries, num_kv_heads, m, block_size),
                 v_page,
-            ).reshape(blocks_per_chunk, num_seqs, num_kv_heads, num_queries_per_kv, head_size),
+            ).reshape(blocks_per_chunk, num_seqs, num_kv_heads, m, head_size),
             dim=0,
             keepdim=True,
         )
@@ -205,10 +261,16 @@ def batched_decode_kernel(
             scores = torch.tanh(scores / logits_soft_cap) * logits_soft_cap
         # Leading-axis split only: torch-spyre rejects merging a permuted axis pair, and
         # the mask's advancing read window must stay unflattened.
-        sc = scores.reshape(
-            blocks_per_chunk, num_seqs, num_kv_heads, num_queries_per_kv, block_size
-        )
-        sc = sc + mask_rows
+        sc = scores.reshape(blocks_per_chunk, num_seqs, num_kv_heads, m, block_size)
+        if verify_len == 1:
+            sc = sc + mask_rows
+        else:
+            # At most 5-D: the device's broadcast add takes no more.
+            e = blocks_per_chunk * num_seqs
+            sc = (
+                sc.reshape(e, num_kv_heads, verify_len, num_queries_per_kv, block_size)
+                + mask_rows.reshape(e, 1, verify_len, 1, block_size)
+            ).reshape(blocks_per_chunk, num_seqs, num_kv_heads, m, block_size)
         if entry_local:
             return (
                 _entry_local_update(
@@ -219,7 +281,7 @@ def batched_decode_kernel(
                     blocks_per_chunk,
                     num_seqs,
                     num_kv_heads,
-                    num_queries_per_kv,
+                    m,
                     block_size,
                     head_size,
                 ),
@@ -242,9 +304,9 @@ def batched_decode_kernel(
         ), None
 
     slots = (
-        (blocks_per_chunk, num_seqs, num_kv_heads, num_queries_per_kv)
+        (blocks_per_chunk, num_seqs, num_kv_heads, m)
         if entry_local
-        else (1, num_seqs, num_kv_heads, num_queries_per_kv)
+        else (1, num_seqs, num_kv_heads, m)
     )
     state_shape = (*slots, 1)
     out_shape = (*slots, head_size)
@@ -261,9 +323,8 @@ def batched_decode_kernel(
         ),
     )
     tile_max, tile_sum, tile_output = carry
-    out_rows = num_seqs
+    out_rows = slot_onehot.shape[1] if slot_onehot is not None else num_seqs * verify_len
     if slot_onehot is not None:
-        out_rows = slot_onehot.shape[1]
         attn = _merge_shared_slots(
             tile_max=tile_max,
             tile_sum=tile_sum,
@@ -271,21 +332,21 @@ def batched_decode_kernel(
             slot_onehot=slot_onehot,
             sinks=sinks,
         ).reshape(out_rows, num_heads, head_size)
-    elif entry_local:
-        attn = _merge_entry_local(
-            tile_max=tile_max,
-            tile_sum=tile_sum,
-            tile_output=tile_output,
-            num_seqs=num_seqs,
-            num_kv_heads=num_kv_heads,
-            num_queries_per_kv=num_queries_per_kv,
-            head_size=head_size,
-            sinks=sinks,
-        )
     else:
-        attn = normalize(tile_max, tile_sum, tile_output, sinks).reshape(
-            num_seqs, num_heads, head_size
-        )
+        if entry_local:
+            attn = _merge_entry_local(
+                tile_max=tile_max,
+                tile_sum=tile_sum,
+                tile_output=tile_output,
+                num_seqs=num_seqs,
+                num_kv_heads=num_kv_heads,
+                num_queries_per_kv=m,
+                head_size=head_size,
+                sinks=sinks,
+            )
+        else:
+            attn = normalize(tile_max, tile_sum, tile_output, sinks)
+        attn = token_major_output(attn, num_seqs, num_kv_heads, num_queries_per_kv, verify_len)
     if v_scale is not None and v_scale != 1.0:
         attn = attn * v_scale
     if out is not None:

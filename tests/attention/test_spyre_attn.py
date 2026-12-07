@@ -1072,10 +1072,11 @@ def test_an_unstaged_query_reaches_the_batched_kernel_through_the_staging_buffer
         bs,
         out,
         slot_onehot=None,
+        verify_len=1,
     ):
         batched_calls.append((query_dev, out))
         # The rows the kernel writes: the seq bucket's, or the shared-slot kernel's.
-        out[: b_seqs if slot_onehot is None else slot_onehot.shape[1]] = 7.0
+        out[: b_seqs * verify_len if slot_onehot is None else slot_onehot.shape[1]] = 7.0
         return out
 
     def page_attn(query, row_table, k_pages, v_pages, index_table, mask, n, rng, width, out):
@@ -3384,6 +3385,58 @@ def test_spyre_attn_batched_decode_correctness(
 
 
 @pytest.mark.parametrize(
+    "seq_lens,soft_cap,sliding_window",
+    [
+        pytest.param([(4, 256), (4, 512), (4, 128), (4, 384)], None, None, id="verify(N=4)"),
+        pytest.param([(4, 256), (4, 384), (4, 130)], None, None, id="verify_pad(N=3_bucket=4)"),
+        # Verification rows straddling a block boundary.
+        pytest.param([(4, 129), (4, 130), (4, 131), (4, 256)], None, None, id="verify_boundary"),
+        pytest.param([(4, 256)] * 4 + [(64, 256)], None, None, id="verify_prefix_plus_prefill"),
+        # A verification short of k drafts pads its slot, first in the batch or not.
+        pytest.param([(4, 256), (4, 384), (2, 128), (4, 512)], None, None, id="non_uniform"),
+        pytest.param([(3, 256), (4, 384), (1, 128), (4, 512)], None, None, id="short_first"),
+        pytest.param([(4, 256), (4, 512), (4, 128), (4, 384)], 50.0, None, id="verify_soft_cap"),
+        # Plain decode under speculative decoding pads to the verification width.
+        pytest.param([(1, 256), (1, 512)], None, None, id="plain_decode_padded"),
+        pytest.param([(1, 256), (3, 512)] + [(64, 256)], None, None, id="short_plus_prefill"),
+        # Each verification row has its own window start; at 128 they straddle a block.
+        pytest.param([(4, 258), (4, 512), (2, 300), (4, 384)], None, 128, id="window128"),
+        pytest.param([(4, 768)] * 4, None, 500, id="window500_unaligned"),
+    ],
+)
+@pytest.mark.parametrize(
+    "configure_compilation",
+    [pytest.param("STOCK_TORCH_COMPILE", id="compiled")],
+    indirect=True,
+)
+@pytest.mark.parametrize(
+    "configure_device", [pytest.param("spyre", id="device_spyre")], indirect=True
+)
+def test_spyre_attn_batched_verify_correctness(
+    default_vllm_config,
+    speculative_decoding,
+    batched_decode_calls,
+    seq_lens,
+    soft_cap,
+    sliding_window,
+    configure_compilation,
+    configure_device,
+):
+    """Speculative verification (k = 3) through the batched kernel, against the CPU
+    reference; GQA with 8 KV heads, so the fold of the verify tokens is exercised."""
+    speculative_decoding(3)
+    _run_spyre_attn_test(
+        seq_lens=seq_lens,
+        block_size=128,
+        sliding_window=sliding_window,
+        configure_compilation=configure_compilation,
+        configure_device=configure_device,
+        soft_cap=soft_cap,
+    )
+    assert batched_decode_calls, "the batch fell back to the per-seq loop"
+
+
+@pytest.mark.parametrize(
     "configure_compilation",
     [pytest.param("STOCK_TORCH_COMPILE", id="compiled")],
     indirect=True,
@@ -3481,9 +3534,219 @@ def test_spyre_attn_warmup_records_a_batched_decode_variant(
         bucket.num_chunks,
         bucket.dynamic_chunks,
         bucket.shared_slots,
+        bucket.verify_len,
     )
     assert (mode == "bucketed") == (not bucket.dynamic_chunks)
     assert batched_decode_calls, "the recorder traced the per-seq loop, not the batched kernel"
 
     del kv_cache
     gc.collect()
+
+
+@pytest.mark.parametrize(
+    "k,num_kv_heads,qpk", [(3, 2, 4), (2, 12, 1), (2, 2, 4)], ids=["k3_gqa", "k2_mha", "k2_gqa"]
+)
+@pytest.mark.parametrize(
+    "seq_lens,num_batched",
+    [
+        pytest.param([(4, 70), (4, 200), (4, 129)], 3, id="verify_padded_batch"),
+        # Verification rows straddling a block boundary each get their own cutoff.
+        pytest.param([(4, 128), (4, 130), (4, 66), (4, 64)], 4, id="verify_block_boundary"),
+        # A verification the scheduler could not give all k drafts pads its slot.
+        pytest.param([(4, 90), (4, 200), (2, 100), (4, 70)], 4, id="non_uniform_prefix"),
+        pytest.param([(3, 90), (1, 200), (4, 129), (2, 70)], 4, id="short_first"),
+        # Under a 100-token window, these rows' window starts straddle a block boundary.
+        pytest.param([(4, 230), (4, 166), (2, 229), (4, 40)], 4, id="window_start_straddles"),
+    ],
+)
+@pytest.mark.parametrize("use_sinks", [False, True], ids=["no_sinks", "sinks"])
+@pytest.mark.parametrize("sliding_window", [None, 100], ids=["full", "window100"])
+def test_batched_verify_matches_fp32_reference(
+    default_vllm_config,
+    speculative_decoding,
+    monkeypatch,
+    seq_lens,
+    num_batched,
+    k,
+    num_kv_heads,
+    qpk,
+    use_sinks,
+    sliding_window,
+) -> None:
+    """Builder metadata for speculative verification through the batched kernel, card-free
+    in fp32 against ``ref_attn``; several KV heads, so a head/token mix-up cannot hide. A
+    sliding window gives each verification row its own window start (gpt-oss, gemma)."""
+    from spyre_testing_plugin.attn_helpers import _build_metadata, ref_attn
+
+    use_python_for_each_tile(monkeypatch)
+    speculative_decoding(k)
+    torch.set_default_device("cpu")
+    set_random_seed(0)
+    # The fixture's widths are k = 3's; a narrower verification truncates them.
+    seq_lens = [(min(q, k + 1), kv) for q, kv in seq_lens]
+
+    block_size, head_size = 64, 64
+    num_heads = num_kv_heads * qpk
+    scale = head_size**-0.5
+    query_lens = [q for q, _ in seq_lens]
+    kv_lens = [kv for _, kv in seq_lens]
+    num_tokens = sum(query_lens)
+
+    max_blocks = 4
+    num_pages = len(seq_lens) * max_blocks + 1
+    # Distinct pages per sequence; page 0 stays the padding page.
+    block_table = (
+        torch.arange(len(seq_lens) * max_blocks, dtype=torch.int32).reshape(len(seq_lens), -1) + 1
+    )
+    k_tm = torch.randn(num_pages, block_size, num_kv_heads, head_size)
+    v_tm = torch.randn(num_pages, block_size, num_kv_heads, head_size)
+    query = torch.randn(num_tokens, num_heads, head_size)
+    # Distinct per head, so a sink tiled onto the wrong verify row or head shows.
+    sinks = torch.linspace(-2.5, 8.5, num_heads) if use_sinks else None
+
+    md = _build_metadata(
+        num_query_heads=num_heads,
+        num_kv_heads=num_kv_heads,
+        head_size=head_size,
+        block_size=block_size,
+        seq_lens=torch.tensor(kv_lens, dtype=torch.int32),
+        query_start_loc=torch.tensor([0, *query_lens], dtype=torch.int32).cumsum(
+            0, dtype=torch.int32
+        ),
+        block_table=block_table,
+        slot_mapping=torch.arange(num_tokens, dtype=torch.int64),
+        sliding_window=sliding_window,
+    )
+    assert md.padded_num_seqs is not None, "the builder declined the batched path"
+    assert md.decode_query_len == k + 1
+    assert md.num_decode_seqs == num_batched
+    assert md.mask_by_chunk_cpu.shape[2:4] == (1, k + 1)
+    # The gather index fills whole int32 sticks; the kernel drops the padding rows.
+    gathered = md.padded_num_seqs * md.blocks_per_chunk * (k + 1)
+    assert md.rep_row_ids_cpu.shape[0] % 32 == 0
+    assert 0 <= md.rep_row_ids_cpu.shape[0] - gathered < 32
+
+    # Staging-shaped: wider than every gathered row, as the impl's buffer is.
+    staging = torch.zeros(512, num_heads, head_size)
+    staging[:num_tokens] = query
+    # Head-major pages; ref_attn reads the token-major ones they come from.
+    k_pages = k_tm.permute(0, 2, 1, 3).contiguous()
+    v_pages = v_tm.permute(0, 2, 1, 3).contiguous()
+    chunk_page_ids, mask_by_chunk = split_by_chunk(
+        md.chunk_page_ids_cpu, md.mask_by_chunk_cpu.float(), md.blocks_per_chunk
+    )
+    actual = batched_decode_kernel(
+        query=staging,
+        rep_row_ids=md.rep_row_ids_cpu,
+        k_pages=k_pages,
+        v_pages=v_pages,
+        chunk_page_ids=chunk_page_ids,
+        mask_by_chunk=mask_by_chunk,
+        scale=scale,
+        num_seqs=md.padded_num_seqs,
+        blocks_per_chunk=md.blocks_per_chunk,
+        num_kv_heads=num_kv_heads,
+        num_queries_per_kv=qpk,
+        block_size=block_size,
+        head_size=head_size,
+        entry_local=True,
+        verify_len=md.decode_query_len,
+        sinks=None if sinks is None else sinks.reshape(num_kv_heads, qpk, 1),
+    )
+
+    expected = ref_attn(
+        query=query,
+        key_cache=k_tm,
+        value_cache=v_tm,
+        query_lens=query_lens,
+        kv_lens=kv_lens,
+        block_tables=block_table,
+        block_size=block_size,
+        scale=scale,
+        sliding_window=sliding_window,
+        sinks=sinks,
+    )
+    n = md.num_decode_tokens
+    assert actual.shape == (md.padded_num_seqs * (k + 1), num_heads, head_size)
+    assert torch.isfinite(actual).all(), "a padded row would publish NaN through the store"
+    rows = md.decode_out_rows_cpu
+    assert (rows is None) == all(q == k + 1 for q in query_lens[:num_batched])
+    if rows is not None:
+        # The store's scatter: real tokens to their query rows, padding past the batch.
+        real = rows < num_tokens
+        assert int(real.sum()) == n
+        published = torch.empty_like(actual[:n])
+        published[rows[real].long()] = actual[real]
+        actual = published
+    torch.testing.assert_close(actual[:n], expected[:n], atol=1e-4, rtol=1e-4)
+
+
+def test_plain_decode_prefix_under_speculative_decoding_pads_slots(
+    default_vllm_config, speculative_decoding
+) -> None:
+    """Warmup records only the verification width, so a width-1 prefix runs at that width,
+    each sequence's spare rows repeating its token and storing to the scratch row."""
+    from spyre_testing_plugin.attn_helpers import _padded_mask_metadata
+    from vllm.config import get_current_vllm_config
+
+    speculative_decoding(3)
+    md = _padded_mask_metadata([(1, 100), (1, 200)], num_kv_heads=2, num_query_heads=8)
+    assert md.decode_query_len == 4
+    assert md.padded_num_seqs is not None
+    scratch = get_current_vllm_config().scheduler_config.max_num_batched_tokens
+    rows = md.decode_out_rows_cpu.reshape(md.padded_num_seqs, 4)
+    assert rows[:2, 0].tolist() == [0, 1]
+    assert (rows[:2, 1:] == scratch).all() and (rows[2:] == scratch).all()
+    # Every entry of a sequence gathers its one query row.
+    gathered = md.rep_row_ids_cpu.reshape(-1, md.padded_num_seqs, 4)
+    assert (gathered[:, 0] == 0).all() and (gathered[:, 1] == 1).all()
+
+
+@pytest.mark.parametrize(
+    "per_batch_size,threshold", [(None, 4), ([(1, 3), (8, 1)], 1)], ids=["fixed_k", "per_batch_k"]
+)
+def test_reorder_threshold_follows_the_batched_verification_width(
+    default_vllm_config, speculative_decoding, per_batch_size, threshold
+) -> None:
+    """A per-batch-size k has no batched verify kernel, so plain decodes must stay ahead
+    of verifications in the reordered batch, where the batched decode kernel takes them."""
+    from vllm.config import get_current_vllm_config
+
+    speculative_decoding(3)
+    vllm_config = get_current_vllm_config()
+    vllm_config.speculative_config.num_speculative_tokens_per_batch_size = per_batch_size
+    vllm_config.model_config.get_num_attention_heads = Mock(return_value=8)
+    vllm_config.model_config.get_num_kv_heads = Mock(return_value=2)
+    vllm_config.cache_config.block_size = 64
+    builder = SpyreAttentionMetadataBuilder(
+        kv_cache_spec=AttentionSpec(
+            block_size=64, num_kv_heads=2, head_size=64, dtype=torch.float16
+        ),
+        layer_names=["layers.0.self_attn"],
+        vllm_config=vllm_config,
+        device=torch.device("cpu"),
+    )
+    assert builder.reorder_batch_threshold == threshold
+
+
+def test_verify_fallbacks_count_only_unserved_requests(
+    default_vllm_config, speculative_decoding, monkeypatch
+) -> None:
+    from spyre_testing_plugin.attn_helpers import _padded_mask_metadata
+
+    speculative_decoding(3)
+    spyre_attn.reset_verify_fallback_stats()
+    seqs = [(4, 100), (0, 64), (2, 200)]
+    _padded_mask_metadata(seqs, num_kv_heads=2, num_query_heads=8)
+    stats = spyre_attn._VERIFY_FALLBACKS["layers.0.self_attn"]
+    # The zero-length row has no query: neither served nor left over.
+    assert stats == {"steps": 1}
+
+    monkeypatch.setattr(
+        SpyreAttentionMetadataBuilder, "_batched_decode_call_plan", lambda *a, **k: None
+    )
+    _padded_mask_metadata(seqs, num_kv_heads=2, num_query_heads=8)
+    assert stats == {"steps": 2, "fallback_steps": 1, "fallback_seqs": 2}
+
+    spyre_attn.reset_verify_fallback_stats()
+    assert not stats

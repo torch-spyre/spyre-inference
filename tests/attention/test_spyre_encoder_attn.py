@@ -35,6 +35,7 @@ from spyre_inference.v1.attention.backends.spyre_encoder_attn import (
     encoder_body_shapes,
     encoder_slot_tables,
     forced_encoder_lens,
+    inline_warmup_kinds,
     install_encoder,
     plan_encoder_step,
 )
@@ -191,6 +192,8 @@ def _reference(q, k, v, start, n, heads, kv_heads, causal):
         ([700, 900, 64], 2048, 8, 2, 2048, False),
         ([700, 100], 2048, 4, 4, 2048, True),
         ([3000, 100], 4096, 8, 2, 4096, False),
+        ([300, 120, 45], 2048, 4, 4, 2048, False),
+        ([40, 64, 7], 2048, 8, 2, 2048, True),
     ],
     ids=[
         "mixed",
@@ -208,6 +211,8 @@ def _reference(q, k, v, start, n, heads, kv_heads, causal):
         "two-long-gqa",
         "causal-long",
         "long-gqa-wide-body",
+        "short-long-context",
+        "one-tile-long-context-gqa-causal",
     ],
 )
 def test_encoder_forward_matches_per_sequence_attention(
@@ -293,6 +298,25 @@ def test_warmup_lens_fill_the_body_at_the_most_work(max_model_len, rows, want) -
     assert EncoderRows.tiles(lens, rows).is_packed()
 
 
+@pytest.mark.parametrize(
+    "max_model_len, rows, kinds",
+    [
+        (512, 2048, ("one_tile",)),
+        (2048, 2048, ("short", "one_tile")),
+        (8192, 2048, ("short", "one_tile")),
+        (8192, 4096, ()),
+    ],
+)
+def test_warmup_reaches_every_block_graph_of_an_inline_body(max_model_len, rows, kinds) -> None:
+    """A body of one call's tiles runs short steps inline, so warmup compiles them too: short
+    requests only, where the most work holds a long one, and a request per tile. A wider body
+    always takes the opaque op."""
+    shapes = encoder_body_shapes(max_model_len, rows)
+    assert inline_warmup_kinds(shapes) == kinds
+    if "short" in kinds:
+        assert all(n <= 512 for n in forced_encoder_lens(max_model_len, rows, kind="short"))
+
+
 def test_a_sub_stick_head_is_refused(default_vllm_config) -> None:
     """The platform pads pooling models' heads to 64; anything that slips past fails loudly."""
     impl = SpyreEncoderAttentionImpl(num_heads=4, head_size=32, scale=0.18, num_kv_heads=4)
@@ -319,8 +343,19 @@ def test_a_sub_stick_head_is_refused(default_vllm_config) -> None:
         ([1500, 300, 64], 2048, 2048),
         ([900, 700, 300], 2048, 2048),
         ([3000, 100], 4096, 4096),
+        ([300, 120, 45], 2048, 2048),
+        ([40, 64, 10, 33, 1], 2048, 8192),
     ],
-    ids=["short", "one-tile", "one-tile-full", "long-with-short", "two-long", "long-wide-body"],
+    ids=[
+        "short",
+        "one-tile",
+        "one-tile-full",
+        "long-with-short",
+        "two-long",
+        "long-wide-body",
+        "short-long-context",
+        "one-tile-long-context",
+    ],
 )
 def test_encoder_forward_on_device(default_vllm_config, query_lens, rows, max_model_len) -> None:
     """The compiled kernels on the card, against per-sequence attention."""

@@ -611,18 +611,20 @@ body's free tiles, then the spare one; a call over a narrow body's tiles in orde
 output tiles in place, any other is scattered into place. A filler or pad tile reads one
 fully masked page (`finfo.min`, not `-inf`), so its output stays finite.
 
-**Inline bodies.** On a body of at most 32 tiles that no request passes eight pages of
-(`inline_body`, so `max_model_len <= 512`), every step is one in-place call. Its block graph
-calls the kernel itself (`_inline_attention`) on views of Q, K and V, without the op or the
-staging buffers, so a layer runs as one device program instead of the three split around
-the op. A step whose requests all fit one tile runs a second block graph.
+**Inline bodies.** On a body of at most 32 tiles (`inline_body`), a step in which no
+request passes eight pages is one in-place call. The block graph then calls the kernel
+itself (`_inline_attention`) on views of Q, K and V, without the op or the staging buffers,
+so a layer runs as one device program instead of the three split around the op. A step with
+a long request still runs its calls behind the op. Each mode is a block graph of its own
+(`EncoderInlineStep.mode`: `walk`, `one_tile` or `opaque`), chosen per step on the host. A
+step whose requests all fit one tile runs the `one_tile` graph.
 There, each tile attends its own page densely (`_own_page_state`), under a mask of its
 request's keys broadcast over the KV heads, the only table such a step uploads. The resulting
 (max, sum, output) is the kernel's `init_state`. The walk then continues over a static empty
 table, so the kernel runs no loop: torch-spyre's `for_each_tile` returns its init over zero
-tiles. Both graphs run the same kernel code. `plan_encoder_step` hands an inline body's
-tables to its graph through `_inline_steps`, one record per body whose tensors it replaces
-every step.
+tiles. Both inline graphs run the same kernel code. `plan_encoder_step` hands an inline
+body's mode and tables to its graph through `_inline_steps`, one record per body whose
+fields it replaces every step.
 
 `plan_encoder_step` builds the kernel's tables once per step in
 `_build_attention_metadata`, as `attn_metadata.encoder_plan` (`EncoderAttnPlan`). It has
@@ -641,14 +643,16 @@ row index is host-built and converted.
 
 Each body is one block graph, a block-slot kernel for short requests and, on a model whose
 requests can pass eight pages, one for a long request's calls, each over its declared trip
-range. An inline body has the short-request kernel inside its block graph instead, and a
-second block graph for one-tile steps. With `max_model_len=512`, `max_num_seqs=32` and a
-2048-token budget that is two block graphs. At 8K context there are three bodies (2048,
-4096 and 8192 rows), each with a block graph and two attention kernels.
+range. An inline body adds a block graph with the short-request kernel inside, and one for
+one-tile steps. With `max_model_len=512`, `max_num_seqs=32` and a 2048-token budget, that is
+two block graphs and no kernel of its own, since no request is long. At 8K context there are
+three bodies (2048, 4096 and 8192 rows), each with a block graph and two attention kernels.
+The 2048-row body adds its two inline block graphs.
 
 Warmup runs one dummy per body. `EncoderOnlyModelState.forced_plan` plans each with a short
 request at its most pages and, where one fits, a long request, so both kernels compile. An
-inline body runs a second dummy under `forced_plan(one_tile=True)`. The dummy batch's own
+inline body runs a dummy for each further block graph, under `forced_plan(kind=...)`
+(`inline_warmup_kinds`): short requests only, and a request per tile. The dummy batch's own
 lengths need not land on tile boundaries. MEAN pooling warms its two tile kernels per body
 (`warm_pooler_row_widths`).
 

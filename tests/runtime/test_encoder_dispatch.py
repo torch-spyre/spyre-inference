@@ -118,7 +118,7 @@ class TestPlanEncoderStep:
 
     def test_each_group_gets_its_own_causality(self):
         bidirectional, causal = _encoder_md([5, 7]), _encoder_md([5, 7], causal=True)
-        self._step([bidirectional, causal], max_model_len=2048)
+        self._step([bidirectional, causal], max_model_len=8192, rows=4096)
         assert bidirectional.encoder_plan is not causal.encoder_plan
         (group,) = bidirectional.encoder_plan.slot_groups
         assert group.mask_by_chunk.shape[-2] == 1
@@ -143,6 +143,22 @@ class TestPlanEncoderStep:
         assert (last[1] == 0).all() and (last[2] == 0).all()
         if causal:
             assert own[1, 0, 0, 1] == float("-inf"), "query 0 does not see key 1"
+
+    @pytest.mark.parametrize(
+        "lens, mode, calls",
+        [([5, 64], "one_tile", 0), ([300, 7], "walk", 1), ([1000, 60], "opaque", 2)],
+    )
+    def test_a_long_context_body_picks_its_block_graph_per_step(self, lens, mode, calls):
+        """A step without a long request runs inside the block graph, as on a 512-context
+        body; only one with a long request takes the opaque op."""
+        plan = self._step([_encoder_md(lens)], max_model_len=2048)
+        assert _inline_steps[2048].mode == mode
+        assert len(plan.slot_groups) == calls
+
+    def test_a_wide_body_always_takes_the_opaque_op(self):
+        _inline_steps.pop(4096, None)
+        self._step([_encoder_md([5, 7])], max_model_len=8192, rows=4096)
+        assert 4096 not in _inline_steps
 
     def test_a_long_request_runs_on_shared_pages_and_the_rest_on_its_own_call(self):
         md = _encoder_md([1000, 60])

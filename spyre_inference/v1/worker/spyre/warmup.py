@@ -273,9 +273,9 @@ def run(runner: "SpyreModelRunnerV2") -> None:
                     runner, call.num_tokens, call.skip_attn
                 )
             if runner.pooling_runner is not None:
-                one_tile_graph = getattr(runner.model_state, "has_one_tile_graph", None)
-                if forced_plan is not None and one_tile_graph and one_tile_graph(call.num_tokens):
-                    with forced_plan(one_tile=True):
+                inline_kinds = getattr(runner.model_state, "inline_warmup_kinds", None)
+                for kind in inline_kinds(call.num_tokens) if forced_plan and inline_kinds else ():
+                    with forced_plan(kind=kind):
                         _dummy_run(runner, call.num_tokens, call.skip_attn)
                 _warm_pooling(runner, hidden_states)
                 continue

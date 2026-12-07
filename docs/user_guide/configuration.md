@@ -144,15 +144,16 @@ to whole tiles, and the rows after the last request are padding.
   tile reads the same two pages per trip, gathered once. A tile still reads every page of
   its request, so a request's attention cost grows with the square of its length.
 
-Up to `--max-model-len 512`, the block graph calls the kernel itself, and a step whose
-requests all fit one 64-row tile runs a second block graph, which attends each tile to its
-own page and walks no further page. A longer model calls the kernels behind the opaque
-attention op, one block graph per body. Warmup runs one dummy per body, planned at the most
-work the body's kernels run (short requests at their most pages, and a long request where
-one fits) whatever lengths the dummy batch has, and a one-tile dummy where that graph
-exists. With `--max-model-len 512 --max-num-seqs 32` that is two block graphs; a longer
-model compiles a block graph and two attention kernels per body. MEAN pooling sums each
-tile on the device, one pair of kernels per body. A multimodal pooling model (CLIP) also
+On a body of up to 2048 rows, a step without a request over 512 tokens calls the kernel
+inside the block graph, and a step whose requests all fit one 64-row tile runs a further
+block graph, which attends each tile to its own page and walks no further page. A step
+with a longer request, and every step on a larger body, calls the kernels behind the opaque
+attention op. Warmup runs a dummy per block graph, planned at the most work the body's
+kernels run (short requests at their most pages, and a long request where one fits),
+whatever lengths the dummy batch has. With `--max-model-len 512 --max-num-seqs 32` that is
+two block graphs. At 2K context it is three block graphs and two attention kernels, and at
+8K the 4096- and 8192-row bodies add a block graph and two attention kernels each. MEAN
+pooling sums each tile on the device, one pair of kernels per body. A multimodal pooling model (CLIP) also
 warms its embeddings-to-rows gather once per body. The layers need whole 64-element heads and query heads that divide
 over the KV heads; the platform pads sub-stick heads such as granite-30m's to 64 before
 construction.

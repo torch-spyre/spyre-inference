@@ -285,17 +285,22 @@ def encoder_request_lens(attn_metadata: SpyreAttentionMetadata) -> list[int]:
     return lens
 
 
-def forced_encoder_lens(max_model_len: int, rows: int, *, one_tile: bool = False) -> list[int]:
+def forced_encoder_lens(max_model_len: int, rows: int, *, kind: str = "work") -> list[int]:
     """Warmup's requests for a ``rows`` body, whole tiles each, so the layout is the packed
-    body itself: short requests at their most chunks and, where requests can be long, one
-    long request filling the rest, so both kinds of call compile. ``one_tile``: a request per
-    tile, the inline body's second block graph (``inline_body``)."""
+    body itself. ``work``: short requests at their most chunks and, where requests can be
+    long, one long request filling the rest, so both kinds of call compile. ``short``: short
+    requests only, at their most chunks. ``one_tile``: a request per tile. The last two reach
+    an inline body's other block graphs (``inline_warmup_kinds``)."""
+    if kind not in ("work", "short", "one_tile"):
+        raise ValueError(f"unknown forced plan {kind!r}")
     rows_t = ENCODER_TILE_ROWS
-    if one_tile:
+    if kind == "one_tile":
         return [rows_t] * (rows // rows_t)
     longest = min(cdiv(max_model_len, rows_t) * rows_t, rows)
     short = ENCODER_LONG_PAGES * rows_t
-    if longest > short:
+    if kind == "short":
+        longest = min(longest, short)
+    elif longest > short:
         if rows - short <= short:
             short = rows_t
         return [short, min(longest, rows - short)]
@@ -303,17 +308,24 @@ def forced_encoder_lens(max_model_len: int, rows: int, *, one_tile: bool = False
 
 
 def inline_body(shapes: EncoderBodyShapes) -> bool:
-    """Whether every step on this body is one in-place call: at most one call's tiles and no
-    request long enough for calls of its own. Its block graph then calls the kernel itself
-    instead of the opaque op (``_inline_attention``)."""
-    return (
-        shapes.rows // ENCODER_TILE_ROWS <= ENCODER_SLOT_GROUP_TILES and shapes.shared_range is None
-    )
+    """Whether this body's tiles fit one call, so that a step without a long request is one
+    in-place call and its block graph calls the kernel itself (``_inline_attention``). A step
+    with a long request runs its calls behind the opaque op."""
+    return shapes.rows // ENCODER_TILE_ROWS <= ENCODER_SLOT_GROUP_TILES
+
+
+def inline_warmup_kinds(shapes: EncoderBodyShapes) -> tuple[str, ...]:
+    """The forced plans warmup runs on this body beyond ``work``, one per further block graph
+    (``EncoderInlineStep.mode``): short requests where ``work`` plans a long one, and a
+    request per tile."""
+    if not inline_body(shapes):
+        return ()
+    return ("short", "one_tile") if shapes.shared_range is not None else ("one_tile",)
 
 
 @dataclass
 class EncoderInlineStep:
-    """The current step's tables of an inline body, read by its block graph.
+    """The current step's mode and tables on an inline body, read by its block graph.
 
     One object per body for the life of the process, its tensors replaced every step, so the
     graph's guards see the same object and only tensor properties.
@@ -326,14 +338,16 @@ class EncoderInlineStep:
     """``[0, tiles, 1]``: no chunk left to walk, for a step of one-tile requests."""
     empty_mask: torch.Tensor
     """``[0, 1, tiles, KV, rows, 64]``, the same."""
-    one_tile: bool = False
-    """Every request fits one tile: the graph attends each tile to its own page and the kernel
-    walks nothing more (``empty_ids``)."""
+    mode: str = "walk"
+    """Which block graph the step runs, one per mode. ``one_tile``: every request fits one
+    tile; the graph attends each tile to its own page and the kernel walks nothing more
+    (``empty_ids``). ``walk``: one in-place call walking every tile's pages. ``opaque``: a long
+    request's calls, behind the opaque op."""
     chunk_page_ids: torch.Tensor | None = None
-    """``[C, tiles, 1]`` over the body's chunk range, when not ``one_tile``."""
+    """``[C, tiles, 1]`` over the body's chunk range, in ``walk``."""
     mask_by_chunk: torch.Tensor | None = None
     own_mask: torch.Tensor | None = None
-    """``[tiles, 1, rows, 64]``: each tile's own page, when ``one_tile`` (``_own_page_mask``)."""
+    """``[tiles, 1, rows, 64]``: each tile's own page, in ``one_tile`` (``_own_page_mask``)."""
 
 
 _inline_steps: dict[int, EncoderInlineStep] = {}
@@ -358,10 +372,10 @@ def _own_page_mask(
 def _inline_step(
     shapes: EncoderBodyShapes, mask_shape: tuple[int, ...], dtype: torch.dtype, device
 ) -> EncoderInlineStep:
-    """The body's record, created on its first step and again only if the kernel's mask shape
-    (``[0, 1, tiles, KV, rows, 64]``) changes."""
+    """The body's record, created on its first step and again only if its shapes or the
+    kernel's mask shape (``[0, 1, tiles, KV, rows, 64]``) change."""
     step = _inline_steps.get(shapes.rows)
-    if step is not None and tuple(step.empty_mask.shape) == mask_shape:
+    if step is not None and step.shapes == shapes and tuple(step.empty_mask.shape) == mask_shape:
         return step
     n_tiles = shapes.rows // ENCODER_TILE_ROWS
     empty_ids = torch.zeros(0, n_tiles, 1, dtype=torch.int32)
@@ -394,23 +408,26 @@ def _plan_inline_step(
     dtype: torch.dtype,
     device: torch.device,
 ) -> list[EncoderSlotGroup]:
-    """An inline body's step. One of one-tile requests uploads only its own-page mask; any
-    other is one in-place call, whose tables the block graph reads."""
+    """A step on an inline body. One of one-tile requests uploads only its own-page mask. One
+    without a long request is one in-place call, whose tables the block graph reads. One with
+    a long request runs its calls behind the opaque op."""
     rows = queries_per_kv * ENCODER_TILE_ROWS if causal else 1
     n_tiles = shapes.rows // ENCODER_TILE_ROWS
     step = _inline_step(
         shapes, (0, 1, n_tiles, num_kv_heads, rows, ENCODER_TILE_ROWS), dtype, device
     )
-    step.one_tile = all(n <= ENCODER_TILE_ROWS for n in layout.query_lens)
-    if step.one_tile:
+    if all(n <= ENCODER_TILE_ROWS for n in layout.query_lens):
+        step.mode = "one_tile"
         step.own_mask = convert(_own_page_mask(layout, queries_per_kv, causal, dtype), device)
         return []
-    (call,) = encoder_slot_tables(layout, num_kv_heads, queries_per_kv, causal, dtype)
-    group = _upload_call(call, shapes, device)
-    if not group.in_place or group.shared:
-        raise RuntimeError("an inline body's step must be one in-place call")
-    step.chunk_page_ids, step.mask_by_chunk = group.chunk_page_ids, group.mask_by_chunk
-    return [group]
+    calls = encoder_slot_tables(layout, num_kv_heads, queries_per_kv, causal, dtype)
+    groups = [_upload_call(call, shapes, device) for call in calls]
+    if len(groups) == 1 and groups[0].in_place and not groups[0].shared:
+        step.mode = "walk"
+        step.chunk_page_ids, step.mask_by_chunk = groups[0].chunk_page_ids, groups[0].mask_by_chunk
+    else:
+        step.mode = "opaque"
+    return groups
 
 
 def plan_encoder_step(
@@ -776,7 +793,7 @@ _inline_attention_compiled = _compile_with_dynamic_count(_inline_attention, "chu
 
 
 def _run_inline(step: EncoderInlineStep, impl, query, key, value, heads, kv_heads, dim):
-    if step.one_tile:
+    if step.mode == "one_tile":
         tables = dict(
             chunk_page_ids=step.empty_ids,
             mask_by_chunk=step.empty_mask,
@@ -814,11 +831,12 @@ def _spyre_encoder_attention_forward(
     output_dtype: torch.dtype | None = None,
 ) -> torch.Tensor:
     """Tiles and pages, the opaque op, tiles back to rows; on an inline body
-    (``inline_body``) the kernel itself, inside the block graph.
+    (``inline_body``), unless the step holds a long request, the kernel itself, inside the
+    block graph.
 
-    Every step runs the same graph; only the plan the op reads differs, so one block graph per
-    body serves every batch. An inline body has two: a step of one-tile requests attends each
-    tile to its own page and walks nothing more.
+    Only the plan differs between steps, so one block graph per mode serves every batch: the
+    opaque op, the inline walk, and a step of one-tile requests, which attends each tile to its
+    own page and walks nothing more (``EncoderInlineStep.mode``).
     """
     if output_dtype not in (None, query.dtype) or output_shape is not None:
         raise NotImplementedError("Spyre encoder attention returns its query's shape and dtype")
@@ -826,7 +844,7 @@ def _spyre_encoder_attention_forward(
     heads, kv_heads, dim = self.num_heads, self.num_kv_heads, self.head_size
     rows = query.shape[0]
     step = _inline_steps.get(rows)
-    if step is not None:
+    if step is not None and step.mode != "opaque":
         return _run_inline(
             step,
             impl,

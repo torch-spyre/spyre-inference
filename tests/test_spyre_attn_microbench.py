@@ -109,6 +109,35 @@ out["measure_wall"] = {
     "gc_enabled": gc.isenabled(),
 }
 
+# The CPU ops that launch a kernel carry its device time too.
+def event(name, start, end, dev, device_type):
+    return types.SimpleNamespace(
+        name=name,
+        time_range=types.SimpleNamespace(start=start, end=end),
+        self_device_time_total=dev,
+        device_type=device_type,
+    )
+
+
+cpu, spyre = mod.DeviceType.CPU, mod.DeviceType.PrivateUse1
+prof = types.SimpleNamespace(
+    events=lambda: [
+        event(mod.SPANS["layer"], 0, 100, 0.0, cpu),
+        event("launch::Compute", 10, 20, 50.0, cpu),
+        event("aiuIssueCallback", 10, 20, 50.0, cpu),
+        event("launch::H2D", 5, 8, 5.0, cpu),
+        event("Memcpy (HtoD)", 6, 9, 5.0, spyre),
+        event("spyre_kernel_attn", 12, 60, 50.0, spyre),
+    ]
+)
+total, mem, n_compute, by_op = mod.span_device_times(prof)
+out["span_device_times"] = {
+    "total": total,
+    "mem": mem,
+    "n_compute": n_compute,
+    "ops": sorted(by_op),
+}
+
 print("MBPROBE" + json.dumps(out))
 """
 
@@ -177,4 +206,13 @@ def test_measure_wall_return_contract(probe):
         "n_runs": 3,
         "n_syncs": 6,
         "gc_enabled": True,
+    }
+
+
+def test_span_device_time_counts_device_events_only(probe):
+    assert probe["span_device_times"] == {
+        "total": 55.0,
+        "mem": 5.0,
+        "n_compute": 1,
+        "ops": ["Memcpy (HtoD)", "spyre_kernel_attn"],
     }

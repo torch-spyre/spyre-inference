@@ -13,7 +13,7 @@ serving are the same measurements for anything that serves a model.
 |---|---|
 | `project.yaml` | which bundles we adopt, the command that runs a case, the ingest identity, and one row per case |
 | `systems.yaml` | the 21 Systems: a model, its precision, its card count |
-| `tools/check_identity_ids.py` | checks every case's stored id against the ingest's own derivation |
+| `tools/check_identity_ids.py` | checks every case's stored id against the ingest's own derivation, and the dataset digests against the fetch registry |
 | `tools/report.py` | renders one HTML comparison of several legs of results |
 
 `vllm-benchmarks/` stays the single source of truth for **how** to run one benchmark — server flags,
@@ -119,6 +119,7 @@ history**. Changing its tier, its command or its environment is not.
 | `is not a case` in a Selection | a Selection names a case no slot row produces; check the row's `name` |
 | `has no catalog case` from `bench-check-ids` | a `vllm-benchmarks/` config nothing schedules; add a row or ignore the notice |
 | `definition derives X, the ingest writes Y` | a row's lengths or its System's `tp` disagree with the config |
+| `DIGEST` from `bench-check-ids` | a trace was re-recorded on one side only; re-pin it in both the Asset and `.github/cache_config/artifactory_datasets.yaml` |
 
 ## Next
 

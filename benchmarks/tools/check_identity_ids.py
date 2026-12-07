@@ -27,6 +27,8 @@ recomputes each id two ways and refuses to agree quietly:
 A case the configs do not define is reported too: its command would fail at run time with
 `--tests` finding no entry, which is better caught here.
 
+A dataset digest is pinned as a content address and as a fetch gate; the two must agree.
+
     python3 benchmarks/tools/check_identity_ids.py [--catalog benchmarks] [--configs-dir DIR]
 """
 
@@ -95,6 +97,31 @@ def shared_catalog(bench: str) -> str:
     return done.stdout.strip() if done.returncode == 0 else ""
 
 
+def catalog_digests(central: str) -> dict[str, str]:
+    """File name -> sha256, as the engine's shared Assets declare it."""
+    out: dict[str, str] = {}
+    for path in sorted(Path(central).rglob("*.yaml")) if central else []:
+        for doc in yaml.safe_load_all(path.read_text()):
+            if not isinstance(doc, dict) or doc.get("kind") != "Asset":
+                continue
+            for f in ((doc.get("spec") or {}).get("integrity") or {}).get("files") or []:
+                # str(): an all-digit digest is a YAML int, and a dropped one would check nothing.
+                if f.get("path") is not None and f.get("sha256") is not None:
+                    out[Path(str(f["path"])).name] = str(f["sha256"])
+    return out
+
+
+def registry_digests(path: Path) -> dict[str, str]:
+    """File name -> sha256, as the fetcher's registry pins it."""
+    raw = yaml.safe_load(path.read_text()) if path.is_file() else {}
+    out: dict[str, str] = {}
+    for group in (raw or {}).get("artifactory_datasets") or []:
+        for f in group.get("files") or []:
+            if f.get("name") is not None and f.get("sha256") is not None:
+                out[str(f["name"])] = str(f["sha256"])
+    return out
+
+
 def main() -> int:
     ap = ArgumentParser(description=__doc__)
     ap.add_argument("--catalog", type=Path, default=REPO / "benchmarks")
@@ -102,6 +129,9 @@ def main() -> int:
     ap.add_argument("--bench", default="spyre-bench", help="the engine executable")
     ap.add_argument("--component", default="spyre-inference")
     ap.add_argument("--central", default="", help="shared catalog dir (default: the engine's own)")
+    ap.add_argument(
+        "--registry", type=Path, default=REPO / ".github/cache_config/artifactory_datasets.yaml"
+    )
     a = ap.parse_args()
 
     central = a.central or shared_catalog(a.bench)
@@ -128,12 +158,20 @@ def main() -> int:
     for name in unclaimed:
         print(f"note: config test {name} has no catalog case, so no Selection can schedule it")
 
+    declared, pinned = catalog_digests(central), registry_digests(a.registry)
+    drifted = sorted(f for f in set(declared) & set(pinned) if declared[f] != pinned[f])
+    for f in drifted:
+        print(f"DIGEST     {f}\n  engine Asset {declared[f]}\n  fetch registry {pinned[f]}")
+    for f in sorted(set(pinned) - set(declared)):
+        print(f"note: {f} is fetched here but no shared Asset declares it, so no case can name it")
+
     print(
-        f"{'FAIL' if bad or missing else 'PASS'}: {len(cases)} cases checked, "
+        f"{'FAIL' if bad or missing or drifted else 'PASS'}: {len(cases)} cases checked, "
         f"{len(bad)} mismatched, {len(missing)} without a config, "
-        f"{len(unclaimed)} unclaimed configs"
+        f"{len(unclaimed)} unclaimed configs, "
+        f"{len(set(declared) & set(pinned))} dataset digests cross-checked, {len(drifted)} drifted"
     )
-    return 2 if bad or missing else 0
+    return 2 if bad or missing or drifted else 0
 
 
 if __name__ == "__main__":

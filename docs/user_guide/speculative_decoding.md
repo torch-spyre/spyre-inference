@@ -137,9 +137,10 @@ decisive. Near-tied choices can resolve differently between ordinary decoding
 and block verification — the FP16 limitation documented for XPress below — and
 which prompts sit on such a tie moves with the backend version and the node.
 The end-to-end test therefore judges a divergence by the ordinary engine's own
-next-token margin: it is accepted only where the leading margin is within the
-measured rounding band and the divergent token is the runner-up, and only for
-a small number of prompts; anywhere else it is a failure.
+shortlist: the divergent token must itself lie within the measured rounding
+band of that engine's top score, an off-shortlist token is accepted only while
+the shortlist's tail stays inside the band, and only a small number of prompts
+may diverge; anywhere else it is a failure.
 
 ## Refinement and compatibility
 

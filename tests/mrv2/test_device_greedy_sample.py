@@ -33,7 +33,7 @@ def _step():
         return torch.tensor([3, 11, 0])
 
     runner = SimpleNamespace(
-        model=SimpleNamespace(compute_logits=compute_logits),
+        model_state=SimpleNamespace(compute_sample_logits=compute_logits),
         req_states=SimpleNamespace(prefill_len=SimpleNamespace(gpu=torch.tensor([4, 4, 4]))),
     )
     input_batch = SimpleNamespace(

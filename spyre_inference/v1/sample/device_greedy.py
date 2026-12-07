@@ -99,7 +99,9 @@ def sample(
     from vllm.v1.worker.gpu.sample.output import SamplerOutput
 
     with activated():
-        token_ids = runner.model.compute_logits(hidden_states[input_batch.logits_indices])
+        token_ids = runner.model_state.compute_sample_logits(
+            hidden_states[input_batch.logits_indices]
+        )
     # The same call Sampler.__call__ makes: a request still in chunked prefill samples nothing.
     num_sampled, num_rejected = get_num_sampled_and_rejected(
         input_batch.seq_lens.new_ones(input_batch.num_reqs),

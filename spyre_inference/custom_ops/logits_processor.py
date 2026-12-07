@@ -31,16 +31,16 @@ class SpyreLogitsProcessor(CompileOutermost, LogitsProcessor):
         """All-greedy batches return ``[B]`` token ids from the card.
 
         Everything else keeps the host path: full logits, copied in ``_apply_head``.
-        Soft-cap and a non-unit scale stay on the host too. Both are monotonic for
-        the usual positive scale, but they run after ``_get_logits`` upstream, and
-        applying them again to token ids would corrupt the ids.
+        Soft-cap stays on the host too. A positive scale is monotonic, so it cannot
+        move the argmax and is skipped here (Granite scales its logits by 1/16);
+        a zero or negative scale stays on the host.
         """
         if (
             device_greedy.sampling_active()
             and not skip_gather
             and not self.logits_as_input
             and self.soft_cap is None
-            and self.scale == 1.0
+            and self.scale > 0
             and lm_head.tp_size <= 1
         ):
             promote_tied_lm_head(lm_head)

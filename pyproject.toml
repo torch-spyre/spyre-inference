@@ -19,7 +19,7 @@ dependencies = [
     # Only reaches wheel consumers: the `[tool.uv.sources]` pin below drops this
     # specifier from uv's own resolution. `>=0.5.0` would reject the 0.5.0rc1 release.
     "torch-spyre[cpsat]>=0.5.0rc1",
-    "vllm[grpc]>=0.33.0,<0.34",
+    "vllm[grpc]>=0.34.0,<0.35",
 
     # Direct dep so it's picked up from the pytorch-cpu index. Pinned to the
     # [build-system] torch: the csrc/ extension links libtorch, so wheel consumers
@@ -34,12 +34,8 @@ dependencies = [
     # 0.29.1 is the release built against torch 2.14.1. Power/Z have no wheels and
     # build it from source (see [tool.uv.sources]).
     "torchvision==0.29.1",
-
-    # vLLM 0.28.0 imports PixtralRotaryEmbedding, which transformers 5.17 renamed to
-    # PixtralVisionRotaryEmbedding; vLLM only floors transformers (>=5.5.3), so cap it here.
-    "transformers<5.17",
 ]
-requires-python = ">=3.11"
+requires-python = ">=3.11,<3.15"
 dynamic = ["version"]
 
 [project.urls]
@@ -72,12 +68,8 @@ local_scheme   = "_versioning:ci_local_scheme"
 [tool.uv]
 default-groups = ["dev"]
 
-# The uv version every environment runs. astral-sh/setup-uv reads this on every
-# call site and installs exactly this version, instead of resolving `latest`
-# through the astral-sh/versions manifest — a raw.githubusercontent fetch with a
-# 5 s timeout that has killed matrix legs at bootstrap (#1695). uv enforces the
-# same value at run time.
-required-version = "0.13.7"
+# uv refuses to run outside this range; setup-uv installs the newest release in it.
+required-version = ">=0.13.7,<0.14"
 
 # Rebuild the csrc/ extension when its sources change, not just the metadata files.
 cache-keys = [
@@ -168,20 +160,18 @@ CMAKE_ARGS = "--fresh"
 BUILD_VERSION = "0.29.1"
 PYTORCH_VERSION = "2.14.1"
 
-# Disable the torch-spyre build-time profiler. This fixes long model load times on Z, but needs further investigation
 [tool.uv.extra-build-variables.torch-spyre]
-USE_SPYRE_PROFILER = "0"
 # Must equal [tool.spyre-rpms] bundle: a change makes uv rebuild a cached torch-spyre wheel against the new RPMs.
-SPYRE_RPM_BUNDLE = "main_snap_2026_11_11_09"
+SPYRE_RPM_BUNDLE = "main_snap_2026_12_03_01"
 
 # vLLM and torch-spyre must be pulled from github to be built from source
 # NB: torch-spyre can only be compiled where `sendnn` is available
 [tool.uv.sources]
 vllm = [
   # Built from source with VLLM_TARGET_DEVICE=empty (no C kernels).
-  { git = "https://github.com/vllm-project/vllm", rev = "v0.33.0" },
+  { git = "https://github.com/vllm-project/vllm", rev = "v0.34.0" },
 ]
-torch-spyre = { git = "https://github.com/torch-spyre/torch-spyre", rev = "e8228ed6f96c3e239f9d0d35c98757653bd04a10" }
+torch-spyre = { git = "https://github.com/torch-spyre/torch-spyre", rev = "57f6bd9547a8ef40b5a1980e4a6ba8a72fb261e2" }
 torch = [
   # Power has no prebuilt wheels on the pytorch-cpu index; build from source at the
   # tag matching the runtime pin. Everything else keeps the fast CPU-wheel path.
@@ -268,7 +258,7 @@ provides-extras = ["gdown", "scipy"]
 # spyre-rpms.lock is generated from this; after editing, re-run
 # `python3 scripts/lock_spyre_rpms.py`. Bump SPYRE_RPM_BUNDLE above with `bundle`.
 [tool.spyre-rpms]
-bundle = "main_snap_2026_11_11_09"
+bundle = "main_snap_2026_12_03_01"
 packages = [
   "ibm-aiu-toolbox-e2e",
   "ibm-deeptools",

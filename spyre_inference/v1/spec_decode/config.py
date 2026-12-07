@@ -41,7 +41,7 @@ def normalize_speculative_config(engine_args) -> None:
 
 def _validate_serving_constraints(config, spec, name: str) -> None:
     """What every Spyre draft family requires; `name` scopes the error messages."""
-    if spec.max_model_len is None and spec.draft_shares_target_positions():
+    if spec.max_model_len is None and spec.speculator_config.max_model_len is None:
         # The platform's default length cap must not stop drafts inside the target context.
         spec.draft_model_config.max_model_len = config.model_config.max_model_len
     parallel = config.parallel_config

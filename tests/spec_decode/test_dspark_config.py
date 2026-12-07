@@ -77,7 +77,7 @@ def config():
         speculative_config=NS(
             use_dspark=lambda: True,
             use_dflash=lambda: False,
-            draft_shares_target_positions=lambda: True,
+            speculator_config=NS(max_model_len=None),
             max_model_len=None,
             draft_model_config=NS(
                 hf_config=draft,

@@ -82,7 +82,8 @@ def _build(monkeypatch, *, per_layer_vocab: int, vocab: int = 16, ple: bool = Tr
     monkeypatch.setattr(
         lazy_compile, "get_cached_compilation_config", lambda: SimpleNamespace(mode=None)
     )
-    return gemma4.SpyreGemma4ForCausalLM(vllm_config=None)
+    vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(tensor_parallel_size=1))
+    return gemma4.SpyreGemma4ForCausalLM(vllm_config=vllm_config)
 
 
 def test_ple_self_decoder_is_retyped(monkeypatch):

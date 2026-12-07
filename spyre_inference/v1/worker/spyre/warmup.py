@@ -31,6 +31,7 @@ from typing import TYPE_CHECKING, cast
 
 import torch
 from vllm.config import CompilationMode, VllmConfig
+from vllm.distributed.ec_transfer import get_ec_transfer, has_ec_transfer
 from vllm.logger import init_logger
 from vllm.model_executor.models.interfaces_base import VllmModelForPooling
 from vllm.multimodal.encoder_budget import MultiModalBudget
@@ -43,6 +44,7 @@ from spyre_inference.v1.attention.backends.spyre_attn import (
 )
 from spyre_inference.v1.attention.backends.spyre_encoder_attn import encoder_inline_active
 from spyre_inference.v1.attention.warmup import record_attention_graphs
+from spyre_inference.v1.core.vision_slices import SpyreVisionSliceConnector
 from spyre_inference.v1.pool import select_rows
 from spyre_inference.v1.pool.warmup import warm_pooler_row_widths
 from spyre_inference.v1.worker.compile_granularity import compile_granularity
@@ -145,9 +147,7 @@ def _warm_encoder_inline_paths(runner: "SpyreModelRunnerV2", bodies: set[int]) -
     if forced_plan is None or not encoder_inline_active():
         return
     tables = encoder_shape_tables(runner.vllm_config)
-    # A multimodal encoder's body arrives as inputs_embeds, so it always plans ragged.
-    rectangles = [] if runner.supports_mm_inputs else tables.rectangles
-    for extent, width in sorted(rectangles, reverse=True):
+    for extent, width in sorted(tables.rectangles, reverse=True):
         if extent * width in bodies:
             with forced_plan(rect=(extent, width)):
                 _dummy_run(runner, extent * width, skip_attn=False)
@@ -155,6 +155,18 @@ def _warm_encoder_inline_paths(runner: "SpyreModelRunnerV2", bodies: set[int]) -
         if groups and body in bodies:
             with forced_plan(ragged=True):
                 _dummy_run(runner, body, skip_attn=False)
+
+
+def _warm_encoder_embed_gather(runner: "SpyreModelRunnerV2", bodies: set[int]) -> None:
+    """prepare_inputs_embeds' grid gather, which no dummy run reaches."""
+    if not runner.supports_mm_inputs:
+        return
+    rects = {
+        extent * width for extent, width in encoder_shape_tables(runner.vllm_config).rectangles
+    }
+    buffer = runner.model_state.encoder_runner.inputs_embeds
+    for rows in sorted(rects & bodies):
+        buffer[:rows].copy_(select_rows(buffer[:rows], torch.zeros(rows, dtype=torch.int64)))
 
 
 def _warm_multimodal(runner: "SpyreModelRunnerV2", sizes: list[int]) -> None:
@@ -199,6 +211,8 @@ def _record_vision_graphs(runner: "SpyreModelRunnerV2", sizes: list[int]) -> Non
         runner.vllm_config, runner.spyre_device, dtype, model
     )
     encoder_runner.cudagraph_manager.capture(graph_pool=None)
+    if has_ec_transfer() and isinstance(connector := get_ec_transfer(), SpyreVisionSliceConnector):
+        connector.bind_encoder(encoder_runner.cudagraph_manager, runner.device)
     wrapper = cast(_SpyreModelWrapper, runner.model)
     image_rows = [torch.zeros(1, model.out_hidden_size, dtype=dtype)]
     # An image step stages at least two rows (see _SpyreModelWrapper.embed_input_ids).
@@ -295,6 +309,7 @@ def run(runner: "SpyreModelRunnerV2") -> None:
             runner.speculator.warm_draft_batches()
         if runner.pooling_runner is not None and not runner.model_config.enforce_eager:
             _warm_encoder_inline_paths(runner, {c.num_tokens for c in calls})
+            _warm_encoder_embed_gather(runner, {c.num_tokens for c in calls})
         if not runner.model_config.enforce_eager:
             _warm_multimodal(runner, [c.num_tokens for c in calls])
         if widest is not None:

@@ -76,6 +76,7 @@ class SpyreQwen3DSparkForCausalLM(SpyreDFlashQwen3ForCausalLM, Qwen3DSparkForCau
     """Upstream's DSpark model and loader, with the Markov loop on the host."""
 
     model: SpyreQwen3DSparkModel  # ty: ignore[incompatible-mutable-override]
+    model_cls = SpyreQwen3DSparkModel
 
     def __init__(self, *, vllm_config, prefix=""):
         with _spyre_dspark_classes():
@@ -123,13 +124,13 @@ class SpyreQwen3DSparkForCausalLM(SpyreDFlashQwen3ForCausalLM, Qwen3DSparkForCau
 
 @contextmanager
 def _spyre_dspark_classes():
-    # Upstream constructs both by module-global name, with no class hook.
+    # Upstream builds the Markov head by module-global name; the backbone model
+    # arrives through the model_cls attribute set on the class above.
     from vllm.model_executor.models import qwen3_dspark
 
-    saved = qwen3_dspark.Qwen3DSparkModel, qwen3_dspark.DSparkMarkovHead
-    qwen3_dspark.Qwen3DSparkModel = SpyreQwen3DSparkModel  # ty: ignore[invalid-assignment]
+    saved = qwen3_dspark.DSparkMarkovHead
     qwen3_dspark.DSparkMarkovHead = SpyreDSparkMarkovHead  # ty: ignore[invalid-assignment]
     try:
         yield
     finally:
-        qwen3_dspark.Qwen3DSparkModel, qwen3_dspark.DSparkMarkovHead = saved
+        qwen3_dspark.DSparkMarkovHead = saved

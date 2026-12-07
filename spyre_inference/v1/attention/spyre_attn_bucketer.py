@@ -146,6 +146,19 @@ def share_block_slots(blocks: list[int], slots: int) -> tuple[int, list[int]]:
     return lo, [-(-b // lo) for b in blocks]
 
 
+def calls_cost(
+    calls: list[list[int]], chunks: Callable[[list[int]], int | None], call_chunks: int
+) -> int:
+    """The chunks a split into batched calls runs, counting ``call_chunks`` more for each call.
+    ``chunks`` gives one call's chunk count; every call of the split must have one."""
+    total = call_chunks * len(calls)
+    for call in calls:
+        n = chunks(call)
+        assert n is not None, call
+        total += n
+    return total
+
+
 @dataclass(frozen=True)
 class SpyreAttnBucket:
     """One recordable per-sequence attention kernel variant.
@@ -229,6 +242,15 @@ def _powers_of_two_up_to(n: int, start: int = 1) -> tuple[int, ...]:
     return tuple(result)
 
 
+def _window_pages(sliding_window: int, query_len: int, block_size: int) -> int:
+    """The most pages ``query_len`` queries read under ``sliding_window``.
+
+    Their windows span ``sliding_window + query_len - 1`` positions, which need not start
+    on a page boundary, so they can touch one page more than they fill.
+    """
+    return -(-(sliding_window + query_len - 1) // block_size) + 1
+
+
 def _declared_page_range(max_pages: int) -> DynamicRange | None:
     """Return the range of page counts one per-sequence kernel is compiled for.
 
@@ -280,11 +302,11 @@ def _declared_chunk_ranges(
     page_range: DynamicRange, num_seqs_buckets: list[int]
 ) -> dict[int, DynamicRange]:
     """For each num_seqs bucket, the chunk counts its dynamic batched decode kernel runs:
-    from the chunks ``page_range["min"]`` pages need up to the count ``max_model_len``
-    needs.
+    from the chunks ``page_range["min"]`` pages need up to those ``page_range["max"]``
+    pages need.
 
     A bucket that never needs more than its minimum gets no entry and pads every call to
-    the page count of ``max_model_len``.
+    ``page_range["max"]`` pages.
     """
     ranges: dict[int, DynamicRange] = {}
     for num_seqs in num_seqs_buckets:
@@ -429,29 +451,30 @@ class SpyreAttnBucketer:
             lambda: sorted({1, *range(step, max_batched + 1, step), max_batched}),
         )
 
-        # num_blocks is what the kernel specializes on. Without a page range, every
-        # sequence pads to the block count of max_model_len. A sliding window has no page
-        # range, so it keeps power-of-two buckets and a short sequence pads to its own.
-        max_blocks = (max_model_len + block_size - 1) // block_size
-        self._num_blocks_buckets: list[int] = [max_blocks]
-        self._batched_blocks_buckets = self._num_blocks_buckets
+        # num_blocks is what the kernel specializes on: the most pages a sequence walks,
+        # those of max_model_len, or under a sliding window those its widest query's
+        # windows touch. A decode sequence's one-token window touches fewer.
+        context_pages = (max_model_len + block_size - 1) // block_size
+        decode_pages = prefill_pages = context_pages
         if sliding_window is not None:
-            self._num_blocks_buckets = list(_powers_of_two_up_to(max_blocks))
-            # Batched decode runs one-token queries, whose window spans at most this many
-            # pages (_max_active_blocks), so it pads no further.
-            window_blocks = (sliding_window + block_size - 1) // block_size + 1
-            self._batched_blocks_buckets = sorted(
-                {min(n, window_blocks) for n in self._num_blocks_buckets}
+            decode_pages = min(context_pages, _window_pages(sliding_window, 1, block_size))
+            prefill_pages = min(
+                context_pages, _window_pages(sliding_window, self._query_buckets[-1], block_size)
             )
+        self._prefill_blocks_buckets: list[int] = [prefill_pages]
+        self._decode_blocks_buckets: list[int] = [decode_pages]
 
         # With a page range, the per-sequence kernels take the page count at run time
         # instead of padding to the bucket.
         self._page_range: DynamicRange | None = None
         self._prefill_page_range: DynamicRange | None = None
         if declare_pages:
-            self._page_range = _declared_page_range(self._num_blocks_buckets[-1])
+            self._page_range = _declared_page_range(decode_pages)
         if self._page_range is not None:
-            self._prefill_page_range = _prefill_page_range(self._page_range)
+            if sliding_window is None:
+                self._prefill_page_range = _prefill_page_range(self._page_range)
+            else:
+                self._prefill_page_range = _declared_page_range(prefill_pages)
 
         # Up to this many decode sequences share a chunk's block slots by length, so the one
         # kernel that runs them does not depend on the batch size. Per layer group, so the
@@ -499,20 +522,23 @@ class SpyreAttnBucketer:
             )
 
         logger.info(
-            "SpyreAttnBucketer: %d query buckets [%d..%d], max num_blocks=%d",
+            "SpyreAttnBucketer: %d query buckets [%d..%d], at most %d pages for decode, %d "
+            "for prefill",
             len(self._query_buckets),
             self._query_buckets[0],
             self._query_buckets[-1],
-            self._num_blocks_buckets[-1],
+            decode_pages,
+            prefill_pages,
         )
 
     @property
     def query_buckets(self) -> list[int]:
         return self._query_buckets
 
-    @property
-    def num_blocks_buckets(self) -> list[int]:
-        return self._num_blocks_buckets
+    def blocks_buckets(self, prefill: bool = False) -> list[int]:
+        """The num_blocks buckets of a decode sequence, or of a prefill sequence (query width
+        > 1). They differ only under a sliding window, which lets a prefill walk more pages."""
+        return self._prefill_blocks_buckets if prefill else self._decode_blocks_buckets
 
     @property
     def num_seqs_buckets(self) -> list[int]:
@@ -524,19 +550,22 @@ class SpyreAttnBucketer:
     def find_sequence_bucket(self, num_seqs: int) -> int | None:
         return self._round_up(num_seqs, self._num_seqs_buckets)
 
-    def find_blocks_bucket(self, num_blocks: int) -> int | None:
-        return self._round_up(num_blocks, self._num_blocks_buckets)
+    def find_blocks_bucket(self, num_blocks: int, prefill: bool = False) -> int | None:
+        """``num_blocks`` rounded up onto ``blocks_buckets(prefill)``."""
+        return self._round_up(num_blocks, self.blocks_buckets(prefill))
 
     @property
     def page_range(self) -> DynamicRange | None:
         """The ``min``, ``max`` and ``granularity`` of the page count one per-sequence
-        kernel runs. None when page counts are rounded up to ``num_blocks_buckets``."""
+        kernel runs a decode sequence at. None when page counts are rounded up onto the
+        num_blocks buckets."""
         return self._page_range
 
     @property
     def prefill_page_range(self) -> DynamicRange | None:
-        """``page_range`` for a prefill sequence (query width > 1), whose page counts are
-        multiples of ``PREFILL_PAGE_GRANULARITY``."""
+        """``page_range`` for a prefill sequence (query width > 1): in multiples of
+        ``PREFILL_PAGE_GRANULARITY``, or under a sliding window up to the pages its widest
+        query's windows touch."""
         return self._prefill_page_range
 
     def find_declared_pages(self, num_blocks: int, prefill: bool = False) -> int:
@@ -551,7 +580,7 @@ class SpyreAttnBucketer:
 
     def batched_blocks_buckets(self, num_seqs_bucket: int) -> list[int]:
         """The num_blocks buckets batched decode records and dispatches onto at this batch size."""
-        return self._batched_blocks_buckets
+        return self.blocks_buckets()
 
     def find_batched_blocks_bucket(self, num_blocks: int, num_seqs_bucket: int) -> int | None:
         return self._round_up(num_blocks, self.batched_blocks_buckets(num_seqs_bucket))
@@ -623,25 +652,87 @@ class SpyreAttnBucketer:
             return None
         return SharedSlotPlan(max(num_chunks, chunk_range["min"]), chunk_range, slots)
 
-    def shared_slot_call_groups(self, blocks: list[int]) -> list[list[int]] | None:
-        """The indices of ``blocks`` split into shared-slot calls, longest sequences first,
-        each taking the first call it fits; None without shared-slot kernels or when there
-        are more than ``shared_slot_seqs`` sequences.
+    def shared_slot_call_groups(
+        self, blocks: list[int], call_chunks: int, *, first_fit_only: bool = False
+    ) -> list[list[int]] | None:
+        """Split a decode batch into shared-slot calls that run as few chunks as possible.
 
-        A single sequence always fits one call, since the chunk range reaches what one
-        max_model_len sequence needs.
+        ``blocks`` is each sequence's page count. Returns the sequence indices of each call, or
+        None when there are no shared-slot kernels or more sequences than one call takes.
+
+        A call runs enough chunks for its longest sequences, and every sequence in it waits
+        through all of them, so splits that keep the long sequences apart tend to run fewer
+        chunks. Two kinds of split are tried, both placing the sequences longest first:
+
+        - first fit: each sequence joins the first call it fits in;
+        - balanced, for each call count from 1 to one more than first fit used: each sequence
+          joins the call with the fewest pages so far that it still fits in.
+
+        The split with the fewest chunks wins, counting ``call_chunks`` more for each call;
+        first fit wins a tie. A sequence fits a call if the call, with it added, still runs
+        within the chunk cap. A sequence on its own always fits: the cap is never below what
+        one max_model_len sequence needs. With ``first_fit_only``, the first-fit split alone.
         """
-        if self._shared_slot_chunk_range is None or len(blocks) > self._shared_slot_seqs:
+        chunk_range = self._shared_slot_chunk_range
+        if chunk_range is None or len(blocks) > self._shared_slot_seqs:
             return None
-        groups: list[list[int]] = []
-        for i in sorted(range(len(blocks)), key=lambda i: -blocks[i]):
-            for group in groups:
-                if self.shared_slot_plan([blocks[j] for j in (*group, i)]) is not None:
-                    group.append(i)
+        order = sorted(range(len(blocks)), key=lambda i: -blocks[i])
+        # A sequence's block slots only shrink as the chunk count grows, so a call runs within
+        # the cap exactly when its sequences' block slots at the cap fit in the call's slots.
+        cap = chunk_range["max"]
+        need = [-(-max(1, b) // cap) for b in blocks]
+
+        def fits(call: list[int], used: int, i: int) -> bool:
+            return len(call) < self._shared_slot_seqs and used + need[i] <= self.shared_slots
+
+        def chunks(call: list[int]) -> int | None:
+            plan = self.shared_slot_plan([blocks[j] for j in call])
+            return None if plan is None else plan.num_chunks
+
+        first_fit: list[list[int]] = []
+        used: list[int] = []
+        for i in order:
+            c = next((c for c, call in enumerate(first_fit) if fits(call, used[c], i)), None)
+            if c is None:
+                first_fit.append([i])
+                used.append(need[i])
+            else:
+                first_fit[c].append(i)
+                used[c] += need[i]
+        if first_fit_only:
+            return first_fit
+        candidates = [first_fit]
+        for num_calls in range(1, len(first_fit) + 2):
+            balanced = self._balanced_calls(order, blocks, need, num_calls, fits)
+            if balanced is not None:
+                candidates.append(balanced)
+        return min(candidates, key=lambda calls: calls_cost(calls, chunks, call_chunks))
+
+    @staticmethod
+    def _balanced_calls(
+        order: list[int],
+        blocks: list[int],
+        need: list[int],
+        num_calls: int,
+        fits: Callable[[list[int], int, int], bool],
+    ) -> list[list[int]] | None:
+        """Place the sequences of ``order`` onto ``num_calls`` calls, in that order, each on
+        the call with the fewest pages so far that it still fits in. ``need[i]`` is the block
+        slots sequence i takes at the chunk cap. Returns the non-empty calls, or None when a
+        sequence fits in none of them."""
+        calls: list[list[int]] = [[] for _ in range(num_calls)]
+        pages = [0] * num_calls
+        used = [0] * num_calls
+        for i in order:
+            for c in sorted(range(num_calls), key=lambda c: pages[c]):
+                if fits(calls[c], used[c], i):
+                    calls[c].append(i)
+                    pages[c] += blocks[i]
+                    used[c] += need[i]
                     break
             else:
-                groups.append([i])
-        return groups
+                return None
+        return [call for call in calls if call]
 
     def min_real_query_len(self, padded_query_len: int) -> int:
         """Smallest runtime query_len that rounds up onto ``padded_query_len``."""
@@ -654,31 +745,24 @@ class SpyreAttnBucketer:
         return buckets[idx] if idx < len(buckets) else None
 
     def variants(self) -> list[SpyreAttnBucket]:
-        """Every variant worth recording, largest first.
+        """Every variant worth recording, largest first: one per query bucket, at the
+        most pages its sequences walk. With a page range that kernel runs every page
+        count below it too.
 
-        The two size axes aren't independent: ``kv_len >= query_len`` always, so
-        a query bucket only pairs with block counts that can hold it -- the full
-        cross product would record many unreachable variants at a long context.
-        Requires the backend to round each sequence's own query_len, so the bound
-        holds per sequence and not against a batch max.
+        ``kv_len >= query_len`` always, so a query bucket whose queries cannot fit in
+        that many pages is skipped. Requires the backend to round each sequence's own
+        query_len, so the bound holds per sequence and not against a batch max.
         The bound is on the *smallest real* query_len that reaches a bucket, not
         the bucket itself, since a 2-token query on a 1-block sequence still
         dispatches to a large padded bucket; bounding by the bucket would prune
         that variant and put a compile back in the serving path.
         """
         out: list[SpyreAttnBucket] = []
-        # With a page range, one kernel per query bucket runs every page count in it.
-        blocks_buckets = self._num_blocks_buckets
-        if self._page_range is not None:
-            blocks_buckets = [blocks_buckets[-1]]
-        for num_blocks in sorted(blocks_buckets, reverse=True):
-            max_query_here = num_blocks * self.block_size
-            for padded_query_len in sorted(self._query_buckets, reverse=True):
-                if self.min_real_query_len(padded_query_len) > max_query_here:
-                    continue
-                out.append(
-                    SpyreAttnBucket(num_blocks=num_blocks, padded_query_len=padded_query_len)
-                )
+        for padded_query_len in sorted(self._query_buckets, reverse=True):
+            num_blocks = self.blocks_buckets(prefill=padded_query_len > 1)[-1]
+            if self.min_real_query_len(padded_query_len) > num_blocks * self.block_size:
+                continue
+            out.append(SpyreAttnBucket(num_blocks=num_blocks, padded_query_len=padded_query_len))
         return out
 
     def batched_decode_variants(self) -> list[SpyreAttnBatchedDecodeBucket]:
@@ -686,8 +770,8 @@ class SpyreAttnBucketer:
 
         Each num_seqs bucket against its own ``batched_blocks_buckets``: unlike
         ``variants()`` there is no inter-axis bound to exploit, since a decode
-        batch of any size can sit at any context length. A num_seqs bucket with a chunk
-        range records only its dynamic kernel, at the chunk count of max_model_len. With the
+        batch of any size can sit at any context length. With a chunk range, the kernel
+        recorded at the largest of them runs every smaller chunk count too. With the
         shared-slot kernels, only the buckets above ``shared_slot_seqs``.
         """
         shared_slot_seqs = self.shared_slot_seqs or 0
@@ -695,10 +779,7 @@ class SpyreAttnBucketer:
         for num_seqs in self._num_seqs_buckets:
             if num_seqs <= shared_slot_seqs:
                 continue
-            blocks_buckets = self.batched_blocks_buckets(num_seqs)
-            if num_seqs in self._chunk_ranges:
-                blocks_buckets = [self._num_blocks_buckets[-1]]
-            pairs.extend((nb, num_seqs) for nb in blocks_buckets)
+            pairs.extend((nb, num_seqs) for nb in self.batched_blocks_buckets(num_seqs))
         out: list[SpyreAttnBatchedDecodeBucket] = []
         for num_blocks, num_seqs in sorted(pairs, reverse=True):
             plan = self.batched_decode_plan(num_seqs, num_blocks)

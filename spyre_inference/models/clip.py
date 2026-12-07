@@ -395,14 +395,21 @@ class SpyreCLIPEmbeddingModel(SpyreVisionEncoderMixin, CLIPEmbeddingModel):
         tower = self.vision_model
         # [patch width, D] since process_weights_after_loading.
         patch_weight_t = cast(torch.Tensor, tower.embeddings.patch_embedding.weight)
-        x = torch.matmul(values["patches"], patch_weight_t)
-        x = x + self.spyre_position_table.gather(values["positions"])
+        patches = values["patches"]
+        positions = self.spyre_position_table.gather(values["positions"])
+        # A batched matmul, not a 2-D one reshaped: it gives x the layout every block returns,
+        # so layer 0 shares the block graph instead of compiling its own.
+        if self._class_layout and patches.shape[0] > self._slot:
+            # [images, slot, D]: each image attends within its own slot, not to the others.
+            patches = patches.reshape(-1, self._slot, patches.shape[-1])
+            positions = positions.reshape(-1, self._slot, positions.shape[-1])
+        else:
+            # One sequence. Reshaped to [1, rows, D] it would get another layout than unsqueezed.
+            patches = patches.unsqueeze(0)
+        x = torch.matmul(patches, patch_weight_t) + positions
         x = _vision_layer_norm(x, tower.pre_layrnorm)
         if self._class_layout:
-            # [images, slot, D]: each image attends within its own slot, not to the others.
-            x = x.reshape(-1, self._slot, x.shape[-1])
             return x, {"mask": self._slot_key_pad.to(x.dtype)}
-        x = x.unsqueeze(0)
         return x, {"mask": segment_mask(values["segments"], x.dtype)}
 
     def vision_blocks(self) -> nn.ModuleList:

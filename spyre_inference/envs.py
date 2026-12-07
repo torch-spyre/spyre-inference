@@ -117,8 +117,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "SPYRE_LOGITS_CPU_GATHER": lambda: os.getenv("SPYRE_LOGITS_CPU_GATHER", "0") == "1",
     # When "1", an all-greedy batch with no penalties, masks, logprobs or structured
     # outputs takes torch.argmax on the card and copies back only the token ids.
-    # Requires torch-spyre #5845 (device argmax on fp16 [B, V]). Off until that lands:
-    # the topk issues #5846-#5850 are not on this path. Single card only.
+    # Needs torch-spyre #5901 (device argmax) and #6848 (copying the ids back).
+    # Single card only.
     "SPYRE_DEVICE_GREEDY": lambda: os.getenv("SPYRE_DEVICE_GREEDY", "0") == "1",
     # Maximum number of sequences allowed to prefill in the same batch. "1" (default)
     # serialises prefills, so a batch spends the whole token budget on one prompt

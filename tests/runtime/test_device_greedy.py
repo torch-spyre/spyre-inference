@@ -14,8 +14,8 @@
 
 """Device greedy argmax, checked on CPU against ``torch.argmax``.
 
-The card path is the same function. It matches once torch-spyre #5845 runs
-``argmax`` on the device with PyTorch tie and NaN rules. Eligibility is checked
+The card path is the same function; torch-spyre #5901 runs ``argmax`` on the
+device with PyTorch tie and NaN rules. Eligibility is checked
 against fakes shaped like the MRV2 sampler state.
 """
 
@@ -43,6 +43,7 @@ def _runner(
     needs_processing: tuple[int, ...] = (),
     logprobs_dims: tuple[int, int] | None = None,
     has_needs_attr: bool = True,
+    sampler_flags: dict | None = None,
 ) -> SimpleNamespace:
     temps = np.zeros(MAX_REQS, dtype=np.float32)
     temps[: len(temperature)] = temperature
@@ -51,7 +52,11 @@ def _runner(
     sampler = SimpleNamespace(
         sampling_states=SimpleNamespace(temperature=SimpleNamespace(np=temps)),
         get_logprobs_dims=lambda idx: logprobs_dims,
+        trace_replay_state=None,
+        return_sampling_mask=False,
+        compute_nans=False,
     )
+    vars(sampler).update(sampler_flags or {})
     if has_needs_attr:
         sampler.needs_logits_processing = needs
     return SimpleNamespace(
@@ -117,6 +122,14 @@ def test_penalties_logit_bias_and_bad_words_stay_on_the_host() -> None:
 
 def test_logprobs_stay_on_the_host() -> None:
     assert not dg.eligible(_runner(logprobs_dims=(5, 0)), _batch(), None)
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [{"trace_replay_state": object()}, {"return_sampling_mask": True}, {"compute_nans": True}],
+)
+def test_sampler_outputs_that_need_the_full_logits_stay_on_the_host(flags: dict) -> None:
+    assert not dg.eligible(_runner(sampler_flags=flags), _batch(), None)
 
 
 def test_a_sampler_without_the_processing_flag_fails_closed() -> None:

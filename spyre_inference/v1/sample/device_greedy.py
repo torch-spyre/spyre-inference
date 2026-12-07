@@ -15,10 +15,9 @@
 """Greedy sampling on the Spyre card, for the MRV2 runner.
 
 ``torch.argmax(logits, dim=-1)`` over the fp16 ``[B, V]`` logits, then only the
-``[B]`` token ids are copied to the host. This assumes torch-spyre #5845: the
-reduction runs on the device and matches CPU ``torch.argmax`` (lowest index on a
-tie, NaN's index when a row contains NaN). The topk issues #5846-#5850 are the
-other way to pick a greedy token; this path does not call ``topk``.
+``[B]`` token ids are copied to the host. Needs torch-spyre #5901 (device argmax
+matching CPU ``torch.argmax``: lowest index on a tie, NaN's index when a row has
+NaN) and #6848 (the host copy of the small index tensor).
 
 A step takes this path only when every request is greedy and nothing else reads or
 edits the logits: penalties, logit bias, bad words, logprobs, structured output,
@@ -71,6 +70,14 @@ def eligible(runner: "SpyreModelRunnerV2", input_batch: Any, grammar_output: Any
     ):
         return False
     sampler = runner.sampler
+    # Trace replay overwrites the sampled ids, a sampling mask and the NaN count are
+    # computed from the full logits: none of them exist on this path.
+    if (
+        getattr(sampler, "trace_replay_state", None) is not None
+        or getattr(sampler, "return_sampling_mask", True)
+        or getattr(sampler, "compute_nans", True)
+    ):
+        return False
     idx = input_batch.idx_mapping_np
     needs_processing = getattr(sampler, "needs_logits_processing", None)
     if (

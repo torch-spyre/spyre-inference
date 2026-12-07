@@ -122,7 +122,7 @@ def test_hybrid_kv_cache_manager_setting_survives_config_init(
     ("feature", "configure"),
     [
         pytest.param(
-            "speculative decoding other than DFlash/XPress",
+            "speculative decoding other than DFlash/XPress/LiLiCorr",
             lambda c: setattr(c, "speculative_config", SimpleNamespace(use_dflash=lambda: False)),
             id="spec-decode-non-dflash",
         ),

@@ -48,11 +48,11 @@ from spyre_inference.v1.core.vision_slices import SpyreVisionSliceConnector
 from spyre_inference.v1.pool import select_rows
 from spyre_inference.v1.pool.warmup import warm_pooler_row_widths
 from spyre_inference.v1.worker.compile_granularity import compile_granularity
+from spyre_inference.v1.worker.spyre.spec_decode import _SpyreSpeculatorMixin
 from spyre_inference.v1.worker.spyre.model_wrapper import (
     _SpyreModelWrapper,
     warm_sample_row_gathers,
 )
-from spyre_inference.v1.worker.spyre.spec_decode import SpyreDFlashSpeculator
 from spyre_inference.v1.worker.spyre_encoder_graph import SpyreEncoderGraphManager
 from spyre_inference.v1.worker.spyre_shape_bucketer import (
     SpyreShapeBucketer,
@@ -305,7 +305,9 @@ def run(runner: "SpyreModelRunnerV2") -> None:
             )
             if widest is None:
                 widest = sample_hidden_states
-        if isinstance(runner.speculator, SpyreDFlashSpeculator):
+        # DFlash warms its padded proposal batches; LiLiCorr also warms the lattice
+        # head and the context-anchor gather at every width it can dispatch.
+        if isinstance(runner.speculator, _SpyreSpeculatorMixin):
             runner.speculator.warm_draft_batches()
         if runner.pooling_runner is not None and not runner.model_config.enforce_eager:
             _warm_encoder_inline_paths(runner, {c.num_tokens for c in calls})

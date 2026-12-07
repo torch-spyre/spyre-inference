@@ -23,7 +23,6 @@ import pytest
 import torch
 from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p_pytorch
 
-import spyre_inference.v1.sample.sampling_kernels  # noqa: F401  # loads torch.ops._spyre_C
 from spyre_inference.v1.worker.spyre.kernels import apply_top_k_top_p_kernels
 
 

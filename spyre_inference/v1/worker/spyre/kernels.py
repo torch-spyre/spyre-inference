@@ -29,6 +29,8 @@ from typing import Any
 import torch
 from vllm.logger import init_logger
 
+from spyre_inference.v1.sample import sampling_kernels
+
 logger = init_logger(__name__)
 
 _PACKAGE = "vllm.v1.worker.gpu"
@@ -97,6 +99,16 @@ HOST_KERNELS: dict[str, str] = {
         "mrv2_prepare_dflash_inputs"
     ),
 }
+
+# A build that predates any of these ops is stale; fail on import, not on first use.
+_TOP_K_TOP_P_OPS = ("cpu_topk_sampling", "cpu_topp_sampling", "cpu_topk_topp_sampling")
+if _missing := sorted(
+    op for op in (*HOST_KERNELS.values(), *_TOP_K_TOP_P_OPS) if not hasattr(torch.ops._spyre_C, op)
+):
+    raise ImportError(
+        f"The loaded spyre_inference._C is a stale build without {_missing}. "
+        f"To fix it, {sampling_kernels.REBUILD}."
+    )
 
 # Launch sites behind a feature the platform rejects -> that feature.
 UNSUPPORTED_KERNELS: dict[str, str] = {
@@ -258,7 +270,6 @@ def apply_top_k_top_p_kernels(
 
 # Logits are already on the host, so the csrc/ filters replace MRV2's full sort.
 _TOP_K_TOP_P_SITES = ("gpu.sample.sampler", "gpu.sample.states")
-TOP_K_TOP_P_OPS = ("cpu_topk_sampling", "cpu_topp_sampling", "cpu_topk_topp_sampling")
 
 
 def spyre_apply_top_k_top_p(
@@ -287,8 +298,6 @@ def kernel_params(kernel: object) -> list[str]:
 
 def op_params(op_name: str) -> list[str]:
     """The csrc op's argument names after the grid (its schema keeps C++'s)."""
-    import spyre_inference.v1.sample.sampling_kernels  # noqa: F401  # loads torch.ops._spyre_C
-
     schema = getattr(torch.ops._spyre_C, op_name).default._schema
     return [a.name for a in schema.arguments[1:]]
 
@@ -359,8 +368,6 @@ def original(name: str) -> Any:
 
 def bind(force_host: bool = False) -> set[str]:
     """Returns the names bound; ``force_host`` binds host ops under =triton too (parity)."""
-    import spyre_inference.v1.sample.sampling_kernels  # noqa: F401  # loads torch.ops._spyre_C
-
     bound = set()
     for site in _TOP_K_TOP_P_SITES:
         module = _module(f"{site}.x")

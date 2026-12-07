@@ -52,7 +52,7 @@ def sampling_extension_name(machine: str, *, avx512: bool, avx2_fma: bool) -> st
     return "_C"
 
 
-_REBUILD = "rebuild spyre-inference; see the csrc/ prerequisites in the installation guide"
+REBUILD = "rebuild spyre-inference; see the csrc/ prerequisites in the installation guide"
 
 try:
     _avx512, _avx2_fma = isa_from_capabilities(torch.cpu.get_capabilities())
@@ -68,17 +68,5 @@ try:
 except (ImportError, AttributeError) as e:
     raise ImportError(
         f"The V2 model runner requires the csrc/ host kernels (spyre_inference._C), "
-        f"which failed to import: {e}. To fix it, {_REBUILD}."
+        f"which failed to import: {e}. To fix it, {REBUILD}."
     ) from e
-
-
-# kernels.py imports this module only inside functions, so this import is not circular.
-from spyre_inference.v1.worker.spyre.kernels import HOST_KERNELS, TOP_K_TOP_P_OPS  # noqa: E402
-
-if _missing := sorted(
-    op for op in (*HOST_KERNELS.values(), *TOP_K_TOP_P_OPS) if not hasattr(torch.ops._spyre_C, op)
-):
-    raise ImportError(
-        f"The loaded spyre_inference.{_extension} is a stale build without {_missing}. "
-        f"To fix it, {_REBUILD}."
-    )

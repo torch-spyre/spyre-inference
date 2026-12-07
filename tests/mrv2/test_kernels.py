@@ -169,8 +169,6 @@ def test_placeholder_next_power_of_2() -> None:
 def test_top_k_top_p_keeps_the_same_tokens(use_k: bool, use_p: bool) -> None:
     from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p_pytorch
 
-    import spyre_inference.v1.sample.sampling_kernels  # noqa: F401  # loads torch.ops._spyre_C
-
     # Not torch.manual_seed: seeding every device's generator initializes Spyre.
     logits = torch.randn(4, 1000, generator=torch.Generator().manual_seed(0))
     k = torch.tensor([1, 5, 50, 1000]) if use_k else None

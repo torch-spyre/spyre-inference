@@ -747,8 +747,8 @@ The ops register under the fixed `_spyre_C`
 namespace rather than `TORCH_EXTENSION_NAME`, so the two builds share one op name and
 cannot collide with a vLLM `_C` in the same environment. The MRV2 host ops have no Python
 fallback, so the extension is required: a failed kernel build fails the install, and an
-extension that is missing, fails to import or lacks an op the runner binds (a stale build)
-fails the import of `sampling_kernels.py`.
+extension that is missing or fails to import fails the import of `sampling_kernels.py`,
+and one that lacks an op the runner binds (a stale build) fails the import of `kernels.py`.
 
 ## Transformers backend
 

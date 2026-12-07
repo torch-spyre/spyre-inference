@@ -185,21 +185,15 @@ struct Fp64Acc16 {
 // VSX exp() clamps its input, so exp(-inf) yields ~1e-38 instead of 0.
 // Zero PAD lanes to match the scalar path. VXE fast_exp already flushes
 // inputs below ln(FLT_MIN) to 0, and the PAD sentinel is far below that.
-// VSX exp() also maps NaN to a finite value, so lanes whose exp input d is NaN
-// (a NaN logit, or +inf - max_l) are set to NaN, as exp(NaN) on x86.
+// Test v <= pad, not !(v > pad): a NaN lane compares false and stays NaN.
 #if defined(__powerpc__)
 static inline vec_op::FP32Vec16 zero_pad_lanes(const vec_op::FP32Vec16& v,
-                                               const vec_op::FP32Vec16& d,
                                                const vec_op::FP32Vec16& e) {
   const vf32 pad = vec_splats(kPadSentinel);
   const vf32 zero = vec_splats(0.0f);
-  const vf32 qnan = vec_splats(std::numeric_limits<float>::quiet_NaN());
   vec_op::f32x4x4_t out;
-  for (int r = 0; r < 4; ++r) {
-    const vf32 kept =
-        vec_sel(zero, e.reg.val[r], vec_cmpgt(v.reg.val[r], pad));
-    out.val[r] = vec_sel(qnan, kept, vec_cmpeq(d.reg.val[r], d.reg.val[r]));
-  }
+  for (int r = 0; r < 4; ++r)
+    out.val[r] = vec_sel(e.reg.val[r], zero, vec_cmple(v.reg.val[r], pad));
   return vec_op::FP32Vec16(out);
 }
 #endif  // __powerpc__
@@ -887,10 +881,9 @@ static void _top_p_row_core(float* __restrict__ row, int V, float p_val,
     Fp64Acc16 acc;
     for (; i + 16 <= V; i += 16) {
       vec_op::FP32Vec16 v16(row + i);
-      const vec_op::FP32Vec16 d16 = v16 - base16;
-      vec_op::FP32Vec16 e16 = fast_exp(d16);
+      vec_op::FP32Vec16 e16 = fast_exp(v16 - base16);
   #if defined(__powerpc__)
-      e16 = zero_pad_lanes(v16, d16, e16);
+      e16 = zero_pad_lanes(v16, e16);
   #endif
       acc.add(e16);
     }
@@ -901,10 +894,9 @@ static void _top_p_row_core(float* __restrict__ row, int V, float p_val,
       std::fill(tail, tail + 16, kPadSentinel);
       std::copy(row + i, row + V, tail);
       vec_op::FP32Vec16 v16(tail);
-      const vec_op::FP32Vec16 d16 = v16 - base16;
-      vec_op::FP32Vec16 e16 = fast_exp(d16);
+      vec_op::FP32Vec16 e16 = fast_exp(v16 - base16);
   #if defined(__powerpc__)
-      e16 = zero_pad_lanes(v16, d16, e16);
+      e16 = zero_pad_lanes(v16, e16);
   #endif
       acc.add(e16);
       i = V;
@@ -927,10 +919,9 @@ static void _top_p_row_core(float* __restrict__ row, int V, float p_val,
     vec_op::FP32Vec16 isum16(inv_sum);
     for (; i + 16 <= V; i += 16) {
       vec_op::FP32Vec16 v16(row + i);
-      const vec_op::FP32Vec16 d16 = v16 - base16;
-      vec_op::FP32Vec16 p16 = fast_exp(d16) * isum16;
+      vec_op::FP32Vec16 p16 = fast_exp(v16 - base16) * isum16;
   #if defined(__powerpc__)
-      p16 = zero_pad_lanes(v16, d16, p16);
+      p16 = zero_pad_lanes(v16, p16);
   #endif
       p16.save(scratch + i);
     }
@@ -939,10 +930,9 @@ static void _top_p_row_core(float* __restrict__ row, int V, float p_val,
       std::fill(tail, tail + 16, kPadSentinel);
       std::copy(row + i, row + V, tail);
       vec_op::FP32Vec16 v16(tail);
-      const vec_op::FP32Vec16 d16 = v16 - base16;
-      vec_op::FP32Vec16 p16 = fast_exp(d16) * isum16;
+      vec_op::FP32Vec16 p16 = fast_exp(v16 - base16) * isum16;
   #if defined(__powerpc__)
-      p16 = zero_pad_lanes(v16, d16, p16);
+      p16 = zero_pad_lanes(v16, p16);
   #endif
       p16.save(tail);
       std::copy(tail, tail + (V - i), scratch + i);

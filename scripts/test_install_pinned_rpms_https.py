@@ -41,7 +41,14 @@ def _run(env_extra: dict[str, str], tmp_path: pathlib.Path) -> subprocess.Comple
         **env_extra,
     }
     return subprocess.run(
-        ["bash", str(SCRIPT), "--prefix", str(tmp_path / "prefix"), "--cache", str(tmp_path / "cache")],
+        [
+            "bash",
+            str(SCRIPT),
+            "--prefix",
+            str(tmp_path / "prefix"),
+            "--cache",
+            str(tmp_path / "cache"),
+        ],
         env=env,
         capture_output=True,
         text=True,
@@ -61,7 +68,14 @@ def test_refuses_non_https_base_url(tmp_path):
     env = dict(os.environ)
     env["PATH"] = f"{stub}:{os.environ['PATH']}"
     result = subprocess.run(
-        ["bash", str(SCRIPT), "--prefix", str(tmp_path / "prefix"), "--cache", str(tmp_path / "cache")],
+        [
+            "bash",
+            str(SCRIPT),
+            "--prefix",
+            str(tmp_path / "prefix"),
+            "--cache",
+            str(tmp_path / "cache"),
+        ],
         env={
             "PATH": env["PATH"],
             "HOME": str(tmp_path),

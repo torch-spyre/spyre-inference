@@ -313,13 +313,30 @@ def _hf_checkpoint(model: nn.Module) -> dict[str, torch.Tensor]:
 
 
 class _LanguageModel(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.model = nn.LayerNorm(8)
+
     def load_weights(self, weights):
-        return {name for name, _ in weights}
+        params = dict(self.named_parameters())
+        loaded = set()
+        for name, w in weights:
+            params[name].data.copy_(w)
+            loaded.add(name)
+        return loaded
 
 
-@pytest.mark.parametrize("drop", [None, "multi_modal_projector.linear_1.weight"])
-def test_load_weights_places_or_rejects_the_hf_vision_keys(tp_group, drop):
+@pytest.mark.parametrize(
+    ("drop", "missing"),
+    [
+        (None, None),
+        ("multi_modal_projector.linear_1.weight", "vision_language_adapter.w_in.weight"),
+        ("model.language_model.weight", "language_model.model.weight"),
+    ],
+)
+def test_load_weights_places_and_reports_the_hf_keys(tp_group, drop, missing):
     """Through upstream's load_weights, so a vLLM bump that un-permutes HF q/k itself fails here."""
+    from spyre_inference.model_loader import _check_all_weights_loaded
     from spyre_inference.models.pixtral import SpyrePixtralForConditionalGeneration
 
     args = _args()
@@ -329,18 +346,27 @@ def test_load_weights_places_or_rejects_the_hf_vision_keys(tp_group, drop):
     for name, mod in _upstream_modules(args).items():
         setattr(model, name, mod)
     model.language_model = _LanguageModel()
+    for p in model.language_model.parameters():
+        nn.init.normal_(p)
     expected = {name: p.detach().clone() for name, p in model.named_parameters()}
-    checkpoint = _hf_checkpoint(model)
+    checkpoint = _hf_checkpoint(model) | {
+        f"model.language_model.{n}": p.detach().clone()
+        for n, p in model.language_model.model.named_parameters()
+    }
     assert drop is None or drop in checkpoint
     checkpoint.pop(drop, None)
 
+    loaded = model.load_weights(checkpoint.items())
+
     if drop is None:
-        model.load_weights(checkpoint.items())
+        assert loaded == set(expected)
+        _check_all_weights_loaded(model, loaded)
         for name, p in model.named_parameters():
             assert torch.equal(p, expected[name]), name
     else:
-        with pytest.raises(ValueError, match="vision_language_adapter.w_in.weight"):
-            model.load_weights(checkpoint.items())
+        assert set(expected) - loaded == {missing}
+        with pytest.raises(ValueError, match=missing):
+            _check_all_weights_loaded(model, loaded)
 
 
 def test_pipeline_matches_upstream_on_spyre(tp_group):

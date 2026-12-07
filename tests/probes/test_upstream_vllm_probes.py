@@ -91,7 +91,8 @@ def test_pixtral_mapper_names_the_ministral3_hf_vision_keys():
     reason=(
         "Upstream Pixtral loads the HF vision q_proj/k_proj rows as stored, in rotate-half "
         "order, into a tower that rotates interleaved pairs (torch-spyre/spyre-inference#1886). "
-        "When this XPASS-es, delete unpermute_hf_vision_rope from spyre_inference.models.pixtral, "
+        "vllm#71488 fixes it. When this XPASS-es, follow the TODO on "
+        f"{_PIXTRAL_WORKAROUND}.load_weights: delete unpermute_hf_vision_rope with the split, "
         "or HF checkpoints are un-permuted twice."
     ),
 )
@@ -133,8 +134,9 @@ def test_pixtral_unpermutes_the_hf_vision_qk(tp_group):
     raises=AssertionError,
     reason=(
         "Upstream Pixtral's load_weights returns None, so no loader can check for missing "
-        "weights. When this XPASS-es, return its set from "
-        f"{_PIXTRAL_WORKAROUND}.load_weights and delete the NaN check there."
+        "weights; vllm#71488 fixes it. When this XPASS-es, follow the TODO on "
+        f"{_PIXTRAL_WORKAROUND}.load_weights: return super's set and drop the split and the "
+        "NaN fill."
     ),
 )
 def test_pixtral_load_weights_returns_the_loaded_names():

@@ -147,12 +147,15 @@ def offset_major_merge_weight(weight: torch.Tensor, merge: int) -> torch.Tensor:
 
 
 def unpermute_hf_vision_rope(weights, args: pixtral.VisionEncoderArgs):
-    """Undo HF's rotate-half q/k row permute: this tower rotates interleaved pairs, like wq/wk."""
+    """Undo HF's rotate-half q/k row permute: this tower rotates interleaved pairs, like wq/wk.
+    Goes with ``load_weights`` once vllm#71488 is pinned (see its TODO)."""
     head_dim = args.hidden_size // args.num_attention_heads
     for name, w in weights:
         hf_tower = name.removeprefix("model.").startswith("vision_tower.")
         if hf_tower and name.endswith((".q_proj.weight", ".k_proj.weight")):
             rows, cols = w.shape
+            if rows % head_dim:
+                raise ValueError(f"{name}: {rows} rows is not a multiple of head_dim {head_dim}")
             w = w.view(rows // head_dim, 2, head_dim // 2, cols).transpose(1, 2).reshape(rows, cols)
         yield name, w
 
@@ -227,19 +230,33 @@ class SpyrePixtralForConditionalGeneration(
         | pixtral.PixtralForConditionalGeneration.hf_to_vllm_mapper
     )
 
-    def load_weights(self, weights) -> None:
-        # Upstream skips vision keys it can't place and returns no loaded set to check; a NaN
-        # fill shows which vision/projector parameters no key reached.
-        vision = {
-            name: p for name, p in self.named_parameters() if not name.startswith("language_model.")
-        }
+    def load_weights(self, weights) -> set[str]:
+        # TODO(vllm#71488): once pinned, return super().load_weights(self.hf_to_vllm_mapper.apply(
+        # weights)) and drop the split, the NaN fill and unpermute_hf_vision_rope together: that
+        # PR un-permutes HF q/k itself, so keeping ours would permute twice.
+        # Upstream skips vision keys it can't place and returns no loaded set, so the text keys
+        # go to the language model here for its set, and a NaN fill shows which vision/projector
+        # parameters no key reached.
+        towers = tuple(f"{n}." for n, _ in self.named_children() if n != "language_model")
+        vision = {name: p for name, p in self.named_parameters() if name.startswith(towers)}
         for p in vision.values():
             p.data.fill_(float("nan"))
-        super().load_weights(
-            self.hf_to_vllm_mapper.apply(unpermute_hf_vision_rope(weights, self.vision_args))
-        )
-        if missing := sorted(name for name, p in vision.items() if p.isnan().any()):
-            raise ValueError(f"No checkpoint weight reached {missing}")
+        vision_weights = []
+
+        def text_weights():
+            mapped = self.hf_to_vllm_mapper.apply(
+                unpermute_hf_vision_rope(weights, self.vision_args)
+            )
+            for name, w in mapped:
+                if name.startswith(towers):
+                    vision_weights.append((name, w))
+                else:
+                    yield name.removeprefix("language_model."), w
+
+        names = self.language_model.load_weights(text_weights())  # ty: ignore[call-non-callable]
+        loaded = {f"language_model.{n}" for n in names}
+        super().load_weights(vision_weights)
+        return loaded | {name for name, p in vision.items() if not p.isnan().any()}
 
     def process_weights_after_loading(self) -> None:
         """Reshape the patch-conv and merging weights for the vision graphs, in place, as the

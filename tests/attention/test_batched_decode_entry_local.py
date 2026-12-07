@@ -289,6 +289,7 @@ def test_uploaded_metadata_matches_kernel(monkeypatch, c):
         padded_num_seqs=b,
         blocks_per_chunk=bpc,
         rep_row_ids_cpu=rep,
+        decode_out_rows_cpu=None,
         chunk_page_ids_cpu=page_ids,
         mask_by_chunk_cpu=mask,
         chunk_range=None,

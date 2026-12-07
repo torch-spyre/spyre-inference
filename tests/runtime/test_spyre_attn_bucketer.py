@@ -25,6 +25,7 @@ from spyre_inference.v1.attention.spyre_attn_bucketer import (
     SpyreAttnBucketer,
     _parse_buckets,
     batched_decode_chunking,
+    batched_decode_query_len,
     share_block_slots,
     shared_block_slots,
 )
@@ -49,6 +50,7 @@ def make_config(
         config.speculative_config = None
     else:
         config.speculative_config.num_speculative_tokens = num_speculative_tokens
+        config.speculative_config.num_speculative_tokens_per_batch_size = None
         config.speculative_config.max_num_new_slots_for_drafting = 0
     config.cache_config.block_size = block_size
     config.model_config.max_model_len = max_model_len
@@ -370,6 +372,48 @@ class TestBatchedDecodeVariants:
     def test_count_stays_tractable_at_long_context(self, monkeypatch):
         b = SpyreAttnBucketer(make_config(32768, 2048, max_num_seqs=64))
         assert len(b.batched_decode_variants()) < 100
+
+
+class TestSpeculativeVerifyWidth:
+    def test_no_speculative_decoding_is_plain_decode(self):
+        assert batched_decode_query_len(make_config()) == 1
+
+    @pytest.mark.parametrize("k", [1, 3, 7])
+    def test_speculative_decoding_verifies_one_plus_k(self, k):
+        assert batched_decode_query_len(make_config(num_speculative_tokens=k)) == 1 + k
+
+    def test_per_batch_size_k_has_no_single_width(self):
+        config = make_config(num_speculative_tokens=3)
+        config.speculative_config.num_speculative_tokens_per_batch_size = [(1, 3), (8, 1)]
+        assert batched_decode_query_len(config) == 1
+
+    def test_variants_wider_than_a_step_are_dropped(self):
+        b = SpyreAttnBucketer(
+            make_config(max_num_seqs=128, max_num_batched_tokens=512, num_speculative_tokens=7)
+        )
+        widths = {v.num_seqs * v.verify_len for v in b.batched_decode_variants()}
+        assert widths and max(widths) <= 512
+
+    def test_variants_carry_the_one_verification_width(self):
+        plain = SpyreAttnBucketer(make_config())
+        spec = SpyreAttnBucketer(make_config(num_speculative_tokens=3))
+        assert {v.verify_len for v in plain.batched_decode_variants()} == {1}
+        assert {v.verify_len for v in spec.batched_decode_variants()} == {4}
+        assert len(spec.batched_decode_variants()) == len(plain.batched_decode_variants())
+
+    def test_verification_keeps_plain_decode_chunking(self):
+        # The verify gather pads its index to whole sticks instead of widening chunks.
+        plain = SpyreAttnBucketer(make_config(max_num_seqs=48))
+        spec = SpyreAttnBucketer(make_config(max_num_seqs=48, num_speculative_tokens=2))
+        plain_keys, spec_keys = (
+            [
+                (v.num_seqs, v.num_blocks, v.blocks_per_chunk, v.num_chunks)
+                for v in b.batched_decode_variants()
+                if not v.shared_slots
+            ]
+            for b in (plain, spec)
+        )
+        assert spec_keys == plain_keys
 
 
 class TestDeclaredPages:

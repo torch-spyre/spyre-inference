@@ -41,6 +41,7 @@ from spyre_inference.v1.attention import attn_layer
 from spyre_inference.v1.attention.backends.spyre_attn import (
     SpyreAttentionMetadataBuilder,
     allocate_staging_buffers,
+    reset_verify_fallback_stats,
 )
 from spyre_inference.v1.attention.backends.spyre_encoder_attn import encoder_inline_active
 from spyre_inference.v1.attention.warmup import record_attention_graphs
@@ -330,4 +331,6 @@ def run(runner: "SpyreModelRunnerV2") -> None:
             _record_attention(runner)
         if not runner.model_config.enforce_eager:
             _record_vision_graphs(runner, [c.num_tokens for c in calls])
+    # Warmup's dummy batches are not serving steps.
+    reset_verify_fallback_stats()
     logger.info("MRV2 warmup done in %.3fs.", time.time() - t0)

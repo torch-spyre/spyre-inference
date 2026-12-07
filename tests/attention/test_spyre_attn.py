@@ -1810,17 +1810,22 @@ def _fp8_layer(k_scale, v_scale, **attrs):
         num_heads=8, head_size=128, scale=1.0, num_kv_heads=2, kv_cache_dtype="fp8"
     )
     layer._k_scale_float, layer._v_scale_float = k_scale, v_scale
+    layer.layer_name = "layers.0.attn"
     layer.kv_sharing_target_layer_name = None
     for name, value in attrs.items():
         setattr(layer, name, value)
     return layer
 
 
+def _model(layers):
+    # No projections around the layers, so the fold has nothing to fold.
+    return Mock(modules=Mock(return_value=layers), named_modules=Mock(return_value=[]))
+
+
 def _resolve(layers, static_forward_context=None):
     from spyre_inference.v1.worker.model_load import resolve_kv_scales
 
-    model = Mock(modules=Mock(return_value=layers))
-    return resolve_kv_scales(model, static_forward_context or {})
+    return resolve_kv_scales(_model(layers), static_forward_context or {})
 
 
 def _warnings(monkeypatch):
@@ -1889,7 +1894,7 @@ def test_reload_weights_refreshes_the_kv_scales(default_vllm_config, monkeypatch
 
     layer = _fp8_layer(0.25, 0.5)
     runner = object.__new__(SpyreModelRunnerV2)
-    monkeypatch.setattr(runner, "get_model", lambda: Mock(modules=Mock(return_value=[layer])))
+    monkeypatch.setattr(runner, "get_model", lambda: _model([layer]))
     runner.compilation_config = SimpleNamespace(static_forward_context={})
     _resolve([layer])
     calls, warmups, allowed = [], [], []

@@ -20,8 +20,9 @@
 // match it bit for bit.
 
 // MRV2 spec-decode host kernels: the rejection sampler
-// (gpu/spec_decode/rejection_sampler{,_utils}.py) and DFlash input prep
-// (gpu/spec_decode/dflash/speculator.py). Same contract as mrv2_kernels.cpp:
+// (gpu/spec_decode/rejection_sampler{,_utils}.py), DFlash input prep
+// (gpu/spec_decode/dflash/speculator.py) and suffix decoding's scan, draft and corpus
+// ingest (gpu/spec_decode/suffix/speculator.py). Same contract as mrv2_kernels.cpp:
 // the grid, then the Triton kernel's own arguments by name and in order.
 // Block verification and watermarked resampling are refused by name.
 
@@ -759,6 +760,276 @@ void mrv2_prepare_dflash_inputs(
   }
 }
 
+// --------------------------------------------------------- suffix/speculator.py
+
+// Rows below this many history tokens in total scan on one thread: a passive OpenMP team
+// costs more to wake than the early-exit scan of a few thousand tokens.
+constexpr int64_t kSuffixParallelTokens = 1 << 16;
+
+const int32_t* int32_rows(const torch::Tensor& t, const char* name) {
+  TORCH_CHECK(t.scalar_type() == at::kInt, name, " must be int32, got ", t.scalar_type());
+  return ptr<int32_t>(t);
+}
+
+// One fold of the newest-first token hash; Triton's int64 multiply wraps.
+inline int64_t suffix_hash(int64_t hv, int64_t tok, int64_t mul) {
+  return static_cast<int64_t>(static_cast<uint64_t>(hv ^ tok) * static_cast<uint64_t>(mul));
+}
+
+inline int64_t suffix_bucket(int64_t hv, int64_t num_buckets) {
+  return ((hv >> 29) ^ hv) & (num_buckets - 1);
+}
+
+// Each position compares backwards only until its first mismatch, where the Triton
+// kernel runs every depth step masked; the packed scores are the same.
+void mrv2_suffix_local_scan(std::vector<int64_t> grid, const torch::Tensor& token_ids_ptr,
+                            int64_t token_ids_stride, const torch::Tensor& idx_mapping_ptr,
+                            const torch::Tensor& total_len_ptr,
+                            const torch::Tensor& num_sampled_ptr,
+                            const torch::Tensor& scratch_ptr, int64_t scratch_stride,
+                            int64_t Lp1, int64_t MAX_DEPTH, int64_t BLOCK) {
+  const int64_t num_reqs = grid[0], num_blocks = grid[1];
+  const int32_t* tokens = int32_rows(token_ids_ptr, "token_ids");
+  const Ints idx(idx_mapping_ptr), total_len(total_len_ptr), num_sampled(num_sampled_ptr);
+  int64_t* scratch = ptr<int64_t>(scratch_ptr);
+  int64_t work = 0;
+  for (int64_t b = 0; b < num_reqs; ++b) work += total_len[idx[b]];
+#pragma omp parallel for schedule(dynamic) if (num_reqs > 1 && work >= kSuffixParallelTokens)
+  for (int64_t b = 0; b < num_reqs; ++b) {
+    int64_t* out = scratch + b * scratch_stride;
+    std::fill(out, out + num_blocks, 0);
+    const int64_t req = idx[b];
+    const int64_t seq_len = total_len[req];
+    if (num_sampled[b] <= 0 || MAX_DEPTH < 1) continue;
+    const int32_t* row = tokens + req * token_ids_stride;
+    const int32_t last = seq_len > 0 ? row[seq_len - 1] : 0;
+    const int64_t end = std::min(seq_len, num_blocks * BLOCK);
+    for (int64_t p = 1; p < end; ++p) {
+      if (row[p - 1] != last) continue;
+      int64_t m = 1;
+      while (m < MAX_DEPTH && p - 1 - m >= 0 && row[p - 1 - m] == row[seq_len - 1 - m]) ++m;
+      int64_t& best = out[p / BLOCK];
+      best = std::max(best, m * Lp1 + p);
+    }
+  }
+}
+
+// _corpus_draft: candidates from the request's 4- and 2-token buckets, verified and
+// extended against the corpus, then a frequency vote per candidate match length.
+// Returns the match length; fills chain[0, K) and n_emit.
+int64_t suffix_corpus_draft(const int32_t* row, int64_t seq_len, const int64_t* table,
+                            const int32_t* corpus, int64_t corpus_len, int64_t HASH_MUL,
+                            int64_t NUM_BUCKETS, int64_t SLOTS, int64_t MAX_DEPTH, int64_t K,
+                            int64_t* chain_out, int64_t& n_out) {
+  const int64_t C = 2 * SLOTS;
+  int64_t hv = 0, bucket2 = 0;
+  for (int64_t d = 0; d < 4; ++d) {
+    const int64_t at = seq_len - 1 - d;
+    hv = suffix_hash(hv, at >= 0 ? row[at] : 0, HASH_MUL);
+    if (d == 1) bucket2 = suffix_bucket(hv, NUM_BUCKETS);
+  }
+  const int64_t bucket4 = suffix_bucket(hv, NUM_BUCKETS);
+
+  std::vector<int64_t> vals(C), cpos(C), c_len(C), cont(C * K, -1);
+  std::vector<char> ok(C), alive(C), has(C);
+  for (int64_t c = 0; c < C; ++c) {
+    const bool is4 = c < SLOTS;
+    const int64_t slot =
+        is4 ? bucket4 * SLOTS + c : (NUM_BUCKETS + bucket2) * SLOTS + c - SLOTS;
+    vals[c] = table[slot];
+    cpos[c] = vals[c] & 0xFFFFFFFF;
+    int64_t len = 0;
+    if (vals[c] >= 0) {
+      while (len < MAX_DEPTH && seq_len - 1 - len >= 0 && cpos[c] - 1 - len >= 0 &&
+             cpos[c] - 1 - len < corpus_len &&
+             corpus[cpos[c] - 1 - len] == row[seq_len - 1 - len])
+        ++len;
+    }
+    c_len[c] = len;
+    const int64_t key_len = is4 ? 4 : 2;
+    const int64_t nxt = vals[c] >= 0 && cpos[c] < corpus_len ? corpus[cpos[c]] : -1;
+    ok[c] = vals[c] >= 0 && nxt >= 0 && len >= key_len && seq_len >= key_len;
+  }
+  // Both buckets often hold the same position: count it once (against the pre-dedup ok).
+  for (int64_t c = C - 1; c > 0; --c) {
+    for (int64_t e = 0; e < c && ok[c]; ++e) {
+      if (ok[e] && cpos[e] == cpos[c]) ok[c] = 0;
+    }
+  }
+  for (int64_t c = 0; c < C; ++c) {
+    if (!ok[c]) continue;
+    for (int64_t k = 0; k < K && cpos[c] + k < corpus_len; ++k) {
+      const int64_t tok = corpus[cpos[c] + k];
+      if (tok < 0) break;
+      cont[c * K + k] = tok;
+    }
+  }
+
+  // A chain's score is (sum of its vote counts) / (candidates at the start), compared
+  // as integer fractions so ties are exact.
+  int64_t best_num = -1, best_den = 1, best_len = 0, best_n = 0;
+  std::vector<int64_t> best_chain(K, 0), chain(K);
+  for (int64_t i = 0; i < C; ++i) {
+    if (!ok[i]) continue;
+    bool first = true;  // candidates sharing a match length draft identical chains
+    for (int64_t e = 0; e < i && first; ++e) first = !(ok[e] && c_len[e] == c_len[i]);
+    if (!first) continue;
+    const int64_t L = c_len[i];
+    int64_t den = 0;
+    for (int64_t c = 0; c < C; ++c) {
+      alive[c] = ok[c] && c_len[c] >= L;
+      den += alive[c];
+    }
+    den = std::max<int64_t>(den, 1);
+    bool go = L > 0;
+    int64_t num = 0, n_emit = 0;
+    std::fill(chain.begin(), chain.end(), 0);
+    for (int64_t d = 0; d < K; ++d) {
+      for (int64_t c = 0; c < C; ++c) has[c] = alive[c] && cont[c * K + d] >= 0;
+      // Most frequent next token; ties go to the newest candidate.
+      int64_t cmax = 0, newest = -1, next_tok = 0;
+      for (int64_t c = 0; c < C; ++c) {
+        if (!has[c]) continue;
+        int64_t cnt = 0;
+        for (int64_t e = 0; e < C; ++e) cnt += has[e] && cont[e * K + d] == cont[c * K + d];
+        if (cnt > cmax || (cnt == cmax && vals[c] > newest)) {
+          cmax = cnt;
+          newest = vals[c];
+          next_tok = cont[c * K + d];
+        }
+      }
+      go = go && cmax > 0;
+      if (go) {
+        num += cmax;
+        chain[d] = next_tok;
+        ++n_emit;
+      }
+      for (int64_t c = 0; c < C; ++c) alive[c] = has[c] && cont[c * K + d] == next_tok;
+    }
+    const int64_t lhs = num * best_den, rhs = best_num * den;
+    if (lhs > rhs || (lhs == rhs && best_len < L)) {
+      best_num = num;
+      best_den = den;
+      best_len = L;
+      best_n = n_emit;
+      best_chain = chain;
+    }
+  }
+  std::copy(best_chain.begin(), best_chain.end(), chain_out);
+  n_out = best_n;
+  return best_len;
+}
+
+void mrv2_suffix_finalize(
+    std::vector<int64_t> grid, const torch::Tensor& token_ids_ptr, int64_t token_ids_stride,
+    const torch::Tensor& idx_mapping_ptr, const torch::Tensor& total_len_ptr,
+    const torch::Tensor& num_sampled_ptr, const torch::Tensor& last_sampled_ptr,
+    const torch::Tensor& scratch_ptr, int64_t scratch_stride, int64_t num_blocks, int64_t Lp1,
+    const std::optional<torch::Tensor>& corpus_ptr, int64_t corpus_len,
+    const torch::Tensor& table_ptr, const torch::Tensor& drafts_ptr,
+    const torch::Tensor& num_valid_ptr, const std::optional<torch::Tensor>& stats_ptr,
+    const std::optional<torch::Tensor>& last_bucket_ptr,
+    const std::optional<torch::Tensor>& last_valid_ptr,
+    const std::optional<torch::Tensor>& conf_ptr, bool HAS_CORPUS, bool ADAPTIVE,
+    int64_t HASH_MUL, int64_t NUM_BUCKETS, int64_t SLOTS, int64_t MAX_DEPTH, int64_t DEPTH_PO2,
+    int64_t K, int64_t K_PO2, int64_t NB_PO2) {
+  TORCH_CHECK(!ADAPTIVE, "MRV2 host suffix_finalize: adaptive draft verification is not "
+              "supported on Spyre");
+  TORCH_CHECK(!HAS_CORPUS || corpus_ptr.has_value(), "suffix_finalize: HAS_CORPUS without a "
+              "corpus");
+  const int32_t* tokens = int32_rows(token_ids_ptr, "token_ids");
+  const int32_t* corpus = HAS_CORPUS ? int32_rows(*corpus_ptr, "corpus") : nullptr;
+  const int64_t* table = ptr<int64_t>(table_ptr);
+  const int64_t* scratch = ptr<int64_t>(scratch_ptr);
+  const Ints idx(idx_mapping_ptr), total_len(total_len_ptr), num_sampled(num_sampled_ptr),
+      last_sampled(last_sampled_ptr), drafts(drafts_ptr), num_valid(num_valid_ptr);
+  std::vector<int64_t> draft(K), g_chain(K);
+  std::vector<char> draft_ok(K);
+  for (int64_t b = 0; b < grid[0]; ++b) {
+    const int64_t req = idx[b];
+    const int64_t seq_len = total_len[req];
+    const int32_t* row = tokens + req * token_ids_stride;
+    int64_t l_score = 0;
+    for (int64_t nb = 0; nb < num_blocks; ++nb)
+      l_score = std::max(l_score, scratch[b * scratch_stride + nb]);
+    const int64_t l_len = l_score / Lp1;
+    const int64_t l_pos = l_score - l_len * Lp1;
+    for (int64_t k = 0; k < K; ++k) {
+      draft_ok[k] = l_pos + k < seq_len && l_len > 0;
+      draft[k] = draft_ok[k] ? row[l_pos + k] : 0;
+    }
+    if (HAS_CORPUS) {
+      int64_t g_n = 0;
+      const int64_t g_len =
+          suffix_corpus_draft(row, seq_len, table, corpus, corpus_len, HASH_MUL, NUM_BUCKETS,
+                              SLOTS, MAX_DEPTH, K, g_chain.data(), g_n);
+      // The longer match wins; ties go to the request's own history.
+      if (g_len > l_len) {
+        for (int64_t k = 0; k < K; ++k) {
+          draft[k] = g_chain[k];
+          draft_ok[k] = k < g_n;
+        }
+      }
+    }
+    const int64_t last_tok = last_sampled[req];
+    int64_t valid = 0;
+    for (int64_t k = 0; k < K; ++k) {
+      const bool use = draft_ok[k] && num_sampled[b] > 0;
+      valid += use;
+      drafts.set(b * K + k, use ? draft[k] : last_tok);
+    }
+    num_valid.set(b, valid);
+  }
+}
+
+// The Triton kernel replays the batch's placement per (document, block) and skips what a
+// later document overwrites; writing the documents in order gives the same ring.
+void mrv2_suffix_ingest(std::vector<int64_t> grid, const torch::Tensor& token_ids_ptr,
+                        int64_t token_ids_stride, const torch::Tensor& docs_ptr,
+                        int64_t num_docs, const torch::Tensor& total_len_ptr,
+                        const torch::Tensor& corpus_ptr, int64_t corpus_len,
+                        const torch::Tensor& head_ptr, const torch::Tensor& doc_seq_ptr,
+                        const torch::Tensor& head_out_ptr, const torch::Tensor& doc_seq_out_ptr,
+                        const torch::Tensor& table_ptr, int64_t HASH_MUL, int64_t NUM_BUCKETS,
+                        int64_t SLOTS, int64_t BLOCK) {
+  if (num_docs <= 0) return;
+  const int32_t* tokens = int32_rows(token_ids_ptr, "token_ids");
+  int32_t* corpus = const_cast<int32_t*>(int32_rows(corpus_ptr, "corpus"));
+  int64_t* table = ptr<int64_t>(table_ptr);
+  const Ints docs(docs_ptr), total_len(total_len_ptr), head_in(head_ptr),
+      doc_seq_in(doc_seq_ptr), head_out(head_out_ptr), doc_seq_out(doc_seq_out_ptr);
+  const int64_t cap = corpus_len;
+  int64_t head = head_in[0];
+  const int64_t seq0 = doc_seq_in[0];
+  for (int64_t f = 0; f < num_docs; ++f) {
+    const int64_t req = docs[2 * f];
+    const int64_t end = total_len[req];
+    // Keep the newest cap - 1 tokens of an over-long response.
+    const int64_t start = std::max(docs[2 * f + 1], end - (cap - 1));
+    const int64_t n = std::max<int64_t>(end - start, 0);
+    if (head + n + 1 > cap) head = 0;
+    const int32_t* row = tokens + req * token_ids_stride + start;
+    std::copy(row, row + n, corpus + head);
+    corpus[head + n] = -1;
+    const int64_t doc_seq = seq0 + f;
+    const int64_t slot = doc_seq % SLOTS;
+    for (int64_t j = 2; j < n; ++j) {
+      const int64_t val = (doc_seq << 32) | (head + j);
+      int64_t hv = 0;
+      for (int64_t d = 0; d < 4; ++d) {
+        hv = suffix_hash(hv, j - 1 - d >= 0 ? row[j - 1 - d] : 0, HASH_MUL);
+        int64_t at = -1;
+        if (d == 1) at = (NUM_BUCKETS + suffix_bucket(hv, NUM_BUCKETS)) * SLOTS + slot;
+        if (d == 3 && j >= 4) at = suffix_bucket(hv, NUM_BUCKETS) * SLOTS + slot;
+        if (at >= 0) table[at] = std::max(table[at], val);
+      }
+    }
+    head += n + 1;
+  }
+  head_out.set(0, head);
+  doc_seq_out.set(0, seq0 + num_docs);
+}
+
 TORCH_LIBRARY_FRAGMENT(_spyre_C, ops) {
   ops.def("mrv2_flatten_sampled(int[] grid, Tensor flat_sampled_ptr, Tensor sampled_ptr, int sampled_stride, Tensor num_sampled_ptr, Tensor cu_num_logits_ptr) -> ()");
   ops.impl("mrv2_flatten_sampled", torch::kCPU, &mrv2_flatten_sampled);
@@ -774,4 +1045,10 @@ TORCH_LIBRARY_FRAGMENT(_spyre_C, ops) {
   ops.impl("mrv2_insert_resampled", torch::kCPU, &mrv2_insert_resampled);
   ops.def("mrv2_prepare_dflash_inputs(int[] grid, Tensor out_input_ids_ptr, Tensor out_query_positions_ptr, Tensor out_is_padding_ptr, Tensor out_query_start_loc_ptr, Tensor out_seq_lens_ptr, Tensor out_query_slot_mapping_ptr, Tensor out_context_positions_ptr, Tensor out_context_slot_mapping_ptr, Tensor out_sample_indices_ptr, Tensor out_sample_pos_ptr, Tensor out_sample_idx_mapping_ptr, Tensor out_temperature_ptr, Tensor out_seeds_ptr, Tensor target_positions_ptr, Tensor target_query_start_loc_ptr, Tensor idx_mapping_ptr, Tensor last_sampled_ptr, Tensor next_prefill_tokens_ptr, Tensor num_sampled_ptr, Tensor num_rejected_ptr, Tensor temperature_ptr, Tensor seeds_ptr, Tensor block_table_ptr, int block_table_stride, int parallel_drafting_token_id, int block_size, int num_query_per_req, int num_speculative_steps, int max_num_reqs, int max_num_tokens, int max_model_len, int cp_rank, int num_reqs, bool SAMPLE_FROM_ANCHOR, int PAD_SLOT_ID, int CP_SIZE, int CP_INTERLEAVE, int BLOCK_SIZE, int NUM_PAD_PROGRAMS) -> ()");
   ops.impl("mrv2_prepare_dflash_inputs", torch::kCPU, &mrv2_prepare_dflash_inputs);
+  ops.def("mrv2_suffix_local_scan(int[] grid, Tensor token_ids_ptr, int token_ids_stride, Tensor idx_mapping_ptr, Tensor total_len_ptr, Tensor num_sampled_ptr, Tensor scratch_ptr, int scratch_stride, int Lp1, int MAX_DEPTH, int BLOCK) -> ()");
+  ops.impl("mrv2_suffix_local_scan", torch::kCPU, &mrv2_suffix_local_scan);
+  ops.def("mrv2_suffix_finalize(int[] grid, Tensor token_ids_ptr, int token_ids_stride, Tensor idx_mapping_ptr, Tensor total_len_ptr, Tensor num_sampled_ptr, Tensor last_sampled_ptr, Tensor scratch_ptr, int scratch_stride, int num_blocks, int Lp1, Tensor? corpus_ptr, int corpus_len, Tensor table_ptr, Tensor drafts_ptr, Tensor num_valid_ptr, Tensor? stats_ptr, Tensor? last_bucket_ptr, Tensor? last_valid_ptr, Tensor? conf_ptr, bool HAS_CORPUS, bool ADAPTIVE, int HASH_MUL, int NUM_BUCKETS, int SLOTS, int MAX_DEPTH, int DEPTH_PO2, int K, int K_PO2, int NB_PO2) -> ()");
+  ops.impl("mrv2_suffix_finalize", torch::kCPU, &mrv2_suffix_finalize);
+  ops.def("mrv2_suffix_ingest(int[] grid, Tensor token_ids_ptr, int token_ids_stride, Tensor docs_ptr, int num_docs, Tensor total_len_ptr, Tensor corpus_ptr, int corpus_len, Tensor head_ptr, Tensor doc_seq_ptr, Tensor head_out_ptr, Tensor doc_seq_out_ptr, Tensor table_ptr, int HASH_MUL, int NUM_BUCKETS, int SLOTS, int BLOCK) -> ()");
+  ops.impl("mrv2_suffix_ingest", torch::kCPU, &mrv2_suffix_ingest);
 }

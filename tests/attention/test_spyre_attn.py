@@ -49,6 +49,7 @@ from spyre_inference.v1.attention.backends.spyre_attn import (
     _prefill_page_group_for_range,
 )
 from spyre_inference.v1.attention.backends.spyre_encoder_attn import SpyreEncoderAttentionImpl
+from spyre_inference.v1.attention.ops import page_attn_prefill as page_attn_prefill_mod
 from spyre_inference.v1.attention.ops.batched_decode import (
     batched_decode_kernel,
 )
@@ -1919,8 +1920,10 @@ def test_reload_weights_refreshes_the_kv_scales(default_vllm_config, monkeypatch
     assert warmups == [True], "a change re-warms once, with the compile guard suspended"
 
 
-def _prefill_case(num_blocks: int, page_group: int, soft_cap: float, sinks: bool = False):
-    kv, qpk, d, block, query_len = 2, 2, 16, 16, 7
+def _prefill_case(
+    num_blocks: int, page_group: int, soft_cap: float, sinks: bool = False, query_len: int = 7
+):
+    kv, qpk, d, block = 2, 2, 16, 16
     set_random_seed(0)
     # Non-contiguous page ids: a grouped gather must follow the table, not a range.
     page_table = torch.zeros(num_blocks, INT32_ELEMS_PER_STICK, dtype=torch.int32)
@@ -1958,6 +1961,20 @@ def test_prefill_page_group_matches_one_page_per_update(monkeypatch, page_group,
         actual = page_attn_prefill_kernel(**_prefill_case(8, page_group, soft_cap, sinks))
         assert actual.shape == expected.shape
         torch.testing.assert_close(actual, expected, atol=2e-5, rtol=2e-5)
+
+
+@pytest.mark.parametrize("for_each_tile", [False, True], ids=["loop", "for_each_tile"])
+@pytest.mark.parametrize("page_group", [1, 4])
+@pytest.mark.parametrize("soft_cap", [0.0, 30.0])
+def test_prefill_gqa_fold_matches_unfolded(monkeypatch, page_group, soft_cap, for_each_tile):
+    if not for_each_tile:
+        use_python_for_each_tile(monkeypatch)
+    torch.set_default_device("cpu")
+    case = _prefill_case(8, page_group, soft_cap, query_len=128)
+    actual = page_attn_prefill_kernel(**case)
+    monkeypatch.setattr(page_attn_prefill_mod, "_GQA_FOLD_MIN_QUERY", 129)
+    expected = page_attn_prefill_kernel(**case)
+    torch.testing.assert_close(actual, expected, atol=2e-5, rtol=2e-5)
 
 
 @pytest.mark.parametrize(

@@ -14,12 +14,16 @@
 
 """Per-sequence paged attention over a head-major KV cache.
 
-Batched GQA over ``[kv_head, group, query, D]``, one accumulator, store fuses.
+Batched GQA over ``[kv_head, group, query, D]``, or ``[kv_head, group * query, D]`` once the
+query is long enough, one accumulator, store fuses.
 """
 
 import torch
 
 from spyre_inference.v1.attention.ops.sinks import normalize
+
+# Below this the repeated mask tile costs more than the K/V broadcast it replaces.
+_GQA_FOLD_MIN_QUERY = 128
 
 
 def page_attn_prefill_kernel(
@@ -66,17 +70,21 @@ def page_attn_prefill_kernel(
         )
     grouped = page_group > 1
     num_queries_per_kv = num_heads // num_kv_heads
+    # Each KV head's query heads stacked on the row axis, so a page meets them unexpanded.
+    # Not with sinks: splitting the state back per query head for them is slower than no fold.
+    fold = num_queries_per_kv > 1 and padded_query_len >= _GQA_FOLD_MIN_QUERY and sinks is None
+    head_shape = (
+        (num_kv_heads, num_queries_per_kv * padded_query_len)
+        if fold
+        else (num_kv_heads, num_queries_per_kv, padded_query_len)
+    )
 
     # Gathered, not sliced outside: since torch-spyre#4449 a view's storage_offset is a
     # Dynamo graph guard, and q_start varies, so a slice would compile one kernel per batch
     # layout -- test_spyre_compile_input_offset_specialises_the_graph. The builder now
     # creates this table at exactly padded_query_len rows.
     q_rows = query.index_select(0, query_row_index)
-    q = (
-        q_rows.unsqueeze(0)
-        .transpose(1, 2)
-        .reshape(num_kv_heads, num_queries_per_kv, padded_query_len, head_size)
-    )
+    q = q_rows.unsqueeze(0).transpose(1, 2).reshape(*head_shape, head_size)
     if grouped:
         q = q.unsqueeze(0)
 
@@ -98,14 +106,23 @@ def page_attn_prefill_kernel(
             page_idx = page_index[:, 0]
             # The group stays a batch axis: merging it into the token axis crosses the kv axis,
             # which is not viewable and lowers to a strided copy the backend rejects.
-            k_page = k_pages.index_select(0, page_idx).unsqueeze(2)
-            v_page = v_pages.index_select(0, page_idx).unsqueeze(2)
-            mask = mask_tile.unsqueeze(1).unsqueeze(1)
+            k_page = k_pages.index_select(0, page_idx)
+            v_page = v_pages.index_select(0, page_idx)
+            if fold:
+                mask = mask_tile.repeat(1, num_queries_per_kv, 1).unsqueeze(1)
+            else:
+                k_page, v_page = k_page.unsqueeze(2), v_page.unsqueeze(2)
+                mask = mask_tile.unsqueeze(1).unsqueeze(1)
         else:
             page_idx = page_index[0, 0:1]
-            k_page = k_pages.index_select(0, page_idx).squeeze(0).unsqueeze(1)
-            v_page = v_pages.index_select(0, page_idx).squeeze(0).unsqueeze(1)
-            mask = mask_tile[0]
+            k_page = k_pages.index_select(0, page_idx).squeeze(0)
+            v_page = v_pages.index_select(0, page_idx).squeeze(0)
+            if fold:
+                # Repeated in the body: on the whole stack before the walk it fails to compile.
+                mask = mask_tile.repeat(1, num_queries_per_kv, 1)
+            else:
+                k_page, v_page = k_page.unsqueeze(1), v_page.unsqueeze(1)
+                mask = mask_tile[0]
         if k_page.dtype != q.dtype:
             k_page = k_page.to(q.dtype)
             v_page = v_page.to(q.dtype)
@@ -129,7 +146,7 @@ def page_attn_prefill_kernel(
         return (new_max, new_sum, new_output), None
 
     group_axis = (1,) if grouped else ()
-    state_shape = (*group_axis, num_kv_heads, num_queries_per_kv, padded_query_len, 1)
+    state_shape = (*group_axis, *head_shape, 1)
     state_kwargs = {"dtype": q.dtype, "device": q.device}
     (tile_max, tile_sum, tile_output), _ = for_each_tile(
         block_body,
@@ -139,10 +156,7 @@ def page_attn_prefill_kernel(
         init=(
             torch.full(state_shape, float("-inf"), **state_kwargs),
             torch.zeros(state_shape, **state_kwargs),
-            torch.zeros(
-                (*group_axis, num_kv_heads, num_queries_per_kv, padded_query_len, head_size),
-                **state_kwargs,
-            ),
+            torch.zeros((*group_axis, *head_shape, head_size), **state_kwargs),
         ),
     )
     if grouped:

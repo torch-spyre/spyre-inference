@@ -65,8 +65,8 @@ def test_sweep_skips_only_what_refused_speculators_alone_reach(tmp_path, monkeyp
     finally:
         kernels._sweep.cache_clear()
     assert sites == {
+        "gpu.ops._k_op",
         "gpu.runner._k_op",
-        "gpu.spec_decode.dflash.speculator._k_op",
         "gpu.spec_decode.eagle.eagle3_utils._k_shared",
     }
     assert "gpu.spec_decode.ngram.speculator" in skipped

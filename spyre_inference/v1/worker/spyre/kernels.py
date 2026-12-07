@@ -386,10 +386,17 @@ def _imported(tree: ast.Module, modules: set[str]) -> set[str]:
     return out
 
 
-def _launched(target: ast.expr) -> str | None:
-    if isinstance(target, ast.Name):
-        return target.id
-    return target.attr if isinstance(target, ast.Attribute) else None
+def _site(module: str, target: ast.expr, jitted: dict[str, set[str]]) -> str | None:
+    """``kernel[grid]`` names the launching module, which holds the kernel; ``mod.kernel[grid]``
+    names the module defining it, the one bind() can resolve."""
+    if isinstance(target, ast.Name) and target.id in jitted:
+        return f"{module}.{target.id}"
+    if isinstance(target, ast.Attribute) and target.attr in jitted:
+        definers = jitted[target.attr]
+        if len(definers) > 1:
+            raise RuntimeError(f"{module}: {target.attr} is defined in {sorted(definers)}")
+        return f"{next(iter(definers))}.{target.attr}"
+    return None
 
 
 @functools.cache
@@ -401,13 +408,13 @@ def _sweep() -> tuple[frozenset[str], frozenset[str]]:
         for p in root.rglob("*.py")
     }
     tree = functools.cache(lambda module: ast.parse(sources[module]))
-    jitted = {
-        node.name
-        for module, source in sources.items()
-        if "jit" in source
-        for node in tree(module).body
-        if isinstance(node, ast.FunctionDef) and any(_is_jit(d) for d in node.decorator_list)
-    }
+    jitted: dict[str, set[str]] = {}
+    for module, source in sources.items():
+        if "jit" not in source:
+            continue
+        for node in tree(module).body:
+            if isinstance(node, ast.FunctionDef) and any(_is_jit(d) for d in node.decorator_list):
+                jitted.setdefault(node.name, set()).add(module)
     skipped = {
         m
         for m in sources
@@ -422,13 +429,13 @@ def _sweep() -> tuple[frozenset[str], frozenset[str]]:
         pending += reached
     launch = re.compile(rf"\b(?:{'|'.join(map(re.escape, jitted))})\s*\[")
     sites = {
-        f"{module}.{name}"
+        site
         for module, source in sources.items()
         if module not in skipped and launch.search(source)
         for node in ast.walk(tree(module))
         if isinstance(node, ast.Call)
         and isinstance(node.func, ast.Subscript)
-        and (name := _launched(node.func.value)) in jitted
+        and (site := _site(module, node.func.value, jitted))
     }
     return frozenset(skipped), frozenset(sites)
 

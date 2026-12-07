@@ -145,17 +145,6 @@ def _maybe_uniproc(parallel_config, requested_backend) -> None:
     parallel_config.distributed_executor_backend = "uni"
 
 
-# Hosts where `--load-format spyre` is the default. Everywhere else it is opt-in.
-_SPYRE_LOADER_DEFAULT_MACHINES = frozenset({"ppc64le", "ppc64"})
-
-
-def _host_machine() -> str:
-    """CPU architecture of the host (``uname -m``). A function so tests can patch it.
-
-    os.uname() rather than the ``platform`` module: this file is itself named platform.py."""
-    return os.uname().machine
-
-
 # Expert-count attributes used across HF model families (Mixtral, Qwen MoE, Gemma 4,
 # DeepSeek, etc.).
 _MOE_EXPERT_ATTRS = ("num_experts", "num_local_experts", "n_routed_experts")
@@ -380,6 +369,12 @@ class TorchSpyrePlatform(CpuPlatform):
         pass
 
     @classmethod
+    def uses_standalone_cpu_model_runner(cls) -> bool:
+        # CpuPlatform picks upstream's Triton-free runner on non-x86 hosts without
+        # Triton; Spyre runs its own MRV2 subclass on host kernels everywhere.
+        return False
+
+    @classmethod
     def get_device_name(cls, device_id: int = 0) -> str:
         return "torch-spyre"
 
@@ -528,14 +523,9 @@ class TorchSpyrePlatform(CpuPlatform):
         # replaces whatever the user asked for, bfloat16 included.
         vllm_config.model_config.dtype = torch.float16
 
-        # On POWER hosts the direct-to-device loader is the default; elsewhere a user opts in
-        # with --load-format spyre.
+        # The direct-to-device loader is the default; --load-format safetensors opts out.
         load_config = getattr(vllm_config, "load_config", None)
-        if (
-            load_config is not None
-            and load_config.load_format == "auto"
-            and _host_machine() in _SPYRE_LOADER_DEFAULT_MACHINES
-        ):
+        if load_config is not None and load_config.load_format == "auto":
             # Padding is normally applied in check_and_update_config, after this hook, so the
             # gate would not see it. The passes are idempotent: run them first so padded
             # models stay on the stock loader.
@@ -1069,7 +1059,7 @@ class TorchSpyrePlatform(CpuPlatform):
         if vllm_config.cache_config.kv_sharing_fast_prefill:
             raise ValueError("Spyre does not support kv_sharing_fast_prefill.")
 
-        # Reject --load-format spyre (explicit, or the POWER default) for configs the loader
+        # Reject --load-format spyre (explicit, or the default) for configs the loader
         # doesn't support, instead of failing later inside the loader. The head_dim /
         # intermediate_size padding above has already run, so it is visible here.
         load_config = getattr(vllm_config, "load_config", None)
@@ -1108,7 +1098,6 @@ class TorchSpyrePlatform(CpuPlatform):
         configure_threading(parallel_config.world_size)
 
         # ---- worker ----
-        from spyre_inference import pin_model_runner
         from spyre_inference.v1.worker.spyre import triton_gate
 
         # Read fresh, not from envs' cache, so a value set after `import vllm` is caught.
@@ -1122,8 +1111,10 @@ class TorchSpyrePlatform(CpuPlatform):
         if mrv2_kernels not in ("host", "triton"):
             raise ValueError(f"SPYRE_MRV2_KERNELS={mrv2_kernels!r} is not host or triton.")
         triton_gate.check(mrv2_kernels)
-        # Again, for a value set after `import vllm` that child processes would inherit.
-        pin_model_runner()
+        if mrv2_kernels == "host":
+            from spyre_inference.v1.worker.spyre import kernels
+
+            kernels.check_launch_sites()
 
         spec_config = vllm_config.speculative_config
         if spec_config is not None and spec_config.rejection_sample_method == "fly":
@@ -1133,16 +1124,6 @@ class TorchSpyrePlatform(CpuPlatform):
                 "kernels are Triton-only and have no host implementation."
             )
         cls._reject_unsupported_v2_features(vllm_config)
-
-        # The pin holds only if the resolved property agrees; anything new that outranks
-        # the env var must fail here rather than at the first runner-specific code path.
-        # A raise, not an assert: -O would strip the tripwire.
-        if not vllm_config.use_v2_model_runner:
-            raise RuntimeError(
-                "use_v2_model_runner is False although VLLM_USE_V2_MODEL_RUNNER=1 is pinned: "
-                "a config field now forces the V1 model runner, which Spyre no longer has. "
-                "Reject it in TorchSpyrePlatform.check_and_update_config."
-            )
 
         worker_class = "spyre_inference.v1.worker.spyre.worker.SpyreWorkerV2"
         if parallel_config.worker_cls == "auto":
@@ -1179,8 +1160,8 @@ class TorchSpyrePlatform(CpuPlatform):
         # CpuPlatform turns "uni" into "mp"; remember what was asked for (see _maybe_uniproc).
         requested_backend = parallel_config.distributed_executor_backend
 
-        # call CpuPlatform.check_and_update_config()
-        super().check_and_update_config(vllm_config)
+        with triton_gate.cpu_platform_check():
+            super().check_and_update_config(vllm_config)
         _maybe_uniproc(parallel_config, requested_backend)
 
         # Must run after super(), which sets a block_size default of its own.

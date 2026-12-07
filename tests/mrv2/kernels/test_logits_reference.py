@@ -27,11 +27,7 @@ import numpy as np
 import pytest
 import torch
 
-from spyre_inference.v1.sample.sampling_kernels import has_sampling_kernels
-
-pytestmark = pytest.mark.skipif(
-    not has_sampling_kernels(), reason="csrc/ sampling kernels are not built"
-)
+import spyre_inference.v1.sample.sampling_kernels  # noqa: F401  # loads torch.ops._spyre_C
 
 VOCABS = [7, 1029, 16421]
 NEG_INF = float("-inf")

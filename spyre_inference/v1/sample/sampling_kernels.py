@@ -18,7 +18,6 @@ import platform
 from collections.abc import Mapping
 
 import torch
-from vllm.logger import init_logger
 
 # What cmake/cpu_extension.cmake passes for _C. AVX512F alone is Knights
 # Landing, which has no VL/BW/DQ and would SIGILL in this build.
@@ -53,6 +52,8 @@ def sampling_extension_name(machine: str, *, avx512: bool, avx2_fma: bool) -> st
     return "_C"
 
 
+_REBUILD = "rebuild spyre-inference; see the csrc/ prerequisites in the installation guide"
+
 try:
     _avx512, _avx2_fma = isa_from_capabilities(torch.cpu.get_capabilities())
     _extension = sampling_extension_name(
@@ -64,36 +65,20 @@ try:
         import spyre_inference._C_AVX2  # noqa: F401  # ty: ignore[unresolved-import]
     else:
         import spyre_inference._C  # noqa: F401  # ty: ignore[unresolved-import]
-    _HAS_SAMPLING_KERNELS = True
 except (ImportError, AttributeError) as e:
-    _HAS_SAMPLING_KERNELS = False
-    init_logger(__name__).warning(
-        "Failed to import the host kernels extension (spyre_inference._C): %s. "
-        "The V2 model runner requires it; top-k/top-p filtering falls back to PyTorch.",
-        e,
+    raise ImportError(
+        f"The V2 model runner requires the csrc/ host kernels (spyre_inference._C), "
+        f"which failed to import: {e}. To fix it, {_REBUILD}."
+    ) from e
+
+
+# kernels.py imports this module only inside functions, so this import is not circular.
+from spyre_inference.v1.worker.spyre.kernels import HOST_KERNELS, TOP_K_TOP_P_OPS  # noqa: E402
+
+if _missing := sorted(
+    op for op in (*HOST_KERNELS.values(), *TOP_K_TOP_P_OPS) if not hasattr(torch.ops._spyre_C, op)
+):
+    raise ImportError(
+        f"The loaded spyre_inference.{_extension} is a stale build without {_missing}. "
+        f"To fix it, {_REBUILD}."
     )
-
-
-def has_sampling_kernels() -> bool:
-    """Whether the csrc/ host kernels are built and loaded."""
-    return _HAS_SAMPLING_KERNELS
-
-
-# An older _C without the top-k ops still imports, so decide once here instead of
-# raising on the first filter call.
-_HAS_TOPK_TOPP_KERNELS = _HAS_SAMPLING_KERNELS and hasattr(
-    torch.ops._spyre_C, "cpu_topk_topp_sampling"
-)
-if _HAS_SAMPLING_KERNELS and not _HAS_TOPK_TOPP_KERNELS:
-    init_logger(__name__).warning(
-        "The loaded spyre_inference._C has no cpu_topk_topp_sampling. "
-        "Rebuild the csrc/ CPU extension to use the top-k / top-p kernels; "
-        "until then those filters stay on the PyTorch path."
-    )
-
-
-def has_topk_topp_kernels() -> bool:
-    """Whether this _C build has the top-k / top-p filter ops.
-
-    False on a stale extension, so top-k / top-p fall back to PyTorch."""
-    return _HAS_TOPK_TOPP_KERNELS

@@ -14,6 +14,7 @@
 
 """Builds the host CPU kernels (csrc/) with CMake, as vLLM's setup.py does.
 
+The V2 model runner has no fallback for them, so a failed kernel build fails the install.
 Metadata lives in pyproject.toml. Supported hosts: x86_64, ppc64le, s390x.
 """
 
@@ -39,24 +40,7 @@ class cmake_build_ext(build_ext):
     def build_extensions(self) -> None:
         if self._extract_from_prebuilt_wheel():
             return
-        # Ordinary sampling can fall back to PyTorch after a failed build.
-        # Rejection sampling requires the extension and raises on first use.
-        try:
-            self._build_with_cmake()
-        except (OSError, subprocess.CalledProcessError) as e:
-            # A previous build's .so would import as stale kernels; fall back instead.
-            for stale in [*self._outputs(), *(ROOT / "spyre_inference").glob("_C*.so")]:
-                stale.unlink(missing_ok=True)
-            cmake_failed = isinstance(e, subprocess.CalledProcessError)
-            why = "see the CMake output above" if cmake_failed else e
-            print(
-                f"WARNING: spyre-inference sampling kernels failed to build ({why}). "
-                "Installing without them: ordinary sampling falls back to PyTorch; "
-                "speculative decoding requires a successful kernel build.",
-                file=sys.stderr,
-            )
-            # setuptools copies and lists outputs from this list; nothing was built.
-            self.extensions = []
+        self._build_with_cmake()
 
     def _outputs(self) -> list[Path]:
         return [Path(self.get_ext_fullpath(ext.name)) for ext in self.extensions]

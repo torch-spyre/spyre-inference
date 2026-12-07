@@ -7,6 +7,10 @@ This guide covers the installation of `spyre-inference` using `uv`, a fast Pytho
 - Python >= 3.11
 - [`uv`](https://docs.astral.sh/uv/) package manager
 - Access to IBM Spyre hardware with the Spyre Runtime Stack (required for torch-spyre compilation)
+- A toolchain for the `csrc/` host kernels, which the install builds with CMake and which are
+  required (a failed kernel build fails the install): GCC/G++ >= 11.3 with OpenMP, `make`, and
+  the Python development headers. CMake >= 3.26 comes from the build requirements; a
+  `--no-build-isolation` build needs it on `PATH`.
 
 CI provisions the RPM versions in `spyre-rpms.lock` before building the Python environment.
 On a development pod whose image-baked runtime does not match that lock, install and
@@ -40,6 +44,7 @@ This command will:
 2. Build vLLM from source with the empty backend (`VLLM_TARGET_DEVICE=empty`, no device-specific C kernels)
 3. Install or reuse the torch-spyre wheel for the pinned source revision (RPMs are provisioned separately)
 4. Install PyTorch 2.14.1 from the CPU-specific index
+5. Build the `csrc/` host kernels (`spyre_inference._C`, plus `_C_AVX2` on x86)
 
 ## MRV2 kernel parity tests (x86 only)
 
@@ -73,5 +78,6 @@ uv run --no-sync python -c "import spyre_inference; print(spyre_inference.__vers
 If you encounter build failures:
 
 1. **torch-spyre compilation**: Ensure the Spyre Runtime Stack is available on your system. See internal development documentation for environment setup.
-2. **vLLM build**: Check that you have sufficient memory and CPU resources for compilation
-3. **Dependency conflicts**: Review the `override-dependencies` section in `pyproject.toml`
+2. **Host kernels (`csrc/`)**: Check the toolchain in [Prerequisites](#prerequisites); the CMake output above the error names what is missing.
+3. **vLLM build**: Check that you have sufficient memory and CPU resources for compilation
+4. **Dependency conflicts**: Review the `override-dependencies` section in `pyproject.toml`

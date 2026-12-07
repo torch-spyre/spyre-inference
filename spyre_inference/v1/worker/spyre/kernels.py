@@ -28,7 +28,6 @@ from typing import Any
 
 import torch
 from vllm.logger import init_logger
-from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_only, apply_top_k_top_p_pytorch
 
 logger = init_logger(__name__)
 
@@ -226,34 +225,6 @@ class UnsupportedKernel:
         return launch
 
 
-def apply_top_k_top_p_sort_free(
-    logits: torch.Tensor, k: torch.Tensor, p: torch.Tensor
-) -> torch.Tensor:
-    """``apply_top_k_top_p_pytorch`` without the full-vocab sort.
-
-    Top-p only ever keeps top-k survivors, so it runs on a ``topk`` window.
-    vllm keeps every token tied with a row's k-th value, and fp16 logits tie
-    there often, so the window carries slack and widens to the exact tie count
-    when ties run past it.
-
-    The logits tensor is updated in-place."""
-    max_k = int(k.max())
-    vocab = logits.shape[1]
-    if max_k >= vocab:
-        return apply_top_k_top_p_pytorch(logits, k, p)
-    vals, idx = logits.topk(min(2 * max_k, vocab), dim=-1)
-    kth = vals.gather(1, k.long().unsqueeze(1) - 1)
-    if (vals[:, -1:] == kth).any():
-        vals, idx = logits.topk(int((logits >= kth).sum(dim=-1).max()), dim=-1)
-    vals.masked_fill_(vals < kth, -float("inf"))
-    vals, idx = vals.flip(-1), idx.flip(-1)
-    probs_sum = vals.softmax(dim=-1).cumsum_(dim=-1)
-    top_p_mask = probs_sum <= 1 - p.unsqueeze(dim=1)
-    top_p_mask[:, -1] = False
-    vals.masked_fill_(top_p_mask, -float("inf"))
-    return logits.fill_(-float("inf")).scatter_(1, idx, vals)
-
-
 def apply_top_k_top_p_kernels(
     logits: torch.Tensor, k: torch.Tensor | None, p: torch.Tensor | None
 ) -> torch.Tensor:
@@ -285,9 +256,9 @@ def apply_top_k_top_p_kernels(
     return logits
 
 
-# Logits are already on the host, so the csrc/ filters (or, on an extension that predates
-# them, the sort-free top-k/top-p) replace MRV2's full sort.
+# Logits are already on the host, so the csrc/ filters replace MRV2's full sort.
 _TOP_K_TOP_P_SITES = ("gpu.sample.sampler", "gpu.sample.states")
+TOP_K_TOP_P_OPS = ("cpu_topk_sampling", "cpu_topp_sampling", "cpu_topk_topp_sampling")
 
 
 def spyre_apply_top_k_top_p(
@@ -296,17 +267,8 @@ def spyre_apply_top_k_top_p(
     p: torch.Tensor | None,
     has_topp_only_rows: bool = True,
 ) -> torch.Tensor:
-    """apply_top_k_top_p on the csrc/ filters, else without the full-vocab sort whenever
-    top-k bounds it."""
-    from spyre_inference.v1.sample.sampling_kernels import has_topk_topp_kernels
-
-    if has_topk_topp_kernels():
-        return apply_top_k_top_p_kernels(logits, k, p)
-    if k is None:
-        return logits if p is None else apply_top_k_top_p_pytorch(logits, k, p)
-    if p is None:
-        return apply_top_k_only(logits, k)
-    return apply_top_k_top_p_sort_free(logits, k, p)
+    """apply_top_k_top_p on the csrc/ filters."""
+    return apply_top_k_top_p_kernels(logits, k, p)
 
 
 _WORKER = "vllm.v1.worker"
@@ -325,19 +287,10 @@ def kernel_params(kernel: object) -> list[str]:
 
 def op_params(op_name: str) -> list[str]:
     """The csrc op's argument names after the grid (its schema keeps C++'s)."""
-    schema = getattr(_host_namespace(), op_name).default._schema
+    import spyre_inference.v1.sample.sampling_kernels  # noqa: F401  # loads torch.ops._spyre_C
+
+    schema = getattr(torch.ops._spyre_C, op_name).default._schema
     return [a.name for a in schema.arguments[1:]]
-
-
-def _host_namespace() -> Any:
-    from spyre_inference.v1.sample.sampling_kernels import has_sampling_kernels
-
-    if not has_sampling_kernels():
-        raise RuntimeError(
-            "Spyre's V2 model runner needs the csrc/ host kernels (spyre_inference._C), "
-            "which failed to build or import; see the install log."
-        )
-    return torch.ops._spyre_C
 
 
 def use_triton() -> bool:
@@ -406,6 +359,8 @@ def original(name: str) -> Any:
 
 def bind(force_host: bool = False) -> set[str]:
     """Returns the names bound; ``force_host`` binds host ops under =triton too (parity)."""
+    import spyre_inference.v1.sample.sampling_kernels  # noqa: F401  # loads torch.ops._spyre_C
+
     bound = set()
     for site in _TOP_K_TOP_P_SITES:
         module = _module(f"{site}.x")
@@ -422,7 +377,7 @@ def bind(force_host: bool = False) -> set[str]:
             continue
         stand_ins[name] = HostKernel(
             name,
-            getattr(_host_namespace(), op_name),
+            getattr(torch.ops._spyre_C, op_name),
             kernel_params(getattr(module, attr)),
             op_params(op_name),
         )

@@ -2,7 +2,7 @@ name: Environment file confirmation
 
 on:
   pull_request_target:
-    branches: [main]
+    branches: [main, 'release-*']
     types: [opened, reopened, synchronize, edited]
   issue_comment:
     types: [created]

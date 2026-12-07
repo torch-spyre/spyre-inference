@@ -73,6 +73,7 @@ from spyre_inference.v1.attention.spyre_attn_bucketer import (
     SpyreAttnBatchedDecodeBucket,
     SpyreAttnBucket,
     SpyreAttnBucketer,
+    calls_cost,
 )
 from spyre_inference.v1.worker import compile_guard
 
@@ -361,7 +362,7 @@ def _prefill_page_group(num_blocks: int, num_heads: int, head_size: int) -> int:
     # beyond it. A group over most of a short context is slower too.
     if num_heads * head_size > _PAGE_GROUP_MAX_QUERY_WIDTH:
         return 1
-    # A divisor of num_blocks itself: a sliding window's block count is not a bucket.
+    # A divisor of num_blocks itself, which need not be a multiple of the group.
     return math.gcd(_PAGE_GROUP, num_blocks, max(1, num_blocks // 4))
 
 
@@ -476,7 +477,7 @@ class SpyreAttentionMetadata(AttentionMetadata):
 
     # Per-sequence padded active-block count, rounded up onto the recorder's
     # buckets; equals attention_mask_stacks[s].shape[0]. None on the sliding-window
-    # path, which pads to its own tighter per-bucket maximum instead (see build()).
+    # path, which pads the count of its active blocks instead (see build()).
     padded_num_blocks: list[int] | None = None
 
     # Gather indices for the paged attention loop, one row per active block:
@@ -632,11 +633,9 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
 
         # record_graphs() enumerates this same instance, so the buckets warmup
         # compiles are exactly the ones build() can round onto.
-        # Sliding window layers pad each sequence to a bound taken from its num_blocks
-        # bucket, so they keep the buckets.
         self._attn_bucketer = SpyreAttnBucketer(
             vllm_config,
-            declare_pages=self.sliding_window is None and not self._encoder_only,
+            declare_pages=not self._encoder_only,
             sliding_window=self.sliding_window,
             kv_row=(self.num_kv_heads, self.head_size),
             # Set from the KV cache config before the builders exist. A layer's pages are this
@@ -683,35 +682,18 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
             padded: int | None = bucketer.find_declared_pages(num_blocks, prefill)
             largest = page_range["max"]
         else:
-            padded = bucketer.find_blocks_bucket(num_blocks)
-            largest = bucketer.num_blocks_buckets[-1]
-        # The buckets and the page range cover ceil(max_model_len / block_size), and the
-        # scheduler bounds seq_lens by max_model_len. Encoder-only builds, whose profiling
-        # seq_lens come from the token budget instead, never reach here.
+            padded = bucketer.find_blocks_bucket(num_blocks, prefill)
+            largest = bucketer.blocks_buckets(prefill)[-1]
+        # The buckets and the page range cover ceil(max_model_len / block_size), or under a
+        # sliding window the pages it touches, and the scheduler bounds seq_lens by
+        # max_model_len. Encoder-only builds, whose profiling seq_lens come from the token
+        # budget instead, never reach here.
         assert padded is not None and padded <= largest, (
             f"num_blocks={num_blocks} exceeds the largest recorded bucket {largest}, which "
-            f"should cover ceil(max_model_len / block_size)."
+            f"should cover every page count a sequence walks."
         )
         assert padded >= num_blocks
         return padded
-
-    def _max_active_blocks(self, num_blocks: int, aligned_query_len: int) -> int:
-        """Largest active-block count the (num_blocks, aligned_query_len) bucket admits.
-
-        ceil(kv_len / B) - floor(max(0, context_len - W + 1) / B), maximized over
-        every (kv_len, query_len) the bucket admits. The span term needs
-        aligned_query_len, not just the window: under chunked prefill a wide query
-        pushes context_len back and widens the active span.
-        """
-        if num_blocks == 0:
-            # A fully-masked padded tile would divide by a zero softmax denominator.
-            return 0
-        assert self.sliding_window is not None
-        block_size = self.block_size
-        span = self.sliding_window + aligned_query_len - 1
-        bound = min(num_blocks, (span + block_size - 1) // block_size + 1)
-        assert bound >= 1
-        return bound
 
     def _get_masked_tile(self, aligned_query_len: int) -> torch.Tensor:
         """Shared fully-masked tile for padded blocks, read-only like _get_zero_tile.
@@ -943,8 +925,13 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
         common_attn_metadata: CommonAttentionMetadata,
         fast_build: bool = False,
         per_seq_only: bool = False,
+        window_pages: int | None = None,
     ) -> SpyreAttentionMetadata:
-        """Build attention metadata from common metadata."""
+        """Build attention metadata from common metadata.
+
+        ``window_pages`` pads a sliding window's sequences to that many pages instead of
+        their own count, as warmup records them.
+        """
 
         seq_lens = common_attn_metadata.seq_lens
         query_start_loc = common_attn_metadata.query_start_loc
@@ -1079,11 +1066,10 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
             # Sliding window: arithmetic block-skip. Blocks entirely outside
             # every query's window are dropped; interior blocks share a
             # zero mask tile; only boundary blocks get real per-query cutoffs.
-            # The count is padded up to _max_active_blocks so it stops sliding with
-            # the context, which would compile a new kernel inside the request. Not
-            # rounded onto the num_blocks buckets: that inflates the exact per-bucket
-            # bound several-fold. padded_num_blocks stays None so forward() keeps
-            # gathering through active_block_indices.
+            # The active count is padded like a page count, into the page range or up to
+            # the bucket, both bounded by the pages the window touches.
+            # padded_num_blocks stays None so forward() keeps gathering through
+            # active_block_indices.
             active_block_indices = []
             query_lens_list = query_lens.tolist()
             seq_lens_list = seq_lens.tolist()
@@ -1104,21 +1090,17 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
                     # Repeat the last real block rather than inventing an index: the
                     # column is gathered from block_table, where out-of-range would
                     # fault. Its tile is fully masked, so the duplicate contributes
-                    # exp(finfo.min - max) == 0. Keyed on the bucket's block count,
-                    # not the sequence's, so one shape serves the whole bucket.
-                    max_active_s = self._max_active_blocks(
-                        self._pad_num_blocks((kv_len_s + block_size - 1) // block_size),
-                        aligned_query_lens[s],
+                    # exp(finfo.min - max) == 0.
+                    num_padded = window_pages or self._pad_num_blocks(
+                        len(active_bs), aligned_query_lens[s] > 1
                     )
-                    # A bound below the real count would silently leave the count
-                    # sliding, i.e. the bug this padding fixes, with no signal.
-                    assert len(active_bs) <= max_active_s, (
-                        f"{len(active_bs)} active blocks exceed the bucket bound "
-                        f"{max_active_s} (kv_len={kv_len_s}, query_len={query_len_s})"
+                    assert len(active_bs) <= num_padded, (
+                        f"{len(active_bs)} active blocks exceed the {num_padded} they pad to "
+                        f"(kv_len={kv_len_s}, query_len={query_len_s})"
                     )
-                    if len(active_bs) < max_active_s:
+                    if len(active_bs) < num_padded:
                         masked_tile = self._get_masked_tile(aligned_query_lens[s])
-                        pad = max_active_s - len(active_bs)
+                        pad = num_padded - len(active_bs)
                         active_bs = active_bs + [active_bs[-1]] * pad
                         tiles = tiles + [masked_tile] * pad
                 active_block_indices.append(active_bs)
@@ -1417,28 +1399,16 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
             mask_by_chunk_cpu,
         )
 
-    def _batched_decode_groups(
+    def _bucket_groups(
         self,
         decode_blocks: list[int],
-        blocks_per_seq: list[int],
-        block_table: torch.Tensor,
-        query_start_loc: torch.Tensor,
-        active_block_indices: list | None,
-        attention_mask_stacks: list[torch.Tensor],
-    ) -> "list[BatchedDecodeGroup] | None":
-        """The decode sequences in groups of one batched call each: by power-of-two block
-        count, a group past one shared-slot call split into calls that fit, then neighbours
-        merged while one call runs them in at most ``_GROUP_DISPATCH_CHUNKS`` more chunks than
-        two. None for a single group, or when a group has no kernel."""
+        group_plan: Callable[[list[int]], "BatchedDecodePlan | SharedSlotPlan | None"],
+        chunks: Callable[[list[int]], int | None],
+    ) -> list[list[int]] | None:
+        """Groups by power-of-two block count, a group past one shared-slot call split into
+        calls that fit, then neighbours merged while one call runs them in at most
+        ``_GROUP_DISPATCH_CHUNKS`` more chunks than two. None when a group has no kernel."""
         bucketer = self._attn_bucketer
-
-        def group_plan(members: list[int]) -> BatchedDecodePlan | SharedSlotPlan | None:
-            return self._batched_decode_call_plan([decode_blocks[m] for m in members])
-
-        def chunks(members: list[int]) -> int | None:
-            plan = group_plan(members)
-            return None if plan is None else plan.num_chunks
-
         # One seed group per power-of-two block count.
         by_bucket: dict[int, list[int]] = {}
         for s, nb in enumerate(decode_blocks):
@@ -1450,7 +1420,11 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
                 groups.append(members)
                 continue
             # Past one shared-slot call's chunks (SPYRE_ATTN_SHARED_SLOT_MAX_CHUNKS).
-            parts = bucketer.shared_slot_call_groups([decode_blocks[m] for m in members])
+            # First fit, not the cheapest split: the merges below are greedy, so a cheaper part
+            # here can leave the batch costlier. The cheapest split is its own candidate.
+            parts = bucketer.shared_slot_call_groups(
+                [decode_blocks[m] for m in members], _GROUP_DISPATCH_CHUNKS, first_fit_only=True
+            )
             if parts is None:
                 return None
             groups.extend([members[j] for j in part] for part in parts)
@@ -1469,6 +1443,54 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
                     groups[i : i + 2] = [groups[i] + groups[i + 1]]
                     merged = True
                     break
+        return groups
+
+    def _batched_decode_groups(
+        self,
+        decode_blocks: list[int],
+        blocks_per_seq: list[int],
+        block_table: torch.Tensor,
+        query_start_loc: torch.Tensor,
+        active_block_indices: list | None,
+        attention_mask_stacks: list[torch.Tensor],
+    ) -> "list[BatchedDecodeGroup] | None":
+        """The decode sequences grouped into batched calls, one list of indices per call. None
+        when one call runs them all, or when a group has no kernel.
+
+        For a batch the shared-slot kernels take (at most ``shared_slot_seqs`` sequences), two
+        groupings are compared: by power-of-two page count (``_bucket_groups``) and the split
+        ``shared_slot_call_groups`` finds. The one with fewer chunks wins, counting
+        ``_GROUP_DISPATCH_CHUNKS`` for each call, and on a tie the power-of-two grouping. A
+        larger batch is grouped by page count.
+        """
+        bucketer = self._attn_bucketer
+
+        def group_plan(members: list[int]) -> BatchedDecodePlan | SharedSlotPlan | None:
+            return self._batched_decode_call_plan([decode_blocks[m] for m in members])
+
+        def chunks(members: list[int]) -> int | None:
+            plan = group_plan(members)
+            return None if plan is None else plan.num_chunks
+
+        if len(decode_blocks) <= (bucketer.shared_slot_seqs or 0):
+            # min() keeps the first of equal costs, so a tie keeps the power-of-two grouping.
+            candidates = [
+                g
+                for g in (
+                    self._bucket_groups(decode_blocks, group_plan, chunks),
+                    bucketer.shared_slot_call_groups(decode_blocks, _GROUP_DISPATCH_CHUNKS),
+                )
+                if g is not None
+            ]
+            if not candidates:
+                return None
+            groups = min(
+                candidates, key=lambda calls: calls_cost(calls, chunks, _GROUP_DISPATCH_CHUNKS)
+            )
+        else:
+            groups = self._bucket_groups(decode_blocks, group_plan, chunks)
+            if groups is None:
+                return None
         if len(groups) == 1:
             return None
         out = []
@@ -1576,7 +1598,9 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
         """Metadata for the one-sequence batch that runs ``bucket`` through the per-seq loop.
 
         A variant stands for every request of its shape, prefill or decode alike: the loop
-        picks its kernel by query width and block count alone.
+        picks its kernel by query width and block count alone. A sliding window walks fewer
+        pages than ``bucket.num_blocks``, so it pads up to them: torch-spyre then traces
+        every kernel at the end of its range.
         """
         query_len = self._attn_bucketer.min_real_query_len(bucket.padded_query_len)
         kv_len = bucket.num_blocks * self.block_size
@@ -1598,6 +1622,7 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
                 causal=causal,
             ),
             per_seq_only=True,
+            window_pages=bucket.num_blocks,
         )
 
     def build_for_batched_decode_variant(
@@ -1609,6 +1634,7 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
         ``find_sequence_bucket`` and ``find_batched_blocks_bucket`` return the bucket's own
         values and ``decode_uniformity`` is 1. For a shared-slot bucket that is
         ``shared_slot_seqs`` sequences, which at its ``num_blocks`` need its chunk count.
+        A sliding window pads them up to ``bucket.num_blocks``, as ``build_for_variant`` does.
         """
         num_seqs = bucket.num_seqs
         kv_len = bucket.num_blocks * self.block_size
@@ -1632,6 +1658,7 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
                 causal=True,
                 is_prefilling=torch.zeros(num_seqs, dtype=torch.bool),
             ),
+            window_pages=bucket.num_blocks,
         )
         assert metadata.padded_num_seqs is not None, (
             f"build() declined the batched path for {bucket}; the recorded variant would "
@@ -2079,11 +2106,9 @@ class SpyreAttentionImpl(AttentionImpl[SpyreAttentionMetadata]):
             num_blocks=int(attn_metadata.attention_mask_stacks[0].shape[0]),
             padded_query_len=attn_metadata.aligned_query_lens[0],
         )
-        # Several requested buckets realize onto one kernel: a sliding window pads the
-        # block count to its own per-bucket maximum, below the num_blocks bucket.
-        # Without a window build() rounds onto the bucketer's own buckets, or with a page
-        # range onto its page counts, so a mismatch means the two have drifted and
-        # dispatch can ask for a kernel warmup never recorded.
+        # build() rounds onto the bucketer's own buckets, or with a page range onto its page
+        # counts, so a mismatch means the two have drifted and dispatch can ask for a kernel
+        # warmup never recorded.
         expected = bucket
         if builder.attn_bucketer.page_range is not None:
             expected = replace(
@@ -2092,11 +2117,10 @@ class SpyreAttentionImpl(AttentionImpl[SpyreAttentionMetadata]):
                     bucket.num_blocks, prefill=bucket.padded_query_len > 1
                 ),
             )
-        if realized != expected and builder.sliding_window is None:
+        if realized != expected:
             logger.warning(
-                "Attention variant %s realized as %s without a sliding window; the "
-                "bucketer and build() have diverged and some shapes will compile on "
-                "first use.",
+                "Attention variant %s realized as %s; the bucketer and build() have "
+                "diverged and some shapes will compile on first use.",
                 bucket,
                 realized,
             )
@@ -2191,11 +2215,8 @@ class SpyreAttentionImpl(AttentionImpl[SpyreAttentionMetadata]):
             attn_metadata.chunk_range is not None,
             attn_metadata.shared_slot_seqs is not None,
         )
-        # Several requested buckets realize onto one kernel: a sliding window pads the
-        # block count to its own per-bucket maximum, below the num_blocks bucket.
-        # Without a window build() rounds onto the bucketer's own buckets, so a
-        # mismatch means the two have drifted and dispatch can ask for a kernel
-        # warmup never recorded.
+        # build() rounds onto the bucketer's own buckets, so a mismatch means the two have
+        # drifted and dispatch can ask for a kernel warmup never recorded.
         requested = (
             bucket.num_seqs,
             bucket.blocks_per_chunk,
@@ -2203,19 +2224,16 @@ class SpyreAttentionImpl(AttentionImpl[SpyreAttentionMetadata]):
             bucket.dynamic_chunks,
             bucket.shared_slots,
         )
-        if realized != requested and builder.sliding_window is None:
+        if realized != requested:
             logger.warning(
-                "Batched decode variant %s realized as %s without a sliding window; the "
-                "bucketer and build() have diverged and some shapes will compile on "
-                "first use.",
+                "Batched decode variant %s realized as %s; the bucketer and build() have "
+                "diverged and some shapes will compile on first use.",
                 requested,
                 realized,
             )
         # The kernel gathers `entries` pages per chunk, not num_blocks of them, and
-        # selecting a whole source faults the device (torch-spyre#4033). A sliding
-        # window pads the block count to its own tighter maximum, so this keys on
-        # what build() realized, not the bucket's window-agnostic count, to skip
-        # only the variants dispatch cannot reach either.
+        # selecting a whole source faults the device (torch-spyre#4033). This keys on
+        # what build() realized, to skip only the variants dispatch cannot reach either.
         if attn_metadata.padded_num_seqs * attn_metadata.blocks_per_chunk >= num_pages:
             return None
         if realized in recorded:

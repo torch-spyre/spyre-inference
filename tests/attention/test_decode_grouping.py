@@ -314,6 +314,22 @@ def test_a_shared_slot_batch_past_the_chunk_cap_splits_into_calls_that_fit(
     }
 
 
+def test_a_cheaper_bucket_split_never_makes_the_batch_costlier(shared_slot_config, monkeypatch):
+    """26 decodes whose 129-256 page bucket overflows one call. Split by first fit, then merged
+    with its neighbours, they run 30 + 29 + 21 + 3 chunks in four calls; a cheaper split of
+    that bucket alone must not leave the whole batch costlier."""
+    from spyre_inference import envs
+
+    monkeypatch.delenv("SPYRE_ATTN_SHARED_SLOT_MAX_CHUNKS", raising=False)
+    envs.clear_env_cache()
+    blocks = [67, 201, 236, 4, 6, 120, 5, 9, 15, 163, 173, 80, 142, 210, 3, 1, 149, 216, 127,
+              240, 12, 169, 10, 4, 76, 13]  # fmt: skip
+    md = _build([b * BLOCK - 10 for b in blocks])
+    chunks = [g.padded_batch_blocks // g.blocks_per_chunk for g in md.decode_groups]
+    assert sorted(r for g in md.decode_groups for r in g.rows_cpu.tolist()) == list(range(26))
+    assert sum(chunks) + 2 * len(chunks) <= 91, chunks
+
+
 def test_jagged_grouping_off_keeps_one_shared_slot_call(shared_slot_config, monkeypatch):
     """With ``SPYRE_JAGGED_DECODE=0`` and no chunk cap the batch above runs as its one call of
     256 chunks."""

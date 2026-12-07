@@ -648,11 +648,9 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
         # A Gemma-4 MTP verify row (1 + num_speculative_tokens queries) is a decode too:
         # build() runs each of its query tokens as its own batched-decode row.
         self._init_reorder_batch_threshold(
-            reorder_batch_threshold=1 if envs.SPYRE_BATCHED_DECODE else None,
+            reorder_batch_threshold=1,
             supports_spec_as_decode=speculative_verify_len(vllm_config) > 1,
         )
-
-        # self._init_reorder_batch_threshold(reorder_batch_threshold=1)
 
     @property
     def attn_bucketer(self) -> SpyreAttnBucketer:
@@ -1146,7 +1144,8 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
         num_decode_seqs, _, num_decode_tokens, _ = split_decodes_and_prefills(
             common_attn_metadata,
             # A one-token extend is a decode to attention: its causal mask is the kv cutoff.
-            decode_threshold=1,
+            # Under MTP the threshold is 1 + num_speculative_tokens, so verify rows are too.
+            decode_threshold=self.reorder_batch_threshold or 1,
         )
         padded_num_seqs = None
         padded_batch_blocks = None
@@ -1170,7 +1169,7 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
             row_seqs = [s for s, n in enumerate(decode_query_lens) for _ in range(n)]
             row_offsets = [q for n in decode_query_lens for q in range(n)]
             decode_blocks = blocks_per_seq[:num_decode_seqs]
-            plan = self._batched_decode_call_plan(decode_blocks)
+            plan = self._batched_decode_call_plan([blocks_per_seq[s] for s in row_seqs])
             rest = (
                 blocks_per_seq,
                 block_table,
@@ -1178,34 +1177,27 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
                 active_block_indices,
                 attention_mask_stacks,
             )
+            # Jagged groups scatter by sequence, so only one-token decode rows group.
+            one_row_per_seq = num_decode_tokens == num_decode_seqs
             # Mean/max block count: how uniform the contexts are, independent of
             # bucket round-up.
             uniformity = (sum(decode_blocks) / num_decode_seqs) / max(1, max(decode_blocks))
             if plan is None:
                 # Past SPYRE_ATTN_SHARED_SLOT_MAX_CHUNKS: the batch splits into calls that fit,
                 # whether or not jagged grouping is on.
-                decode_groups = self._batched_decode_groups(decode_blocks, *rest)
+                if one_row_per_seq:
+                    decode_groups = self._batched_decode_groups(decode_blocks, *rest)
                 if decode_groups is not None:
                     decode_uniformity = uniformity
             else:
                 decode_uniformity = uniformity
-                prefix = list(range(num_decode_seqs))
                 if isinstance(plan, SharedSlotPlan):
                     shared_slot_seqs = self._attn_bucketer.shared_slot_seqs
-                    fields, slot_onehot_cpu = self._shared_slot_tensors(prefix, plan, *rest)
+                    fields, slot_onehot_cpu = self._shared_slot_tensors(
+                        row_seqs, plan, *rest, row_offsets
+                    )
                 else:
-                    fields = self._batched_decode_tensors(prefix, plan, *rest)
-            b_seqs = self._attn_bucketer.find_sequence_bucket(num_decode_tokens)
-            b_blocks = (
-                self._attn_bucketer.find_batched_blocks_bucket(max(decode_blocks), b_seqs)
-                if b_seqs is not None
-                else None
-            )
-
-            if b_seqs is not None and b_blocks is not None:
-                # Mean/max block count: how uniform the contexts are, independent of
-                # bucket round-up (which padding the denser ladder addresses instead).
-                decode_uniformity = (sum(decode_blocks) / num_decode_seqs) / max(decode_blocks)
+                    fields = self._batched_decode_tensors(row_seqs, plan, *rest, row_offsets)
                 (
                     padded_num_seqs,
                     blocks_per_chunk,
@@ -1215,54 +1207,22 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
                     mask_by_chunk_cpu,
                 ) = fields
                 chunk_range = plan.chunk_range
-                assert query_start_loc[:num_decode_seqs].tolist() == prefix
+                # The decode prefix's kernel rows are its query tokens, in order.
+                row_ids = query_start_loc[row_seqs] + torch.tensor(row_offsets)
+                assert row_ids.tolist() == list(range(num_decode_tokens))
                 # Grouping keeps two groups apart only to save more than a dispatch's chunks,
                 # and no part of a batch takes more chunks than the whole, so a shared-slot
                 # call of at most 2 + _GROUP_DISPATCH_CHUNKS chunks always stays one call.
                 may_split = not isinstance(plan, SharedSlotPlan) or (
                     plan.num_chunks > 2 + _GROUP_DISPATCH_CHUNKS
                 )
-                if envs.SPYRE_JAGGED_DECODE and decode_uniformity < 1.0 and may_split:
-                    decode_groups = self._batched_decode_groups(decode_blocks, *rest)
-                else:
-                    decode_groups = None
-                (
-                    padded_num_seqs,
-                    blocks_per_chunk,
-                    padded_batch_blocks,
-                    rep_row_ids_cpu,
-                    chunk_page_ids_cpu,
-                    mask_by_chunk_cpu,
-                ) = self._batched_decode_tensors(
-                    row_seqs,
-                    b_seqs,
-                    b_blocks,
-                    blocks_per_seq,
-                    block_table,
-                    query_start_loc,
-                    active_block_indices,
-                    attention_mask_stacks,
-                    row_offsets,
-                )
-                # Guards the identity scatter used by _run_batched_decode_dispatch: the
-                # decode prefix's rows are its tokens, in order.
-                assert rep_row_ids_cpu[:num_decode_tokens].tolist() == list(
-                    range(num_decode_tokens)
-                )
-                # Jagged groups scatter by sequence, so only one-token decode rows group.
                 if (
                     envs.SPYRE_JAGGED_DECODE
                     and decode_uniformity < 1.0
-                    and num_decode_tokens == num_decode_seqs
+                    and may_split
+                    and one_row_per_seq
                 ):
-                    decode_groups = self._batched_decode_groups(
-                        decode_blocks,
-                        blocks_per_seq,
-                        block_table,
-                        query_start_loc,
-                        active_block_indices,
-                        attention_mask_stacks,
-                    )
+                    decode_groups = self._batched_decode_groups(decode_blocks, *rest)
 
         return SpyreAttentionMetadata(
             num_actual_tokens=common_attn_metadata.num_actual_tokens,
@@ -1323,6 +1283,7 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
         query_start_loc: torch.Tensor,
         active_block_indices: list | None,
         attention_mask_stacks: list[torch.Tensor],
+        row_offsets: list[int] | None = None,
     ) -> tuple[tuple[int, int, int, torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor]:
         """The shared-slot kernel's inputs, in the batched kernel's layout at B=1 and
         J=slots, and the ``[slots, rows, 1, 1, 1]`` one-hot that merges them.
@@ -1330,10 +1291,12 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
         Member i takes ``plan.slots[i]`` consecutive block slots, and at chunk c its slot k
         reads block ``c * plan.slots[i] + k``. A spare slot reads page 0 under an all--inf
         mask and is in no row. A row past the members sums row 0's slots, so it is finite.
+        ``row_offsets`` as in ``_batched_decode_tensors``.
         """
         slots = self._attn_bucketer.shared_slots
         rows = self._attn_bucketer.shared_slot_seqs
         assert rows is not None and len(members) <= rows
+        offsets = row_offsets if row_offsets is not None else [0] * len(members)
         num_chunks = plan.num_chunks
         block_size = self.block_size
         rep_row_ids = torch.zeros(slots, dtype=torch.int32)
@@ -1350,11 +1313,11 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
             seq_pages = torch.zeros(span, dtype=torch.int32)
             seq_pages[:n_blocks] = block_table[m, cols]
             seq_mask = mask.new_full((span, block_size), float("-inf"))
-            seq_mask[:n_blocks] = attention_mask_stacks[m][:n_blocks, 0]
+            seq_mask[:n_blocks] = attention_mask_stacks[m][:n_blocks, offsets[row]]
             own = slice(first, first + width)
             page_ids[:, own] = seq_pages.reshape(num_chunks, width)
             mask[:, own] = seq_mask.reshape(num_chunks, width, block_size)
-            rep_row_ids[own] = int(query_start_loc[m])
+            rep_row_ids[own] = int(query_start_loc[m]) + offsets[row]
             slot_onehot[own, row] = 1
             first += width
         slot_onehot[:, len(members) :] = slot_onehot[:, :1]
@@ -2394,17 +2357,9 @@ class SpyreAttentionImpl(AttentionImpl[SpyreAttentionMetadata]):
         # (entries, KV) as the two batch axes lower_bmm allows; for_each_tile keeps
         # each chunk block-major to avoid an int32 index relayout; and the kernel writes
         # decode row i to staging row i, valid because the decode prefix's query rows are
-        # range(num_decode_seqs) (asserted in the builder).
+        # range(num_decode_tokens) (asserted in the builder).
         b_seqs = attn_metadata.padded_num_seqs
         blocks_per_chunk = attn_metadata.blocks_per_chunk
-        # each chunk block-major to avoid an int32 index relayout; and the result
-        # scatter is a single contiguous copy_ at offset 0, valid because the decode
-        # prefix's query rows are range(num_decode_tokens) (asserted in the builder).
-        b_seqs = attn_metadata.padded_num_seqs
-        blocks_per_chunk = attn_metadata.blocks_per_chunk
-        num_decode_rows = attn_metadata.num_decode_tokens
-        num_heads = self.num_heads
-        head_size = self.head_size
         block_size = attn_metadata.block_size
 
         assert b_seqs is not None and blocks_per_chunk is not None
@@ -2432,17 +2387,6 @@ class SpyreAttentionImpl(AttentionImpl[SpyreAttentionMetadata]):
             output,
             attn_metadata.slot_onehot_dev,
         )
-        if store_out:
-            return
-
-        # The decode prefix's query rows are range(num_decode_tokens), so the scatter
-        # is a contiguous prefix write at (0, 0). Neither per-row
-        # slice-assign (spyre::copy_from_d2d specialises on (src_off, dst_off)
-        # via @compile_once and can return a stale binary) nor eager index_copy_
-        # (rejects the int32 row index) is safe here.
-        result_flat = result.reshape(b_seqs, num_heads, head_size)
-        src_block = result_flat[:num_decode_rows].clone()
-        output[:num_decode_rows].copy_(src_block)
 
     def _grouped_decode_preconditions_met(
         self, attn_metadata: "SpyreAttentionMetadata", kv_pages: torch.Tensor
@@ -2500,10 +2444,6 @@ class SpyreAttentionImpl(AttentionImpl[SpyreAttentionMetadata]):
             )
             assert group.rows_dev is not None
             _scatter_rows_compiled(output, group.rows_dev, group_out)
-            _scatter_rows_compiled(store, group.rows_dev, group_out)
-        if store is not output:
-            num_decode_rows = attn_metadata.num_decode_tokens
-            output[:num_decode_rows].copy_(store[:num_decode_rows].clone())
 
     def _group_store_rows(self, rows: list[int], padded_num_seqs: int) -> torch.Tensor:
         # Padded to the seq bucket so the store compiles once per bucket. Padding writes the

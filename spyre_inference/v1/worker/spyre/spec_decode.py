@@ -44,10 +44,7 @@ from spyre_inference.v1.worker.compile_granularity import compile_for_spyre
 from spyre_inference.v1.worker.kv_cache_setup import with_kv_sharing_layer_specs
 from spyre_inference.v1.worker.model_load import move_model_to_spyre
 from spyre_inference.v1.worker.spyre.attn_groups import split_by_window
-from spyre_inference.v1.worker.spyre_model_runner import (  # shared with V1; moves at the flip
-    _SpyreModelWrapper,
-    model_dtype,
-)
+from spyre_inference.v1.worker.spyre.model_wrapper import _SpyreModelWrapper, model_dtype
 from spyre_inference.v1.worker.spyre_shape_bucketer import SpyreShapeBucketer, logits_row_buckets
 
 if TYPE_CHECKING:
@@ -334,8 +331,7 @@ class SpyreGemma4Speculator(Gemma4Speculator):
         model.masked_embedding = None
         _replicate_projections(model.model)
         move_model_to_spyre(model, self.spyre_device)
-        compiled, _ = compile_for_spyre(model, self.vllm_config)
-        return compiled
+        return compile_for_spyre(model, self.vllm_config)
 
     def load_model(self, target_model: nn.Module) -> None:
         super().load_model(target_model)

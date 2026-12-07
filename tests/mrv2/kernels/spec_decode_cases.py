@@ -458,7 +458,8 @@ def _draft_update(g, step: int, advance: bool):
             buffers,
             s["sample_src_positions"],
             num_reqs,
-            max_model_len,
+            # A scalar tensor, as upstream's max_model_len_gpu.
+            torch.tensor(max_model_len, dtype=torch.int32),
             steps,
             advance_draft_positions=advance,
         )

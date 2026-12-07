@@ -1070,6 +1070,23 @@ class TorchSpyrePlatform(CpuPlatform):
         if vllm_config.cache_config.kv_sharing_fast_prefill:
             raise ValueError("Spyre does not support kv_sharing_fast_prefill.")
 
+        # Reject --load-format spyre (explicit, or the default) for configs the loader
+        # doesn't support, instead of failing later inside the loader. The head_dim /
+        # intermediate_size padding above has already run, so it is visible here.
+        load_config = getattr(vllm_config, "load_config", None)
+        if (
+            load_config is not None
+            and load_config.load_format == "spyre"
+            and not _spyre_loader_supported(vllm_config)
+        ):
+            raise ValueError(
+                "--load-format spyre is not supported for this configuration. "
+                "Supported: unquantized, dense, non-MoE, non-multimodal, generate-only, "
+                "non-transformers-backend models without head_dim / "
+                "intermediate_size padding or speculative decoding. "
+                "Use --load-format auto or --load-format safetensors instead."
+            )
+
         spec = vllm_config.speculative_config
         if spec is not None and spec.use_gemma4_mtp():
             from spyre_inference.models.gemma4 import repair_head_dim_access
@@ -1107,21 +1124,13 @@ class TorchSpyrePlatform(CpuPlatform):
         # ---- worker ----
         from spyre_inference.v1.worker.spyre import triton_gate
 
-        # Read fresh, not from the cache register() filled, so a value changed after
-        # `import vllm` is caught by the gate check below.
-        runner = envs.environment_variables["SPYRE_MODEL_RUNNER"]()
-        if runner not in ("v1", "v2"):
-            raise ValueError(f"SPYRE_MODEL_RUNNER={runner!r} is not v1 or v2.")
-        if (
-            runner == "v1"
-            and vllm_config.speculative_config is not None
-            and vllm_config.speculative_config.use_gemma4_mtp()
-        ):
-            raise ValueError("Spyre Gemma-4 MTP requires SPYRE_MODEL_RUNNER=v2")
-        # Every process, ahead of the V1 validation that follows this hook in __post_init__.
-        from spyre_inference.v1.spec_decode.config import allow_xpress_on_v1
-
-        allow_xpress_on_v1()
+        # Read fresh, not from envs' cache, so a value set after `import vllm` is caught.
+        runner = os.environ.get("SPYRE_MODEL_RUNNER", "")
+        if runner not in ("", "v2"):
+            raise ValueError(
+                f"SPYRE_MODEL_RUNNER={runner!r}: the V1 model runner was removed (#1245) and "
+                "Model Runner V2 is the only one; unset SPYRE_MODEL_RUNNER."
+            )
         mrv2_kernels = envs.environment_variables["SPYRE_MRV2_KERNELS"]()
         if mrv2_kernels not in ("host", "triton"):
             raise ValueError(f"SPYRE_MRV2_KERNELS={mrv2_kernels!r} is not host or triton.")

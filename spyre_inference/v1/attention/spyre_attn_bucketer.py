@@ -439,18 +439,6 @@ class SpyreAttnBucketer:
         if vllm_config.model_config.runner_type == "pooling":
             max_batched = min(max_batched, _align_up_pow2(max_model_len))
 
-        if block_size & (block_size - 1):
-            # Not fatal: _powers_of_two_up_to rounds the start up to a power of
-            # two, just coarser at the bottom. The platform rejects such a block size
-            # (TorchSpyrePlatform._align_block_size), so only a config built without
-            # it gets here.
-            logger.warning(
-                "block_size=%d is not a power of two; the smallest KV bucket is the next "
-                "power of two instead, making it larger than one block. Prefer a "
-                "power-of-two block_size.",
-                block_size,
-            )
-
         # The batched decode kernel takes one row per decode query token: one per
         # sequence, or 1 + num_speculative_tokens per speculative verify sequence.
         verify_len = speculative_verify_len(vllm_config)

@@ -840,13 +840,14 @@ void mrv2_update_draft_inputs(
     const torch::Tensor& positions_ptr, const torch::Tensor& sample_src_positions_ptr,
     const torch::Tensor& seq_lens_ptr, const torch::Tensor& draft_tokens_ptr,
     const torch::Tensor& current_draft_step_ptr, const torch::Tensor& hidden_states_ptr,
-    int64_t hidden_states_stride, int64_t hidden_size, int64_t max_model_len,
+    int64_t hidden_states_stride, int64_t hidden_size, const torch::Tensor& max_model_len_ptr,
     int64_t num_speculative_steps, int64_t BLOCK_SIZE, bool ADVANCE_DRAFT_POSITIONS) {
   const Ints output(output_draft_tokens_ptr), input_ids(input_ids_ptr),
       positions(positions_ptr), sample_pos(sample_src_positions_ptr), seq_lens(seq_lens_ptr),
       draft_tokens(draft_tokens_ptr), current_step(current_draft_step_ptr);
   const int64_t num_reqs = grid[0];
   const int64_t step = current_step[0];
+  const int64_t max_model_len = Ints(max_model_len_ptr)[0];
   for (int64_t r = 0; r < num_reqs; ++r)
     output.set(r * output_draft_tokens_stride + step, draft_tokens[r]);
   // The final step only records its draft.
@@ -887,6 +888,6 @@ TORCH_LIBRARY_FRAGMENT(_spyre_C, ops) {
   ops.impl("mrv2_draft_prepare_prefill_inputs", torch::kCPU, &mrv2_draft_prepare_prefill_inputs);
   ops.def("mrv2_draft_prepare_decode_inputs(int[] grid, Tensor draft_tokens_ptr, int draft_tokens_stride, Tensor target_seq_lens_ptr, Tensor num_rejected_ptr, Tensor input_ids_ptr, Tensor positions_ptr, Tensor sample_src_positions_ptr, Tensor query_start_loc_ptr, Tensor seq_lens_ptr, int max_model_len, int max_num_reqs, int BLOCK_SIZE, bool ADVANCE_DRAFT_POSITIONS) -> ()");
   ops.impl("mrv2_draft_prepare_decode_inputs", torch::kCPU, &mrv2_draft_prepare_decode_inputs);
-  ops.def("mrv2_update_draft_inputs(int[] grid, Tensor output_draft_tokens_ptr, int output_draft_tokens_stride, Tensor next_input_hidden_states_ptr, int next_input_hidden_states_stride, Tensor input_ids_ptr, Tensor positions_ptr, Tensor sample_src_positions_ptr, Tensor seq_lens_ptr, Tensor draft_tokens_ptr, Tensor current_draft_step_ptr, Tensor hidden_states_ptr, int hidden_states_stride, int hidden_size, int max_model_len, int num_speculative_steps, int BLOCK_SIZE, bool ADVANCE_DRAFT_POSITIONS) -> ()");
+  ops.def("mrv2_update_draft_inputs(int[] grid, Tensor output_draft_tokens_ptr, int output_draft_tokens_stride, Tensor next_input_hidden_states_ptr, int next_input_hidden_states_stride, Tensor input_ids_ptr, Tensor positions_ptr, Tensor sample_src_positions_ptr, Tensor seq_lens_ptr, Tensor draft_tokens_ptr, Tensor current_draft_step_ptr, Tensor hidden_states_ptr, int hidden_states_stride, int hidden_size, Tensor max_model_len_ptr, int num_speculative_steps, int BLOCK_SIZE, bool ADVANCE_DRAFT_POSITIONS) -> ()");
   ops.impl("mrv2_update_draft_inputs", torch::kCPU, &mrv2_update_draft_inputs);
 }

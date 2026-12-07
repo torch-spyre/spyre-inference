@@ -356,11 +356,12 @@ def use_triton() -> bool:
     return envs.SPYRE_MRV2_KERNELS == "triton"
 
 
-# Speculators the platform refuses (only DFlash/XPress run on Spyre): their kernels are
-# never reached, so the sweep leaves them out. The verifier's modules stay in.
+# Speculators the platform refuses (only DFlash/XPress and Gemma-4 MTP run on Spyre): their
+# kernels are never reached, so the sweep leaves them out. The verifier's modules stay in.
 _REFUSED_SPECULATORS = re.compile(
     r"gpu\.spec_decode\.(?!(rejection_sampler|rejection_sampler_utils|acceptance_estimator"
-    r"|adaptive_verification|draft_logits|dflash\.speculator|xpress\.kernels)$)"
+    r"|adaptive_verification|draft_logits|dflash\.speculator|target_dependent_ar\.speculator"
+    r"|xpress\.kernels)$)"
 )
 
 

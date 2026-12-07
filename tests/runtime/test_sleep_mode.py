@@ -19,7 +19,7 @@ import torch
 
 from spyre_inference.platform import TorchSpyrePlatform
 from spyre_inference.v1.attention.backends.spyre_attn import SpyrePagedKVCache
-from spyre_inference.v1.worker.spyre.sleep_mode import SleepMode
+from spyre_inference.v1.worker.spyre.sleep_mode import SleepMode, Uploads
 
 CPU = torch.device("cpu")
 
@@ -72,6 +72,52 @@ def test_wake_up_by_tag():
 
     sleeper.wake_up(["kv_cache"])
     assert kv["proj.attn"].k_pages.shape == (2, 3)
+
+
+def _uploaded(model: _Model, sources: list[torch.Tensor]) -> Uploads:
+    """Uploads as record_uploads would have seen them: one source per weight."""
+    uploads = Uploads()
+    for w, src in zip([model.proj.weight, model.proj.bias], sources):
+        w.copy_(src)
+        uploads.add(src, w)
+    return uploads
+
+
+def test_recorded_weights_come_back_from_their_sources(monkeypatch):
+    model, kv = _model_and_kv()
+    sources = [torch.randn(4, 8), torch.randn(4)]
+    sleeper = SleepMode(CPU, _uploaded(model, sources))
+    read = []
+    real_to = torch.Tensor.to
+
+    def to(t: torch.Tensor, *args, **kwargs) -> torch.Tensor:
+        read.append(t.shape)
+        return real_to(t, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "to", to)
+    for _ in range(2):  # the second cycle finds the storages wake_up allocated
+        sleeper.sleep(model, kv)
+        sleeper.wake_up()
+        assert (4, 8) not in read and (4,) not in read  # not read back
+        assert torch.equal(model.proj.weight, sources[0])
+        assert torch.equal(model.proj.bias, sources[1])
+        read.clear()
+
+
+def test_reused_host_buffer_is_read_back():
+    model, kv = _model_and_kv()
+    buffer = torch.randn(4)
+    uploads = Uploads()
+    model.proj.bias.copy_(buffer)
+    uploads.add(buffer, model.proj.bias)
+    model.table[:4].copy_(buffer)
+    uploads.add(buffer, model.table)  # same host buffer, second storage
+    bias = model.proj.bias.clone()
+    buffer.zero_()
+    sleeper = SleepMode(CPU, uploads)
+    sleeper.sleep(model, kv)
+    sleeper.wake_up()
+    assert torch.equal(model.proj.bias, bias)
 
 
 def test_platform_reports_sleep_mode():

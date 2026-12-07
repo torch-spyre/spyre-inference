@@ -14,16 +14,23 @@
 
 """Level-1 sleep mode for the Spyre worker.
 
-sleep() copies the weights to host memory and frees their device storage and the KV
-cache's. Every tensor object stays the same Python object, pointed at an empty storage, so
-the model, its compiled graphs and the attention layers keep their references. wake_up()
-allocates each storage again with its device layout and copies the weights back.
+sleep() frees the device storage of the weights and of the KV cache. Every tensor object
+stays the same Python object, pointed at an empty storage, so the model, its compiled graphs
+and the attention layers keep their references. wake_up() allocates each storage again with
+its device layout and fills the weights back in.
+
+The weights come back from the host tensors the model was uploaded from: record_uploads()
+keeps them while the model loads, so sleep() does not read the weights back from the
+device, which is much slower than the upload. A storage without a recorded source (built
+on the device, or changed since) is read back to host memory instead.
 """
 
 import gc
+import sys
 from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from contextlib import contextmanager
+from dataclasses import dataclass, field
 from typing import Any
 
 import torch
@@ -76,6 +83,65 @@ def _by_storage(tensors: Iterable[torch.Tensor], device: torch.device) -> dict[i
     return groups
 
 
+class Uploads:
+    """The host tensors the device storages were filled from while the model loaded.
+
+    Each write keeps its device view, which sleep mode points at every new storage, so the
+    writes are grouped by storage only when sleep() needs them.
+    """
+
+    def __init__(self) -> None:
+        self.writes: list[tuple[torch.Tensor, torch.Tensor]] = []
+        self._unsafe: list[torch.Tensor] = []  # views of storages that cannot be refilled
+        self._sources: dict[tuple[int, int], torch.Tensor] = {}
+
+    def add(self, src: torch.Tensor, dst: torch.Tensor) -> None:
+        if src.device.type != "cpu":
+            self._unsafe.append(dst)
+            return
+        # A host buffer reused for another storage no longer holds the first one's data.
+        first = self._sources.setdefault((src.data_ptr(), src.nbytes), dst)
+        if first.untyped_storage().data_ptr() != dst.untyped_storage().data_ptr():
+            self._unsafe += [first, dst]
+        self.writes.append((dst, src))
+
+    def by_storage(self) -> dict[int, list[tuple[torch.Tensor, torch.Tensor]]]:
+        """The writes of each storage, by its current key, without unsafe storages."""
+        unsafe = {t.untyped_storage().data_ptr() for t in self._unsafe}
+        groups: dict[int, list[tuple[torch.Tensor, torch.Tensor]]] = {}
+        for dst, src in self.writes:
+            groups.setdefault(dst.untyped_storage().data_ptr(), []).append((dst, src))
+        return {key: writes for key, writes in groups.items() if key not in unsafe}
+
+
+@contextmanager
+def record_uploads(uploads: Uploads) -> Iterator[Uploads]:
+    """Record every host-to-device copy_tensor call inside into ``uploads``."""
+    import torch_spyre._C
+
+    original = torch_spyre._C.copy_tensor
+
+    def copy_tensor(src: torch.Tensor, dst: torch.Tensor, *args: Any, **kwargs: Any) -> Any:
+        out = original(src, dst, *args, **kwargs)
+        if dst.device.type == "spyre":
+            uploads.add(src, dst)
+        return out
+
+    # torch_spyre modules bind copy_tensor at import, so each one is patched.
+    modules = [
+        m
+        for name, m in list(sys.modules.items())
+        if name.split(".")[0] == "torch_spyre" and getattr(m, "copy_tensor", None) is original
+    ]
+    for m in modules:
+        m.copy_tensor = copy_tensor
+    try:
+        yield uploads
+    finally:
+        for m in modules:
+            m.copy_tensor = original
+
+
 @dataclass
 class _Storage:
     dtype: torch.dtype
@@ -84,6 +150,7 @@ class _Storage:
     views: list[tuple]
     base: torch.Tensor | None
     host: torch.Tensor | None = None
+    writes: list[tuple[torch.Tensor, torch.Tensor]] = field(default_factory=list)
 
 
 def _plan(tensors: list[torch.Tensor]) -> _Storage | None:
@@ -118,7 +185,14 @@ def _free(entry: _Storage) -> None:
 def _allocate(entry: _Storage, device: torch.device) -> torch.Tensor:
     kwargs = {} if entry.layout is None else {"device_layout": entry.layout}
     fresh = torch.empty(entry.size, dtype=entry.dtype, device=device, **kwargs)
+    if entry.writes:
+        return fresh  # filled by _refill once the recorded views point at it
     return fresh.zero_() if entry.host is None else fresh.copy_(entry.host)
+
+
+def _refill(entry: _Storage) -> None:
+    for dst, src in entry.writes:
+        dst.copy_(src)
 
 
 def _rebind(entry: _Storage, fresh: torch.Tensor) -> None:
@@ -150,8 +224,10 @@ def _map(fn: Callable[[_Storage], Any], entries: list[_Storage], device: torch.d
 class SleepMode:
     """Weights to host and KV cache freed on sleep, both back on wake_up."""
 
-    def __init__(self, device: torch.device) -> None:
+    def __init__(self, device: torch.device, uploads: Uploads | None = None) -> None:
         self.device = device
+        self.uploads = uploads
+        self.read_back = 0  # bytes of weights the last sleep() copied from the device
         self._weights: list[_Storage] = []
         self._kv_cache: list[_Storage] = []
 
@@ -170,6 +246,7 @@ class SleepMode:
         found = _by_storage(objects, self.device)
         del objects
         kept = 0
+        uploads = self.uploads.by_storage() if self.uploads is not None else {}
         with torch.inference_mode():
             for keys, entries in ((weights, self._weights), (kv, self._kv_cache)):
                 for key in keys:
@@ -177,10 +254,15 @@ class SleepMode:
                     entry = _plan(tensors) if tensors else None
                     if entry is None:
                         kept += tensors[0].untyped_storage().nbytes() if tensors else 0
-                    else:
-                        entries.append(entry)
-            hosts = _map(lambda e: e.base.to("cpu", copy=True), self._weights, self.device)
-            for entry, host in zip(self._weights, hosts):
+                        continue
+                    writes = uploads.get(key, []) if entries is self._weights else []
+                    if sum(d.numel() for d, _ in writes) == entry.size.numel():
+                        entry.writes = writes  # refilled from the host on wake_up
+                    entries.append(entry)
+            read = [e for e in self._weights if not e.writes]
+            self.read_back = sum(e.base.untyped_storage().nbytes() for e in read)
+            hosts = _map(lambda e: e.base.to("cpu", copy=True), read, self.device)
+            for entry, host in zip(read, hosts):
                 entry.host = host
             for entry in self._weights + self._kv_cache:
                 _free(entry)
@@ -199,3 +281,4 @@ class SleepMode:
         fresh = _map(lambda e: _allocate(e, self.device), entries, self.device)
         for entry, tensor in zip(entries, fresh):
             _rebind(entry, tensor)
+        _map(_refill, [e for e in entries if e.writes], self.device)

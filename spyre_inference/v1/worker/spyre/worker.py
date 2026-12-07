@@ -379,14 +379,16 @@ class SpyreWorkerV2(Worker):
             )
         device = self._spyre_memory_device()
         free_before = torch.accelerator.get_memory_info(device)[0]
-        self._sleep_mode = sleep_mode.SleepMode(device)
+        self._sleep_mode = sleep_mode.SleepMode(device, self.model_runner.sleep_uploads)
         kept = self._sleep_mode.sleep(self.model_runner.model, self.model_runner.spyre_kv_caches)
         free_after, total = torch.accelerator.get_memory_info(device)
         logger.info(
-            "Sleep mode freed %s GiB, %s GiB still in use (%s GiB not covered by a tensor, kept).",
+            "Sleep mode freed %s GiB, %s GiB still in use (%s GiB not covered by a tensor, "
+            "kept; %s GiB of weights read back to host memory).",
             format_gib(free_after - free_before),
             format_gib(total - free_after),
             format_gib(kept),
+            format_gib(self._sleep_mode.read_back),
         )
 
     def wake_up(self, tags: list[str] | None = None) -> None:

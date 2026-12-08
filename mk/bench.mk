@@ -53,10 +53,11 @@ bench-collect: ## Gather the run's per-case result files into BENCH_NATIVE_DIR f
 
 
 # edit to twenty files.
-# Resolves datasets as perf-tests does; an unregistered one stays hand-set.
+# Same device setup and dataset resolution as perf-tests.
 bench-case: ## Run one benchmark by name through the benchmark runner (used by a case's run.command).
 	@test -n "$(CASE)" || { echo "usage: make bench-case CASE=<test_name>" >&2; exit 2; }
 	_bench_env="$$(mktemp)"; trap 'rm -f "$$_bench_env"' EXIT; \
+	$(AIU_SETUP_CMD); \
 	$(BENCH_DATA_CMD) && \
 	$(BENCH_PY) .github/scripts/run_vllm_benchmarks.py \
 		--configs-dir "$(BENCH_CONFIGS_DIR)" \

@@ -540,6 +540,15 @@ def test_catalog_case_resolves_its_dataset_like_perf_tests():
     )
 
 
+def test_catalog_case_runs_the_same_device_setup_as_perf_tests():
+    """A case that skipped it would keep a stale topo.json and could run against the
+    image's baked venv rather than the project one."""
+    recipe = _make_dry_run("bench-case", "CASE=x")
+    assert "ibm-aiu-setup.sh" in recipe
+    assert "topo.json" in recipe
+    assert 'export VIRTUAL_ENV="' in recipe
+
+
 def test_every_registered_dataset_resolves_to_a_cache_path(tmp_path):
     """The registry is the only source of these variables, so one it names and the
     resolver skips would leave a config pointing at an unexpanded `${...}`."""

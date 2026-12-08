@@ -324,16 +324,15 @@ def test_partial_rotation_matches_reference_cpu(
     """CPU-only: a partial rotary's identity-padded cache and rotate_half matrix rotate
     the first rotary_dim dims as forward_native does and pass the rest through unchanged,
     with and without YaRN's rescaled frequencies."""
-    from vllm.model_executor.layers.rotary_embedding import get_rope
     from vllm.model_executor.layers.rotary_embedding.base import RotaryEmbedding
 
     from spyre_inference.custom_ops.rotary_embedding import _rotate_neox_split_free
 
     torch.manual_seed(11)
     max_position, num_tokens = 2048, 32
-    rope = get_rope(
-        head_size,
-        max_position,
+    rope = _fresh_rope(
+        head_size=head_size,
+        max_position=max_position,
         is_neox_style=True,
         rope_parameters={**scaling, "partial_rotary_factor": partial_rotary_factor},
         dtype=torch.float16,
@@ -365,12 +364,11 @@ def test_rotary_partial_forward_oot_on_spyre(
 ):
     """Neox partial rotary runs split-free on Spyre and matches forward_native; the dims
     past rotary_dim pass through bit for bit."""
-    from vllm.model_executor.layers.rotary_embedding import get_rope
     from vllm.model_executor.layers.rotary_embedding.base import RotaryEmbedding
 
     torch.manual_seed(42)
     max_position, num_tokens = 2048, 32
-    rope = get_rope(
+    rope = _fresh_rope(
         head_size=head_size,
         max_position=max_position,
         is_neox_style=True,

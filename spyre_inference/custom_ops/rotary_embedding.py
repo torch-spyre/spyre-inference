@@ -136,11 +136,6 @@ class _SpyreRotaryMixin:
                 f"{self.is_neox_style}, rotary_dim={self.rotary_dim}, "
                 f"head_size={self.head_size}."
             )
-        if self.rotary_dim > self.head_size:
-            raise ValueError(
-                f"SpyreRoPE needs rotary_dim <= head_size; got rotary_dim={self.rotary_dim}, "
-                f"head_size={self.head_size}."
-            )
         self._partial = self.rotary_dim != self.head_size
         # A model may request its cache at a wider dtype than it runs in.
         # For example gpt-oss models ask for fp32.

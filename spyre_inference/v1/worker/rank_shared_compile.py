@@ -1,3 +1,17 @@
+# Copyright 2026 The Spyre-Inference Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 """EXPERIMENTAL, opt-in: TP ranks share Inductor compiles through one shared FX graph cache."""
 
 from __future__ import annotations
@@ -64,11 +78,11 @@ def _patch_cache_key() -> None:
         details = codecache.FxGraphHashDetails(gm, example_inputs, fx_kwargs, inputs_to_check)
         has_user_triton = len(details.user_defined_triton_source) != 0
         pickler = codecache.FxGraphCachePickler(gm, has_user_triton, device_id_agnostic=True)
-        pickler.dispatch_table[gm.__class__] = functools.partial(_reduce_gm, pickler)
+        pickler.dispatch_table[gm.__class__] = functools.partial(_reduce_gm, pickler)  # ty: ignore[invalid-assignment]
         key = pickler.get_key(details)
         return key, pickler.debug_lines(details)
 
-    codecache.compiled_fx_graph_hash = compiled_fx_graph_hash
+    codecache.compiled_fx_graph_hash = compiled_fx_graph_hash  # ty: ignore[invalid-assignment]
 
 
 def _patch_codegen() -> None:
@@ -91,12 +105,12 @@ def _patch_codegen() -> None:
                 logger.warning("rank-shared compile: no 'import torch' line; code left as is")
         return wrapper_code, kernel_code
 
-    GraphLowering.codegen = codegen
+    GraphLowering.codegen = codegen  # ty: ignore[invalid-assignment]
 
 
 def _patch_pool() -> None:
     try:
-        from torch_spyre._inductor import parallel_precompile as pp  # ty: ignore[unresolved-import]
+        from torch_spyre._inductor import parallel_precompile as pp
     except ImportError:
         return
 
@@ -106,7 +120,7 @@ def _patch_pool() -> None:
         _last_key = key
         return pp._fx_cache_has(key)
 
-    pp._fx_cache_holds = _fx_cache_holds
+    pp._fx_cache_holds = _fx_cache_holds  # ty: ignore[invalid-assignment]
 
     original_submit = pp._Pool.submit
 
@@ -135,12 +149,12 @@ def _patch_pool() -> None:
                 send(specs)
                 os._exit(0)
 
-            pp._report_outputs = _report_outputs
+            pp._report_outputs = _report_outputs  # ty: ignore[invalid-assignment]
             compile_fn()
 
         return original_submit(self, report_then_exit, report=report, label=label)
 
-    pp._Pool.submit = submit
+    pp._Pool.submit = submit  # ty: ignore[invalid-assignment]
 
 
 def install(local_rank: int) -> None:

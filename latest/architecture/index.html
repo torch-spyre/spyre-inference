@@ -3186,7 +3186,8 @@ the layer group's per-card KV heads times head size is too wide for two (<code>s
 then 32; each layer group's builder has its own. The per-bucket kernels give every sequence
 <code>32 / bucket</code> block slots. The shared-slot kernels let the host share them out by length at
 every step instead: it picks the fewest chunks <code>C</code> that fit the batch and gives each sequence
-<code>ceil(blocks / C)</code> consecutive block slots. At chunk <code>c</code>, a sequence's block slot <code>k</code> reads
+at least <code>ceil(blocks / C)</code> consecutive block slots; the slots left over are dealt evenly to the
+sequences that take all <code>C</code> chunks, at most one per block. At chunk <code>c</code>, a sequence's block slot <code>k</code> reads
 its block <code>c * slots + k</code>. After the last chunk, an <code>[E, S]</code> one-hot sums each sequence's
 block slots into its output row, as the per-bucket kernel sums a sequence's block slots.
 Output rows past the batch copy row 0, so they stay finite.</p>

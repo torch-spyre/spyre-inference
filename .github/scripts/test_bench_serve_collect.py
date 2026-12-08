@@ -151,7 +151,6 @@ def test_cold_warm_splits_the_startup_rows(mod, tmp_path):
 
 @pytest.mark.parametrize("cold_state", ["cold", "partial", "unknown"])
 def test_cold_start_with_self_hits_is_cold(mod, tmp_path, cold_state):
-    # "partial" and "unknown" are how a record written before the census rule labels it.
     cold = (
         _start(cold_state, 2, 9)
         if cold_state != "unknown"

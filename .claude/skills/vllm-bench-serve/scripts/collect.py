@@ -162,10 +162,7 @@ def parse_server_log(log: str) -> dict:
 
 
 def cache_label(start: dict, self_hits: bool = False) -> str:
-    """`warm (1558 hit, 0 miss)`: the state of one start with its total hits and misses.
-
-    self_hits: the start ran on an empty cache, so its hits are files it wrote itself.
-    """
+    """`warm (1558 hit, 0 miss)`: the state of one start with its total hits and misses."""
     hits = sum(v for k, v in start.items() if k.endswith("_hits"))
     misses = sum(v for k, v in start.items() if k.endswith("_misses"))
     if not hits and not misses:
@@ -211,8 +208,7 @@ def add_starts(rec: dict, results: Path, name: str, server_log: str) -> None:
             for key, v in parse_server_log(log).items():
                 rec[prefix + key] = v
     if mode == "cold-warm" and "cold" in starts:
-        # The cold start runs on an empty private cache; an older record may still label it
-        # partial (hits from its own writes) or unknown (no cache line).
+        # Older records label a cold start partial (hits on its own writes) or unknown.
         starts["cold"]["state"] = "cold"
     for start, srec in starts.items():
         for key, v in srec.items():

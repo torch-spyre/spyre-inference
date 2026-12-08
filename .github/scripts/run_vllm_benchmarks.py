@@ -638,12 +638,9 @@ def _wait_healthy(
 def _start_record(
     seconds: float, log_path: Path, cache_root: Path | None, before: dict[str, int] | None
 ) -> dict:
-    """One start: its seconds, cache state, hits and misses, and new files on a private cache.
-
-    A start on an empty private cache is cold whatever its hits: they can only come from
-    files this same start wrote (another TP rank, or the same graph twice).
-    """
+    """One start: its seconds, cache state, hits and misses, and new files on a private cache."""
     counts = parse_cache_counts(log_path.read_text(errors="replace"))
+    # On an empty cache, hits come from this start's own writes (another TP rank, same graph twice).
     state = "cold" if before is not None and not any(before.values()) else cache_state(counts)
     rec: dict = {"seconds": seconds, "state": state, **(counts or {})}
     if cache_root is not None and before is not None:

@@ -12,12 +12,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Grouped packed queries with parallel page slots and a final softmax merge."""
+"""Short packed queries with parallel page slots and a final softmax merge.
+
+A group's ``entries`` slots hold ``queries_per_group`` queries times
+``page_slots`` page walks, so a short query's pages run in parallel across cores
+and their softmax states merge once per query at the end.
+"""
 
 import torch
-from torch_spyre._inductor.wsr import for_each_tile
+from torch_spyre._inductor.wsr import Gather, for_each_tile
 
-from spyre_inference.v1.attention.ops.jagged_page_attn import _compensated_add
+from spyre_inference.v1.attention.ops.packed_softmax import compensated_add
 
 
 def jagged_decode_attn_kernel(
@@ -29,16 +34,29 @@ def jagged_decode_attn_kernel(
     page_indices,
     query_bounds,
     key_offsets,
+    active_counts,
     scale: float,
     *,
-    head_major: bool = False,
     logits_soft_cap: float = 0.0,
     out=None,
 ):
+    """Attend short packed query rows against a head-major paged KV cache.
+
+    Shapes, with ``G`` groups, ``E`` slots per group and a per-slot page capacity ``P``:
+        query: [query_capacity, num_heads, head_size]
+        k_pages / v_pages: [pages, num_kv_heads, block_size, head_size]
+        query_indices: [G, E] int32, the row each slot reads
+        output_indices: [G, queries_per_group] int32, the rows the group writes
+        page_indices: [G, P, E, INT32_ELEMS_PER_STICK] int32
+        query_bounds: [G, P, E, 2] fp16 page-relative causal upper / window lower
+        key_offsets: [G, P, E, block_size] fp16 page-relative key positions
+        active_counts: [G, 1, 32] fp32, the pages each slot walks
+        out: destination the groups scatter into, or None to return a stacked result
+    """
     query_capacity, num_heads, head_size = query.shape
-    num_kv_heads = k_pages.shape[1] if head_major else k_pages.shape[2]
+    num_kv_heads = k_pages.shape[1]
     group_size = num_heads // num_kv_heads
-    entries = page_indices.shape[2]
+    entries = query_indices.shape[1]
     queries_per_group = output_indices.shape[1]
     page_slots = entries // queries_per_group
     block_size = key_offsets.shape[-1]
@@ -49,7 +67,7 @@ def jagged_decode_attn_kernel(
     floor = torch.finfo(query.dtype).min
 
     def query_body(destination, tiles):
-        q_ids, out_ids, page_ids, q_bounds, k_pos, query, k_pages, v_pages = tiles
+        q_ids, out_ids, page_ids, q_bounds, k_pos, count, query, k_pages, v_pages = tiles
         q = query.index_select(0, q_ids[0, :entries])
         q = q.reshape(entries, num_kv_heads, group_size, head_size)
 
@@ -61,8 +79,6 @@ def jagged_decode_attn_kernel(
             # across cores, as in the existing batched head-major decode.
             indices = page_ids[:, 0:1].clone(memory_format=torch.contiguous_format)
             k = k_pages[indices].squeeze(1)
-            if not head_major:
-                k = k.permute(0, 2, 1, 3)
             upper = bounds[:, 0].reshape(entries, 1, 1, 1)
             lower = bounds[:, 1].reshape(entries, 1, 1, 1)
             offsets = offsets.reshape(entries, 1, 1, block_size)
@@ -79,14 +95,12 @@ def jagged_decode_attn_kernel(
             rescale = torch.exp(-torch.relu(scores_max - tile_max))
             new_max = torch.maximum(tile_max, scores_max)
             probs = torch.where(visible, torch.exp(scores - new_max), zero)
-            new_sum, new_sum_error = _compensated_add(
+            new_sum, new_sum_error = compensated_add(
                 tile_sum, tile_sum_error, probs.sum(dim=-1, keepdim=True) * sum_scale, rescale
             )
             v = v_pages[indices].squeeze(1)
-            if not head_major:
-                v = v.permute(0, 2, 1, 3)
             v = torch.where(valid_keys, v, zero)
-            new_output, new_output_error = _compensated_add(
+            new_output, new_output_error = compensated_add(
                 tile_output,
                 tile_output_error,
                 torch.matmul(probs, v) * sum_scale,
@@ -98,14 +112,14 @@ def jagged_decode_attn_kernel(
             page_body,
             (page_ids, q_bounds, k_pos, q, k_pages, v_pages),
             dims=(1, 1, 1, None, None, None),
-            tile_size=1,
-            init=(
+            tile_size=1,            init=(
                 torch.full(state_shape, floor, **state_kwargs),
                 torch.zeros(state_shape, **state_kwargs),
                 torch.zeros(state_shape, **state_kwargs),
                 torch.zeros(output_shape, **state_kwargs),
                 torch.zeros(output_shape, **state_kwargs),
             ),
+            active_count=count[0].abs(),
         )
         if page_slots == 1:
             denominator = tile_sum
@@ -127,32 +141,33 @@ def jagged_decode_attn_kernel(
             return None, result
         return destination.index_copy(0, out_ids[0], result), None
 
-    output, tiles = for_each_tile(
-        query_body,
-        (
-            query_indices,
-            output_indices,
-            page_indices,
-            query_bounds,
-            key_offsets,
-            query,
-            k_pages,
-            v_pages,
-        ),
-        dims=(0, 0, 0, 0, 0, None, None, None),
-        tile_size=1,
-        init=(
-            torch.zeros((query_capacity + 1, num_heads, head_size), **state_kwargs)
-            if out is None
-            else None
-        ),
-        out_dim=None if out is None else 0,
+    operands = (
+        query_indices,
+        output_indices,
+        page_indices,
+        query_bounds,
+        key_offsets,
+        active_counts,
+        query,
+        k_pages,
+        v_pages,
     )
+    dims = (0, 0, 0, 0, 0, 0, None, None, None)
     if out is not None:
-        # Short rows occupy separate int32 sticks; flattening their index
-        # layout creates unsupported sub-stick modulo expressions.
-        for group in range(output_indices.shape[0]):
-            start = group * queries_per_group
-            out.index_copy_(0, output_indices[group], tiles[start : start + queries_per_group])
-        return out
-    return output
+        _, written = for_each_tile(
+            query_body,
+            operands,
+            dims=dims,
+            tile_size=1,
+            out=out,
+            out_dim=Gather(0, output_indices),
+        )
+        return written
+    stacked, _ = for_each_tile(
+        query_body,
+        operands,
+        dims=dims,
+        tile_size=1,
+        init=(torch.zeros((query_capacity + 1, num_heads, head_size), **state_kwargs)),
+    )
+    return stacked

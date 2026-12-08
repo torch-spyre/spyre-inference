@@ -259,6 +259,7 @@ def test_run_warms_every_logits_row_bucket_including_the_prompt_logprobs_chunk(
     """The sampled rows top out at max_num_reqs, but the prompt-logprobs chunk is wider
     and reaches compute_logits alone; slicing it to the sampled rows left it cold."""
     max_reqs, chunk = 2, 8
+    monkeypatch.setattr(warmup.envs, "SPYRE_DEVICE_GREEDY", False, raising=False)
     monkeypatch.setattr(warmup, "allocate_staging_buffers", lambda *args: None)
     monkeypatch.setattr(
         warmup, "_set_spyre_compilation_settings", lambda config: contextlib.nullcontext()
@@ -290,6 +291,47 @@ def test_run_warms_every_logits_row_bucket_including_the_prompt_logprobs_chunk(
     assert dummies == [chunk, 1]
     assert sampled == [max_reqs, 1]
     assert projected == [chunk]
+
+
+@pytest.mark.parametrize(("check", "armed"), [(True, True), (False, False)])
+def test_run_arms_device_greedy_only_when_every_row_width_checks_out(
+    monkeypatch, check: bool, armed: bool
+) -> None:
+    monkeypatch.setattr(warmup.envs, "SPYRE_DEVICE_GREEDY", True, raising=False)
+    monkeypatch.setattr(warmup, "allocate_staging_buffers", lambda *args: None)
+    monkeypatch.setattr(
+        warmup, "_set_spyre_compilation_settings", lambda config: contextlib.nullcontext()
+    )
+    monkeypatch.setattr(
+        warmup,
+        "_dummy_run",
+        lambda runner, num_tokens, skip_attn: (
+            torch.zeros(num_tokens, 4),
+            torch.zeros(min(num_tokens, 2), 4),
+        ),
+    )
+    checked = []
+
+    def warm_and_check(compute_logits, hidden):
+        checked.append(hidden.shape[0])
+        return check
+
+    monkeypatch.setattr(warmup.device_greedy, "warm_and_check", warm_and_check)
+    runner = _runner(buckets=(1, 2), max_reqs=2, max_tokens=2)
+    runner.compilation_config = SimpleNamespace(static_forward_context={})
+    runner.pooling_runner = None
+    runner.supports_mm_inputs = False
+    runner.get_model = lambda: None
+    runner.spyre_kv_caches = {}
+    runner.spyre_device = torch.device("cpu")
+    runner.model = SimpleNamespace(_logits_row_buckets=[1, 2], compute_logits=lambda h: None)
+    runner._dummy_sampler_run = lambda hidden: None
+
+    warmup.run(runner)
+
+    # A failed width stops the checks: the host sampler serves every width then.
+    assert checked == ([2, 1] if check else [2])
+    assert runner.device_greedy_ready is armed
 
 
 def test_run_logs_the_warmup_line_the_bench_tooling_parses(monkeypatch) -> None:

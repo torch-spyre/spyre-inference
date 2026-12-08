@@ -281,6 +281,7 @@ def run(runner: "SpyreModelRunnerV2") -> None:
     """Execute plan(runner), then record attention and the sampler dummy."""
     allocate_staging_buffers(runner.compilation_config.static_forward_context, runner.spyre_device)
     runner.device_greedy_ready = False
+    greedy_ok = envs.SPYRE_DEVICE_GREEDY and runner.pooling_runner is None
     calls = plan(runner)
     logger.info("MRV2 warmup: %d dummy runs %s", len(calls), [c.num_tokens for c in calls])
     t0 = time.time()
@@ -322,9 +323,10 @@ def run(runner: "SpyreModelRunnerV2") -> None:
             for rows in sorted(wrapper._logits_row_buckets, reverse=True):
                 if rows <= widest.shape[0]:
                     runner._dummy_sampler_run(widest[:rows])
-                    if envs.SPYRE_DEVICE_GREEDY:
-                        with device_greedy.activated():
-                            wrapper.compute_logits(widest[:rows])
+                    if greedy_ok:
+                        greedy_ok = device_greedy.warm_and_check(
+                            wrapper.compute_logits, widest[:rows]
+                        )
                 else:
                     # Wider than any sampled batch: the prompt-logprobs chunk, which
                     # only goes through compute_logits, never the sampler.
@@ -335,5 +337,5 @@ def run(runner: "SpyreModelRunnerV2") -> None:
             _record_attention(runner)
         if not runner.model_config.enforce_eager:
             _record_vision_graphs(runner, [c.num_tokens for c in calls])
-    runner.device_greedy_ready = envs.SPYRE_DEVICE_GREEDY and runner.pooling_runner is None
+    runner.device_greedy_ready = greedy_ok and widest is not None
     logger.info("MRV2 warmup done in %.3fs.", time.time() - t0)

@@ -25,16 +25,19 @@ speculative decoding and tensor or pipeline parallel all keep the host ``Sampler
 Top-k, top-p and min-p never remove the argmax, so they do not block it.
 """
 
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import torch
+from vllm.logger import init_logger
 
 if TYPE_CHECKING:
     from spyre_inference.v1.worker.spyre.model_runner import SpyreModelRunnerV2
+
+logger = init_logger(__name__)
 
 _active: ContextVar[bool] = ContextVar("spyre_device_greedy", default=False)
 
@@ -50,6 +53,37 @@ def activated() -> Generator[None]:
         yield
     finally:
         _active.reset(token)
+
+
+def warm_and_check(
+    compute_logits: Callable[[torch.Tensor], torch.Tensor], hidden_states: torch.Tensor
+) -> bool:
+    """Compile the device argmax for one row width and check it against the host path.
+
+    False keeps the host sampler: the logits processor returned full logits (soft-cap,
+    a non-positive scale, TP), the device op raised (a torch-spyre without #5901 or
+    #6848), or the ids differ from the host argmax.
+    """
+    try:
+        with activated():
+            ids = compute_logits(hidden_states)
+        if not isinstance(ids, torch.Tensor) or ids.ndim != 1:
+            logger.info("Device greedy sampling is not available for this model's logits.")
+            return False
+        expected = compute_logits(hidden_states).float().argmax(dim=-1)
+        if torch.equal(ids.cpu().to(torch.int64), expected.to(torch.int64)):
+            return True
+        logger.warning(
+            "Device greedy sampling disabled: the device argmax differs from the host "
+            "argmax at %d rows.",
+            hidden_states.shape[0],
+        )
+    except Exception:
+        logger.warning(
+            "Device greedy sampling disabled: the device argmax failed in warmup.",
+            exc_info=True,
+        )
+    return False
 
 
 def eligible(runner: "SpyreModelRunnerV2", input_batch: Any, grammar_output: Any) -> bool:

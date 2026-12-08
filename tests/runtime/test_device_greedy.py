@@ -161,6 +161,38 @@ def test_padding_columns_cannot_win() -> None:
     assert int(got.max()) < VOCAB
 
 
+def _head(logits: torch.Tensor, ids: object = None, error: bool = False):
+    """compute_logits as the logits processor answers it: ids under ``activated()``."""
+
+    def compute_logits(hidden: torch.Tensor):
+        if dg.sampling_active():
+            if error:
+                raise RuntimeError("DL16_TO_FP32")
+            return logits.argmax(-1) if ids is None else ids
+        return logits
+
+    return compute_logits
+
+
+def test_warm_and_check_accepts_ids_that_match_the_host_argmax() -> None:
+    logits = torch.randn(4, VOCAB).half()
+    assert dg.warm_and_check(_head(logits), torch.zeros(4, 2))
+
+
+@pytest.mark.parametrize(
+    "head_kwargs",
+    [
+        {"ids": torch.tensor([0, 1, 2, 3])},  # differs from the host argmax
+        {"error": True},  # torch-spyre without the device argmax or the id copy
+        {"ids": torch.zeros(4, VOCAB)},  # soft-cap or TP: full logits come back
+    ],
+)
+def test_warm_and_check_keeps_the_host_sampler(head_kwargs: dict) -> None:
+    logits = torch.randn(4, VOCAB).half()
+    logits[:, 0:4] = -100.0
+    assert not dg.warm_and_check(_head(logits, **head_kwargs), torch.zeros(4, 2))
+
+
 def test_sampling_context_restores() -> None:
     assert not dg.sampling_active()
     with dg.activated():

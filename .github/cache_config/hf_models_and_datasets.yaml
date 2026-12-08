@@ -8,19 +8,25 @@
 #   runs can fetch missing or corrupt traces when credentials are available.
 
 gated_models:
-  - meta-llama/Meta-Llama-3-8B
+  - repo: meta-llama/Meta-Llama-3-8B
+    revision: 8cde5ca8380496c9a6cc7ef3a8b46a0372a1d920
   - repo: meta-llama/Llama-3.1-8B-Instruct
     revision: 0e9e39f249a16976918f6564b8830bc894c89659
-  - meta-llama/Llama-3.2-1B-Instruct
-  - google/gemma-3-1b-it
-  - google/gemma-1.1-2b-it
-  - google/gemma-2-2b-it
+  - repo: meta-llama/Llama-3.2-1B-Instruct
+    revision: 9213176726f574b556790deb65791e0c5aa438b6
+  - repo: google/gemma-3-1b-it
+    revision: dcc83ea841ab6100d6b47a070329e1ba4cf78752
+  - repo: google/gemma-1.1-2b-it
+    revision: d750f5eceb83e978c09e2b3597c2a8784e381022
+  - repo: google/gemma-2-2b-it
+    revision: 299a8560bedf22ed1c72a8a11e7dce4a7f9f51f8
 
 public_models:
   # GSM8K accuracy-gate models (tests/plugin/spyre_testing_plugin/gsm8k_configs/); the
   # matrix prefetches these offline before the HF_HUB_OFFLINE test steps. granite-4.1-3b
-  # is listed below. (Unpinned, matching its gsm8k siblings.)
-  - Qwen/Qwen2.5-0.5B-Instruct
+  # is listed below.
+  - repo: Qwen/Qwen2.5-0.5B-Instruct
+    revision: 7ae557604adf67be50417f59c2c2f167def9a775
   # Pinned with tests/e2e/test_xpress_v2.py.
   - repo: Qwen/Qwen3-8B
     revision: b968826d9c46dd6066d109eabc6255188de91218
@@ -28,11 +34,16 @@ public_models:
     revision: f098ab5bbe4fce37c4a1093266bcd8ad15df5cb5
   - repo: UIUC-SSAIL/gemma4-26b-a4b-XPress-b16
     revision: e69e3580df7a7cd76b77e82ef739803fd88ee445
-  - mistralai/Mistral-7B-Instruct-v0.3
-  - mistralai/Ministral-3-14B-Instruct-2512-BF16
-  - mistralai/Ministral-3-14B-Instruct-2512
-  - BAAI/bge-base-en-v1.5
-  - sentence-transformers/all-MiniLM-L12-v2
+  - repo: mistralai/Mistral-7B-Instruct-v0.3
+    revision: c170c708c41dac9275d15a8fff4eca08d52bab71
+  - repo: mistralai/Ministral-3-14B-Instruct-2512-BF16
+    revision: e4cc03482199411cf0051723b3303e2c6a93c8b6
+  - repo: mistralai/Ministral-3-14B-Instruct-2512
+    revision: d5c22c88d8d86ab6a1eb7a0a804720a111810dee
+  - repo: BAAI/bge-base-en-v1.5
+    revision: a5beb1e3e68b9ab74eb54cfd186867f64f240e1a
+  - repo: sentence-transformers/all-MiniLM-L12-v2
+    revision: a50ef00143b4d5391434df20ae11632588ac25be
   - repo: ibm-granite/granite-embedding-125m-english
     revision: 4ab61ffd423be45cd932b21a7c696063d82bf45f
   - repo: ibm-granite/granite-embedding-278m-multilingual
@@ -53,9 +64,12 @@ public_models:
   # downloads that bin; ignoring *.bin leaves the offline jobs with no weights.
   - repo: openai/clip-vit-base-patch32
     revision: 3d74acf9a28c67741b2f4f2ea7635f0aaf6f0268
-  - ibm-ai-platform/micro-g3.3-8b-instruct-1b
+  - repo: ibm-ai-platform/micro-g3.3-8b-instruct-1b
+    revision: 6e9c6465a9d7e5e9fa35004a29f0c90befa7d23f
   - repo: ibm-ai-platform/micro-g3.3-8b-instruct-1b-FP8
-  - ibm-granite/granite-4.1-3b
+    revision: 0dff8bacb968836dbbc7c2895c6d9ead0a05dc9e
+  - repo: ibm-granite/granite-4.1-3b
+    revision: c0650403e44e78ec0262dab1c90914c65b196c4e
   - repo: ibm-granite/granite-vision-4.1-4b
     revision: 37d591f06319e8f1638b5adcf58bdf50e0f84f7a
   - repo: ibm-granite/granite-3.3-8b-instruct
@@ -77,4 +91,5 @@ public_models:
   # 6-layer gemma-4 MoE for the decoder e2e rows (test_compile, test_distributed_tp2).
   - repo: joerunde/gemma-4-moe-nano
     revision: 0838545005645c02abbc8b7184add582760d8501
-  - qwrt/Swedish0.1M
+  - repo: qwrt/Swedish0.1M
+    revision: c1170477ad2b10d8b9b21bcf80b1d1d7f96703c1

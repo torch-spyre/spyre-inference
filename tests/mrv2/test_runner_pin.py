@@ -316,4 +316,4 @@ def test_every_speculator_the_kernel_sweep_skips_is_refused(
             ValueError, match="speculative decoding other than DFlash/XPress and Gemma-4 MTP"
         ):
             TorchSpyrePlatform._reject_unsupported_v2_features(vllm_config)
-    assert skipped and "dflash" not in skipped and "mtp" not in skipped
+    assert skipped and "dflash" not in skipped

@@ -58,20 +58,27 @@ TP4_ENV = {
     "SPYRE_ATTN_QUERY_BUCKETS": "1,16,64,128,256,512",
     "SPYRE_MAX_NUM_PARTIAL_PREFILLS": "32",
 }
-# Distinct counting prompts: a repeated prompt would count one rounding tie
-# several times against the tied-prompt budget.
+# Sequence continuations keep the next token well above the TP4 rounding band;
+# distinct prompts keep one rounding tie from counting several times.
 TP4_SLIM_BATCH = (
-    [f"Continue counting by ones from {i + 1}, separated by commas:\n" for i in range(32)],
+    [
+        f"Continue counting by ones from {i + 1}, separated by commas:\n"
+        f"{i + 1}, {i + 2}, {i + 3}, {i + 4},"
+        for i in range(32)
+    ],
     [16] * 32,
 )
-# One ~26k-token prompt plus 31 short distinct prompts.
+# One ~26k-token continuation plus 31 short distinct ones.
 TP4_PRODUCTION_BATCH = (
     [
-        "Read the following context. "
-        + "IBM develops computers, software, and consulting services. " * 2600
-        + "\nName the company described above:"
+        "Continue counting by ones, separated by commas:\n"
+        + ", ".join(str(i) for i in range(1, 4501))
+        + ","
     ]
-    + [f"Continue counting by ones from {i + 2}, separated by commas:\n" for i in range(31)],
+    + [
+        f"Continue counting by ones from {i}, separated by commas:\n{i}, {i + 1}, {i + 2}, {i + 3},"
+        for i in range(1, 32)
+    ],
     [16] * 32,
 )
 

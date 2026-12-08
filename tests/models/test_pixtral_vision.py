@@ -369,6 +369,39 @@ def test_load_weights_places_and_reports_the_hf_keys(tp_group, drop, missing):
             _check_all_weights_loaded(model, loaded)
 
 
+def test_load_weights_drops_the_hf_vision_keys_without_a_tower(tp_group, monkeypatch):
+    from vllm.model_executor.models.utils import StageMissingLayer
+
+    import spyre_inference.models.pixtral as spyre_pixtral
+    from spyre_inference.model_loader import _check_all_weights_loaded
+
+    args = _args()
+    model = spyre_pixtral.SpyrePixtralForConditionalGeneration.__new__(
+        spyre_pixtral.SpyrePixtralForConditionalGeneration
+    )
+    nn.Module.__init__(model)
+    model.vision_args = args
+    for name, mod in _upstream_modules(args).items():
+        setattr(model, name, mod)
+    checkpoint = _hf_checkpoint(model)
+    for name, mod in list(model.named_children()):
+        setattr(model, name, StageMissingLayer("image", mod))
+    model.language_model = _LanguageModel()
+    checkpoint |= {
+        f"model.language_model.{n}": torch.ones_like(p)
+        for n, p in model.language_model.model.named_parameters()
+    }
+
+    def unpermute(*_):
+        raise AssertionError("un-permuted a placeholder tower's weights")
+
+    monkeypatch.setattr(spyre_pixtral, "unpermute_hf_vision_rope", unpermute)
+    loaded = model.load_weights(checkpoint.items())
+
+    assert loaded == {name for name, _ in model.named_parameters()}
+    _check_all_weights_loaded(model, loaded)
+
+
 def test_pipeline_matches_upstream_on_spyre(tp_group):
     """Same comparison with the encoder on the card, uncompiled (the eager path)."""
     if not spyre_available():

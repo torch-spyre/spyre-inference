@@ -45,9 +45,10 @@ QWEN3_PROMPTS = [
     "Read the following context. "
     + "The Eiffel Tower is a famous landmark in Paris, France. " * 16
     + "\nName the city described above:",
-    "Read the following context. "
-    + "IBM develops computers, software, and consulting services. " * 500
-    + "\nName the company described above:",
+    # Long and confident: a repeated-prose continuation sits on a near tie.
+    "Continue counting by ones, separated by commas:\n"
+    + ", ".join(str(i) for i in range(1, 1201))
+    + ",",
 ]
 
 # 32 requests drive the draft through every padded width (16..512 rows) and the

@@ -337,6 +337,10 @@ _FAKE_MAKE = textwrap.dedent(
     target, kv = args[0], dict(a.split("=", 1) for a in args[1:] if "=" in a)
     plan = json.load(open(os.environ["FAKE_PLAN"]))
     if "--collect-only" in kv.get("PYTEST_ARGS", ""):
+        with open(os.environ["FAKE_LOG"] + ".collect", "a") as f:
+            f.write(json.dumps({"t": target, "pytest_args": kv["PYTEST_ARGS"],
+                                "cards": os.environ.get("SPYRE_DEVICES"),
+                                "world": os.environ.get("AIU_WORLD_SIZE")}) + "\\n")
         report = plan["collect"][target]
         json.dump(report, open(os.environ["SPYRE_COLLECT_REPORT"], "w"))
         sys.exit(0 if report["collected"] else 2)  # make exits 2 when pytest exits 5
@@ -374,7 +378,7 @@ _COLLECT = {
 }
 
 
-def _fake_run(tmp_path, collect, run=None, cards="auto", world="4", crash=()):
+def _fake_run(tmp_path, collect, run=None, cards="auto", world="4", crash=(), extra_env=None):
     make = tmp_path / "fake-make"
     make.write_text(_FAKE_MAKE)
     make.chmod(0o755)
@@ -395,9 +399,12 @@ def _fake_run(tmp_path, collect, run=None, cards="auto", world="4", crash=()):
         "FAKE_PLAN": str(plan),
         "FAKE_LOG": str(log),
         "AIU_WORLD_SIZE": world,
+        "TORCHINDUCTOR_CACHE_DIR": str(tmp_path / "inductor"),
+        "VLLM_CACHE_ROOT": str(tmp_path / "vllm"),
     }
-    env.pop("SPYRE_DEVICES", None)
-    env.pop("PCIDEVICE_IBM_COM_AIU_PF", None)
+    for var in ("SPYRE_DEVICES", "PCIDEVICE_IBM_COM_AIU_PF", rtp.PYTEST_ARGS_ENV):
+        env.pop(var, None)
+    env.update(extra_env or {})
     proc = subprocess.run(
         [
             sys.executable,
@@ -472,6 +479,69 @@ def test_end_to_end_refuses_more_cards_than_the_host_has(tmp_path):
     proc, _ = _fake_run(tmp_path, _COLLECT, cards="8", world="4")
     assert proc.returncode == 2
     assert "PARALLEL=8 but only 4 card(s) detected" in proc.stdout
+
+
+def _collect_log(log):
+    return {e["t"]: e for e in map(json.loads, Path(f"{log}.collect").read_text().splitlines())}
+
+
+def test_end_to_end_collects_with_the_users_pytest_args(tmp_path):
+    user = "-k 's1 or d1' -x"
+    proc, log = _fake_run(tmp_path, _COLLECT, extra_env={rtp.PYTEST_ARGS_ENV: user})
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    for e in _collect_log(log).values():
+        assert e["pytest_args"].startswith(user + " --collect-only"), e
+
+
+def test_end_to_end_collects_each_shard_with_its_own_card_count(tmp_path):
+    # PARALLEL=1 on a 4-card host: the 2-card shards collect and run with 1 card.
+    for cards, dist_cards in (("auto", "0,1"), ("1", "0")):
+        (tmp_path / cards).mkdir()
+        proc, log = _fake_run(tmp_path / cards, _COLLECT, cards=cards)
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        got = {t: (e["cards"], e["world"]) for t, e in _collect_log(log).items()}
+        assert got["test-distributed-shard-0"] == (dist_cards, str(len(dist_cards.split(","))))
+        assert got["test-smoke-shard-0"] == ("0", "1")
+
+
+def test_end_to_end_merges_card_caches_back_and_removes_them(tmp_path):
+    base = tmp_path / "inductor"
+    base.mkdir(parents=True)
+    (base / "old").write_text("base")
+    card0 = tmp_path / "inductor__card_0"
+    card0.mkdir()
+    (card0 / "old").write_text("card")  # a stale card copy never overwrites the user's entry
+    (card0 / "new").write_text("compiled on card 0")
+    proc, _ = _fake_run(tmp_path, _COLLECT)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert (base / "old").read_text() == "base"
+    assert (base / "new").read_text() == "compiled on card 0"
+    assert sorted(p.name for p in tmp_path.iterdir() if "__card_" in p.name) == []
+
+
+@pytest.mark.skipif(shutil.which("make") is None, reason="needs make")
+def test_tests_parallel_hands_the_users_pytest_args_to_the_runner(tmp_path):
+    fake_uv = tmp_path / "uv"
+    fake_uv.write_text(f'#!/bin/sh\nprintf %s "${rtp.PYTEST_ARGS_ENV}"\n')
+    fake_uv.chmod(0o755)
+    env = {**_CLEAN_MAKE_ENV, "PATH": f"{tmp_path}{os.pathsep}{_CLEAN_MAKE_ENV['PATH']}"}
+    user = "-k 'gemma and not tp4' -x"
+    out = subprocess.run(
+        [
+            "make",
+            "-s",
+            "--no-print-directory",
+            "tests-parallel",
+            "AIU_SETUP_CMD=true",
+            f"PYTEST_ARGS={user}",
+        ],
+        cwd=_REPO,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    assert out == user
 
 
 # ---------------------------------------------------------------------------

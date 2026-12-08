@@ -41,6 +41,9 @@ from spyre_testing_plugin.sharding import COLLECT_REPORT_ENV
 from spyre_testing_plugin.vfio_reaper import CARD_SCOPE_ENV
 
 WORKER_ENV = "SPYRE_PARALLEL_WORKER"  # tells the Makefile's AIU_SETUP_CMD not to re-run setup
+# The user's PYTEST_ARGS (Makefile tests-parallel), kept in the collection so it selects what
+# the shards run: a PYTEST_ARGS= on the command line would replace it.
+PYTEST_ARGS_ENV = "SPYRE_PARALLEL_PYTEST_ARGS"
 
 
 def log(msg: str) -> None:
@@ -161,6 +164,29 @@ def seed_card_caches(base: dict[str, str], devices: list[str]) -> None:
                 copy_function=_link_or_copy,
                 dirs_exist_ok=True,
             )
+
+
+def merge_card_caches(base: dict[str, str], devices: list[str]) -> None:
+    """After the run: add each card's new entries to the user's cache, then drop the card copy,
+    so the next serial or parallel run starts warm and disk holds one cache."""
+    for src in cache_dirs(base).values():
+        for card in devices:
+            card_dir = card_cache_dir(src, card)
+            if not os.path.isdir(card_dir):
+                continue
+            shutil.copytree(
+                card_dir, src, symlinks=True, copy_function=_link_or_copy, dirs_exist_ok=True
+            )
+            shutil.rmtree(card_dir)
+
+
+def collect_env(base: dict[str, str], devices: list[str], need: int) -> dict[str, str]:
+    # The card count the shard runs with: skipif(spyre_device_count() < N) changes the
+    # partition weights, so collecting with every host card would split the suite differently.
+    env = dict(base)
+    env["SPYRE_DEVICES"] = ",".join(devices[:need])
+    env["AIU_WORLD_SIZE"] = str(need)
+    return env
 
 
 def _drop_jobserver(makeflags: str) -> str:
@@ -286,7 +312,9 @@ class Result:
 def collect(make: list[str], target: str, env: dict[str, str], report_dir: Path) -> dict:
     report = report_dir / f"{target}.json"
     report.unlink(missing_ok=True)
-    cmd = [*make, target, "PYTEST_ARGS=--collect-only -q -p no:cacheprovider", "JUNIT_XML="]
+    user_args = env.get(PYTEST_ARGS_ENV, "").strip()
+    pytest_args = f"{user_args} --collect-only -q -p no:cacheprovider".strip()
+    cmd = [*make, target, f"PYTEST_ARGS={pytest_args}", "JUNIT_XML="]
     proc = subprocess.run(  # noqa: S603
         cmd, env={**env, COLLECT_REPORT_ENV: str(report)}, capture_output=True, text=True
     )
@@ -335,10 +363,15 @@ def main(argv: list[str] | None = None) -> int:
     report_dir.mkdir(parents=True, exist_ok=True)
     start = time.monotonic()
     reports: dict[str, dict] = {}
+
+    def collect_one(t: str) -> dict:
+        env = collect_env(base_env, devices, pool.effective_need(needs[t]))
+        return collect(make, t, env, report_dir)
+
     try:
-        reports[to_collect[0]] = collect(make, to_collect[0], base_env, report_dir)
+        reports[to_collect[0]] = collect_one(to_collect[0])
         with ThreadPoolExecutor(max_workers=len(devices)) as ex:
-            futures = {t: ex.submit(collect, make, t, base_env, report_dir) for t in to_collect[1:]}
+            futures = {t: ex.submit(collect_one, t) for t in to_collect[1:]}
             for t, fut in futures.items():
                 reports[t] = fut.result()
     except RuntimeError as e:
@@ -387,8 +420,11 @@ def main(argv: list[str] | None = None) -> int:
 
     start = time.monotonic()
     width = len(devices)  # never more jobs than cards; CardPool keeps them disjoint
-    with ThreadPoolExecutor(max_workers=width) as ex:
-        results = list(ex.map(run, run_order(args.targets, needs)))
+    try:
+        with ThreadPoolExecutor(max_workers=width) as ex:
+            results = list(ex.map(run, run_order(args.targets, needs)))
+    finally:
+        merge_card_caches(dict(os.environ), devices)
     wall = time.monotonic() - start
 
     errors = check_results({t: reports[t]["collected"] for t in args.targets}, junit)

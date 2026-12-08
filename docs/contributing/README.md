@@ -93,9 +93,13 @@ make tests TEST_TYPE=trunk PARALLEL=auto   # every card on the host
 make tests TEST_TYPE=trunk PARALLEL=2      # the first 2 cards
 ```
 
-It collects every shard first and stops if a shard is empty or a test is in no shard or in two.
-Each shard writes its log to `RESULTS_DIR/parallel-logs/` and its JUnit file to the same place
-as a serial run.
+It collects every shard first, with the card count that shard runs with and your `PYTEST_ARGS`,
+and stops if a shard is empty or a test is in no shard or in two. Each shard writes its log to
+`RESULTS_DIR/parallel-logs/` and its JUnit file to the same place as a serial run.
+
+Each shard compiles into its own copy of the Inductor and vLLM caches (`<cache>__card_<n>`).
+At the end of the run the new entries go back into your cache and the copies are removed.
+`PARALLEL` is for a developer's multi-card host; the GHA jobs do not use it.
 
 The shards share the host's memory and CPUs. A full `TEST_TYPE=trunk PARALLEL=4` run peaked at
 220 to 480 GB of host memory, as the model-loading shards happened to overlap. On a host with

@@ -42,26 +42,24 @@ no replacement kernels and performs no manual unstaggering or index-to-address c
 Dummy fp32 stick dimensions have 32 elements. The `aten.scatter` boundary casts
 scan positions to logical int64 indices, which Spyre stores as int32.
 
-The paths are for compiler bring-up. The rebuilt `sentient/deeptools` accepts
-current torch-spyre JSON. With scan/count PRs #6627/#6815 and selected
-layout/loop/scatter fixes, independent FP32 scan and both count ops pass at 8192
-tokens. The router, device-loaded trip counts, and an isolated FFN tile execute.
-An FP16-to-FP32 conversion feeding scan still misplaces expert lanes at 512
-tokens, and packing rejects a broadcast stick expression. Nested expert/token
-loops lose the outer accumulator's dependency on the inner result during
-splicing; dead-code elimination removes the FFN, leaving an empty token loop
-that the scheduler rejects. The extra outer chunk loop has been removed.
-Decode fails in the packed int32 expert-id scatter before its expert loop runs.
-Its selection source includes a dummy stick `[B,E,32]` before batch reduction
-and FP32 conversion. Raw FP32 selection readback has a separate native
-stick-pair restriction. The rebuilt-stack report and device probes are under
-`/mnt/devel/inductor_src/analysis/moe-rfc48-rebuilt-20261203-162937/`;
-`analysis/moe-rfc48-20261202/` and `analysis/moe-rfc48/` record historical stacks.
+The paths are for compiler bring-up and depend on unmerged torch-spyre
+scan/count, scatter, layout, active-count, and native-transfer fixes. The
+single-card development stack passes isolated routing/FFN probes for 512- and
+1024-token prefill, partial chunks, and decode batches 1, 8, and 32. Gemma4
+model-dimension prefill executes at 8192 tokens, but model-dimension batch-8
+decode still rejects an indirect routing-weight restickify. These results do
+not establish compatibility with upstream main.
 
-TP expert sharding and reduction remain owned by vLLM. Gemma4 normalizes dense
-and routed outputs separately, so its existing separate reductions must remain
-before those normalizations. A single reduction of combined branch partials,
-as in the RFC's simpler shared-expert example, would change model semantics.
-The available workspace has one accelerator; 4-/8-way partial sums were checked
-with an explicit CPU tile executor in the hf-adapters experiment, not with
-multi-card collectives.
+Gemma4 layer comparisons show a performance regression against the existing
+path. Accumulator layout and allocation reuse need work. Partial-chunk
+padding currently contributes synthetic selected-ID membership and can add
+expert tiles despite zero routing weights. Excluding these rows from
+membership/counts and token-list entries remains a follow-up. The
+broadcast-source gather and cast-before-padding arrangements are workarounds
+for backend layout and compiler environment-recovery failures.
+
+TP expert sharding and reduction remain owned by vLLM. Gemma4 coalesces its
+dense/routed reductions through a stacked all-reduce, then applies their
+separate normalizations. A reduction of summed branch partials before those
+normalizations would change model semantics. Multi-card execution has not
+been validated; CPU partial-sum checks do not establish collective behavior.

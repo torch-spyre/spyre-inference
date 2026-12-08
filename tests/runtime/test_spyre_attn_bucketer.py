@@ -496,16 +496,24 @@ class TestDynamicChunks:
 @pytest.mark.parametrize(
     ("blocks", "chunks", "slots"),
     [
-        ([256] * 3, 26, [10] * 3),
-        ([256] * 5, 43, [6] * 5),
-        ([256] * 10, 86, [3] * 10),
-        ([235, 5, 5, 5, 5], 9, [27, 1, 1, 1, 1]),
+        ([256] * 3, 26, [11, 11, 10]),
+        ([256] * 5, 43, [7, 7, 6, 6, 6]),
+        ([256] * 10, 86, [4, 4] + [3] * 8),
+        ([13] * 5, 3, [7, 7, 6, 6, 6]),
+        ([235, 5, 5, 5, 5], 9, [28, 1, 1, 1, 1]),
         ([256] + [8] * 31, 256, [1] * 32),
         ([3], 1, [3]),
+        ([33], 2, [32]),
+        # The spare slots go to the 4-block sequences (4 chunks), not the 6-block one (3).
+        ([6] + [4] * 16, 4, [2] + [2] * 14 + [1] * 2),
     ],
 )
 def test_share_block_slots_takes_the_fewest_chunks(blocks, chunks, slots):
+    """Spare block slots are dealt evenly to the sequences that take all the chunks, at most one
+    per block; the call still takes the fewest chunks, which no slot assignment can lower."""
     assert share_block_slots(blocks, 32) == (chunks, slots)
+    assert sum(slots) <= 32 and all(1 <= s <= b for b, s in zip(blocks, slots, strict=True))
+    assert max(-(-b // s) for b, s in zip(blocks, slots, strict=True)) == chunks
     assert chunks == 1 or sum(-(-b // (chunks - 1)) for b in blocks) > 32
 
 
@@ -557,7 +565,7 @@ class TestSharedSlotDecode:
         assert b.batched_decode_variants() == []
         # One chunk runs on the same kernel.
         assert b.shared_slot_plan([3, 3]) == (1, b.shared_slot_chunk_range, [3, 3])
-        assert b.shared_slot_plan([33]) == (2, b.shared_slot_chunk_range, [17])
+        assert b.shared_slot_plan([33]) == (2, b.shared_slot_chunk_range, [32])
         assert b.page_range == {"min": 1, "max": 128, "granularity": 1}
 
     def test_buckets_above_the_sequence_limit_keep_their_kernels(self):

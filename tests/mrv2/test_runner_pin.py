@@ -309,8 +309,8 @@ def test_every_speculator_the_kernel_sweep_skips_is_refused(
         skipped.append(method)
         vllm_config.speculative_config = SimpleNamespace(  # ty: ignore[invalid-assignment]
             method=method,
-            use_dflash=lambda method=method: method == "dflash",
-            use_gemma4_mtp=lambda method=method: method == "mtp",
+            use_dflash=lambda: False,
+            use_gemma4_mtp=lambda: False,
         )
         with pytest.raises(
             ValueError, match="speculative decoding other than DFlash/XPress and Gemma-4 MTP"

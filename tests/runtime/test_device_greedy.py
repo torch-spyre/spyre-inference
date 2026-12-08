@@ -139,24 +139,22 @@ def test_a_sampler_without_the_processing_flag_fails_closed() -> None:
 def test_argmax_matches_cpu_including_ties_and_nan() -> None:
     torch.manual_seed(0)
     logits = torch.randn(4, VOCAB).half()
-    mask = dg.padding_mask(VOCAB, VOCAB, logits.device)
-    assert torch.equal(dg.greedy_token_ids(logits, mask), logits.argmax(dim=-1))
+    assert torch.equal(dg.greedy_token_ids(logits, VOCAB), logits.argmax(dim=-1))
 
     logits = logits.clone()
     logits[0, 3] = logits[0].max() + 1
     logits[0, 90] = logits[0, 3]
-    assert dg.greedy_token_ids(logits, mask)[0] == 3
+    assert dg.greedy_token_ids(logits, VOCAB)[0] == 3
 
     logits = torch.randn(2, VOCAB).half()
     logits[1, 11] = float("nan")
-    assert dg.greedy_token_ids(logits, mask)[1] == 11
+    assert dg.greedy_token_ids(logits, VOCAB)[1] == 11
 
 
 def test_padding_columns_cannot_win() -> None:
     logits = torch.randn(2, PADDED).half()
     logits[0, VOCAB + 4] = 100
-    mask = dg.padding_mask(PADDED, VOCAB, logits.device)
-    got = dg.greedy_token_ids(logits, mask)
+    got = dg.greedy_token_ids(logits, VOCAB)
     assert got[0] == logits[0, :VOCAB].argmax()
     assert int(got.max()) < VOCAB
 
@@ -177,6 +175,21 @@ def _head(logits: torch.Tensor, ids: object = None, error: bool = False):
 def test_warm_and_check_accepts_ids_that_match_the_host_argmax() -> None:
     logits = torch.randn(4, VOCAB).half()
     assert dg.warm_and_check(_head(logits), torch.zeros(4, 2))
+
+
+def test_warm_and_check_runs_on_distinct_rows() -> None:
+    """The dummy batch repeats one token; each checked row needs its own argmax."""
+    seen = []
+    head = torch.randn(2, VOCAB)
+
+    def compute_logits(hidden: torch.Tensor) -> torch.Tensor:
+        seen.append(hidden)
+        logits = hidden @ head
+        return logits.argmax(-1) if dg.sampling_active() else logits
+
+    assert dg.warm_and_check(compute_logits, torch.zeros(4, 2))
+    assert not torch.equal(seen[0][0], seen[0][1])
+    assert seen[0] is seen[1]
 
 
 @pytest.mark.parametrize(

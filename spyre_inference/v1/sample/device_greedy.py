@@ -60,11 +60,15 @@ def warm_and_check(
 ) -> bool:
     """Compile the device argmax for one row width and check it against the host path.
 
+    Runs on random rows shaped like ``hidden_states``: the dummy batch repeats one token,
+    so its rows share one argmax and a mixed-up or dropped row would not show.
+
     False keeps the host sampler: the logits processor returned full logits (soft-cap,
     a non-positive scale, TP), the device op raised (a torch-spyre without #5901 or
     #6848), or the ids differ from the host argmax.
     """
     try:
+        hidden_states = torch.randn_like(hidden_states)
         with activated():
             ids = compute_logits(hidden_states)
         if not isinstance(ids, torch.Tensor) or ids.ndim != 1:
@@ -154,14 +158,7 @@ def sample(
     return output, num_sampled, num_rejected
 
 
-def padding_mask(padded_vocab: int, org_vocab_size: int, device: torch.device) -> torch.Tensor:
-    """True on the lm_head pad columns. Those columns are logit 0 and can win an argmax."""
-    mask = torch.zeros(padded_vocab, dtype=torch.bool)
-    if org_vocab_size < padded_vocab:
-        mask[org_vocab_size:] = True
-    return mask.to(device)
-
-
-def greedy_token_ids(logits: torch.Tensor, pad_mask: torch.Tensor) -> torch.Tensor:
-    """``[B, V]`` logits to ``[B]`` ids. ``pad_mask`` is ``[V]`` and broadcasts over rows."""
-    return torch.argmax(logits.masked_fill(pad_mask, float("-inf")), dim=-1)
+def greedy_token_ids(logits: torch.Tensor, vocab_size: int) -> torch.Tensor:
+    """``[B, V_padded]`` logits to ``[B]`` ids, over the real columns only: the lm_head
+    pad columns are logit 0 and could win. Upstream drops them the same way."""
+    return torch.argmax(logits[:, :vocab_size], dim=-1)

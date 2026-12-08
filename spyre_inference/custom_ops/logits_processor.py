@@ -45,21 +45,12 @@ class SpyreLogitsProcessor(CompileOutermost, LogitsProcessor):
         ):
             promote_tied_lm_head(lm_head)
             logits = LogitsProcessor._apply_head(self, lm_head, hidden_states, embedding_bias)
-            mask = self._vocab_padding_mask(logits.shape[-1], logits.device)
-            return convert(self._greedy_argmax(logits, mask), device="cpu")
+            return convert(self._greedy_argmax(logits), device="cpu")
         return super().forward(lm_head, hidden_states, embedding_bias, skip_gather)
 
-    def _vocab_padding_mask(self, padded_vocab: int, device: torch.device) -> torch.Tensor:
-        cached = getattr(self, "_greedy_pad_mask", None)
-        if cached is None or cached.shape[0] != padded_vocab or cached.device != device:
-            self._greedy_pad_mask = device_greedy.padding_mask(
-                padded_vocab, self.org_vocab_size, device
-            )
-        return self._greedy_pad_mask
-
     @maybe_compile
-    def _greedy_argmax(self, logits: torch.Tensor, pad_mask: torch.Tensor) -> torch.Tensor:
-        return device_greedy.greedy_token_ids(logits, pad_mask)
+    def _greedy_argmax(self, logits: torch.Tensor) -> torch.Tensor:
+        return device_greedy.greedy_token_ids(logits, self.org_vocab_size)
 
     def _apply_head(self, lm_head, hidden_states, embedding_bias=None):
         """Project through the lm_head, then D2H the logits on the single-card path.

@@ -28,6 +28,8 @@ breaks these invariants fails here.
 
 import importlib.util
 import json
+import os
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -521,6 +523,46 @@ def test_unnamed_run_reads_the_suite_files_alone(tmp_path, monkeypatch):
         "serve-tests.yaml",
         "multimodal-serve-tests.yaml",
     ]
+
+
+def _make_dry_run(*goals: str) -> str:
+    done = subprocess.run(["make", "-n", *goals], cwd=_REPO, capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
+    return done.stdout
+
+
+def test_catalog_case_resolves_its_dataset_like_perf_tests():
+    """bench-case is what a catalog case runs, so it has to provision its own trace.
+    FETCH_BENCH_DATA=0 still skips it, for a host whose traces are pre-mounted."""
+    assert "fetch_bench_datasets.py" in _make_dry_run("bench-case", "CASE=x")
+    assert "fetch_bench_datasets.py" not in _make_dry_run(
+        "bench-case", "CASE=x", "FETCH_BENCH_DATA=0"
+    )
+
+
+def test_every_registered_dataset_resolves_to_a_cache_path(tmp_path):
+    """The registry is the only source of these variables, so one it names and the
+    resolver skips would leave a config pointing at an unexpanded `${...}`."""
+    env = {k: v for k, v in os.environ.items() if not k.endswith("_DATASET")}
+    env["SPYRE_BENCH_DATA_DIR"] = str(tmp_path)
+    done = subprocess.run(
+        [sys.executable, str(_REPO / ".github/scripts/fetch_bench_datasets.py"), "env"],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert done.returncode == 0, done.stderr
+
+    resolved = {
+        line.removeprefix("export ").split("=", 1)[0]
+        for line in done.stdout.splitlines()
+        if line.startswith("export ")
+    }
+    registry = yaml.safe_load(
+        (_REPO / ".github/cache_config/artifactory_datasets.yaml").read_text()
+    )
+    named = {f["env"] for g in registry["artifactory_datasets"] for f in g["files"]}
+    assert named and named <= resolved, sorted(named - resolved)
 
 
 def test_unknown_suite_aborts_the_run(monkeypatch, tmp_path):

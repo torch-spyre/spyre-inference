@@ -27,6 +27,7 @@ from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.forward_context import set_forward_context
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
 
 from spyre_inference.custom_ops.utils import convert
@@ -108,6 +109,41 @@ class SpyreDFlashSpeculator(DFlashSpeculator):
     def capture(self) -> None:
         pass
 
+    def draft_logits_spec(self, vllm_config: VllmConfig) -> tuple[torch.dtype, float]:
+        # The proposal is a top-C shortlist scattered into a full-vocabulary row with
+        # zero mass elsewhere, and fp32 matches the host logits the verifier reads.
+        return torch.float32, -float("inf")
+
+    def supports_batch_sharded_draft_logits(self) -> bool:
+        # Every rank drafts the replicated batch; the platform rejects the sharded-cache
+        # kernels.
+        return False
+
+    def make_draft_sampler(self):
+        if self.draft_logits is None:
+            return None
+        values = self.draft_logits.values
+        n_spec = self.num_speculative_steps
+
+        def sample(logits, step, num_reqs):
+            idx_map = self.sample_idx_mapping[: num_reqs * n_spec].view(num_reqs, n_spec)
+            pos = self.sample_pos[: num_reqs * n_spec].view(num_reqs, n_spec)
+            # sample_col's first block is 0..N-1, one column per speculative step.
+            return gumbel_sample(
+                logits.to(values.dtype),
+                idx_map[:, step],
+                self.temperature,
+                self.seeds,
+                pos[:, step] - 1,
+                apply_temperature=True,
+                is_drafting=True,
+                logits_cache=values,
+                logits_cache_col=self.sample_col[step],
+                use_fp64=self.use_fp64_gumbel,
+            )
+
+        return sample
+
     def propose(
         self,
         input_batch,
@@ -173,7 +209,9 @@ class SpyreDFlashSpeculator(DFlashSpeculator):
                 positions=convert(self.input_buffers.positions[:num_tokens], self.spyre_device),
             )
 
-    def _generate_draft(self, num_reqs: int, num_tokens_padded: int, *args, **kwargs) -> None:
+    def _generate_draft(
+        self, num_reqs: int, num_tokens_padded: int, *args, sample: bool = True, **kwargs
+    ) -> None:
         # Upstream's eager metadata publishes slots for the real rows only; the padded
         # rows' KV write goes to the null page, so the block graph keeps its width.
         num_tokens = num_reqs * self.num_query_per_req
@@ -187,7 +225,8 @@ class SpyreDFlashSpeculator(DFlashSpeculator):
         hidden = self._run_model(num_tokens_padded, *args, **kwargs)
         block = self.num_query_per_req
         anchors = self.input_buffers.input_ids[:num_tokens_padded:block].to(torch.int64)
-        proposals = self.model.propose_block(hidden, anchors)
+        sampler = self.make_draft_sampler() if sample else None
+        proposals = self.model.propose_block(hidden, anchors, num_reqs=num_reqs, sampler=sampler)
         self.draft_tokens[:num_reqs] = torch.tensor(proposals[:num_reqs])
 
     def warm_draft_batches(self) -> None:
@@ -203,5 +242,5 @@ class SpyreDFlashSpeculator(DFlashSpeculator):
             self.input_buffers.input_ids[:num_tokens] = self.parallel_drafting_token_id
             self.input_buffers.input_ids[:num_tokens:block] = 0
             self.input_buffers.positions[:num_tokens] = torch.arange(block).repeat(reqs)
-            self._generate_draft(reqs, num_tokens, None, {}, None)
+            self._generate_draft(reqs, num_tokens, None, {}, None, sample=False)
         self.draft_tokens.zero_()

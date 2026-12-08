@@ -137,15 +137,16 @@ Three adaptations worth knowing:
   leaves `process_weights_after_loading` to the plugin). A `CustomOp.register_oot`
   replacement for `UnquantizedFusedMoEMethod` computes the experts in two Spyre forms —
   gathered, which reads only a token's routed experts but lowers one token at a time, and
-  all-expert persistent. Dispatch looks only at the packed token count: up to
-  `SPYRE_MOE_GATHERED_MAX_TOKENS` — a decode batch, or a prompt that buckets that short — the
-  gathered form runs once per token as one `for_each_tile` loop over the tokens, and above it
-  the all-expert form takes the whole batch in one call. The loop's token axis is a declared
-  dimension (torch-spyre's `dynamic=`): the batch is copied into staging buffers reserved at the
-  bound, so every batch size runs one compiled graph, and the result is copied back into the
-  canonical layout the block reads. A batch whose rows are not stick-addressable cannot be
-  staged and takes the all-expert form whatever its size; a single such token is handed to the
-  one-token gathered form whole, so it never needs that.
+  all-expert persistent. Dispatch looks only at the packed token count. A single token runs
+  the one-token gathered form directly, without the staging copies below. A batch of two to
+  `SPYRE_MOE_GATHERED_MAX_TOKENS` tokens — a decode batch, or a prompt that buckets that
+  short — runs the gathered form once per token as one `for_each_tile` loop over the tokens,
+  and above that bound the all-expert form takes the whole batch in one call. The loop's
+  token axis is a declared dimension (torch-spyre's `dynamic=`): the batch is copied into
+  staging buffers reserved at the bound, so every batch size in that range runs one compiled
+  graph, and the result is copied back into the canonical layout the block reads. A batch
+  whose rows are not stick-addressable cannot be staged and takes the all-expert form
+  whatever its size.
   Traced into a compiled block, the all-expert form is one `for_each_tile` loop over the
   experts, one expert per trip on all cores. A model's recipe can run G experts per trip
   (`SpyreMoERecipe.expert_group`, default 1) for the stick-aligned batch sizes in

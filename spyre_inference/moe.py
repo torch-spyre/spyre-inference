@@ -678,9 +678,13 @@ def _gathered_token_loop(
 
 @cache
 def _token_stage(
-    device: torch.device, dtype: torch.dtype, row: tuple[int, ...], max_tokens: int
+    role: str, device: torch.device, dtype: torch.dtype, row: tuple[int, ...], max_tokens: int
 ) -> torch.Tensor:
-    """A buffer whose token axis is declared up to ``max_tokens`` rows, shared by every layer."""
+    """A buffer whose token axis is declared up to ``max_tokens`` rows, shared by every layer.
+
+    ``role`` keeps ``x`` and the logits apart when their row and dtype coincide. A buffer
+    created under ``torch.inference_mode()`` cannot be resized outside it.
+    """
     from torch_spyre._inductor import config as spyre_config
 
     # The floor on a declared minimum guards the linear wrapper's row-count branch, absent here.
@@ -693,12 +697,12 @@ def _token_stage(
 def _gathered_token_batch(
     layer: RoutedExperts, x: torch.Tensor, router_logits: torch.Tensor
 ) -> torch.Tensor:
-    """A batch of up to ``SPYRE_MOE_GATHERED_MAX_TOKENS`` tokens through the token-loop graph."""
+    """A batch of two to ``SPYRE_MOE_GATHERED_MAX_TOKENS`` tokens through the token-loop graph."""
     # Only a declared buffer keeps one layout for every batch size, so the block's rows go there.
     staged = []
-    for t in (x, router_logits):
+    for role, t in (("x", x), ("logits", router_logits)):
         stage = _token_stage(
-            t.device, t.dtype, tuple(t.shape[1:]), envs.SPYRE_MOE_GATHERED_MAX_TOKENS
+            role, t.device, t.dtype, tuple(t.shape[1:]), envs.SPYRE_MOE_GATHERED_MAX_TOKENS
         )
         staged.append(stage.resize_(t.shape).copy_(t))
     # Size-oblivious tracing keeps a single token from specializing the graph.
@@ -709,9 +713,8 @@ def _gathered_token_batch(
 
 
 def _rows_are_stick_addressable(x: torch.Tensor, router_logits: torch.Tensor, stick: int) -> bool:
-    # Staging copies the batch, and a device copy of a view needs a whole-stick offset. Rows that
-    # fail this (e.g. fewer experts than a stick holds) take the one-token gathered region when the
-    # batch is a single token and the all-expert form otherwise.
+    # Staging copies the batch, and a device copy of a view needs a whole-stick offset. A batch
+    # whose rows fail this (e.g. fewer experts than a stick holds) takes the all-expert form.
     return all(
         t.storage_offset() % stick == 0 and t.stride(0) % stick == 0 for t in (x, router_logits)
     )
@@ -1229,16 +1232,18 @@ class SpyreUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
                 group=recipe.experts_per_trip(tokens),
             )
         moe_scope, persistent_scope = _compiler_scopes()
-        # Every batch size up to the bound shares one token-loop graph.
+        if tokens == 0:
+            return x
+        # One token skips the staging copies, and a whole row needs no addressable offset.
+        if tokens == 1:
+            with moe_scope:
+                return _region(layer, "gathered", _gathered)(layer, x, router_logits)
+        # Every batch size from two up to the bound shares one token-loop graph.
         if tokens <= envs.SPYRE_MOE_GATHERED_MAX_TOKENS and _rows_are_stick_addressable(
             x, router_logits, layer.spyre_moe_stick
         ):
             with moe_scope:
                 return _gathered_token_batch(layer, x, router_logits)
-        # A single row is handed to the region whole, so no row needs an addressable offset.
-        if tokens == 1:
-            with moe_scope:
-                return _region(layer, "gathered", _gathered)(layer, x, router_logits)
         with moe_scope:
             recipe = layer.spyre_moe_recipe
             if recipe.routing == "full_softmax":

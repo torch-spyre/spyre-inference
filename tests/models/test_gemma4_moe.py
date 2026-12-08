@@ -504,7 +504,8 @@ def _dispatch_recorder(monkeypatch, fail_on=None):
             calls.append((name, fn.__name__))
             if name == fail_on:
                 raise RuntimeError("region blew up")
-            return torch.zeros(args[1].shape if name == "gathered_tokens" else 1)
+            shape = args[1].shape if name in ("gathered", "gathered_tokens") else 1
+            return torch.zeros(shape)
 
         return run
 
@@ -513,7 +514,7 @@ def _dispatch_recorder(monkeypatch, fail_on=None):
     monkeypatch.setattr(
         moe_module,
         "_token_stage",
-        lambda device, dtype, row, max_tokens: torch.zeros(max_tokens, *row),
+        lambda role, device, dtype, row, max_tokens: torch.zeros(max_tokens, *row),
     )
     monkeypatch.setattr(moe_module, "_compiler_scopes", lambda: (nullcontext(), nullcontext()))
     monkeypatch.setattr(moe_module, "_name_persistent_dims", lambda *args: None)
@@ -547,19 +548,31 @@ def _apply(layer, tokens):
     return method.apply_monolithic(layer, torch.zeros(tokens, HIDDEN), torch.zeros(tokens, EXPERTS))
 
 
-@pytest.mark.parametrize("tokens", [1, 3])
-def test_a_small_batch_uses_the_token_loop(monkeypatch, tokens):
-    """Up to the bound, one token or several, the batch runs the one token-loop graph."""
+@pytest.mark.parametrize(
+    ("tokens", "region"),
+    [(1, ("gathered", "_gathered")), (3, ("gathered_tokens", "_gathered_token_loop"))],
+)
+def test_a_small_batch_takes_a_gathered_form(monkeypatch, tokens, region):
+    """Up to the bound, one token runs the gathered region and a wider batch the token loop."""
     monkeypatch.setenv("SPYRE_MOE_GATHERED_MAX_TOKENS", "4")
     calls, resets = _dispatch_recorder(monkeypatch)
     out = _apply(_dispatch_layer("full_softmax"), tokens=tokens)
-    assert calls == [("gathered_tokens", "_gathered_token_loop")]
-    assert out.shape == (tokens, HIDDEN), "the loop's rows must come back as one batch"
+    assert calls == [region]
+    assert out.shape == (tokens, HIDDEN), "every token's row must come back as one batch"
     assert resets == [], "the gathered form declares no persistent dims to reset"
 
 
+def test_an_empty_batch_returns_without_a_region(monkeypatch):
+    """The regions need at least one row."""
+    calls, resets = _dispatch_recorder(monkeypatch)
+    out = _apply(_dispatch_layer("full_softmax"), tokens=0)
+    assert calls == []
+    assert resets == []
+    assert out.shape == (0, HIDDEN)
+
+
 def test_a_single_token_whose_row_is_not_stick_addressable_takes_the_gathered_form(monkeypatch):
-    """A row narrower than a stick cannot be staged; one such token takes the gathered region."""
+    """A row narrower than a stick cannot be staged, but a single token never stages."""
     calls, resets = _dispatch_recorder(monkeypatch)
     layer = _dispatch_layer("full_softmax")
     layer.spyre_moe_stick = 64
@@ -614,7 +627,7 @@ def test_single_chunk_layout_uses_gathered_dispatch(monkeypatch):
 
     _apply(layer, tokens=1)
 
-    assert calls == [("gathered_tokens", "_gathered_token_loop")]
+    assert calls == [("gathered", "_gathered")]
     assert resets == []
 
 
@@ -978,6 +991,22 @@ def test_token_loop_serves_every_batch_size_with_one_graph(stick_aligned_moe_wei
 
     graphs = _debug_get_cache_entry_list(moe_module._gathered_token_loop.__code__)
     assert len(graphs) == 1, f"the token loop compiled {len(graphs)} graphs for four batch sizes"
+
+
+def test_the_stage_keeps_x_and_the_logits_apart():
+    """The dispatch tests stub the stage out, so only this one sees its cache key."""
+    from spyre_testing_plugin.pytest_plugin import spyre_available
+
+    from spyre_inference.moe import _token_stage
+
+    if not spyre_available():
+        pytest.skip("Spyre device not available")
+
+    device, dtype, row, max_tokens = torch.device("spyre"), torch.float16, (64,), 8
+    x = _token_stage("x", device, dtype, row, max_tokens)
+    logits = _token_stage("logits", device, dtype, row, max_tokens)
+    assert x is not logits, "the logits would overwrite x in a shared stage"
+    assert _token_stage("x", device, dtype, row, max_tokens) is x
 
 
 # 8 and 16: decode beyond the gathered bound; 512: prefill.

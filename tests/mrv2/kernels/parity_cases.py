@@ -32,12 +32,14 @@ from spyre_inference.v1.worker.spyre import kernels
 CASES: dict[str, Callable[[torch.Generator], tuple[Callable[[], Any], dict[str, Any]]]] = {}
 
 
-def case(*kernel_names: str):
-    """Register a case covering ``kernel_names`` (keys of kernels.HOST_KERNELS)."""
+def case(*kernel_names: str, xfail: str | None = None):
+    """Register a case covering ``kernel_names`` (keys of kernels.HOST_KERNELS); ``xfail``,
+    the reason triton-cpu itself can get the case wrong."""
 
     def register(fn):
         CASES[fn.__name__] = fn
         fn.kernels = kernel_names
+        fn.xfail = xfail
         return fn
 
     return register

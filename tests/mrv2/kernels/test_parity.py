@@ -65,7 +65,17 @@ def parity_report(request: pytest.FixtureRequest) -> dict[str, list[str]]:
     return report
 
 
-@pytest.mark.parametrize("name", sorted(parity_cases.CASES))
+@pytest.mark.parametrize(
+    "name",
+    [
+        pytest.param(
+            name,
+            # Not strict: whether triton-cpu gets these wrong depends on the host and on timing.
+            marks=pytest.mark.xfail(reason=fn.xfail, strict=False) if fn.xfail else (),
+        )
+        for name, fn in sorted(parity_cases.CASES.items())
+    ],
+)
 def test_host_kernel_matches_triton(parity_report: dict[str, list[str]], name: str) -> None:
     assert name in parity_report, f"{name} did not run"
     assert not parity_report[name], "\n".join(parity_report[name])

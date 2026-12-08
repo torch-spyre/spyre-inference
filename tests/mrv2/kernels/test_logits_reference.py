@@ -294,6 +294,42 @@ def test_gumbel_sample_noisy(vocab: int) -> None:
             torch.testing.assert_close(local_max[r, b].item(), best, rtol=1e-5, atol=1e-5)
 
 
+def test_gumbel_sample_caches_pre_temperature_logits_and_argmaxes_at_zero() -> None:
+    """The draft sampler's losslessness contract: the cache stores the row before the
+    temperature divide, and a temperature-0 row samples as a plain argmax."""
+    from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
+    from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
+
+    from spyre_inference.v1.worker.spyre import kernels
+
+    vocab, num_steps, max_reqs = 1031, 3, 2
+    logits = _logits(max_reqs, vocab, 20, specials=False)
+    # A tied maximum resolves to the lowest token id, as torch.argmax does.
+    logits[1] = 0.0
+    logits[1, [40, 7]] = 3.0
+    cache = DraftLogitsCache(
+        max_reqs, num_steps, vocab, dtype=torch.float32, fill=NEG_INF, device="cpu"
+    )
+    try:
+        kernels.bind(force_host=True)
+        sampled = gumbel_sample(
+            logits.clone(),
+            torch.arange(max_reqs, dtype=torch.int32),
+            torch.tensor([0.7, 0.0]),
+            torch.tensor([11, 12]),
+            torch.tensor([3, 4]),
+            apply_temperature=True,
+            is_drafting=True,
+            logits_cache=cache.values,
+            logits_cache_col=torch.tensor(1, dtype=torch.int32),
+        )
+    finally:
+        kernels.unbind()
+    _same(cache.values[:, 1], logits)
+    assert torch.isneginf(cache.values[:, [0, 2]]).all()
+    assert int(sampled[1]) == int(logits[1].argmax())
+
+
 # ------------------------------------------------------------------ Philox
 
 PHILOX_M = (0xD2511F53, 0xCD9E8D57)

@@ -2,7 +2,10 @@
 
 Measures the Spyre paged-attention kernel with the torch profiler. Spyre has no
 CUDA-graph equivalent for excluding host overhead, so device time attributed to a
-`record_function` span is the signal.
+`record_function` span is the signal. `--timing wall` switches to synchronized wall
+latency per forward — `perf_counter_ns` between two `torch.spyre.synchronize()`
+fences — which puts dispatch and host work inside the number and needs no profiler
+build.
 
 > **Notation:** `bs=64` / `bs=128` mean **`block_size`**, not batch size.
 
@@ -16,15 +19,30 @@ SPYRE_ATTN_PROFILING=1 .venv/bin/python3 scripts/microbench/spyre_attn_microbenc
 Reports device time for the whole emulated attention layer. `--span` narrows that
 to one scope; see below.
 
-`granite33_8b_e2e_ref.json` reproduces the shapes of one specific end-to-end run,
-as a reference point for checking the harness against it. It declares the shapes
-that run's kernels actually got, not the request lengths it was given: the
-`SPYRE_ATTN_KV_BUCKETS=2048` pin made every step a 16-page kernel, so its four
-prefill chunks — kv 512/1024/1536/1984, query 512/512/512/448 — were all the one
-`q=512, kv=2048` shape, and appear here as a single capture. The run it mirrors:
+### Wall-clock timing
 
 ```bash
-LAYOUT_SOLVER=greedy SPYRE_NUM_CPUS=8 SPYRE_ATTN_KV_BUCKETS=2048 \
+.venv/bin/python3 scripts/microbench/spyre_attn_microbench.py --timing wall \
+    --config scripts/microbench/configs/granite33_8b_bs128_decode.json
+```
+
+`ms`/`min_ms`/`max_ms` become synchronized wall latency per forward; the
+profiler-only columns (`device_time_memory_us`, `memory_share_pct`,
+`kernels_attributed`) are empty and the kernel-attribution check is skipped.
+`--threads` defaults to 1 under profiler (device time is thread-insensitive, so
+fewer threads means less host jitter) and 8 under wall, where host work is inside
+the measured interval; the applied value is recorded in the `threads` column.
+
+`granite33_8b_e2e_ref.json` reproduces the shapes of one specific end-to-end run,
+as a reference point for checking the harness against it. It declares the shapes
+that run's kernels actually got, not the request lengths it was given: its KV buckets,
+pinned to 2048 (a setting since removed with the KV ladder), made every step a 16-page
+kernel, so its four prefill chunks — kv 512/1024/1536/1984, query 512/512/512/448 —
+were all the one `q=512, kv=2048` shape, and appear here as a single capture. Rerun
+today, each chunk walks its own page count. The run it mirrors:
+
+```bash
+LAYOUT_SOLVER=greedy SPYRE_NUM_CPUS=8 \
 uv run --no-sync vllm bench latency \
     --model ibm-granite/granite-3.3-8b-instruct \
     --input-len 1984 --output-len 64 --batch-size 4 \
@@ -36,8 +54,8 @@ uv run --no-sync vllm bench latency \
 ```
 
 Add `SPYRE_ATTN_PROFILING=1` to label the `spyre_attn::*` spans in that trace;
-`SPYRE_BATCHED_DECODE=1` is the default; the batched decode path also depends on
-layout, compilation, bucket coverage and allocated KV-cache pages.
+the batched decode path depends on compilation, bucket coverage and allocated KV-cache
+pages.
 
 ### Which scope to measure
 
@@ -87,8 +105,10 @@ kernel. Treat it as a bound, not as production's KV-write cost.
 
 A config declares `(query_lens, seq_lens)` and the kernel runs those lengths. The
 bucket lattice is not a second knob: `derive_lattice` builds it from the shape list
-so that every declared length is its own bucket and the real
-`SpyreAttentionMetadataBuilder`'s round-up is the identity. `max_model_len` and
+so that every declared query length and batch size is its own bucket and the real
+`SpyreAttentionMetadataBuilder`'s round-up is the identity. Page counts have no
+buckets: each sequence walks its own, rounded only onto the page range (up to two
+pages, and for a prefill to a multiple of 8). `max_model_len` and
 `max_num_seqs` are the tops of those ladders, so they are derived too.
 `max_num_batched_tokens` comes from `--max-num-batched-tokens` instead (default 512,
 the platform's default prefill bucket): `staging_rows` is it plus one, and those
@@ -96,12 +116,11 @@ buffers are the kernel's query and output arguments, so deriving it from a
 decode-only shape list would narrow the gather the kernel runs.
 A config that sets any of the three, or the old `attn_*_buckets` keys, is rejected.
 
-Padding has not gone away — it is now something you ask for. The kernel specialises
-on `(num_blocks, padded_query_len)`, so **to measure what a deployment's coarser
-ladder does to a length, declare the padded length**: a `q=512, kv=512` chunk under
-`SPYRE_ATTN_KV_BUCKETS=2048` is a 16-page kernel, so declare `kv=2048`. The mask
-differs (fewer valid positions) but the shape, and so the cost, is the one
-production runs.
+Query padding has not gone away — it is now something you ask for. The kernel
+specialises on `padded_query_len`, so **to measure what a deployment's coarser query
+buckets do to a length, declare the padded length**: a `q=300` chunk under the default
+512 step is a `q=512` kernel, so declare `q=512`. The mask differs (fewer valid
+positions) but the shape, and so the cost, is the one production runs.
 
 Either way the realized shape is recorded per row, read back from the built metadata
 rather than assumed: `num_kv_blocks_iterated` and `padded_query_len` are what the
@@ -127,15 +146,11 @@ is reported as a row with `error` set rather than an assertion mid-sweep.
 
 ### Batched decode
 
-The batched decode kernel needs the `batched_decode_compiled` variant, which sets
-`SPYRE_BATCHED_DECODE` for the process (so it cannot be mixed with a per-seq
-variant in one run). Even one decode sequence can use it, provided the build is
-compiled, the sequence/blocks bucket pair resolves, and the padded sequence count
-times blocks per chunk is strictly less than the allocated KV-cache page count. Under
-the default tiled walk the kernel is
-reached on the head-major layout only, which is `--attn-kv-layout`'s default; pairing
-the batched variant with `token_major` is refused up front rather than measured as a
-silent per-seq fallback.
+Every decode row runs the batched decode kernel, whichever variant is measured; the
+`batched_decode_compiled` variant additionally flags a run where it did not. Even one
+decode sequence uses it, provided the build is compiled, the sequence/blocks bucket
+pair resolves, and the padded sequence count times blocks per chunk is strictly less
+than the allocated KV-cache page count.
 
 The batch axis is bucketed like the other two — one bucket per captured batch size,
 so each of `granite33_8b_batched_decode.json`'s 4/8/16/32 captures dispatches to its
@@ -153,6 +168,10 @@ Device events only appear if torch-spyre was built with `USE_SPYRE_PROFILER=1`
 ```bash
 ldd .venv/lib/python3.12/site-packages/torch_spyre/_C.so | grep libaiupti
 ```
+
+`--timing wall` needs the opposite build: the AIUPTI instrumentation would land
+inside the measured interval and inflate it. The runner checks the wheel with
+`ldd` and refuses the mismatched build in either direction.
 
 The runner's startup guard aborts when the probe profile has no device events
 rather than reporting plausible-looking zeros.
@@ -194,11 +213,11 @@ Give one form or the other, not both.
 Tab-separated, written after every measurement (a crash keeps what completed) plus
 a `_final.csv`.
 
-`ms`/`min_ms`/`max_ms` are **device time, not wall clock** — median/min/max over
-`--iterations` separate profiled windows, so they are not comparable to GPU
-wall-clock numbers. Spyre-specific columns: `device_time_memory_us` and
+`ms`/`min_ms`/`max_ms` are **device time, not wall clock** (under `--timing wall`,
+synchronized wall latency per forward) — median/min/max over `--iterations` separate
+profiled windows, so they are not comparable to GPU wall-clock numbers. Spyre-specific columns: `device_time_memory_us` and
 `memory_share_pct` (memcpy/memset/restickify/d2d-copy share), `cpu_time_ms`,
-`fallback_clean`, `num_outliers`, `span`, `kv_layout`, `kv_write`,
+`fallback_clean`, `num_outliers`, `span`, `kv_write`,
 `attn_path`, `num_decode_seqs`, `padded_num_seqs`, `decode_uniformity`,
 `blocks_per_chunk`, `kernels_attributed`, `kernels_expected`, `late_compile`,
 `num_kv_blocks_iterated`, `padded_query_len`.
@@ -285,8 +304,8 @@ windows, i.e. whether an Inductor compile landed inside a measurement.
 - `block_size` 128 is what you get in practice: `platform.py` sets it whenever the user
   does not pass one; a user-supplied value is rounded up to a multiple of 64, then the
   result must be a power of two.
-- Compiled and eager variants need separate runs, as do batched and per-seq decode
-  variants — both are fixed per process.
+- Compiled and eager variants need separate runs: the compilation mode is fixed per
+  process.
 - The kernel specializes per `(num_blocks, aligned_max_query_len)`, so a sweep
   legitimately triggers many recompiles; the dynamo recompile limit is raised to
   4096. Warmup runs before the profiled windows so no compile lands inside a

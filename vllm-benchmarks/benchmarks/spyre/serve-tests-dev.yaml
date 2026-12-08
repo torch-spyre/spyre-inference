@@ -15,8 +15,8 @@
 # make perf-tests resolves SPYRE_AIOPS_DATASET / SPYRE_CICS_DATASET /
 # SPYRE_ALL_SEQUENCES_DATASET from cache, fetching missing/corrupt traces and
 # preserving existing-file overrides. FETCH_BENCH_DATA=0 bypasses resolution.
-# Unset vars fall back to benchmark-host paths; a selected entry whose file is
-# absent fails rather than being skipped.
+# Unset vars default to their location under SPYRE_BENCH_DATA_DIR; a selected
+# entry whose file is absent fails rather than being skipped.
 #
 # The trailing suffix names the trace an entry replays. Each one needs a
 # max-model-len that fits its requests, since longer ones are rejected: the
@@ -26,7 +26,6 @@
 defaults:
   server_health_timeout: 1800
   environment_variables:
-    VLLM_CPU_KVCACHE_SPACE: 64
     DTLOG_LEVEL: error
   server_parameters:
     load-format: auto
@@ -104,6 +103,7 @@ tests:
       num-prompts: 50
 
   - test_name: serve_gemma4-26b-a4b_tp1_cics
+    server_health_timeout: 3600
     server_parameters:
       model: google/gemma-4-26B-A4B
       tensor-parallel-size: 1

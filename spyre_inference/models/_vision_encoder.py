@@ -70,6 +70,20 @@ class VisionBuffer:
     dtype: torch.dtype = torch.float16
 
 
+@dataclass
+class VisionEncodeState:
+    """One packed batch part-way through the encoder, its activations left on the card.
+
+    ``done`` blocks have run; ``hidden`` holds the ``vision_taps`` states reached so far.
+    """
+
+    x: torch.Tensor
+    block_kwargs: dict[str, Any]
+    wanted: frozenset[int]
+    hidden: dict[int, torch.Tensor]
+    done: int = 0
+
+
 class GatherTable(nn.Module):
     """A ``[rows, width]`` lookup table that a vision graph gathers rows from by index.
 
@@ -109,7 +123,7 @@ def offset_major(t: torch.Tensor, merge: int) -> torch.Tensor:
 
 
 # Half of fp16's most negative value: a full `finfo.min` saturates to -inf and NaNs SDPA.
-_MASK_MIN = torch.finfo(torch.float16).min / 2
+MASK_MIN = torch.finfo(torch.float16).min / 2
 # Most items per call with `segment_buffer`: the one-hot is a stick wide, its last column padding.
 SEGMENT_ITEMS = STICK - 1
 
@@ -127,7 +141,7 @@ def segment_mask(segments: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
     """Additive `[1, 1, P, P]` mask keeping each patch to its own item."""
     # A matmul: Spyre cannot lay out a column-minus-row broadcast.
     segments = segments.to(dtype)
-    return ((1.0 - torch.matmul(segments, segments.t())) * _MASK_MIN)[None, None]
+    return ((1.0 - torch.matmul(segments, segments.t())) * MASK_MIN)[None, None]
 
 
 class SpyreVisionEncoderMixin:
@@ -199,11 +213,16 @@ class SpyreVisionEncoderMixin:
 
     # Modalities run through the compiled graphs; any other goes to upstream's embed_multimodal.
     vision_modalities: ClassVar[tuple[str, ...]] = ("image",)
+    # The mm_kwargs key vision_inputs reads an item's pixels from.
+    vision_pixels_key: ClassVar[str] = "pixel_values"
     # Hidden states passed to vision_project: 0 is vision_embed's output, i is layer i's,
     # negative indices count from the last layer.
     vision_taps: ClassVar[tuple[int, ...]] = ()
     # Most items one encoder call can carry, when the layout bounds it (e.g. a one-hot width).
     vision_max_items_per_call: ClassVar[int | None] = None
+    # Limit items per call by budget tokens and vision_max_items_per_call (then required)
+    # instead of upstream's smallest budget, e.g. for a tower with one token per image.
+    vision_items_limited_by_tokens: ClassVar[bool] = False
 
     @property
     def vision_pad_groups(self) -> int:
@@ -245,11 +264,20 @@ class SpyreVisionEncoderMixin:
         """
         return torch.where(mask, image, text)
 
+    def vision_embed_text(
+        self, input_ids: torch.Tensor, is_multimodal: torch.Tensor | None
+    ) -> torch.Tensor:
+        """The prompt's ``[T, H]`` text embedding: upstream's, with no image tokens."""
+        return super().embed_input_ids(input_ids, (), is_multimodal=is_multimodal)
+
     # --- 3. Used by the runner ---
 
     # Image tokens of the largest item: set by the runner from upstream's processor budget before
     # the manager is built, and read by get_encoder_cudagraph_budget_range.
     max_tokens_per_item: int
+    # Most items of the vision modalities in one engine step, set by the runner alongside: for a
+    # budget range that covers a step rather than an item (e.g. one token per image).
+    max_items_per_step: int
 
     def compile_vision_graphs(self) -> None:
         """Compile ``vision_embed``, every layer, ``vision_project`` and ``vision_merge`` with
@@ -287,8 +315,17 @@ class SpyreVisionEncoderMixin:
 
         Overridable: a model whose processor does not count in image tokens out of the encoder
         (e.g. it adds newline tokens) returns its largest item's encoder tokens as the maximum.
+
+        Capped at ``max_model_len``: an item's encoder tokens are among its prompt's, so a
+        larger item is rejected before it reaches the encoder and its budgets are unreachable.
         """
-        return self.vision_patch_multiple // self.patches_per_token, self.max_tokens_per_item
+        largest = min(self.max_tokens_per_item, vllm_config.model_config.max_model_len)
+        return self.vision_patch_multiple // self.patches_per_token, largest
+
+    @property
+    def vision_pack_tokens(self) -> int | None:
+        """Most tokens one call packs from several items; ``None`` packs as upstream does."""
+        return None
 
     def prepare_encoder_cudagraph_capture_inputs(
         self,
@@ -328,29 +365,44 @@ class SpyreVisionEncoderMixin:
     def encoder_cudagraph_forward(
         self, inputs: dict[str, torch.Tensor], path: str = "default"
     ) -> torch.Tensor:
-        """Run the three graphs on padded device buffers and return the output on the host.
+        """Run the three graphs on padded device buffers and return the output on the host."""
+        return self.vision_finish(self.vision_start(inputs))
 
-        One copy to the host here: device views at offsets off the stick read as offset 0
-        (torch-spyre#3770), and the embedding merge runs on the host anyway.
-        """
+    # --- 5. The encoder in resumable pieces, for spreading one item over engine steps ---
+
+    def vision_start(self, inputs: dict[str, torch.Tensor]) -> VisionEncodeState:
+        """Graph 1 on padded device buffers; the blocks have not run yet."""
         embed = getattr(self, "_spyre_vision_embed", self.vision_embed)
-        project = getattr(self, "_spyre_vision_project", self.vision_project)
-        blocks = self.vision_blocks()
-        depth = len(blocks) + 1
+        depth = len(self.vision_blocks()) + 1
         if any(not -depth <= t < depth for t in self.vision_taps):
             raise ValueError(
                 f"vision_taps {self.vision_taps} is out of range for {depth} hidden states"
             )
-        wanted = {t % depth for t in self.vision_taps}
-
+        wanted = frozenset(t % depth for t in self.vision_taps)
         x, block_kwargs = embed(inputs)
-        hidden = {0: x} if 0 in wanted else {}
-        for i, block in enumerate(blocks, start=1):
-            x = self.vision_call_block(block, x, block_kwargs)
-            if i in wanted:
-                hidden[i] = x
-        taps = [hidden[t % depth] for t in self.vision_taps]
-        return convert(project(x, taps), device="cpu")
+        return VisionEncodeState(x, block_kwargs, wanted, {0: x} if 0 in wanted else {})
+
+    def vision_advance(self, state: VisionEncodeState, num_blocks: int | None = None) -> None:
+        """Run up to ``num_blocks`` more blocks, all the remaining ones if ``None``."""
+        blocks = self.vision_blocks()
+        stop = len(blocks) if num_blocks is None else min(len(blocks), state.done + num_blocks)
+        for i in range(state.done, stop):
+            state.x = self.vision_call_block(blocks[i], state.x, state.block_kwargs)
+            if i + 1 in state.wanted:
+                state.hidden[i + 1] = state.x
+        state.done = stop
+
+    def vision_finish(self, state: VisionEncodeState) -> torch.Tensor:
+        """Run any remaining blocks, then graph 3, and return the output on the host.
+
+        One copy to the host here: device views at offsets off the stick read as offset 0
+        (torch-spyre#3770), and the embedding merge runs on the host anyway.
+        """
+        self.vision_advance(state)
+        project = getattr(self, "_spyre_vision_project", self.vision_project)
+        depth = len(self.vision_blocks()) + 1
+        taps = [state.hidden[t % depth] for t in self.vision_taps]
+        return convert(project(state.x, taps), device="cpu")
 
     def encoder_eager_forward(
         self, mm_kwargs: dict[str, Any], path: str = "default"
@@ -403,9 +455,7 @@ class SpyreVisionEncoderMixin:
             batch = (
                 kwargs
                 if len(indices) == len(tokens)
-                else self.select_encoder_cudagraph_items(  # ty: ignore[unresolved-attribute]
-                    kwargs, indices
-                )
+                else self.select_encoder_cudagraph_items(kwargs, indices)
             )
             output = self.encoder_eager_forward(batch)
             self.postprocess_encoder_output(
@@ -427,9 +477,7 @@ class SpyreVisionEncoderMixin:
         image tokens arrive on the host: they are placed there at the bucketed ``[T, H]``, so
         the card sees one shape per token bucket whatever the image token count.
         """
-        text = super().embed_input_ids(  # ty: ignore[unresolved-attribute]
-            input_ids, (), is_multimodal=is_multimodal
-        )
+        text = self.vision_embed_text(input_ids, is_multimodal)
         if multimodal_embeddings is None or len(multimodal_embeddings) == 0:
             return text
         assert is_multimodal is not None, "image tokens need is_multimodal"

@@ -173,6 +173,16 @@ def metrics(runs: list[dict]) -> list[dict]:
     return out
 
 
+def charts_js(data: dict) -> str:
+    """JSON for the inline <script>, with `</` escaped so a label can't close it.
+
+    json.dumps leaves `</` intact, so a label carrying a closing-script tag
+    would break out of the script element. Labels come from branch names and
+    commit subjects, which a fork-PR author controls.
+    """
+    return json.dumps(data).replace("</", "<\\/")
+
+
 def chart_data(ms: list[dict], plain: dict, ids: list[str]) -> list[dict]:
     return [
         {
@@ -360,8 +370,10 @@ def auto_checks(runs: list[dict]) -> list[str]:
     main = env.get("spyre-inference-main") or {}
     if main.get("commit") and main.get("github_main") == main["commit"]:
         out.append(f"main was GitHub's main ({main['commit'][:8]}) when the run started.")
-    if not any("libaiupti" in f["message"] for f in env.get("findings", [])):
-        out.append("torch-spyre's _C.so does not link the profiler (libaiupti).")
+    linked = any("libaiupti" in f["message"] for f in env.get("findings", []))
+    out.append(
+        f"torch-spyre's _C.so {'links' if linked else 'does not link'} the profiler (libaiupti)."
+    )
     if threads := sorted({(r["threads"], r.get("workers", 1)) for r in vllm if r.get("threads")}):
         out.append(
             "vLLM threads per run: "
@@ -672,7 +684,7 @@ def page(top: Path, narrative: dict) -> str:
 </div>
 <div id="tip" hidden></div>
 <script>
-var CHARTS = {json.dumps(data)};
+var CHARTS = {charts_js(data)};
 {js}
 </script>
 </body>

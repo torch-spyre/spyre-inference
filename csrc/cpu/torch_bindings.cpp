@@ -15,24 +15,27 @@
 // Portions adapted from vLLM (https://github.com/vllm-project/vllm),
 // Copyright contributors to the vLLM project, Apache-2.0.
 
-#include "core/registration.h"
-
 #include <torch/all.h>
 #include <torch/library.h>
 
-torch::Tensor fused_gumbel_argmax(const torch::Tensor& logits,
-                                  const torch::Tensor& seeds);
+#include "core/registration.h"
 
-torch::Tensor greedy_argmax(const torch::Tensor& logits);
+void cpu_topp_sampling(torch::Tensor& logits, const torch::Tensor& p);
+void cpu_topk_sampling(torch::Tensor& logits, const torch::Tensor& k);
+void cpu_topk_topp_sampling(torch::Tensor& logits, const torch::Tensor& k,
+                            const torch::Tensor& p);
 
 // A fixed namespace rather than TORCH_EXTENSION_NAME: every ISA variant
 // registers the same ops, and `_spyre_C` cannot collide with a vLLM `_C` build.
 TORCH_LIBRARY(_spyre_C, ops) {
-  ops.def("fused_gumbel_argmax(Tensor logits, Tensor seeds) -> Tensor");
-  ops.impl("fused_gumbel_argmax", torch::kCPU, &fused_gumbel_argmax);
-
-  ops.def("greedy_argmax(Tensor logits) -> Tensor");
-  ops.impl("greedy_argmax", torch::kCPU, &greedy_argmax);
+  // Top-k / top-p logit filters; mask in place to -inf.
+  ops.def("cpu_topp_sampling(Tensor(a!) logits, Tensor p) -> ()");
+  ops.impl("cpu_topp_sampling", torch::kCPU, &cpu_topp_sampling);
+  ops.def("cpu_topk_sampling(Tensor(a!) logits, Tensor k) -> ()");
+  ops.impl("cpu_topk_sampling", torch::kCPU, &cpu_topk_sampling);
+  ops.def(
+      "cpu_topk_topp_sampling(Tensor(a!) logits, Tensor k, Tensor p) -> ()");
+  ops.impl("cpu_topk_topp_sampling", torch::kCPU, &cpu_topk_topp_sampling);
 }
 
 REGISTER_EXTENSION(TORCH_EXTENSION_NAME)

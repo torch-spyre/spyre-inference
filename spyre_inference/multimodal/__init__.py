@@ -12,24 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Per-architecture workarounds for multimodal models on Spyre.
+"""Load-time checks for multimodal models on Spyre.
 
-One module per architecture, each exposing `apply(model, device)`. These monkeypatch
-upstream vLLM model code, unlike `custom_ops/`, which registers out-of-tree
-implementations by layer class. Architectures migrated to a registered subclass on
-`models._vision_encoder.SpyreVisionEncoderMixin` (native Pixtral, Gemma 4) are not patched
-here.
+Towers on `models._vision_encoder.SpyreVisionEncoderMixin` are adapted by their model subclass.
 """
 
 import torch
 from vllm.model_executor.models.utils import StageMissingLayer
-
-from . import (
-    blip2,
-    clip,
-    granite4_vision,
-    siglip,
-)
 
 
 def _tower(model: torch.nn.Module, *names: str) -> torch.nn.Module | None:
@@ -43,15 +32,10 @@ def _tower(model: torch.nn.Module, *names: str) -> torch.nn.Module | None:
     return None
 
 
-def apply_multimodal_patches(model: torch.nn.Module, device: torch.device) -> None:
-    """Apply every Spyre workaround the loaded model's vision path needs.
-
-    A no-op for text-only models. Call after weights are on the device but before
-    compile, which wraps modules in `OptimizedModule` and breaks traversal.
-    """
+def check_multimodal_towers(model: torch.nn.Module) -> None:
+    """Reject a vision tower that only runs on Spyre under its registered subclass."""
     from spyre_inference.models._vision_encoder import SpyreVisionEncoderMixin
 
-    # Adapted by their registered architecture subclass, not by patches.
     if isinstance(model, SpyreVisionEncoderMixin):
         return
 
@@ -67,20 +51,3 @@ def apply_multimodal_patches(model: torch.nn.Module, device: torch.device) -> No
                 f"{type(model).__name__}: the Gemma 4 vision tower runs on Spyre only under "
                 "Gemma4ForConditionalGeneration."
             )
-        if tower_cls == "SiglipVisionModel":
-            # Granite4Vision uses a SigLIP tower. All three patches are
-            # needed together and none apply to any other architecture.
-            siglip.apply(model, device)
-            granite4_vision.apply(model, device)
-            blip2.apply(model, device)
-
-    # CLIPEmbeddingModel: text_model/vision_model, not vision_encoder/vision_tower.
-    # Gated on model_type, not just attribute presence: other architectures (e.g.
-    # BLIP-2) also set `vision_model`, and clip.apply() assumes CLIP's specific
-    # LayerNorm-based boundary norms.
-    hf_config = getattr(model, "config", None)
-    if (
-        getattr(hf_config, "model_type", None) == "clip"
-        and _tower(model, "vision_model") is not None
-    ):
-        clip.apply(model, device)

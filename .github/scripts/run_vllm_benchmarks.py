@@ -20,22 +20,32 @@ and executes them.
 """
 
 import contextlib
+import datetime
+import importlib.util
 import json
 import logging
 import os
 import platform
 import re
 import shlex
+import shutil
 import signal
 import string
 import subprocess
 import sys
 import time
 import urllib.request
+import xml.etree.ElementTree as ET
 from argparse import ArgumentParser
+from dataclasses import dataclass
 from pathlib import Path
 
 import yaml
+
+# The sibling scripts are not a package, and PYTHONSAFEPATH=1 (set by vllm-bench-serve's
+# run_leg.sh) keeps this script's directory off sys.path.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from resource_sampler import ContainerSampler, write_resource_metrics  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
 log = logging.getLogger(__name__)
@@ -43,25 +53,21 @@ log = logging.getLogger(__name__)
 # Valid environment variable name pattern
 ENV_VAR_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z_0-9]*$")
 
-# Fallbacks for the dataset env vars the configs reference, matching the layout
-# on the Spyre benchmark hosts.
-DATASET_PATH_DEFAULTS = {
-    "SPYRE_AIOPS_DATASET": (
-        "/models/online_benchmarking_data_reordered/"
-        "aiops_results_2025.11.03_e2ee1b0_correct_order.jsonl"
-    ),
-    "SPYRE_CICS_DATASET": (
-        "/models/online_benchmarking_data_reordered/"
-        "cics_results_2025.11.03_e2ee1b0_correct_order.jsonl"
-    ),
-    "SPYRE_ALL_SEQUENCES_DATASET": (
-        "/models/online_benchmarking_data_reordered/"
-        "all_sequences_2025.11.03_e2ee1b0_correct_order.jsonl"
-    ),
-    "SPYRE_VISION_DATASET": (
-        "/models/online_benchmarking_data_reordered/wdu_combined_article_payload_fixed.jsonl"
-    ),
-}
+# The scripts are not a package, so load the fetcher by path.
+_FETCH_SCRIPT = Path(__file__).resolve().parent / "fetch_bench_datasets.py"
+_fetch_spec = importlib.util.spec_from_file_location("fetch_bench_datasets", _FETCH_SCRIPT)
+assert _fetch_spec and _fetch_spec.loader
+fetch_bench_datasets = importlib.util.module_from_spec(_fetch_spec)
+_fetch_spec.loader.exec_module(fetch_bench_datasets)
+
+
+def _dataset_path_defaults() -> dict[str, str]:
+    cache = fetch_bench_datasets.cache_dir()
+    defaults = {
+        var: str(cache / spec["path"]) for var, spec in fetch_bench_datasets.ARTIFACTS.items()
+    }
+    defaults.update(fetch_bench_datasets.archive_defaults(cache))
+    return defaults
 
 
 def parse_args():
@@ -121,6 +127,17 @@ def parse_args():
         "or e.g. 'dev' for <type>-tests-dev.yaml; a bench type with no file "
         "for the suite is skipped, and a suite with no file at all is an error",
     )
+    parser.add_argument(
+        "--junit-xml",
+        type=str,
+        default="",
+        help="write one JUnit testcase per benchmark run to this file (empty = none)",
+    )
+    parser.add_argument(
+        "--list-legs",
+        action="store_true",
+        help="print the CI legs, one per selected (model, tp), as JSON and run nothing",
+    )
     return parser.parse_args()
 
 
@@ -155,8 +172,17 @@ def _resolve_dataset_path(config: dict) -> None:
     path = parameters.get("dataset-path")
     if not path:
         return
-    env = {**DATASET_PATH_DEFAULTS, **os.environ}
+    env = {**_dataset_path_defaults(), **os.environ}
     parameters["dataset-path"] = string.Template(str(path)).safe_substitute(env)
+
+
+def _resolve_server_parameters(config: dict) -> None:
+    """Expand env vars in server_parameters: the server starts without a shell,
+    so `allowed-local-media-path: ${VAR}` would reach vllm serve as a literal."""
+    env = {**_dataset_path_defaults(), **os.environ}
+    for key, value in (config.get("server_parameters") or {}).items():
+        if isinstance(value, str) and "$" in value:
+            config["server_parameters"][key] = string.Template(value).safe_substitute(env)
 
 
 def _missing_dataset(config: dict) -> str | None:
@@ -164,6 +190,10 @@ def _missing_dataset(config: dict) -> str | None:
     path = config.get("parameters", {}).get("dataset-path")
     if path and not Path(path).exists():
         return str(path)
+    # A missing media dir fails every image request, like an absent trace.
+    media = config.get("server_parameters", {}).get("allowed-local-media-path")
+    if media and not Path(media).is_dir():
+        return str(media)
     return None
 
 
@@ -190,20 +220,24 @@ def _select_configs(configs: list, models: set[str], tps: set[int]) -> list:
         if tps and tp not in tps:
             log.info("Skipping %s (tp %d not selected)", config.get("test_name"), tp)
             continue
+        raw_path = str(config.get("parameters", {}).get("dataset-path", ""))
         _resolve_dataset_path(config)
+        _resolve_server_parameters(config)
         missing = _missing_dataset(config)
         if missing:
-            missing_datasets.append((config.get("test_name"), missing))
+            missing_datasets.append((config.get("test_name"), missing, raw_path))
             continue
         selected.append(config)
 
     if missing_datasets:
-        for test_name, path in missing_datasets:
+        dataset_vars = set()
+        for test_name, path, raw_path in missing_datasets:
             log.error("%s needs dataset %s, which is not present on this host", test_name, path)
+            dataset_vars.update(string.Template(raw_path).get_identifiers())
         log.error(
-            "Point SPYRE_AIOPS_DATASET / SPYRE_CICS_DATASET / SPYRE_ALL_SEQUENCES_DATASET "
-            "/ SPYRE_VISION_DATASET at this host's copies of the trace files, or mount "
-            "them at the paths above."
+            "Export %s to existing copies of the trace files, or run `make perf-tests` "
+            "with FETCH_BENCH_DATA=1 to fetch them into SPYRE_BENCH_DATA_DIR.",
+            " / ".join(sorted(dataset_vars)) or "the SPYRE_*_DATASET variables",
         )
         sys.exit(2)
     return selected
@@ -212,6 +246,46 @@ def _select_configs(configs: list, models: set[str], tps: set[int]) -> list:
 # Spyre devices are handed out from 0, so TP n takes the first n.
 def _spyre_devices_for_tp(tp: int) -> str:
     return ",".join(str(i) for i in range(tp))
+
+
+_CACHE_CONFIG = Path(__file__).resolve().parents[1] / "cache_config" / "hf_models_and_datasets.yaml"
+
+
+def _pinned_revisions() -> dict[str, str]:
+    """Model -> revision for the models the CI cache holds only at a pinned revision."""
+    try:
+        raw = yaml.safe_load(_CACHE_CONFIG.read_text()) or {}
+    except OSError:
+        return {}
+    entries = (raw.get("public_models") or []) + (raw.get("gated_models") or [])
+    return {
+        e["repo"].lower(): e["revision"]
+        for e in entries
+        if isinstance(e, dict) and e.get("revision")
+    }
+
+
+def _local_snapshot(model: str, revision: str) -> str | None:
+    try:
+        from huggingface_hub import snapshot_download
+
+        return snapshot_download(model, revision=revision, local_files_only=True)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _pin_revision(config: dict, pins: dict[str, str]) -> None:
+    """Run a pinned model at its cached revision: offline, `main` does not resolve for it."""
+    model = _config_model(config)
+    revision = pins.get((model or "").lower())
+    if not model or not revision:
+        return
+    engine = config["server_parameters"] if "server_parameters" in config else config["parameters"]
+    revision = engine.setdefault("revision", revision)
+    # bench serve and throughput load the tokenizer without a revision, so give them the snapshot.
+    snapshot = _local_snapshot(model, revision)
+    if snapshot:
+        config.setdefault("parameters", {}).setdefault("tokenizer", snapshot)
 
 
 def _merge_defaults(defaults: dict, config: dict) -> dict:
@@ -253,6 +327,22 @@ def _derive_config(config: dict) -> None:
         config["parameters"].setdefault("model", server_model)
 
 
+def _safe_test_name(config: dict) -> bool:
+    """`test_name` must be one path-safe segment: it is joined into the
+    results dir for the .json/.cmd/.log/.host_resources files (and the serve
+    variants), so a `/` or `..` would escape it or sprout subdirectories."""
+    name = config.get("test_name")
+    return (
+        isinstance(name, str)
+        and name not in ("", ".", "..")
+        and "/" not in name
+        and "\\" not in name
+        and os.sep not in name
+        and (os.altsep is None or os.altsep not in name)
+        and not name.startswith(".")
+    )
+
+
 def _load_configs(config_file: Path) -> list | None:
     """Read a config file -- a bare list of tests, or a `defaults`/`tests`
     mapping whose tests are merged over `defaults`. None if malformed."""
@@ -273,6 +363,13 @@ def _load_configs(config_file: Path) -> list | None:
         return None
 
     for config in configs:
+        if not _safe_test_name(config):
+            log.error(
+                "test_name %r in %s is not a single path-safe segment",
+                config.get("test_name"),
+                config_file,
+            )
+            return None
         _derive_config(config)
     return configs
 
@@ -306,7 +403,7 @@ def build_env_vars(env_config: dict) -> dict[str, str]:
 def format_command(cmd: list[str], env_vars: dict[str, str]) -> str:
     """Render a command as a copy-pasteable shell line, prefixed by its env vars.
 
-    Only the config's own variables are shown, not the inherited environment.
+    Only `env_vars` are shown, not the inherited environment.
     """
     prefix = " ".join(f"{key}={shlex.quote(value)}" for key, value in sorted(env_vars.items()))
     line = shlex.join(cmd)
@@ -332,6 +429,49 @@ def record_command(cmd: list[str], env_vars: dict[str, str], cmd_file: Path) -> 
 VLLM_CLI = [sys.executable, "-m", "vllm.entrypoints.cli.main"]
 
 
+@dataclass
+class BenchResult:
+    bench_type: str
+    test_name: str
+    model: str
+    seconds: float
+    error: str | None = None
+
+
+def _tail(text: str | None, lines: int = 50) -> str:
+    return "\n".join((text or "").strip().splitlines()[-lines:])
+
+
+def _bench_failure(test_name: str, result: subprocess.CompletedProcess) -> str:
+    """Log a failed `vllm bench` run and return its failure text."""
+    log.error("Test %s failed with exit code %d", test_name, result.returncode)
+    tail = _tail(result.stderr)
+    if tail:
+        log.error("stderr tail:\n%s", tail)
+    return f"exit code {result.returncode}\n{tail}".strip()
+
+
+class _Noop:
+    """No-op stand-in for ContainerSampler when cgroup metrics are unavailable."""
+
+    def stop(self) -> None:
+        pass
+
+    def summary(self, phase: str = "") -> dict:
+        return {}
+
+
+def _make_sampler() -> ContainerSampler:
+    """Construct and start a ContainerSampler, degrading to a no-op on any error."""
+    try:
+        s = ContainerSampler()
+        s.start()
+        return s
+    except Exception:
+        log.warning("cgroup metrics unavailable; host resource sampling disabled")
+        return _Noop()  # type: ignore[return-value]
+
+
 def run_benchmark(
     bench_type: str,
     test_name: str,
@@ -340,8 +480,8 @@ def run_benchmark(
     results_dir: Path,
     spyre_devices: str,
     aiu_world_size: str,
-) -> bool:
-    """Run a single vllm bench command. Returns True on success."""
+) -> str | None:
+    """Run a single vllm bench command. Returns None on success, else the failure text."""
     cmd = [*VLLM_CLI, "bench", bench_type]
     cmd.extend(build_command_args(parameters))
     cmd.extend(["--output-json", str(results_dir / f"{test_name}.json")])
@@ -360,62 +500,163 @@ def run_benchmark(
     log.info("Command: %s", cmd_line)
 
     log_file = results_dir / f"{test_name}.log"
+    sampler = _make_sampler()
     with open(log_file, "w") as lf:
         lf.write(f"# {cmd_line}\n")
         lf.flush()
         result = subprocess.run(cmd, env=env, stdout=lf, stderr=subprocess.PIPE, text=True)
+    sampler.stop()
+    # "total": covers compile + inference in one window, unlike the serve path
+    # which splits compile_host_* from the bare bench-phase host_* metrics.
+    write_resource_metrics(
+        test_name, results_dir, sampler.summary(phase="total"), model=parameters.get("model", "")
+    )
+
     if result.returncode != 0:
-        log.error("Test %s failed with exit code %d", test_name, result.returncode)
-        if result.stderr:
-            stderr_lines = result.stderr.strip().splitlines()[-50:]
-            log.error("stderr tail:\n%s", "\n".join(stderr_lines))
-        return False
+        return _bench_failure(test_name, result)
     log.info("Test %s passed", test_name)
-    return True
+    return None
 
 
-def run_benchmarks_from_file(
-    config_file: Path,
-    bench_type: str,
-    results_dir: Path,
-    spyre_devices: str,
-    aiu_world_size: str,
-    models: set[str],
-    tps: set[int],
-) -> tuple[int, int]:
-    """Run all benchmarks from a config file. Returns (passed, failed) counts."""
-    if not config_file.exists():
-        log.info("No %s config found, skipping", config_file.name)
-        return 0, 0
+# BENCH_SERVE_COMPILE_CACHE: "default" serves once on the compile caches the environment
+# points at; "cold-warm" gives each config a fresh private cache, starts the server once to
+# fill it (the cold start), stops it, and serves on a second start (the warm start).
+COMPILE_CACHE_MODES = ("default", "cold-warm")
+# The worker's line, one per TP worker (SpyreWorkerV2.compile_or_warm_up_model).
+CACHE_LINE = re.compile(
+    r"Compile cache: fxgraph (\d+) hit (\d+) miss, aotautograd (\d+) hit (\d+) miss,"
+    r" spyre kernel (\d+) hit (\d+) miss"
+)
+CACHE_LAYERS = ("fxgraph", "aotautograd", "spyre_kernel")
+# The subdirectory of TORCHINDUCTOR_CACHE_DIR each layer writes to. The rest of it is
+# output code; VLLM_CACHE_ROOT is counted apart.
+CENSUS_DIRS = {
+    "spyre_kernel": "inductor-spyre-cache",
+    "fxgraph": "fxgraph",
+    "aotautograd": "aotautograd",
+}
 
-    configs = _load_configs(config_file)
-    if configs is None:
-        return 0, 1
 
-    configs = _select_configs(configs, models, tps)
+def parse_cache_counts(log_text: str) -> dict[str, int] | None:
+    """`{layer}_hits` / `{layer}_misses` from the worker's line, max across TP workers."""
+    matches = CACHE_LINE.findall(log_text)
+    if not matches:
+        return None
+    counts = {}
+    for i, layer in enumerate(CACHE_LAYERS):
+        counts[f"{layer}_hits"] = max(int(m[2 * i]) for m in matches)
+        counts[f"{layer}_misses"] = max(int(m[2 * i + 1]) for m in matches)
+    return counts
 
-    passed = 0
-    failed = 0
-    for config in configs:
-        test_name = config.get("test_name", "unknown")
-        parameters = config.get("parameters", {})
-        env_config = config.get("environment_variables", {})
 
-        success = run_benchmark(
-            bench_type=bench_type,
-            test_name=test_name,
-            parameters=parameters,
-            env_config=env_config,
-            results_dir=results_dir,
-            spyre_devices=spyre_devices,
-            aiu_world_size=aiu_world_size,
+def cache_state(counts: dict[str, int] | None) -> str:
+    """warm (no miss), cold (no hit), partial (both), or unknown without the line or
+    with no cache lookup at all."""
+    if counts is None:
+        return "unknown"
+    hits = sum(counts[f"{layer}_hits"] for layer in CACHE_LAYERS)
+    misses = sum(counts[f"{layer}_misses"] for layer in CACHE_LAYERS)
+    if not hits and not misses:
+        return "unknown"
+    if not misses:
+        return "warm"
+    return "cold" if not hits else "partial"
+
+
+def cache_census(cache_root: Path) -> dict[str, int]:
+    """Files per layer of a private cache laid out by `_private_cache_env`."""
+
+    def files(path: Path) -> int:
+        return sum(1 for p in path.rglob("*") if p.is_file()) if path.is_dir() else 0
+
+    inductor = cache_root / "inductor"
+    census = {layer: files(inductor / sub) for layer, sub in CENSUS_DIRS.items()}
+    census["output_code"] = files(inductor) - sum(census.values())
+    census["vllm"] = files(cache_root / "vllm")
+    return census
+
+
+def _private_cache_env(cache_root: Path) -> dict[str, str]:
+    # The Spyre kernel cache lives in TORCHINDUCTOR_CACHE_DIR/inductor-spyre-cache.
+    return {
+        "TORCHINDUCTOR_CACHE_DIR": str(cache_root / "inductor"),
+        "VLLM_CACHE_ROOT": str(cache_root / "vllm"),
+        "SPYRE_KERNEL_CACHE": "1",
+    }
+
+
+def _kill_server(proc: subprocess.Popen) -> None:
+    """Kill the server and its entire process group, and wait for the group to exit."""
+    with contextlib.suppress(OSError):
+        os.killpg(proc.pid, signal.SIGTERM)
+    try:
+        proc.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        with contextlib.suppress(OSError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait()
+    # The engine and worker processes can outlive the API server and still hold the cards
+    # and the port, so the next start would race them.
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        try:
+            os.killpg(proc.pid, 0)
+        except OSError:
+            return
+        time.sleep(0.5)
+    with contextlib.suppress(OSError):
+        os.killpg(proc.pid, signal.SIGKILL)
+
+
+def _spawn_server(
+    cmd: list[str], env: dict[str, str], log_path: Path, cmd_line: str
+) -> tuple[subprocess.Popen, float]:
+    with open(log_path, "w") as lf:
+        lf.write(f"# {cmd_line}\n")
+        lf.flush()
+        start = time.monotonic()
+        proc = subprocess.Popen(cmd, env=env, stdout=lf, stderr=lf, start_new_session=True)
+    return proc, start
+
+
+def _wait_healthy(
+    proc: subprocess.Popen, health_url: str, start: float, timeout: int
+) -> tuple[float | None, str | None]:
+    """(seconds from the spawn to the first healthy /health, None), or (None, failure)."""
+    deadline = start + timeout
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            return None, f"Server process died with exit code {proc.returncode}"
+        try:
+            urllib.request.urlopen(health_url, timeout=2)
+            return round(time.monotonic() - start, 1), None
+        except Exception:
+            time.sleep(1)
+    return None, f"Server did not become healthy within {timeout}s"
+
+
+def _start_record(
+    seconds: float, log_path: Path, cache_root: Path | None, before: dict[str, int] | None
+) -> dict:
+    """One start: its seconds, cache state, hits and misses, and new files on a private cache."""
+    counts = parse_cache_counts(log_path.read_text(errors="replace"))
+    rec: dict = {"seconds": seconds, "state": cache_state(counts), **(counts or {})}
+    if cache_root is not None and before is not None:
+        for layer, n in cache_census(cache_root).items():
+            rec[f"{layer}_new_files"] = n - before.get(layer, 0)
+    return rec
+
+
+def _warn_unless_full_hit(test_name: str, warm: dict) -> None:
+    """A warm start on the cache its cold start filled should neither miss nor write."""
+    missed = {k: v for k, v in warm.items() if k.endswith(("_misses", "_new_files")) and v}
+    if missed or warm["state"] == "unknown":
+        log.warning(
+            "%s: the warm start was not a full cache hit (state %s): %s",
+            test_name,
+            warm["state"],
+            ", ".join(f"{k} {v}" for k, v in sorted(missed.items())) or "no cache line",
         )
-        if success:
-            passed += 1
-        else:
-            failed += 1
-
-    return passed, failed
 
 
 def run_serve_benchmark(
@@ -427,8 +668,13 @@ def run_serve_benchmark(
     spyre_devices: str,
     aiu_world_size: str,
     health_timeout: int = 180,
-) -> bool:
-    """Start vllm serve, wait for health, run bench serve, cleanup."""
+    compile_cache: str = "default",
+) -> str | None:
+    """Serve, wait for health, run bench serve, clean up; None on success, else the failure.
+
+    compile_cache="cold-warm" first runs a start-only cold pass on a fresh private cache.
+    Every start goes in <test_name>_startup.json. health_timeout applies to each start.
+    """
     # As in run_benchmark: env_config is applied last and overrides the CLI
     # device values.
     env = os.environ.copy()
@@ -437,6 +683,13 @@ def run_serve_benchmark(
     config_env = build_env_vars(env_config)
     env.update(config_env)
 
+    cache_root = None
+    if compile_cache == "cold-warm":
+        cache_root = results_dir / f"{test_name}_compile_cache"
+        shutil.rmtree(cache_root, ignore_errors=True)
+        cache_root.mkdir(parents=True)
+        env.update(_private_cache_env(cache_root))
+
     # Build server command
     server_params = dict(server_parameters)
     model = server_params.pop("model")
@@ -444,62 +697,76 @@ def run_serve_benchmark(
     port = int(server_params.get("port", 8000))
     server_cmd = [*VLLM_CLI, "serve", model]
     server_cmd.extend(build_command_args(server_params))
+    health_url = f"http://{host}:{port}/health"
 
+    server_env = {**config_env, **(_private_cache_env(cache_root) if cache_root else {})}
     server_cmd_line = record_command(
-        server_cmd, config_env, results_dir / f"{test_name}_server.cmd"
+        server_cmd, server_env, results_dir / f"{test_name}_server.cmd"
     )
 
-    log.info("=== Starting vLLM server for serve test: %s ===", test_name)
-    log.info("Server command: %s", server_cmd_line)
+    startup_file = results_dir / f"{test_name}_startup.json"
+    startup: dict = {"mode": compile_cache, "starts": {}}
 
-    def _kill_server(proc: subprocess.Popen) -> None:
-        """Kill the server and its entire process group."""
-        with contextlib.suppress(OSError):
-            os.killpg(proc.pid, signal.SIGTERM)
+    def _write_startup() -> None:
         try:
-            proc.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            with contextlib.suppress(OSError):
-                os.killpg(proc.pid, signal.SIGKILL)
-            proc.wait()
+            tmp = startup_file.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(startup, indent=2) + "\n")
+            os.replace(tmp, startup_file)
+        except OSError as e:
+            log.warning("Could not write %s: %s", startup_file.name, e)
 
-    server_log = results_dir / f"{test_name}_server.log"
-    with open(server_log, "w") as server_lf:
-        server_lf.write(f"# {server_cmd_line}\n")
-        server_lf.flush()
-        server_start_ts = time.monotonic()
-        server_proc = subprocess.Popen(
-            server_cmd,
-            env=env,
-            stdout=server_lf,
-            stderr=server_lf,
-            start_new_session=True,
-        )
+    def _server_failure(summary: str, log_path: Path) -> str:
+        log.error("%s", summary)
+        text = log_path.read_text() if log_path.exists() else ""
+        if text:
+            log.error("Server log:\n%s", text)
+        return f"{summary}\n{_tail(text)}".strip()
+
+    bench_result = None
+    try:
+        census = cache_census(cache_root) if cache_root else None
+        if cache_root is not None:
+            log.info("=== Cold start of %s on %s ===", test_name, cache_root)
+            cold_log = results_dir / f"{test_name}_cold_server.log"
+            cold_proc, cold_start = _spawn_server(server_cmd, env, cold_log, server_cmd_line)
+            try:
+                cold_sec, error = _wait_healthy(cold_proc, health_url, cold_start, health_timeout)
+            finally:
+                _kill_server(cold_proc)
+            if error or cold_sec is None:
+                return _server_failure(f"Cold start: {error}", cold_log)
+            log.info("Cold start healthy after %.1fs", cold_sec)
+            startup["starts"]["cold"] = _start_record(cold_sec, cold_log, cache_root, census)
+            census = cache_census(cache_root)
+            _write_startup()
+
+        log.info("=== Starting vLLM server for serve test: %s ===", test_name)
+        log.info("Server command: %s", server_cmd_line)
+
+        server_log = results_dir / f"{test_name}_server.log"
+        server_proc, server_start_ts = _spawn_server(server_cmd, env, server_log, server_cmd_line)
         try:
+            compile_sampler = _make_sampler()
             # Timed from before the spawn: for large models this is mostly the
             # one-time warmup compile, which is worth comparing run to run.
-            health_url = f"http://{host}:{port}/health"
-            server_startup_sec = None
-            deadline = server_start_ts + health_timeout
-            while time.monotonic() < deadline:
-                if server_proc.poll() is not None:
-                    log.error("Server process died with exit code %d", server_proc.returncode)
-                    if server_log.exists():
-                        log.error("Server log:\n%s", server_log.read_text())
-                    return False
-                try:
-                    urllib.request.urlopen(health_url, timeout=2)
-                    server_startup_sec = round(time.monotonic() - server_start_ts, 1)
-                    log.info("Server ready after %.1fs", server_startup_sec)
-                    break
-                except Exception:
-                    time.sleep(1)
+            server_startup_sec, error = _wait_healthy(
+                server_proc, health_url, server_start_ts, health_timeout
+            )
+            compile_sampler.stop()
+            if error or server_startup_sec is None:
+                write_resource_metrics(
+                    test_name, results_dir, compile_sampler.summary(phase="compile"), model=model
+                )
+                return _server_failure(str(error), server_log)
+            log.info("Server ready after %.1fs", server_startup_sec)
 
-            if server_startup_sec is None:
-                log.error("Server did not become healthy within %ds", health_timeout)
-                if server_log.exists():
-                    log.error("Server log:\n%s", server_log.read_text())
-                return False
+            start_name = "warm" if cache_root else "default"
+            startup["starts"][start_name] = _start_record(
+                server_startup_sec, server_log, cache_root, census
+            )
+            _write_startup()
+            if cache_root:
+                _warn_unless_full_hit(test_name, startup["starts"]["warm"])
 
             # Run bench serve
             bench_cmd = [*VLLM_CLI, "bench", "serve"]
@@ -526,21 +793,31 @@ def run_serve_benchmark(
             log.info("Bench command: %s", bench_cmd_line)
 
             bench_log = results_dir / f"{test_name}_bench.log"
-            with open(bench_log, "w") as blf:
-                blf.write(f"# {bench_cmd_line}\n")
-                blf.flush()
-                result = subprocess.run(
-                    bench_cmd, env=env, stdout=blf, stderr=subprocess.PIPE, text=True
-                )
+            bench_sampler = _make_sampler()
+            try:
+                with open(bench_log, "w") as blf:
+                    blf.write(f"# {bench_cmd_line}\n")
+                    blf.flush()
+                    bench_result = subprocess.run(
+                        bench_cmd, env=env, stdout=blf, stderr=subprocess.PIPE, text=True
+                    )
+            finally:
+                bench_sampler.stop()
+
+            combined = {
+                **compile_sampler.summary(phase="compile"),
+                **bench_sampler.summary(),
+            }
+            write_resource_metrics(test_name, results_dir, combined, model=model)
+
         finally:
             _kill_server(server_proc)
+    finally:
+        if cache_root is not None and os.environ.get("BENCH_SERVE_KEEP_CACHE") != "1":
+            shutil.rmtree(cache_root, ignore_errors=True)
 
-    if result.returncode != 0:
-        log.error("Serve test %s failed with exit code %d", test_name, result.returncode)
-        if result.stderr:
-            stderr_lines = result.stderr.strip().splitlines()[-50:]
-            log.error("stderr tail:\n%s", "\n".join(stderr_lines))
-        return False
+    if bench_result.returncode != 0:
+        return _bench_failure(test_name, bench_result)
 
     # `vllm bench serve` only measures the request phase. A local artifact:
     # not in spyre_clickhouse_ingest.vllm's `_SERVE_METRICS`, so it does not
@@ -555,55 +832,142 @@ def run_serve_benchmark(
         log.warning("Could not add server_startup_sec to %s: %s", result_file.name, e)
 
     log.info("Serve test %s passed (server startup %.1fs)", test_name, server_startup_sec)
-    return True
+    return None
 
 
-def run_serve_benchmarks_from_file(
+def run_benchmarks_from_file(
     config_file: Path,
+    bench_type: str,
     results_dir: Path,
     spyre_devices: str,
     aiu_world_size: str,
     models: set[str],
     tps: set[int],
-) -> tuple[int, int]:
-    """Run all serve benchmarks from a config file. Returns (passed, failed) counts."""
+) -> list[BenchResult]:
+    """Run every selected benchmark in a config file."""
     if not config_file.exists():
         log.info("No %s config found, skipping", config_file.name)
-        return 0, 0
+        return []
 
     configs = _load_configs(config_file)
     if configs is None:
-        return 0, 1
+        return [BenchResult(bench_type, config_file.name, "", 0.0, "malformed config file")]
 
-    configs = _select_configs(configs, models, tps)
-
-    passed = 0
-    failed = 0
-    for config in configs:
-        test_name = config.get("test_name", "unknown")
-        server_parameters = config.get("server_parameters", {})
-        bench_parameters = config.get("parameters", {})
-        env_config = config.get("environment_variables", {})
-        # Large models pay a one-time warmup compile before /health passes;
-        # let a config bump this past the 180s default.
-        health_timeout = int(config.get("server_health_timeout", 180))
-
-        success = run_serve_benchmark(
-            test_name=test_name,
-            server_parameters=server_parameters,
-            bench_parameters=bench_parameters,
-            env_config=env_config,
-            results_dir=results_dir,
-            spyre_devices=spyre_devices,
-            aiu_world_size=aiu_world_size,
-            health_timeout=health_timeout,
+    pins = _pinned_revisions()
+    compile_cache = os.environ.get("BENCH_SERVE_COMPILE_CACHE") or "default"
+    if bench_type == "serve" and compile_cache not in COMPILE_CACHE_MODES:
+        error = (
+            f"BENCH_SERVE_COMPILE_CACHE must be one of {COMPILE_CACHE_MODES}, got {compile_cache!r}"
         )
-        if success:
-            passed += 1
+        log.error("%s", error)
+        return [BenchResult(bench_type, config_file.name, "", 0.0, error)]
+    results = []
+    for config in _select_configs(configs, models, tps):
+        test_name = config.get("test_name", "unknown")
+        _pin_revision(config, pins)
+        env_config = config.get("environment_variables", {})
+        start = time.monotonic()
+        if bench_type == "serve":
+            error = run_serve_benchmark(
+                test_name=test_name,
+                server_parameters=config.get("server_parameters", {}),
+                bench_parameters=config.get("parameters", {}),
+                env_config=env_config,
+                results_dir=results_dir,
+                spyre_devices=spyre_devices,
+                aiu_world_size=aiu_world_size,
+                # Large models pay a one-time warmup compile before /health passes;
+                # let a config bump this past the 180s default.
+                health_timeout=int(config.get("server_health_timeout", 180)),
+                compile_cache=compile_cache,
+            )
         else:
-            failed += 1
+            error = run_benchmark(
+                bench_type=bench_type,
+                test_name=test_name,
+                parameters=config.get("parameters", {}),
+                env_config=env_config,
+                results_dir=results_dir,
+                spyre_devices=spyre_devices,
+                aiu_world_size=aiu_world_size,
+            )
+        model = _config_model(config) or ""
+        results.append(BenchResult(bench_type, test_name, model, time.monotonic() - start, error))
+    return results
 
-    return passed, failed
+
+# Spyre runner pools by card count; a leg takes the smallest one its TP fits.
+CARD_POOLS = (1, 2, 4)
+
+
+def list_legs(config_files: list[tuple[str, Path]], models: set[str], tps: set[int]) -> list[dict]:
+    """One CI leg per selected (model, tp), each run on a runner with enough cards."""
+    legs: dict[tuple[str, int], str] = {}
+    for _, config_file in config_files:
+        configs = _load_configs(config_file) if config_file.exists() else []
+        if configs is None:
+            sys.exit(2)
+        for config in configs:
+            model, tp = _config_model(config), _config_tp(config)
+            if not model or (models and model.lower() not in models):
+                continue
+            if tp is None or tp > CARD_POOLS[-1]:
+                log.error(
+                    "%s needs a tensor-parallel-size of 1 to %d",
+                    config.get("test_name"),
+                    CARD_POOLS[-1],
+                )
+                sys.exit(2)
+            if not tps or tp in tps:
+                legs.setdefault((model.lower(), tp), model)
+    return [
+        {
+            "model": model,
+            "tp": tp,
+            "cards": next(n for n in CARD_POOLS if n >= tp),
+            "key": f"{re.sub(r'[^a-z0-9.]+', '-', key).strip('-')}-tp{tp}",
+        }
+        for (key, tp), model in legs.items()
+    ]
+
+
+# Characters XML 1.0 cannot carry, e.g. the ANSI escapes in vLLM's stderr.
+_XML_INVALID = re.compile("[^\t\n\r\x20-퟿-�\U00010000-\U0010ffff]")
+
+
+def write_junit(path: Path, results: list[BenchResult]) -> None:
+    """One testcase per benchmark, read by the same summary and ingest as the pytest legs."""
+    suite = ET.Element(
+        "testsuite",
+        name="vllm-benchmarks",
+        tests=str(len(results)),
+        failures=str(sum(r.error is not None for r in results)),
+        errors="0",
+        skipped="0",
+        time=f"{sum(r.seconds for r in results):.3f}",
+        timestamp=datetime.datetime.now(datetime.UTC).isoformat(timespec="seconds"),
+    )
+    arch = re.sub(r"[^a-zA-Z0-9_]", "_", platform.machine() or "").strip("_") or "unknown"
+    for r in results:
+        case = ET.SubElement(
+            suite,
+            "testcase",
+            classname=f"vllm_bench.{r.bench_type}",
+            name=r.test_name,
+            time=f"{r.seconds:.3f}",
+        )
+        # The tags the pytest legs carry (tests/plugin/spyre_testing_plugin/tags.py).
+        tags = [f"platform__{arch}", "testtype__perf"] + ([f"model__{r.model}"] if r.model else [])
+        props = ET.SubElement(case, "properties")
+        for tag in tags:
+            ET.SubElement(props, "property", name="tag", value=tag)
+        if r.error is not None:
+            text = _XML_INVALID.sub("", r.error)
+            ET.SubElement(case, "failure", message=text.splitlines()[0] if text else "").text = text
+    root = ET.Element("testsuites")
+    root.append(suite)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    ET.ElementTree(root).write(path, encoding="utf-8", xml_declaration=True)
 
 
 VALID_BENCH_TYPES = ("latency", "throughput", "serve")
@@ -630,8 +994,6 @@ def main():
 
     args = parse_args()
     configs_dir = Path(args.configs_dir)
-    results_dir = Path(args.results_dir)
-    results_dir.mkdir(parents=True, exist_ok=True)
 
     models = {m.strip().lower() for m in args.models.split(",") if m.strip()}
     try:
@@ -659,61 +1021,43 @@ def main():
         )
         sys.exit(2)
 
-    total_passed = 0
-    total_failed = 0
-
-    # Run latency benchmarks
-    if "latency" in bench_types:
-        passed, failed = run_benchmarks_from_file(
-            config_file=config_files["latency"],
-            bench_type="latency",
-            results_dir=results_dir,
-            spyre_devices=args.spyre_devices,
-            aiu_world_size=args.aiu_world_size,
-            models=models,
-            tps=tps,
-        )
-        total_passed += passed
-        total_failed += failed
-
-    # Run throughput benchmarks
-    if "throughput" in bench_types:
-        passed, failed = run_benchmarks_from_file(
-            config_file=config_files["throughput"],
-            bench_type="throughput",
-            results_dir=results_dir,
-            spyre_devices=args.spyre_devices,
-            aiu_world_size=args.aiu_world_size,
-            models=models,
-            tps=tps,
-        )
-        total_passed += passed
-        total_failed += failed
-
-    # Run serve benchmarks (after latency/throughput to avoid port conflicts)
+    # Serve runs after latency/throughput to avoid port conflicts.
+    files = list(config_files.items())
     if "serve" in bench_types:
-        for serve_config in (config_files["serve"], configs_dir / "multimodal-serve-tests.yaml"):
-            passed, failed = run_serve_benchmarks_from_file(
-                config_file=serve_config,
-                results_dir=results_dir,
-                spyre_devices=args.spyre_devices,
-                aiu_world_size=args.aiu_world_size,
-                models=models,
-                tps=tps,
-            )
-            total_passed += passed
-            total_failed += failed
+        files.append(("serve", configs_dir / "multimodal-serve-tests.yaml"))
+
+    if args.list_legs:
+        print(json.dumps(list_legs(files, models, tps)))
+        return
+
+    results_dir = Path(args.results_dir)
+    results_dir.mkdir(parents=True, exist_ok=True)
+    results = []
+    for bench_type, config_file in files:
+        results += run_benchmarks_from_file(
+            config_file=config_file,
+            bench_type=bench_type,
+            results_dir=results_dir,
+            spyre_devices=args.spyre_devices,
+            aiu_world_size=args.aiu_world_size,
+            models=models,
+            tps=tps,
+        )
+    failed = sum(r.error is not None for r in results)
 
     # Summary
     log.info("=== Benchmark Summary ===")
-    log.info("Passed: %d, Failed: %d", total_passed, total_failed)
+    log.info("Passed: %d, Failed: %d", len(results) - failed, failed)
 
     result_files = list(results_dir.glob("*.json"))
     log.info("Result files: %d", len(result_files))
     for f in result_files:
         log.info("  %s", f.name)
 
-    if total_failed > 0:
+    if args.junit_xml:
+        write_junit(Path(args.junit_xml), results)
+
+    if failed:
         sys.exit(1)
 
 

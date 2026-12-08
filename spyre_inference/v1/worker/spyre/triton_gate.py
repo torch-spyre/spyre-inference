@@ -12,71 +12,82 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""MRV2: scoped bypass of vllm.triton_utils.HAS_TRITON.
-
-vllm.triton_utils binds real triton or placeholders once, at first import, so
-the gate must act before then: register() calls it during platform resolution,
-which runs earlier in every process. A meta-path hook rewrites HAS_TRITON as
-vllm/triton_utils/importing.py executes.
-
-open() (V2) accepts triton-cpu on x86. close() (V1) hides triton from vLLM:
-triton-cpu's CPU driver would otherwise pass vLLM's own check.
+"""MRV2: set vllm.triton_utils.HAS_TRITON per kernel source by patching the two names
+vllm/triton_utils/importing.py reads. register() can run inside that import (it
+resolves the platform), so each patch is also applied to the half-executed module.
 """
 
 import contextlib
-import importlib.abc
-import importlib.machinery
 import importlib.util
 import platform
 import sys
 from collections.abc import Callable, Iterator
-from types import ModuleType
 from typing import Any
 
+import vllm.platforms
+
 _IMPORTING = "vllm.triton_utils.importing"
-
-_state: str | None = None
-_hooks: dict[str, Callable[[ModuleType], contextlib.AbstractContextManager[None]]] = {}
+_MARK = "_spyre_triton_gate"
 
 
-class _HookLoader(importlib.abc.Loader):
-    def __init__(self, loader: importlib.abc.Loader, hook: Callable[..., Any]) -> None:
-        self._loader = loader
-        self._hook = hook
-
-    def create_module(self, spec: importlib.machinery.ModuleSpec) -> ModuleType | None:
-        return self._loader.create_module(spec)
-
-    def exec_module(self, module: ModuleType) -> None:
-        # Not in find_spec, so a lookup that never executes leaves the hook pending.
-        _hooks.pop(module.__name__, None)
-        try:
-            with self._hook(module):
-                self._loader.exec_module(module)
-        finally:
-            # Not from find_spec: importlib may still be iterating sys.meta_path there.
-            if not _hooks:
-                sys.meta_path[:] = [f for f in sys.meta_path if not isinstance(f, _HookFinder)]
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._loader, name)
+def _patch(module: Any, name: str, wrap: Callable[[Any], Any]) -> None:
+    # Once: vLLM calls register() on every plugin probe.
+    original = getattr(module, name)
+    if hasattr(original, _MARK):
+        return
+    replacement = wrap(original)
+    setattr(replacement, _MARK, original)
+    setattr(module, name, replacement)
+    importing = sys.modules.get(_IMPORTING)
+    if importing is not None and hasattr(importing, name):
+        setattr(importing, name, replacement)
 
 
-class _HookFinder(importlib.abc.MetaPathFinder):
-    def find_spec(self, fullname: str, path: Any, target: Any = None) -> Any:
-        hook = _hooks.get(fullname)
-        if hook is None:
-            return None
-        for finder in sys.meta_path[sys.meta_path.index(self) + 1 :]:
-            spec = finder.find_spec(fullname, path, target)
-            if spec is not None:
-                if spec.loader is not None:
-                    spec.loader = _HookLoader(spec.loader, hook)
-                return spec
-        return None
+def _unpatch(module: Any, name: str) -> None:
+    replacement = getattr(module, name)
+    original = getattr(replacement, _MARK, None)
+    if original is None:
+        return
+    setattr(module, name, original)
+    importing = sys.modules.get(_IMPORTING)
+    if getattr(importing, name, None) is replacement:
+        setattr(importing, name, original)
 
 
-def _has_triton_cpu() -> bool:
+def _from_importing() -> bool:
+    # Frame 0 is this function, 1 the wrapper, 2 the wrapper's caller.
+    return sys._getframe(2).f_globals.get("__name__") == _IMPORTING
+
+
+def open() -> None:
+    """SPYRE_MRV2_KERNELS=triton: report a CPU build to importing.py only, so it takes
+    vLLM's own triton-cpu branch while the platform probes still see the real build."""
+
+    def wrap(matches: Callable[[str], bool]) -> Callable[[str], bool]:
+        def cpu_for_importing(substr: str) -> bool:
+            return (substr == "cpu" and _from_importing()) or matches(substr)
+
+        return cpu_for_importing
+
+    _patch(vllm.platforms, "vllm_version_matches_substr", wrap)
+
+
+def close() -> None:
+    """Host kernels: hide triton from importing.py only; torch has already imported it,
+    and triton-cpu's CPU driver would otherwise pass vLLM's check."""
+
+    def wrap(find_spec: Callable[..., Any]) -> Callable[..., Any]:
+        def hidden(name: str, package: str | None = None) -> Any:
+            if name in ("triton", "pytorch-triton-xpu") and _from_importing():
+                return None
+            return find_spec(name, package)
+
+        return hidden
+
+    _patch(importlib.util, "find_spec", wrap)
+
+
+def has_triton_cpu() -> bool:
     if platform.machine() != "x86_64" or importlib.util.find_spec("triton") is None:
         return False
     try:
@@ -85,80 +96,53 @@ def _has_triton_cpu() -> bool:
         return False
 
 
-@contextlib.contextmanager
-def _accept_triton_cpu(module: ModuleType) -> Iterator[None]:
-    yield
-    module.HAS_TRITON = module.HAS_TRITON or _has_triton_cpu()
+def wants_triton(mrv2_kernels: str) -> bool:
+    """Only SPYRE_MRV2_KERNELS=triton runs Triton, and only on triton-cpu."""
+    return mrv2_kernels == "triton"
+
+
+def check(mrv2_kernels: str) -> None:
+    """Raise unless vLLM's HAS_TRITON matches the kernel source."""
+    from vllm.triton_utils import HAS_TRITON
+
+    # importing.py has bound HAS_TRITON, so the patches have done their job.
+    _unpatch(importlib.util, "find_spec")
+    _unpatch(vllm.platforms, "vllm_version_matches_substr")
+    triton = wants_triton(mrv2_kernels)
+    if triton and not has_triton_cpu():
+        raise ValueError(
+            "SPYRE_MRV2_KERNELS=triton needs triton-cpu, an x86-only test dependency "
+            "(`uv sync --group dev --group triton-cpu`); unset it to run MRV2 on the host kernels."
+        )
+    if triton != HAS_TRITON:
+        raise ValueError(
+            f"SPYRE_MRV2_KERNELS={mrv2_kernels} needs "
+            f"HAS_TRITON={triton}, but vLLM resolved {HAS_TRITON}: set both before vLLM "
+            "is imported, and the same in every process."
+        )
 
 
 @contextlib.contextmanager
-def _hide_triton(module: ModuleType) -> Iterator[None]:
-    find_spec = importlib.util.find_spec
-
-    # Hidden from importing.py's own frame only.
-    def hidden(name: str, package: str | None = None) -> Any:
-        if (
-            name in ("triton", "pytorch-triton-xpu")
-            and sys._getframe(1).f_globals.get("__name__") == _IMPORTING
-        ):
-            return None
-        return find_spec(name, package)
-
-    importlib.util.find_spec = hidden  # ty: ignore[invalid-assignment]
+def _report_triton(module: Any) -> Iterator[None]:
+    saved = module.HAS_TRITON
+    module.HAS_TRITON = True
     try:
         yield
     finally:
-        importlib.util.find_spec = find_spec
-        module.find_spec = find_spec
+        module.HAS_TRITON = saved
 
 
-def _apply(
-    state: str, hooks: dict[str, Callable[..., Any]], has_triton: Callable[[], bool]
-) -> None:
-    global _state
-    if _state == state:
-        return
-    if _state is not None:
-        raise RuntimeError(f"Triton gate is already {_state}; cannot switch it to {state}")
-    importing = sys.modules.get(_IMPORTING)
-    if importing is not None:
-        if not hasattr(importing, "HAS_TRITON"):
-            raise RuntimeError(
-                f"{_IMPORTING} is mid-import, so the Triton gate cannot be {state} in this process"
-            )
-        if has_triton() != importing.HAS_TRITON:
-            raise RuntimeError(
-                f"{_IMPORTING} was imported before the Spyre plugin loaded, so the Triton "
-                f"gate cannot be {state} in this process"
-            )
-    try:
-        for name, hook in hooks.items():
-            if name in sys.modules:
-                with hook(sys.modules[name]):
-                    pass
-            else:
-                _hooks[name] = hook
-        if _hooks and not any(isinstance(f, _HookFinder) for f in sys.meta_path):
-            sys.meta_path.insert(0, _HookFinder())
-    except BaseException:
-        _hooks.clear()
-        raise
-    _state = state
+def v2_worker_init() -> contextlib.AbstractContextManager[None]:
+    """Pass upstream's "Model Runner V2 requires Triton" check in the worker's own
+    process: kernels.bind() replaces every kernel MRV2 launches."""
+    import vllm.v1.worker.gpu_worker as worker_module
+
+    return _report_triton(worker_module)
 
 
-def state() -> str | None:
-    """ "open" or "closed" once applied, else None, including when a hooked module
-    was imported without the hook running."""
-    if any(name in sys.modules for name in _hooks):
-        return None
-    return _state
+def cpu_platform_check() -> contextlib.AbstractContextManager[None]:
+    """Pass CpuPlatform.check_and_update_config's "vLLM on x86 CPUs requires Triton"
+    check, for the same reason; it imports HAS_TRITON from vllm.triton_utils lazily."""
+    import vllm.triton_utils
 
-
-def open() -> None:
-    """Make HAS_TRITON accept triton-cpu on x86."""
-    _apply("open", {_IMPORTING: _accept_triton_cpu}, _has_triton_cpu)
-
-
-def close() -> None:
-    """Keep vLLM Triton-free for the V1 runner, whatever triton is installed."""
-    _apply("closed", {_IMPORTING: _hide_triton}, lambda: False)
+    return _report_triton(vllm.triton_utils)

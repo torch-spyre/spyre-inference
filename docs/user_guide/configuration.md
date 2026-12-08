@@ -57,22 +57,33 @@ at: `max_soft_tokens` from `--mm-processor-kwargs`, default 280. A request can a
 larger size (560 or 1120) in its own `mm_processor_kwargs`: offline through `LLM.chat` or
 `LLM.generate`, and online only when the server runs with `--trust-request-mm-kwargs`.
 
+By default one budget is compiled, the largest image's (`[320]` at 280), and smaller images pad
+up to it. `encoder_cudagraph_token_budgets` replaces that list, so more budgets trade warmup time
+for less padding when serving. Square images come out at 256 tokens (about a quarter of photos);
+to give them their own budget, at one more encoder compile at warmup:
+
+```bash
+vllm serve google/gemma-4-26B-A4B-it \
+  -cc '{"encoder_cudagraph_token_budgets": [256, 280]}'
+```
+
 Each larger size needs its own budget, compiled at warmup, so they are opt-in through
 `encoder_cudagraph_token_budgets`. To serve requests up to 1120:
 
 ```bash
 vllm serve google/gemma-4-26B-A4B-it --tensor-parallel-size 4 \
   --trust-request-mm-kwargs \
-  -cc '{"encoder_cudagraph_token_budgets": [64, 128, 256, 280, 576, 1152]}'
+  -cc '{"encoder_cudagraph_token_budgets": [280, 576, 1152]}'
 ```
 
-The list replaces the default budgets, so keep the small ones in it: 64 to 280 cover the
-engine's own 280, 576 covers 560 and 1152 covers 1120. Each budget is rounded up to a whole
-patch group. An image larger than the largest entry, as listed, is rejected with a 400
-(`VLLMValidationError` offline) rather than compiled mid-request, and the encoder cache is
-raised to hold one at that size. An entry above `max_num_batched_tokens` (512 unless
-`--max-num-batched-tokens` sets it) needs chunked MM input, so `--disable-chunked-mm-input`
-with it fails at startup.
+The list replaces the default, one budget for the largest image (`[320]` at 280), so keep that
+in it: 280 covers the engine's own 280, 576 covers 560 and 1152 covers 1120. A request asking
+for a smaller size (70 or 140) pads up to 320, for most images about 5x (70) or 2.5x (140) the
+encoder work, unless 64 and 128 are listed too. Each budget is rounded up to a whole patch group.
+An image larger than the largest entry, as listed, is rejected with a 400 (`VLLMValidationError`
+offline) rather than compiled mid-request, and the encoder cache is raised to hold one at that
+size. An entry above `max_num_batched_tokens` (512 unless `--max-num-batched-tokens` sets it)
+needs chunked MM input, so `--disable-chunked-mm-input` with it fails at startup.
 Raising the engine-wide `--mm-processor-kwargs '{"max_soft_tokens": 560}'` instead makes
 every image that size.
 
@@ -344,8 +355,8 @@ compiles them once, as an fp16 cache does.
 The plugin runs vLLM's Model Runner V2 (MRV2), its only model runner: the V1 runner was
 removed (#1245), and `SPYRE_MODEL_RUNNER=v1` is refused at startup. MRV2's Triton
 kernels are replaced by host kernels built into the plugin (`SPYRE_MRV2_KERNELS=host`), so
-no Triton install is needed on any architecture. The plugin pins
-`VLLM_USE_V2_MODEL_RUNNER=1`, so don't set it yourself.
+no Triton install is needed on any architecture. That includes Power and Z, where vLLM's
+own CPU platform would pick its standalone CPU runner instead.
 
 Differences from the removed V1 runner:
 
@@ -354,6 +365,31 @@ Differences from the removed V1 runner:
 - These are refused at startup: speculative decoding other than DFlash/XPress,
   batch-sharded sampling, `cudagraph_mm_encoder`, prefill context parallelism, and,
   untested on Spyre, HiSparse, watermarking and AuxOutput (e.g. returning routed experts).
+
+## Multithreaded weight loading
+
+The direct-to-device weight loader (`--load-format spyre`) is the default for the models
+it supports; `--load-format safetensors` goes back to vLLM's loader. It takes vLLM's two
+`--model-loader-extra-config` keys to read ahead on a thread pool. The pool is on by
+default; to go back to the serial loop:
+
+```bash
+vllm serve <model> --model-loader-extra-config '{"enable_multithread_load": false}'
+```
+
+| Key | Default | Effect |
+|---|---|---|
+| `enable_multithread_load` | `true` | Convert and transfer tensors on a thread pool. They are still loaded in checkpoint order. |
+| `num_threads` | `8` | Pool size, used only when the pool is enabled. It is capped at the process's torch thread count and at 32, the device's pool-stream count. Each pool thread's host conversion can itself use that many threads. |
+
+Other keys are ignored with a warning. A checkpoint without safetensors files goes to vLLM's
+loader instead, which rejects keys it does not know and reads serially unless
+`enable_multithread_load` is set.
+
+The pool shortens the load most at `--tensor-parallel-size 1`. With tensor parallelism the
+ranks already read side by side, so the gain is smaller, and each rank uses more host
+memory: the pool threads' conversion buffers stay with the process's allocator after the
+load.
 
 ## Offline engine in the calling process
 

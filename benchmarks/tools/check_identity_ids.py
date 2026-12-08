@@ -32,6 +32,7 @@ A dataset digest is pinned as a content address and as a fetch gate; the two mus
     python3 benchmarks/tools/check_identity_ids.py [--catalog benchmarks] [--configs-dir DIR]
 """
 
+import importlib.util
 import json
 import subprocess
 import sys
@@ -42,22 +43,23 @@ import yaml
 
 REPO = Path(__file__).resolve().parents[2]
 BENCH_TYPES = ("latency", "throughput", "serve")
+RUNNER = REPO / ".github" / "scripts" / "run_vllm_benchmarks.py"
 
 
-def config_files(configs_dir: Path, bench_type: str) -> list[Path]:
-    """The files one bench type is declared in, in the order the runner reads them."""
-    paths = [configs_dir / f"{bench_type}-tests.yaml"]
-    if bench_type == "serve":
-        paths.append(configs_dir / "multimodal-serve-tests.yaml")
-        # The long-context serving configs, one file per model family.
-        paths += sorted((configs_dir / "serve_tests/decoder").glob("*.yaml"))
-    return [p for p in paths if p.is_file()]
+def config_files(configs_dir: Path) -> list[Path]:
+    """Every config file, as the runner's own discovery finds them.
+    Taken from the runner, never restated: the two lists drifted apart once already."""
+    spec = importlib.util.spec_from_file_location("run_vllm_benchmarks", RUNNER)
+    sys.path.insert(0, str(RUNNER.parent))
+    runner = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(runner)
+    return [p for _, p in runner.config_tree(configs_dir, set(BENCH_TYPES))]
 
 
 def config_test_names(configs_dir: Path) -> set[str]:
     """Every `test_name` the configs define, as spelled there."""
     names = set()
-    for path in [f for b in BENCH_TYPES for f in config_files(configs_dir, b)]:
+    for path in config_files(configs_dir):
         raw = yaml.safe_load(path.read_text()) or {}
         tests = raw.get("tests") if isinstance(raw, dict) else raw
         for entry in tests or []:
@@ -132,6 +134,9 @@ def main() -> int:
     ap.add_argument(
         "--registry", type=Path, default=REPO / ".github/cache_config/artifactory_datasets.yaml"
     )
+    ap.add_argument(
+        "--show-unclaimed", type=int, default=10, help="how many to name; 0 counts only"
+    )
     a = ap.parse_args()
 
     central = a.central or shared_catalog(a.bench)
@@ -154,9 +159,12 @@ def main() -> int:
     for case, got, want in bad:
         print(f"MISMATCH   {case}\n  catalog {got}\n  ingest  {want}")
 
+    # Capped: most of the tree is run by hand, so the full list buries the failures.
     unclaimed = sorted(n for n in names if n.lower() not in cases)
-    for name in unclaimed:
+    for name in unclaimed[: a.show_unclaimed]:
         print(f"note: config test {name} has no catalog case, so no Selection can schedule it")
+    if len(unclaimed) > a.show_unclaimed:
+        print(f"note: and {len(unclaimed) - a.show_unclaimed} more unclaimed config tests")
 
     declared, pinned = catalog_digests(central), registry_digests(a.registry)
     drifted = sorted(f for f in set(declared) & set(pinned) if declared[f] != pinned[f])

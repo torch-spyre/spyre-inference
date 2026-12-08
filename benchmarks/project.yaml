@@ -83,6 +83,13 @@ spec:
           - {name: serve_granite42-8b-fp8_tp4_ims, system: granite-4.2-8b-fp8-tp4, tier: ondemand, environment: spyre-4card, est_hours: 0.5, concurrency: 5, requests: 200}
           - {name: serve_granite42-8b_tp4_ims, system: granite-4.2-8b-tp4, tier: ondemand, environment: spyre-4card, est_hours: 0.5, concurrency: 5, requests: 200}
           - {name: serve_llama31-8b_tp4_ims, system: llama-3.1-8b-instruct-tp4, tier: ondemand, environment: spyre-4card, est_hours: 0.5, concurrency: 5, requests: 200}
+        # One server config at three client concurrencies: the decode batch a
+        # request lands in is padded up to a bucket, so a concurrency between
+        # two buckets costs what the larger one costs.
+        decoder_serve_rag:
+          - {name: serve_granite33-8b_tp4_c4_rag, system: granite-3.3-8b-instruct-tp4, tier: ondemand, environment: spyre-4card, est_hours: 1.0, concurrency: 4, requests: 16}
+          - {name: serve_granite33-8b_tp4_c5_rag, system: granite-3.3-8b-instruct-tp4, tier: ondemand, environment: spyre-4card, est_hours: 1.0, concurrency: 5, requests: 16}
+          - {name: serve_granite33-8b_tp4_c8_rag, system: granite-3.3-8b-instruct-tp4, tier: ondemand, environment: spyre-4card, est_hours: 1.0, concurrency: 8, requests: 16}
         decoder_serve_tls:
           - {name: serve_granite41-8b-fp8_tp4_tls, system: granite-4.1-8b-fp8-tp4, tier: ondemand, environment: spyre-4card, est_hours: 0.5, concurrency: 5, requests: 200}
           - {name: serve_granite41-8b_tp4_tls, system: granite-4.1-8b-tp4, tier: ondemand, environment: spyre-4card, est_hours: 0.5, concurrency: 5, requests: 200}
@@ -140,3 +147,9 @@ kind: Selection
 metadata: {name: parity-serving, description: "every on-demand case: the long-context TP4 serving comparisons"}
 spec:
   selector: {types: [perf], groupings: {tier: {eq: ondemand}}}
+---
+apiVersion: bench/v1alpha1
+kind: Selection
+metadata: {name: rag-sweep, description: "the RAG case at three concurrencies, to read the decode bucket a batch lands in"}
+spec:
+  cases: [serve_granite33-8b_tp4_c4_rag, serve_granite33-8b_tp4_c5_rag, serve_granite33-8b_tp4_c8_rag]

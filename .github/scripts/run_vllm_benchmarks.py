@@ -324,7 +324,8 @@ def _derive_config(config: dict) -> None:
     falls back to for its card count in subprocesses that re-import before
     torch_spyre is loaded.
     """
-    env_config = config.setdefault("environment_variables", {})
+    # `or {}`: a config may carry the key with nothing under it, so None.
+    env_config = config["environment_variables"] = config.get("environment_variables") or {}
 
     tp = _config_tp(config)
     if tp is not None:
@@ -1043,6 +1044,36 @@ def _suite_config_files(configs_dir: Path, suite: str, bench_types: set[str]) ->
     }
 
 
+def config_tree(configs_dir: Path, bench_types: set[str]) -> list[tuple[str, Path]]:
+    """Every config under configs_dir, typed by its name or a parent dir.
+    The universe a caller naming its tests reaches into, and what claims catalog cases."""
+    out = []
+    for path in sorted(configs_dir.rglob("*.yaml")):
+        parts = [path.name, *(p.name for p in path.relative_to(configs_dir).parents)]
+        for b in VALID_BENCH_TYPES:
+            if b in bench_types and any(b in part for part in parts):
+                out.append((b, path))
+                break
+    return out
+
+
+def _named_test_files(
+    configs_dir: Path, bench_types: set[str], wanted: set[str]
+) -> tuple[list[tuple[str, Path]], set[str]]:
+    """The configs holding the wanted test names, and the names they hold.
+    First file per name: serve-tests-dev.yaml repeats entries, so all of them would run twice."""
+    wanted, out, found = set(wanted), [], set()
+    for bench_type, path in config_tree(configs_dir, bench_types):
+        if not wanted:
+            break
+        names = {str(c.get("test_name", "")).lower() for c in (_load_configs(path) or [])}
+        if hit := wanted & names:
+            out.append((bench_type, path))
+            found |= hit
+            wanted -= hit
+    return out, found
+
+
 def main():
     # Turn SIGTERM into SystemExit so the running server's process group, started in its
     # own session, is still killed.
@@ -1097,18 +1128,29 @@ def main():
     tests = {t.strip().lower() for t in args.tests.split(",") if t.strip()}
     if tests:
         known = {
-            str(c.get("test_name", "")): str(c.get("test_name", "")).lower()
+            str(c.get("test_name", "")).lower()
             for _, f in files
             if f.exists()
             for c in (_load_configs(f) or [])
         }
-        unknown_tests = sorted(tests - set(known.values()))
+        # Only a named case reaches past the suite files, so a scheduled run is unchanged.
+        missing = tests - known
+        extra, found = _named_test_files(configs_dir, bench_types, missing)
+        files += extra
+        unknown_tests = sorted(missing - found)
         if unknown_tests:
+            # The whole tree was searched, so list every name it holds.
+            everywhere = {
+                str(c.get("test_name", ""))
+                for _, f in config_tree(configs_dir, bench_types) + files
+                if f.exists()
+                for c in (_load_configs(f) or [])
+            }
             log.error(
-                "No config for test(s) %s in %s; known: %s",
+                "No config for test(s) %s under %s; known: %s",
                 unknown_tests,
-                [f.name for _, f in files],
-                sorted(n for n in known if n),
+                configs_dir,
+                sorted(n for n in everywhere if n),
             )
             sys.exit(2)
 

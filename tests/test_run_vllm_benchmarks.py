@@ -455,6 +455,74 @@ def test_suite_selects_config_file(tmp_path, suite, expected):
     assert files == {"latency": tmp_path / expected}
 
 
+def test_config_tree_types_a_file_by_its_name_or_its_directory(tmp_path):
+    (tmp_path / "serve-tests.yaml").write_text("[]")
+    (tmp_path / "serve_tests" / "decoder").mkdir(parents=True)
+    (tmp_path / "serve_tests" / "decoder" / "granite.yaml").write_text("[]")
+    (tmp_path / "latency-tests-dev.yaml").write_text("[]")
+
+    tree = runner.config_tree(tmp_path, {"serve"})
+
+    assert sorted(p.name for _, p in tree) == ["granite.yaml", "serve-tests.yaml"]
+    assert {b for b, _ in tree} == {"serve"}
+
+
+def test_named_test_in_a_nested_config_is_found(tmp_path):
+    """A catalog case's config may live in a subdirectory: bench-case passes only --tests."""
+    nested = tmp_path / "serve_tests" / "decoder"
+    nested.mkdir(parents=True)
+    (nested / "serve-tests-rag.yaml").write_text(
+        yaml.safe_dump({"tests": [{"test_name": "serve_x_tp4_c5_rag"}]})
+    )
+
+    extra, found = runner._named_test_files(tmp_path, {"serve"}, {"serve_x_tp4_c5_rag"})
+
+    assert [p.name for _, p in extra] == ["serve-tests-rag.yaml"]
+    assert found == {"serve_x_tp4_c5_rag"}
+
+
+def test_named_test_is_taken_from_one_file_only(tmp_path):
+    """serve-tests-dev.yaml repeats serve-tests.yaml, so both would run the case twice."""
+    entry = yaml.safe_dump({"tests": [{"test_name": "serve_x_tp1_cics"}]})
+    (tmp_path / "serve-tests.yaml").write_text(entry)
+    (tmp_path / "serve-tests-dev.yaml").write_text(entry)
+
+    extra, found = runner._named_test_files(tmp_path, {"serve"}, {"serve_x_tp1_cics"})
+
+    assert len(extra) == 1
+    assert found == {"serve_x_tp1_cics"}
+
+
+def test_unnamed_run_reads_the_suite_files_alone(tmp_path, monkeypatch):
+    """Widening the lookup must not widen what a scheduled run selects."""
+    (tmp_path / "serve-tests.yaml").write_text("[]")
+    (tmp_path / "ppc64le_tests").mkdir()
+    (tmp_path / "ppc64le_tests" / "serve-tests-rag.yaml").write_text(
+        yaml.safe_dump({"tests": [{"test_name": "serve_x_tp4_c5_rag"}]})
+    )
+    seen = []
+    monkeypatch.setattr(runner, "run_benchmarks_from_file", lambda **kw: seen.append(kw) or [])
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "run_vllm_benchmarks.py",
+            "--configs-dir",
+            str(tmp_path),
+            "--results-dir",
+            str(tmp_path / "results"),
+            "--bench-types",
+            "serve",
+        ],
+    )
+
+    runner.main()
+
+    assert [kw["config_file"].name for kw in seen] == [
+        "serve-tests.yaml",
+        "multimodal-serve-tests.yaml",
+    ]
+
+
 def test_unknown_suite_aborts_the_run(monkeypatch, tmp_path):
     (tmp_path / "latency-tests-dev.yaml").write_text("[]")
     monkeypatch.setattr(
@@ -944,13 +1012,7 @@ def test_remote_code_models_are_pinned():
     pins = runner._pinned_revisions()
     offenders = []
     for config_file in _CONFIGS.rglob("*.yaml"):
-        try:
-            configs = runner._load_configs(config_file)
-        except AttributeError:
-            # The pooling suites carry a null `environment_variables` default that
-            # _derive_config trips over; they never enable trust-remote-code, and
-            # their load failure is tracked separately.
-            continue
+        configs = runner._load_configs(config_file)
         if not configs:
             continue
         for merged in configs:

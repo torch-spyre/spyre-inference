@@ -19,8 +19,10 @@ import os
 from contextlib import AbstractContextManager, nullcontext
 
 import torch
+import torch._functorch.config
 from vllm.config import VllmConfig
 from vllm.logger import init_logger
+from vllm.utils.gc_utils import freeze_gc_heap, maybe_attach_gc_debug_callback
 from vllm.utils.math_utils import cdiv
 from vllm.utils.mem_utils import MemorySnapshot
 from vllm.utils.torch_utils import set_random_seed
@@ -220,6 +222,10 @@ class SpyreWorkerV2(Worker):
         # torch_spyre's autoload sets cache_size_limit=1024, undoing the limits
         # platform.py raised at import.
         _raise_dynamo_recompile_limits()
+        # The aliasing check runs a graph's first call under a dispatch mode, so a region compiled
+        # inside that call (the MoE region) gets guards no later call matches and compiles again.
+        # Off for the worker's lifetime: off only for warmup, the first request would compile it.
+        torch._functorch.config.check_custom_op_aliasing = False  # ty: ignore[invalid-assignment]
 
         # Pin this worker to its assigned card before the spyreccl
         # backend is constructed in `init_process_group`.
@@ -358,6 +364,9 @@ class SpyreWorkerV2(Worker):
         logger.info("%s", format_compile_cache_line(cache_counts, compile_cache_counts()))
         # Arm right after warm-up, at the level init_device already validated.
         compile_guard.arm(self._compile_guard_level)
+        # Each gen-2 GC would otherwise rescan the whole static heap, stalling every TP rank.
+        freeze_gc_heap()
+        maybe_attach_gc_debug_callback()
         return CompilationTimes(
             language_model=self.compilation_config.compilation_time,
             encoder=self.compilation_config.encoder_compilation_time,

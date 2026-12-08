@@ -12,11 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""init_device installs the device shims and binds the kernels before building the runner.
+"""init_device installs the device shims and binds the kernels before building the runner,
+and compile_or_warm_up_model freezes the GC heap only after warming up.
 
-Checked on source rather than by running init_device: the real thing needs a card,
-and init_device is straight-line code with no branching around any of this, so
-source order is runtime order.
+Checked on source rather than by running either method: the real thing needs a card,
+and neither branches around any of this, so source order is runtime order.
 """
 
 import inspect
@@ -35,3 +35,8 @@ def test_init_device_installs_shims_and_binds_kernels_before_building_the_runner
     assert positions == sorted(positions), (
         f"expected {markers} in that order in SpyreWorkerV2.init_device"
     )
+
+
+def test_warmup_freezes_the_gc_heap_after_warming_up() -> None:
+    source = inspect.getsource(SpyreWorkerV2.compile_or_warm_up_model)
+    assert source.index("warming_up_model()") < source.index("freeze_gc_heap()")

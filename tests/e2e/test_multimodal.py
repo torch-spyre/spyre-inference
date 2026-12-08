@@ -19,7 +19,9 @@ No upstream VLM generation test runs on Spyre (see the test_pixtral.py entry in
 no meaningful reference string, so this only asserts the path runs and decodes text.
 """
 
+import importlib.util
 import io
+import pathlib
 import sys
 
 import pytest
@@ -29,6 +31,12 @@ from spyre_testing_plugin.pytest_plugin import spyre_device_count
 # Pixtral vision encoder + multimodal projector + Ministral-3 text decoder.
 # The 14B is what this branch was brought up against — no smaller stand-in.
 MODEL = "mistralai/Ministral-3-14B-Instruct-2512-BF16"
+_helpers_path = pathlib.Path(__file__).parent / "_helpers.py"
+_spec = importlib.util.spec_from_file_location("_e2e_helpers", _helpers_path)
+_helpers = importlib.util.module_from_spec(_spec)  # type: ignore[arg-type]
+_spec.loader.exec_module(_helpers)  # type: ignore[union-attr]
+# The gemma-4 rows pin through GEMMA4_REVISION below for the same reason.
+MINISTRAL_REVISION = _helpers.REVISION_BY_MODEL[MODEL]
 
 # Stock transformers vision tower + Gemma-4 MoE decoder, the second vision path here.
 # `-it`: the base checkpoint ships no chat template.
@@ -96,8 +104,8 @@ def _llm(
 
     return LLM(
         model=model,
-        revision=revision,
-        tokenizer_revision=revision,
+        revision=revision or MINISTRAL_REVISION,
+        tokenizer_revision=revision or MINISTRAL_REVISION,
         # Explicit, not `auto`: auto's mistral probe is a live Hub call, so the
         # offline CI runner silently loads the unpatched HF tower instead.
         config_format=config_format,

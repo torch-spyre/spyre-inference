@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import math
 from pathlib import Path
@@ -32,6 +33,11 @@ from spyre_inference.models.gemma4 import GEMMA4_TEXT_BACKBONE_OVERRIDE
 pytestmark = pytest.mark.uses_subprocess
 
 _POOLING_MODEL = "ibm-granite/granite-embedding-125m-english"
+_helpers_path = Path(__file__).parent / "_helpers.py"
+_spec = importlib.util.spec_from_file_location("_e2e_helpers", _helpers_path)
+_helpers = importlib.util.module_from_spec(_spec)  # type: ignore[arg-type]
+_spec.loader.exec_module(_helpers)  # type: ignore[union-attr]
+MODEL_REVISIONS = _helpers.REVISION_BY_MODEL
 _POOLING_REFS = Path(__file__).parent.parent / "data" / "encoder_embed_refs.json"
 _COSINE_MIN = 0.99
 
@@ -148,6 +154,8 @@ def test_compiled_pooling_encoder_buckets(monkeypatch: pytest.MonkeyPatch) -> No
 
     engine = LLM(
         model=_POOLING_MODEL,
+        revision=MODEL_REVISIONS[_POOLING_MODEL],
+        tokenizer_revision=MODEL_REVISIONS[_POOLING_MODEL],
         runner="pooling",
         enforce_eager=False,
         max_model_len=64,
@@ -211,8 +219,12 @@ def _assert_compiled_output(
 
     monkeypatch.setenv("VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS", "36000")
 
+    revision = MODEL_REVISIONS.get(model)
+    assert revision is not None, f"no pinned revision for {model}; add it to MODEL_REVISIONS"
     kwargs: dict = dict(
         model=model,
+        revision=revision,
+        tokenizer_revision=revision,
         enforce_eager=False,
         max_model_len=128,
         max_num_seqs=2,

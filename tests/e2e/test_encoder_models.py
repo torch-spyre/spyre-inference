@@ -83,6 +83,9 @@ LONG_RERANK_DOCUMENTS = [
 # Token classification applies its own classifier after a head_dtype cast.
 # Same path as sequence-classify: fp16 x @ Wᵀ and bias on Spyre.
 TOKEN_CLASSIFY_MODEL = "dslim/bert-base-NER"
+# Not in the CI cache config (benchmarked but never prefetched); pin to the Hub HEAD recorded
+# when this was added so the test does not resolve a moving main.
+TOKEN_CLASSIFY_REVISION = "d1a3e8f13f8c3566299d95fcfc9a8d2382a9affc"
 TOKEN_CLASSIFY_PROMPTS = [
     "My name is Wolfgang and I live in Berlin",
     "George Washington went to Washington",
@@ -412,8 +415,10 @@ def test_encoder_token_classify() -> None:
     """Per-token scores match softmax(HF fp32 logits) and agree on every label."""
     from transformers import AutoModelForTokenClassification, AutoTokenizer
 
-    tok = AutoTokenizer.from_pretrained(TOKEN_CLASSIFY_MODEL)
-    hf = AutoModelForTokenClassification.from_pretrained(TOKEN_CLASSIFY_MODEL, dtype=torch.float32)
+    tok = AutoTokenizer.from_pretrained(TOKEN_CLASSIFY_MODEL, revision=TOKEN_CLASSIFY_REVISION)
+    hf = AutoModelForTokenClassification.from_pretrained(
+        TOKEN_CLASSIFY_MODEL, revision=TOKEN_CLASSIFY_REVISION, dtype=torch.float32
+    )
     hf.eval()
     with torch.inference_mode():
         refs = [
@@ -423,6 +428,8 @@ def test_encoder_token_classify() -> None:
 
     llm = LLM(
         model=TOKEN_CLASSIFY_MODEL,
+        revision=TOKEN_CLASSIFY_REVISION,
+        tokenizer_revision=TOKEN_CLASSIFY_REVISION,
         runner="pooling",
         max_model_len=MAX_MODEL_LEN,
         max_num_seqs=2,

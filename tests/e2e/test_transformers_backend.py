@@ -25,6 +25,10 @@ from __future__ import annotations
 import pytest
 from spyre_testing_plugin.greedy_checks import Trace, assert_greedy_runs_agree, logprob_trace
 
+# The CI cache only holds sha-pinned snapshots (.github/cache_config/hf_models_and_datasets.yaml);
+# a default-revision lookup cannot resolve against them offline. Keep in sync with that file.
+MODEL_REVISION = "9213176726f574b556790deb65791e0c5aa438b6"
+
 # Wide top-1/top-2 margin at every step, so no near-tie decides the comparison.
 PROMPTS = [
     "Count to ten: one, two, three",
@@ -44,6 +48,8 @@ def _generate_greedy(model: str, model_impl: str) -> Trace:
 
     llm = LLM(
         model=model,
+        revision=MODEL_REVISION,
+        tokenizer_revision=MODEL_REVISION,
         dtype="float16",
         enforce_eager=True,
         max_model_len=128,

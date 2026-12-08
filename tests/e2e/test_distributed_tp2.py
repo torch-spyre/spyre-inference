@@ -17,7 +17,9 @@
 from __future__ import annotations
 
 import gc
+import importlib.util
 import os
+import pathlib
 
 import pytest
 from spyre_testing_plugin.greedy_checks import Trace, assert_greedy_runs_agree, logprob_trace
@@ -26,6 +28,12 @@ from spyre_testing_plugin.tags import record_serving_capability
 from spyre_testing_plugin.vfio_reaper import wait_until_card_free
 
 from spyre_inference.models.gemma4 import GEMMA4_TEXT_BACKBONE_OVERRIDE
+
+_helpers_path = pathlib.Path(__file__).parent / "_helpers.py"
+_spec = importlib.util.spec_from_file_location("_e2e_helpers", _helpers_path)
+_helpers = importlib.util.module_from_spec(_spec)  # type: ignore[arg-type]
+_spec.loader.exec_module(_helpers)  # type: ignore[union-attr]
+revision_for = _helpers.revision_for
 
 MAX_MODEL_LEN = 128
 MAX_NUM_SEQS = 2
@@ -46,6 +54,8 @@ def _generate(
 
     llm = LLM(
         model=model,
+        revision=revision_for(model),
+        tokenizer_revision=revision_for(model),
         tensor_parallel_size=tp,
         dtype="float16",
         enforce_eager=enforce_eager,
@@ -184,8 +194,10 @@ def test_tp2_compiled_llm_generate_matches_tp1(
 
 
 MULTIMODAL_MODEL = "mistralai/Ministral-3-14B-Instruct-2512-BF16"
+MINISTRAL_BF16_REVISION = _helpers.REVISION_BY_MODEL[MULTIMODAL_MODEL]
 # Per-tensor FP8 sibling: quant_method "fp8", static activations.
 MULTIMODAL_FP8_MODEL = "mistralai/Ministral-3-14B-Instruct-2512"
+MINISTRAL_REVISION = _helpers.REVISION_BY_MODEL[MULTIMODAL_FP8_MODEL]
 # Short enough to keep both warmups (TP=1, then TP=2) inside one test's budget: the 176x176
 # image and the prompt fit, and attention records only the buckets up to it.
 MULTIMODAL_MAX_MODEL_LEN = 256
@@ -224,9 +236,12 @@ def _generate_ministral(tp: int, model: str = MULTIMODAL_MODEL, images: int = 1)
     """
     from vllm import LLM, SamplingParams
 
+    revision = MINISTRAL_REVISION if model == MULTIMODAL_FP8_MODEL else MINISTRAL_BF16_REVISION
     llm = LLM(
         model=model,
         config_format="mistral",
+        revision=revision,
+        tokenizer_revision=revision,
         tensor_parallel_size=tp,
         dtype="float16",
         max_model_len=MULTIMODAL_MAX_MODEL_LEN,

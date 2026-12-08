@@ -26,6 +26,7 @@ from spyre_testing_plugin.attn_helpers import (
     random_block_tables,
     ref_attn,
     split_by_chunk,
+    use_per_bucket_decode,
     use_python_for_each_tile,
     use_static_pages,
 )
@@ -35,6 +36,7 @@ from vllm.v1.kv_cache_interface import AttentionSpec
 
 from spyre_inference import envs
 from spyre_inference.custom_ops.utils import convert
+from spyre_inference.v1.attention import spyre_attn_bucketer
 from spyre_inference.v1.attention.backends import spyre_attn
 from spyre_inference.v1.attention.backends.spyre_attn import (
     SpyreAttentionBackend,
@@ -58,7 +60,7 @@ from spyre_inference.v1.attention.ops.reshape_and_cache import (
     quantize_kv,
     reshape_and_cache_kernel,
 )
-from spyre_inference.v1.attention.spyre_attn_bucketer import SpyreAttnBucketer
+from spyre_inference.v1.attention.spyre_attn_bucketer import MIN_PREFILL_PAGES, SpyreAttnBucketer
 
 pytestmark = pytest.mark.attention
 
@@ -201,7 +203,7 @@ def _run_spyre_attn_test(
     # The bucketer must see this test's block_size, not the fixture default.
     bucketer_config = get_current_vllm_config()
     bucketer_config.cache_config.block_size = block_size
-    buckets = SpyreAttnBucketer(bucketer_config).num_blocks_buckets
+    buckets = SpyreAttnBucketer(bucketer_config).blocks_buckets()
     padded_width = SpyreAttnBucketer._round_up(max_num_blocks_per_seq, buckets)
     if padded_width is not None:
         max_num_blocks_per_seq = max(max_num_blocks_per_seq, padded_width)
@@ -1025,8 +1027,9 @@ def test_page_index_tables_skipped_on_a_fully_batched_step(
         pytest.param([(1, 2000)] + [(1, 200)] * 4, True, id="jagged"),
     ],
 )
+@pytest.mark.parametrize("kernels", ["per_bucket", "shared_slots"])
 def test_an_unstaged_query_reaches_the_batched_kernel_through_the_staging_buffers(
-    default_vllm_config, monkeypatch, seq_lens, grouped
+    default_vllm_config, monkeypatch, seq_lens, grouped, kernels
 ):
     """An unstaged query still reaches the batched kernel through the staging buffers."""
     from vllm.config import get_current_vllm_config
@@ -1035,13 +1038,19 @@ def test_an_unstaged_query_reaches_the_batched_kernel_through_the_staging_buffer
     monkeypatch.setenv("SPYRE_JAGGED_DECODE", "1")
     envs.clear_env_cache()
     drop_cpu_device_layouts(monkeypatch)
+    if kernels == "per_bucket":
+        use_per_bucket_decode(monkeypatch)
+    else:
+        # The jagged batch fits one chunk of 64 shared block slots, so it is not split.
+        grouped = False
     cfg = get_current_vllm_config()
     cfg.scheduler_config.max_num_seqs = 8
     cfg.model_config.max_model_len = 8192
     metadata = _padded_mask_metadata(seq_lens, block_size=64)
     assert (metadata.decode_groups is not None) == grouped
     if len(seq_lens) == 1:
-        assert (metadata.padded_num_seqs, metadata.blocks_per_chunk) == (1, 32)
+        slots = 32 if kernels == "per_bucket" else 64
+        assert (metadata.padded_num_seqs, metadata.blocks_per_chunk) == (1, slots)
 
     impl = SpyreAttentionImpl(num_heads=32, head_size=128, scale=128**-0.5, num_kv_heads=8)
     q_staging, out_staging = impl.staging_buffers(torch.device("cpu"))
@@ -1051,10 +1060,22 @@ def test_an_unstaged_query_reaches_the_batched_kernel_through_the_staging_buffer
     page_attn_queries: list[torch.Tensor] = []
 
     def batched_kernel(
-        query_dev, rep_row_ids, k_pages, v_pages, chunks, mask, chunk_range, b_seqs, bpc, bs, out
+        query_dev,
+        rep_row_ids,
+        k_pages,
+        v_pages,
+        chunks,
+        mask,
+        chunk_range,
+        b_seqs,
+        bpc,
+        bs,
+        out,
+        slot_onehot=None,
     ):
         batched_calls.append((query_dev, out))
-        out[:b_seqs] = 7.0
+        # The rows the kernel writes: the seq bucket's, or the shared-slot kernel's.
+        out[: b_seqs if slot_onehot is None else slot_onehot.shape[1]] = 7.0
         return out
 
     def page_attn(query, row_table, k_pages, v_pages, index_table, mask, n, rng, width, out):
@@ -1092,7 +1113,13 @@ def test_an_unstaged_query_reaches_the_batched_kernel_through_the_staging_buffer
     torch.testing.assert_close(q_staging[:num_tokens], query)
     num_decode = metadata.num_decode_seqs
     assert torch.all(output[:num_decode] == 7.0), "decode rows did not reach the caller"
-    assert torch.all(output[num_decode:] == 5.0), "prefill rows did not reach the caller"
+    assert torch.equal(output[num_decode:], out_staging[num_decode:num_tokens]), (
+        "prefill rows did not reach the caller"
+    )
+    if kernels == "per_bucket":
+        assert torch.all(output[num_decode:] == 5.0), "the batched kernel wrote a prefill row"
+    # The shared-slot kernel writes all its rows, a mixed step's prefill rows included; the
+    # per-sequence loop, stubbed out here, then overwrites those.
 
 
 def test_empty_mask_stack_cannot_be_mirrored(default_vllm_config):
@@ -1224,31 +1251,33 @@ def test_batched_decode_chunking_covers_every_block(
             slot_mapping=slot_mapping,
         )
 
-        assert md.blocks_per_chunk is not None, (
+        # A batch past SPYRE_ATTN_SHARED_SLOT_MAX_CHUNKS runs as grouped calls, which
+        # together hold every sequence and each cover their own the same way.
+        calls = [md] if md.decode_groups is None else md.decode_groups
+        assert md.decode_groups is not None or md.blocks_per_chunk is not None, (
             f"batched decode declined num_seqs={num_seqs}, which it should accept"
         )
-        bpc = md.blocks_per_chunk
-        padded = md.padded_batch_blocks
-        assert padded is not None
-        assert padded % bpc == 0, (
-            f"max_num_seqs={max_num_seqs} max_model_len={max_model_len} "
-            f"num_seqs={num_seqs}: {padded} blocks is not a multiple of "
-            f"blocks_per_chunk={bpc}"
-        )
-        assert padded >= max_blocks, (
-            f"max_num_seqs={max_num_seqs} max_model_len={max_model_len} "
-            f"num_seqs={num_seqs}: chunks cover {padded} of {max_blocks} blocks"
-        )
-        # The mask carries the same axis, so a mismatch here is the reshape that
-        # would have raised inside build(). Its KV axis is materialized.
-        assert md.mask_by_chunk_cpu is not None
-        assert md.mask_by_chunk_cpu.shape == (
-            padded,
-            md.padded_num_seqs,
-            num_kv_heads,
-            1,
-            block_size,
-        )
+        if md.decode_groups is not None:
+            rows = sorted(r for g in md.decode_groups for r in g.rows_cpu.tolist())
+            assert rows == list(range(num_seqs))
+        for call in calls:
+            bpc = call.blocks_per_chunk
+            padded = call.padded_batch_blocks
+            assert bpc is not None and padded is not None
+            assert padded % bpc == 0, (
+                f"max_num_seqs={max_num_seqs} max_model_len={max_model_len} "
+                f"num_seqs={num_seqs}: {padded} blocks is not a multiple of "
+                f"blocks_per_chunk={bpc}"
+            )
+            assert padded >= max_blocks, (
+                f"max_num_seqs={max_num_seqs} max_model_len={max_model_len} "
+                f"num_seqs={num_seqs}: chunks cover {padded} of {max_blocks} blocks"
+            )
+            # The mask carries the same axis, so a mismatch here is the reshape that
+            # would have raised inside build(). Its KV axis is materialized.
+            mask = call.mask_by_chunk_cpu
+            assert mask is not None
+            assert mask.shape == (padded, call.padded_num_seqs, num_kv_heads, 1, block_size)
 
 
 def test_batched_decode_mask_follows_the_layers_num_kv_heads(
@@ -1358,8 +1387,10 @@ def _decode_reference_fp32(
     ],
 )
 def test_bucketed_block_ids_match_scalar_fill(
-    default_vllm_config, kv_lens: list[int], sliding_window: int | None
+    default_vllm_config, monkeypatch, kv_lens: list[int], sliding_window: int | None
 ) -> None:
+    # The per-bucket [C*J, B] fill; the shared-slot layout has its own tests.
+    use_per_bucket_decode(monkeypatch)
     block_size = 64
     seq_lens = [(1, kv) for kv in kv_lens]
     metadata = _padded_mask_metadata(seq_lens, block_size=block_size, sliding_window=sliding_window)
@@ -1542,14 +1573,19 @@ def test_sliding_window_block_skip_unaffected_by_clamp(default_vllm_config):
     num_blocks = (kv_len + block_size - 1) // block_size
     real_active = list(range(first_active, num_blocks))
     assert metadata.active_block_indices is not None
-    active = metadata.active_block_indices[0]
-    # This case does pad, so assert the padded length first: the tail checks below
-    # are vacuous on an empty tail and would pass a regression to no padding.
-    assert len(active) == num_blocks > len(real_active)
-    # The real prefix is what the clamp could have disturbed; the tail is bucket
-    # padding, which repeats the last real block.
-    assert active[: len(real_active)] == real_active
-    assert set(active[len(real_active) :]) == {real_active[-1]}
+    # Three pages, within the page range, so nothing is padded.
+    assert metadata.active_block_indices[0] == real_active
+
+
+def test_a_one_page_sliding_window_prefill_walks_two_pages(default_vllm_config):
+    """A window's prefill takes the prefill floor too: one page would let its unused slots
+    into the output. The second page repeats the first under a fully masked tile."""
+    torch.set_default_device("cpu")
+    metadata = _padded_mask_metadata([(7, 7)], block_size=64, sliding_window=128)
+
+    assert metadata.active_block_indices == [[0] * MIN_PREFILL_PAGES]
+    padded = metadata.attention_mask_stacks[0][1:]
+    assert torch.equal(padded, torch.full_like(padded, torch.finfo(padded.dtype).min))
 
 
 def test_sliding_window_mask_and_page_rows_share_active_block_order(default_vllm_config):
@@ -1597,7 +1633,7 @@ def _num_blocks_buckets(block_size: int = 64) -> list[int]:
 
     vllm_config = get_current_vllm_config()
     vllm_config.cache_config.block_size = block_size
-    return SpyreAttnBucketer(vllm_config).num_blocks_buckets
+    return SpyreAttnBucketer(vllm_config).blocks_buckets()
 
 
 @pytest.mark.parametrize("kv_len", [65, 256, 300, 1025])
@@ -1774,6 +1810,7 @@ def _fp8_layer(k_scale, v_scale, **attrs):
         num_heads=8, head_size=128, scale=1.0, num_kv_heads=2, kv_cache_dtype="fp8"
     )
     layer._k_scale_float, layer._v_scale_float = k_scale, v_scale
+    layer.kv_sharing_target_layer_name = None
     for name, value in attrs.items():
         setattr(layer, name, value)
     return layer
@@ -2309,6 +2346,55 @@ def test_spyre_attn_one_kernel_serves_every_page_count(
 
 
 @pytest.mark.parametrize(
+    "configure_compilation",
+    [pytest.param("STOCK_TORCH_COMPILE", id="compiled")],
+    indirect=True,
+)
+@pytest.mark.parametrize(
+    "configure_device", [pytest.param("spyre", id="device_spyre")], indirect=True
+)
+def test_spyre_attn_one_sliding_window_kernel_serves_every_page_count(
+    default_vllm_config,
+    monkeypatch,
+    configure_compilation,
+    configure_device,
+):
+    """A window's prefill kernel, compiled at the end of its page range as warmup records
+    it, serves every page count the window walks below that, and matches the reference."""
+    from torch._dynamo.eval_frame import _debug_get_cache_entry_list
+    from torch_spyre._inductor import config as ts_config
+    from vllm.config import get_current_vllm_config
+
+    # A 256-token window and 64-token queries span up to 4 of the 128-token pages, which the
+    # first kv_len walks.
+    get_current_vllm_config().scheduler_config.max_num_batched_tokens = 64
+    walked: list[int] = []
+    run = SpyreAttentionImpl._run_page_attn
+
+    def recording(self, query, row_table, k_pages, v_pages, index_table, *args):
+        walked.append(index_table.shape[0])
+        return run(self, query, row_table, k_pages, v_pages, index_table, *args)
+
+    monkeypatch.setattr(SpyreAttentionImpl, "_run_page_attn", recording)
+    kernel_code = spyre_attn.page_attn_prefill.__code__
+    # Restores the MIN_RESERVED_DIM_SIZE the bucketer sets. Not monkeypatch: its undo deletes a
+    # config-module entry, hiding it for later tests.
+    with ts_config.patch(min_reserved_dim_size=8):
+        for kv_len in (419, 2048, 100):
+            _run_spyre_attn_test(
+                seq_lens=[(64, kv_len)],
+                block_size=128,
+                sliding_window=256,
+                configure_compilation=configure_compilation,
+                configure_device=configure_device,
+                num_query_heads=8,
+                num_kv_heads=2,
+            )
+            assert len(_debug_get_cache_entry_list(kernel_code)) == 1, f"recompiled at {kv_len=}"
+    assert walked == [4, 3, 2]
+
+
+@pytest.mark.parametrize(
     ("seq_len", "walked", "num_kv_heads"),
     [((7, 7), [2], 2), ((1, 11), [], 2), ((1, 11), [], 1)],
     ids=["prefill", "decode", "decode_one_kv_head"],
@@ -2357,6 +2443,22 @@ def test_spyre_attn_one_page_masks_stale_slots(
     assert pages == walked, pages
 
 
+# Which batched decode kernels a decode batch of up to 32 sequences runs on.
+_BATCHED_DECODE_KERNELS = ["per_bucket", "shared_slots"]
+
+
+def _use_batched_decode_kernels(monkeypatch, kernels: str) -> None:
+    """The chunk counts below assume 32 block slots per chunk, so the shared-slot kernels take
+    32 here; ``test_spyre_attn_narrow_kv_row_shares_64_slots_and_matches_reference`` covers 64."""
+    monkeypatch.setattr(
+        spyre_attn_bucketer,
+        "shared_block_slots",
+        lambda *args, **kwargs: 32,
+    )
+    if kernels == "per_bucket":
+        use_per_bucket_decode(monkeypatch)
+
+
 @pytest.mark.parametrize(
     ("num_seqs", "num_kv_heads"), [(8, 2), (32, 2), (32, 1)], ids=["8", "32", "32_one_kv_head"]
 )
@@ -2368,6 +2470,7 @@ def test_spyre_attn_one_page_masks_stale_slots(
 @pytest.mark.parametrize(
     "configure_device", [pytest.param("spyre", id="device_spyre")], indirect=True
 )
+@pytest.mark.parametrize("kernels", _BATCHED_DECODE_KERNELS)
 def test_spyre_attn_one_chunk_batched_decode_masks_stale_slots(
     default_vllm_config,
     monkeypatch,
@@ -2375,9 +2478,12 @@ def test_spyre_attn_one_chunk_batched_decode_masks_stale_slots(
     num_kv_heads,
     configure_compilation,
     configure_device,
+    kernels,
 ):
-    """Batched decode at one chunk of its dynamic chunk count masks its pages' stale slots
-    too. At 32 sequences a chunk is a single page of each, with one KV head too."""
+    """Batched decode at one chunk of its dynamic chunk count masks its pages' stale slots too,
+    on the per-bucket kernel and on the shared-slot one. At 32 sequences a per-bucket chunk is
+    a single page of each, with one KV head too."""
+    _use_batched_decode_kernels(monkeypatch, kernels)
     chunks: list[tuple[int, bool]] = []
     run = SpyreAttentionImpl._run_batched_decode
 
@@ -2427,12 +2533,14 @@ def test_spyre_attn_one_chunk_batched_decode_masks_stale_slots(
 @pytest.mark.parametrize(
     "configure_device", [pytest.param("spyre", id="device_spyre")], indirect=True
 )
+@pytest.mark.parametrize("kernels", _BATCHED_DECODE_KERNELS)
 def test_spyre_attn_one_batched_kernel_serves_every_chunk_count(
     default_vllm_config,
     monkeypatch,
     batched_decode_calls,
     configure_compilation,
     configure_device,
+    kernels,
 ):
     """Every decode batch runs one compiled kernel, at every chunk count from one up to
     max_model_len and for ragged batches too, and matches the reference."""
@@ -2449,9 +2557,11 @@ def test_spyre_attn_one_batched_kernel_serves_every_chunk_count(
         return run(self, query_dev, rep_row_ids, k_pages, v_pages, chunk_page_ids, *args)
 
     monkeypatch.setattr(SpyreAttentionImpl, "_run_batched_decode", recording)
+    _use_batched_decode_kernels(monkeypatch, kernels)
     # The fixture's max_model_len 2048 at block size 128 is 16 pages. At eight sequences a
     # chunk holds 4 pages of each, so the kernel runs 1 to 4 chunks: compiled at 4, then
-    # reused at the others.
+    # reused at the others. The shared-slot kernel splits these batches into 1 to 4 chunks
+    # too.
     kernel_code = spyre_attn.batched_decode.__code__
     # Restores the limits the bucketer sets. Not monkeypatch: its undo deletes a
     # config-module entry, hiding it for later tests.
@@ -2477,6 +2587,59 @@ def test_spyre_attn_one_batched_kernel_serves_every_chunk_count(
             assert batched_decode_calls, "the batch fell back to the per-seq loop"
             assert len(_debug_get_cache_entry_list(kernel_code)) == 1, f"recompiled at {seq_lens}"
     assert set(chunk_counts) == {1, 2, 3, 4}, chunk_counts
+
+
+@pytest.mark.parametrize(
+    "configure_compilation",
+    [pytest.param("STOCK_TORCH_COMPILE", id="compiled")],
+    indirect=True,
+)
+@pytest.mark.parametrize(
+    "configure_device", [pytest.param("spyre", id="device_spyre")], indirect=True
+)
+def test_spyre_attn_one_sliding_window_batched_kernel_serves_every_chunk_count(
+    default_vllm_config,
+    monkeypatch,
+    batched_decode_calls,
+    configure_compilation,
+    configure_device,
+):
+    """A window's shared-slot decode kernel, compiled at the end of its chunk range as
+    warmup records it, serves every chunk count below that, and matches the reference."""
+    from torch._dynamo.eval_frame import _debug_get_cache_entry_list
+    from torch_spyre._C import get_reserved_dims
+    from torch_spyre._inductor import config as ts_config
+
+    chunk_counts: list[int] = []
+    run = SpyreAttentionImpl._run_batched_decode
+
+    def recording(self, query_dev, rep_row_ids, k_pages, v_pages, chunk_page_ids, *args):
+        assert get_reserved_dims(chunk_page_ids), "the chunk count is not dynamic"
+        chunk_counts.append(chunk_page_ids.shape[0])
+        return run(self, query_dev, rep_row_ids, k_pages, v_pages, chunk_page_ids, *args)
+
+    monkeypatch.setattr(SpyreAttentionImpl, "_run_batched_decode", recording)
+    _use_batched_decode_kernels(monkeypatch, "shared_slots")
+    # A 1024-token window touches up to 9 of the 128-token pages: 3 chunks at eight
+    # sequences of 3 shared slots each, which the first batch walks.
+    kernel_code = spyre_attn.batched_decode.__code__
+    # Restores the limits the bucketer sets. Not monkeypatch: its undo deletes a
+    # config-module entry, hiding it for later tests.
+    with ts_config.patch(min_reserved_dim_size=8, max_buckets=32):
+        for kv_len in (1100, 2048, 100):
+            batched_decode_calls.clear()
+            _run_spyre_attn_test(
+                seq_lens=[(1, kv_len)] * 8,
+                block_size=128,
+                sliding_window=1024,
+                configure_compilation=configure_compilation,
+                configure_device=configure_device,
+                num_query_heads=8,
+                num_kv_heads=2,
+            )
+            assert batched_decode_calls, "the batch fell back to the per-seq loop"
+            assert len(_debug_get_cache_entry_list(kernel_code)) == 1, f"recompiled at {kv_len=}"
+    assert chunk_counts == [3, 2, 1], chunk_counts
 
 
 @pytest.mark.parametrize(
@@ -2517,6 +2680,8 @@ def test_spyre_attn_grouped_decode_matches_reference(
     from vllm.config import get_current_vllm_config
 
     monkeypatch.setenv("SPYRE_JAGGED_DECODE", "1")
+    # The per-bucket kernels: the shared-slot kernel runs each of these batches as one call.
+    use_per_bucket_decode(monkeypatch)
     envs.clear_env_cache()
     cfg = get_current_vllm_config()
     cfg.scheduler_config.max_num_seqs = 8
@@ -2524,14 +2689,7 @@ def test_spyre_attn_grouped_decode_matches_reference(
     if token_budget is not None:
         cfg.scheduler_config.max_num_batched_tokens = token_budget
 
-    groups_run = []
-    run_grouped = SpyreAttentionImpl._run_grouped_decode
-
-    def spy(self, query_dev, k_pages, v_pages, attn_metadata, output, device):
-        groups_run.append(len(attn_metadata.decode_groups))
-        return run_grouped(self, query_dev, k_pages, v_pages, attn_metadata, output, device)
-
-    monkeypatch.setattr(SpyreAttentionImpl, "_run_grouped_decode", spy)
+    groups_run = _spy_grouped_decode(monkeypatch)
 
     _run_spyre_attn_test(
         seq_lens=seq_lens,
@@ -2543,6 +2701,174 @@ def test_spyre_attn_grouped_decode_matches_reference(
     )
 
     assert groups_run == [2], f"expected one grouped step of two groups, got {groups_run}"
+
+
+def _spy_grouped_decode(monkeypatch) -> list[int]:
+    """Record the group count of each grouped decode step."""
+    groups_run = []
+    run_grouped = SpyreAttentionImpl._run_grouped_decode
+
+    def spy(self, query_dev, k_pages, v_pages, attn_metadata, output, device):
+        groups_run.append(len(attn_metadata.decode_groups))
+        return run_grouped(self, query_dev, k_pages, v_pages, attn_metadata, output, device)
+
+    monkeypatch.setattr(SpyreAttentionImpl, "_run_grouped_decode", spy)
+    return groups_run
+
+
+@pytest.mark.parametrize(
+    "configure_compilation",
+    [pytest.param("STOCK_TORCH_COMPILE", id="compiled")],
+    indirect=True,
+)
+@pytest.mark.parametrize(
+    "configure_device", [pytest.param("spyre", id="device_spyre")], indirect=True
+)
+def test_spyre_attn_shared_slot_grouped_decode_matches_reference(
+    default_vllm_config, monkeypatch, configure_compilation, configure_device
+):
+    """One long sequence beside 31 short ones takes 32 chunks as one shared-slot call of 32
+    block slots and one chunk each as two. Each group writes all 32 rows; the store keeps every
+    row."""
+    from vllm.config import get_current_vllm_config
+
+    # 64 slots would fit the batch in one chunk.
+    monkeypatch.setattr(
+        spyre_attn_bucketer,
+        "shared_block_slots",
+        lambda *args, **kwargs: 32,
+    )
+    monkeypatch.setenv("SPYRE_JAGGED_DECODE", "1")
+    envs.clear_env_cache()
+    cfg = get_current_vllm_config()
+    cfg.scheduler_config.max_num_seqs = 32
+    cfg.model_config.max_model_len = 4096
+    groups_run = _spy_grouped_decode(monkeypatch)
+
+    _run_spyre_attn_test(
+        seq_lens=[(1, 4096)] + [(1, 100)] * 31,
+        block_size=128,
+        sliding_window=None,
+        configure_compilation=configure_compilation,
+        configure_device=configure_device,
+    )
+
+    assert groups_run == [2], f"expected one grouped step of two groups, got {groups_run}"
+
+
+@pytest.mark.parametrize(
+    "configure_compilation",
+    [pytest.param("STOCK_TORCH_COMPILE", id="compiled")],
+    indirect=True,
+)
+@pytest.mark.parametrize(
+    "configure_device", [pytest.param("spyre", id="device_spyre")], indirect=True
+)
+def test_spyre_attn_shared_slot_batch_past_the_chunk_cap_splits_and_matches_reference(
+    default_vllm_config, monkeypatch, configure_compilation, configure_device
+):
+    """With SPYRE_ATTN_SHARED_SLOT_MAX_CHUNKS=4, 8 decode sequences that need 7 chunks together
+    run as two calls of 4 chunks or fewer, with jagged grouping off."""
+    from vllm.config import get_current_vllm_config
+
+    monkeypatch.setenv("SPYRE_ATTN_SHARED_SLOT_MAX_CHUNKS", "4")
+    monkeypatch.setenv("SPYRE_JAGGED_DECODE", "0")
+    envs.clear_env_cache()
+    monkeypatch.setattr(
+        spyre_attn_bucketer,
+        "shared_block_slots",
+        lambda *args, **kwargs: 32,
+    )
+    cfg = get_current_vllm_config()
+    cfg.scheduler_config.max_num_seqs = 8
+    cfg.model_config.max_model_len = 4096
+    groups_run = _spy_grouped_decode(monkeypatch)
+
+    _run_spyre_attn_test(
+        seq_lens=[(1, 4000)] * 4 + [(1, 3000), (1, 2000), (1, 1000), (1, 100)],
+        block_size=128,
+        sliding_window=None,
+        configure_compilation=configure_compilation,
+        configure_device=configure_device,
+    )
+
+    assert groups_run == [2], f"expected one grouped step of two groups, got {groups_run}"
+
+
+@pytest.mark.parametrize(
+    "configure_compilation",
+    [pytest.param("STOCK_TORCH_COMPILE", id="compiled")],
+    indirect=True,
+)
+@pytest.mark.parametrize(
+    "configure_device", [pytest.param("spyre", id="device_spyre")], indirect=True
+)
+def test_spyre_attn_a_48_page_kv_cache_runs_batched_decode_on_32_slots(
+    default_vllm_config, monkeypatch, batched_decode_calls, configure_compilation, configure_device
+):
+    """A KV cache of 48 pages cannot take a 64-page gather, so the builder shares 32 block
+    slots, and decode still runs batched instead of one sequence at a time."""
+    from vllm.config import get_current_vllm_config
+
+    widths: set[int] = set()
+    run = SpyreAttentionImpl._run_batched_decode
+
+    def recording(self, query_dev, rep_row_ids, k_pages, v_pages, chunk_page_ids, *args):
+        widths.add(chunk_page_ids.shape[1])
+        return run(self, query_dev, rep_row_ids, k_pages, v_pages, chunk_page_ids, *args)
+
+    monkeypatch.setattr(SpyreAttentionImpl, "_run_batched_decode", recording)
+    get_current_vllm_config().cache_config.num_gpu_blocks = 48
+    _run_spyre_attn_test(
+        seq_lens=[(1, 1000), (1, 700), (1, 300), (1, 130)],
+        block_size=128,
+        sliding_window=None,
+        configure_compilation=configure_compilation,
+        configure_device=configure_device,
+        num_query_heads=8,
+        num_kv_heads=2,
+        num_blocks=48,
+    )
+    assert batched_decode_calls, "the batch fell back to the per-seq loop"
+    assert widths == {32}, widths
+
+
+@pytest.mark.parametrize(
+    "configure_compilation",
+    [pytest.param("STOCK_TORCH_COMPILE", id="compiled")],
+    indirect=True,
+)
+@pytest.mark.parametrize(
+    "configure_device", [pytest.param("spyre", id="device_spyre")], indirect=True
+)
+def test_spyre_attn_narrow_kv_row_shares_64_slots_and_matches_reference(
+    default_vllm_config, monkeypatch, batched_decode_calls, configure_compilation, configure_device
+):
+    """2 KV heads of 128 fit two pages per core, so a jagged decode batch shares 64 block
+    slots per chunk and matches the reference."""
+    from torch_spyre._inductor import config as ts_config
+
+    widths: set[int] = set()
+    run = SpyreAttentionImpl._run_batched_decode
+
+    def recording(self, query_dev, rep_row_ids, k_pages, v_pages, chunk_page_ids, *args):
+        widths.add(chunk_page_ids.shape[1])
+        return run(self, query_dev, rep_row_ids, k_pages, v_pages, chunk_page_ids, *args)
+
+    envs.clear_env_cache()
+    monkeypatch.setattr(SpyreAttentionImpl, "_run_batched_decode", recording)
+    with ts_config.patch(min_reserved_dim_size=8, max_buckets=32):
+        _run_spyre_attn_test(
+            seq_lens=[(1, 2048), (1, 1500), (1, 700), (1, 300), (1, 130)],
+            block_size=128,
+            sliding_window=None,
+            configure_compilation=configure_compilation,
+            configure_device=configure_device,
+            num_query_heads=8,
+            num_kv_heads=2,
+        )
+    assert batched_decode_calls, "the batch fell back to the per-seq loop"
+    assert widths == {64}, widths
 
 
 @pytest.mark.parametrize("block_size", [64, 128])
@@ -2841,6 +3167,41 @@ def test_multi_seq_decode_matches_fp32_reference(
     torch.testing.assert_close(actual[:num_seqs], expected[:num_seqs], atol=1e-5, rtol=1e-5)
 
 
+def test_batched_decode_chunk_range_uploads_to_a_cpu_target(default_vllm_config, monkeypatch):
+    """The upstream backend tests run batched decode on a CPU target. A batch with a dynamic
+    chunk count then uploads its indices without ``dynamic=``, which only a copy to Spyre
+    takes, as the per-sequence page ranges do."""
+    from spyre_testing_plugin.attn_helpers import _build_metadata, drop_cpu_device_layouts
+    from vllm.config import get_current_vllm_config
+
+    torch.set_default_device("cpu")
+    envs.clear_env_cache()
+    # What the upstream tests run under: the Spyre layouts are dropped for a CPU target.
+    drop_cpu_device_layouts(monkeypatch)
+    get_current_vllm_config().model_config.max_model_len = 8192
+    num_kv_heads, head_size, block_size = 2, 64, 64
+    md = _build_metadata(
+        num_query_heads=8,
+        num_kv_heads=num_kv_heads,
+        head_size=head_size,
+        block_size=block_size,
+        seq_lens=torch.tensor([5 * block_size], dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 1], dtype=torch.int32),
+        block_table=1 + torch.arange(8192 // block_size, dtype=torch.int32).reshape(1, -1),
+        slot_mapping=torch.zeros(1, dtype=torch.int64),
+    )
+    assert md.chunk_range is not None, "the batch must run a dynamic chunk count"
+    impl = SpyreAttentionImpl(
+        num_heads=8, head_size=head_size, scale=head_size**-0.5, num_kv_heads=num_kv_heads
+    )
+    impl._mirror_batched_decode_indices(md, torch.device("cpu"))
+    assert md.blocks_per_chunk is not None and md.padded_num_seqs is not None
+    entries = md.blocks_per_chunk * md.padded_num_seqs
+    chunks = md.chunk_page_ids_cpu.shape[0] // md.blocks_per_chunk
+    assert md.chunk_page_ids_dev.shape == (chunks, entries, 1)
+    assert md.mask_by_chunk_dev.shape[0] == chunks
+
+
 @pytest.mark.parametrize(
     "configure_compilation",
     [pytest.param("STOCK_TORCH_COMPILE", id="compiled")],
@@ -2883,7 +3244,9 @@ def test_spyre_attn_batched_decode_uses_plain_page_ids(default_vllm_config, conf
         num_kv_heads=num_kv_heads,
     )
 
-    pages = torch.empty(1 + num_seqs * blocks_per_seq)
+    # More pages than one chunk's 64 block slots gather: a gather of the whole cache faults the
+    # device (torch-spyre#4033), so dispatch declines it.
+    pages = torch.empty(2 * 64 + 1)
     assert impl._batched_decode_preconditions_met(attn_metadata, pages), (
         "an all-decode batch of 8 must reach the batched path, or the test proves nothing"
     )
@@ -3029,22 +3392,22 @@ def test_spyre_attn_batched_decode_correctness(
     "configure_device", [pytest.param("spyre", id="device_spyre")], indirect=True
 )
 @pytest.mark.parametrize(
-    "dynamic_chunks",
-    [False, True],
-    ids=["bucketed", "dynamic"],
+    "mode",
+    ["bucketed", "dynamic", "shared_slots"],
 )
 def test_spyre_attn_warmup_records_a_batched_decode_variant(
     default_vllm_config,
+    monkeypatch,
     batched_decode_calls,
     configure_compilation,
     configure_device,
-    dynamic_chunks,
+    mode,
 ):
     """Warmup can trace this layout's batched kernel, so serving does not compile it.
 
     One bucket, not the whole enumeration: what matters is that the recorder reaches the
     folded gather through builder-produced metadata. The dynamic bucket is the one kernel
-    past one chunk.
+    past one chunk, the shared-slot bucket the dynamic kernel of every batch size.
     """
     import sys
     from unittest.mock import MagicMock
@@ -3057,6 +3420,8 @@ def test_spyre_attn_warmup_records_a_batched_decode_variant(
     )
     from spyre_inference.v1.attention.spyre_attn_bucketer import SpyreAttnBucketer
 
+    if mode != "shared_slots":
+        use_per_bucket_decode(monkeypatch)
     torch.set_default_device("cpu")
     num_query_heads, num_kv_heads, head_size, block_size = 8, 2, 64, 64
     num_seqs, num_pages = 4, 64
@@ -3087,19 +3452,37 @@ def test_spyre_attn_warmup_records_a_batched_decode_variant(
     # Restores the limits the bucketer sets. Not monkeypatch: its undo deletes a
     # config-module entry, hiding it for later tests.
     with ts_config.patch(min_reserved_dim_size=8, max_buckets=32):
-        builder._attn_bucketer = SpyreAttnBucketer(vllm_config, declare_pages=dynamic_chunks)
-        # max_model_len 2048 at block size 64 is 32 pages: at 4 sequences, 4 chunks of 8
-        # pages each.
-        (bucket,) = [
-            v
-            for v in builder.attn_bucketer.batched_decode_variants()
-            if v.num_seqs == num_seqs and v.dynamic_chunks == dynamic_chunks and v.num_chunks > 1
-        ]
+        # A KV row too wide for two pages per core, so 32 shared slots: a 64-page gather
+        # would select the whole 64-page cache (torch-spyre#4033).
+        builder._attn_bucketer = SpyreAttnBucketer(
+            vllm_config, declare_pages=mode != "bucketed", kv_row=(16, 128)
+        )
+        if mode == "shared_slots":
+            # 32 sequences of one block slot each over the 32 pages.
+            bucket = builder.attn_bucketer.shared_slot_variants()[0]
+            assert (bucket.num_seqs, bucket.num_chunks, bucket.dynamic_chunks) == (32, 32, True)
+        else:
+            # max_model_len 2048 at block size 64 is 32 pages: at 4 sequences, 4 chunks of 8
+            # pages each.
+            (bucket,) = [
+                v
+                for v in builder.attn_bucketer.batched_decode_variants()
+                if v.num_seqs == num_seqs
+                and v.dynamic_chunks == (mode == "dynamic")
+                and v.num_chunks > 1
+            ]
         realized = impl._record_batched_one(
             bucket, MagicMock(), kv_cache, builder, set(), sys.maxsize
         )
 
-    assert realized == (num_seqs, bucket.blocks_per_chunk, bucket.num_chunks, dynamic_chunks)
+    assert realized == (
+        bucket.num_seqs,
+        bucket.blocks_per_chunk,
+        bucket.num_chunks,
+        bucket.dynamic_chunks,
+        bucket.shared_slots,
+    )
+    assert (mode == "bucketed") == (not bucket.dynamic_chunks)
     assert batched_decode_calls, "the recorder traced the per-seq loop, not the batched kernel"
 
     del kv_cache

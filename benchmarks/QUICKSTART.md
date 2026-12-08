@@ -62,7 +62,8 @@ scheduled run can be told from an ad-hoc one.
 | `nightly-f1` | 8 | **nightly** — the offline pair plus the granite trace replays |
 | `perf-core` | 8 | the default perf set across every suite |
 | `weekly-full` | 31 | **weekly** — up to tier `extended`: quantized, MoE, pooling, image |
-| `parity-serving` | 25 | **on-demand** — the long-context TP4 serving comparisons |
+| `parity-serving` | 28 | **on-demand** — the long-context TP4 serving comparisons |
+| `rag-sweep` | 3 | **on-demand** — the RAG case at concurrency 4, 5 and 8 |
 
 ```bash
 make bench-plan BENCH_SELECTION=nightly-f1  BENCH_PURPOSE=nightly   # what tonight would run

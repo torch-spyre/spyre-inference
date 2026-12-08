@@ -1,0 +1,53 @@
+# Serve benchmarks replaying the RAG prompt set at 32k on four cards.
+#
+# One server config -- the one the long-context use case runs -- at three
+# concurrencies: a decode batch is padded up to a bucket, so what a concurrency
+# between two buckets costs is the question these entries answer.
+#
+# ignore-eos with a fixed custom-output-len is what makes the per-token
+# latencies comparable: every request generates exactly 2048 tokens. The
+# records carry no output_tokens, so -1 would fail rather than default.
+#
+# No registry entry fetches SPYRE_RAG_DATASET yet: run with FETCH_BENCH_DATA=0
+# and the variable pointing at the file.
+
+defaults:
+  server_health_timeout: 3600
+  server_parameters:
+    model: ibm-granite/granite-3.3-8b-instruct
+    load-format: auto
+    tensor-parallel-size: 4
+    max-model-len: 32768
+    max-num-seqs: 32
+    num-gpu-blocks-override: 2049
+  parameters:
+    dataset-name: custom
+    dataset-path: ${SPYRE_RAG_DATASET}
+    backend: openai-chat
+    endpoint: /v1/chat/completions
+    num-prompts: 16
+    custom-output-len: 2048
+    ignore-eos: true
+    temperature: 0
+    num-warmups: 2
+    # Replay the recorded order so prefix-cache behaviour is reproducible.
+    disable-shuffle: true
+    percentile-metrics: ttft,tpot,itl,e2el
+    metric-percentiles: 99,100
+    # Per-request records: an ITL investigation reads the distribution, not
+    # only its percentiles.
+    save-detailed: true
+
+tests:
+
+  - test_name: serve_granite33-8b_tp4_c4_rag
+    parameters:
+      max-concurrency: 4
+
+  - test_name: serve_granite33-8b_tp4_c5_rag
+    parameters:
+      max-concurrency: 5
+
+  - test_name: serve_granite33-8b_tp4_c8_rag
+    parameters:
+      max-concurrency: 8

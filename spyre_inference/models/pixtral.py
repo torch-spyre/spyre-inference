@@ -231,9 +231,8 @@ class SpyrePixtralForConditionalGeneration(
     )
 
     def load_weights(self, weights) -> set[str]:
-        # TODO(vllm#71488): once pinned, return super().load_weights(self.hf_to_vllm_mapper.apply(
-        # weights)) and drop the split, the NaN fill and unpermute_hf_vision_rope together: that
-        # PR un-permutes HF q/k itself, so keeping ours would permute twice.
+        # TODO(vllm#71488): once pinned, return super().load_weights(weights) unmapped and drop
+        # the rest: it un-permutes q_proj/k_proj, which our mapper also names consolidated wq/wk.
         # Upstream skips vision keys it can't place and returns no loaded set, so the text keys
         # go to the language model here for its set, and a NaN fill shows which vision/projector
         # parameters no key reached.
@@ -242,16 +241,17 @@ class SpyrePixtralForConditionalGeneration(
         for p in vision.values():
             p.data.fill_(float("nan"))
         vision_weights = []
+        # A placeholder tower's keys are read onto the card, where the un-permute can't compile.
+        has_tower = isinstance(self.vision_encoder, pixtral.VisionTransformer)
+        if has_tower:
+            weights = unpermute_hf_vision_rope(weights, self.vision_args)
 
         def text_weights():
-            mapped = self.hf_to_vllm_mapper.apply(
-                unpermute_hf_vision_rope(weights, self.vision_args)
-            )
-            for name, w in mapped:
-                if name.startswith(towers):
-                    vision_weights.append((name, w))
-                else:
+            for name, w in self.hf_to_vllm_mapper.apply(weights):
+                if not name.startswith(towers):
                     yield name.removeprefix("language_model."), w
+                elif has_tower:
+                    vision_weights.append((name, w))
 
         names = self.language_model.load_weights(text_weights())  # ty: ignore[call-non-callable]
         loaded = {f"language_model.{n}" for n in names}

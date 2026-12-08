@@ -183,7 +183,8 @@ def test_two_image_prompt_produces_output():
 @pytest.mark.multimodal
 @pytest.mark.uses_subprocess
 @pytest.mark.timeout(3600)
-def test_spyre_loader_matches_stock_loader_on_image_prompt():
+@pytest.mark.parametrize("images", [1, 0])
+def test_spyre_loader_matches_stock_loader(images):
     """The spyre loader reads the HF-format shards, the stock one consolidated* (#1886)."""
     if spyre_device_count() == 0:
         pytest.skip("no Spyre card")
@@ -195,9 +196,10 @@ def test_spyre_loader_matches_stock_loader_on_image_prompt():
     outputs = {}
     # `mistral` pins the stock loader to consolidated.safetensors on every host.
     for load_format in ("spyre", "mistral"):
-        llm = _llm(enforce_eager=True, load_format=load_format)
+        llm = _llm(enforce_eager=True, images_per_prompt=images, load_format=load_format)
         try:
-            outputs[load_format] = llm.chat([_conversation(_synthetic_image_data_uri())], sp)
+            uris = [_synthetic_image_data_uri()] * images
+            outputs[load_format] = llm.chat([_conversation(*uris)], sp)
         finally:
             llm.llm_engine.engine_core.shutdown(timeout=60)
             del llm

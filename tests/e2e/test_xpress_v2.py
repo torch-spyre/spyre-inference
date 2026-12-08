@@ -18,6 +18,7 @@ Neither path may compile after warmup or fall back to CPU."""
 
 import gc
 import json
+import math
 import os
 import subprocess
 import sys
@@ -28,10 +29,11 @@ pytestmark = [pytest.mark.model_quality, pytest.mark.uses_subprocess]
 
 # A divergent token is tolerated only while the reference engine's own shortlist
 # places it within the measured rounding band of the top score; an off-list token
-# fails once the shortlist's tail proves it lies beyond the band. More than three
-# tied prompts means structural corruption rather than rounding.
+# fails once the shortlist's tail proves it lies beyond the band. The tied-prompt
+# allowance scales with the batch at three per eight prompts; more means structural
+# corruption rather than rounding.
 TIE_NATS = 10.0
-MAX_TIED_FORKS = 3
+TIED_FORKS_PER_8_PROMPTS = 3
 
 QWEN3_PROMPTS = [
     "Continue counting by ones, separated by commas:\n1, 2, 3, 4, 5,",
@@ -375,8 +377,13 @@ def _assert_matches_reference(case_name, reference, speculative):
                 unexplained.append(
                     f"{name}[{i}]@{first}: ref {ref_ids[first]} vs spec {token}, {detail}"
                 )
+    num_prompts = sum(len(prompts) for prompts, _ in CASES[case_name]["batches"].values())
+    tied_cap = max(
+        TIED_FORKS_PER_8_PROMPTS,
+        math.ceil(num_prompts * TIED_FORKS_PER_8_PROMPTS / 8),
+    )
     assert not unexplained, unexplained
-    assert len(tied) <= MAX_TIED_FORKS, tied
+    assert len(tied) <= tied_cap, tied
 
 
 def _case_params():

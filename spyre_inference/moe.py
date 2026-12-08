@@ -634,6 +634,10 @@ def _gathered_tokens(
 def _rows_are_stick_addressable(x: torch.Tensor, router_logits: torch.Tensor, stick: int) -> bool:
     # Cloning row ``t`` bakes its flat storage offset, ``storage_offset() + t * stride(0)``, into
     # the kernel coordinate, and the backend can only bake whole sticks: hence both terms.
+    # Traced, both are the block's own intermediates, which start at offset 0 (and Dynamo
+    # cannot read a storage offset), so only the row stride is checked.
+    if torch.compiler.is_compiling():
+        return all(t.stride(0) % stick == 0 for t in (x, router_logits))
     return all(
         t.storage_offset() % stick == 0 and t.stride(0) % stick == 0 for t in (x, router_logits)
     )
@@ -1071,27 +1075,16 @@ def _prepare_layer(layer: RoutedExperts) -> None:
 
 @MoERunner.register_oot(name="MoERunner")
 class SpyreMoERunner(MoERunner):
-    """Takes vLLM's direct MoE entry, as upstream does on CPU and TPU, for stick-aligned batches.
+    """Takes vLLM's direct MoE entry at every batch size, as upstream does on CPU and TPU.
 
-    A compiled block then compiles the MoE dispatch along with the rest of its graph. In-graph
-    routing only lowers when the token axis spans whole sticks, so other batch sizes keep the
-    opaque ``torch.ops.vllm.moe_forward`` op and its compiled regions.
+    A compiled block then traces the router, the shared experts and the routed experts into
+    its own graph, whatever its token count, and ``apply_monolithic`` picks the routed form.
+    The opaque ``torch.ops.vllm.moe_forward`` op would break the block there and run the
+    router and the shared experts op by op.
     """
 
     def _select_forward(self) -> Callable:
-        from torch_spyre._C import get_elem_in_stick
-
-        self._spyre_stick = get_elem_in_stick(self.moe_config.in_dtype)
-        return self._spyre_forward_entry
-
-    def _spyre_forward_entry(self, hidden_states: torch.Tensor, *args: Any) -> Any:
-        return self._entry_for(hidden_states.shape[0])(hidden_states, *args)
-
-    def _entry_for(self, tokens: int) -> Callable:
-        shared = self.shared_experts is not None
-        if tokens % self._spyre_stick == 0:
-            return _moe_forward_shared if shared else _moe_forward
-        return torch.ops.vllm.moe_forward_shared if shared else torch.ops.vllm.moe_forward
+        return _moe_forward if self._shared_experts is None else _moe_forward_shared
 
 
 @CustomOp.register_oot(name="UnquantizedFusedMoEMethod")
@@ -1128,13 +1121,19 @@ class SpyreUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
     ) -> torch.Tensor:
         layer = cast("RoutedExperts", layer)
         tokens = x.shape[0]
+        # A single row is handed to the gathered form whole, so no row slice needs an
+        # addressable offset.
+        gathered = tokens == 1 or (
+            tokens <= envs.SPYRE_MOE_GATHERED_MAX_TOKENS
+            and _rows_are_stick_addressable(x, router_logits, layer.spyre_moe_stick)
+        )
         if torch.compiler.is_compiling():
-            # Traced into the block graph, which SpyreMoERunner only does for stick-aligned
-            # batches: the persistent form runs inline, without compiled regions or their
-            # scopes. An in-graph fp32 softmax cannot be lowered, so routing stays in the
-            # logits' dtype.
-            # Note: This branching here is solely done to support eager and compiled
-            # execution of the experts.
+            # Traced into the block graph (SpyreMoERunner does so at every batch size): the
+            # forms run inline, without compiled regions or their scopes. The gathered form
+            # routes in the layer's routing dtype, as its region does; the all-expert form in
+            # the logits' dtype, at every batch size.
+            if gathered:
+                return (_gathered if tokens == 1 else _gathered_tokens)(layer, x, router_logits)
             recipe = layer.spyre_moe_recipe
             if recipe.routing == "full_softmax":
                 route = _route(layer, _probs(router_logits, router_logits.dtype))
@@ -1151,11 +1150,7 @@ class SpyreUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
                 group=recipe.experts_per_trip(tokens),
             )
         moe_scope, persistent_scope = _compiler_scopes()
-        # A single row is handed to the region whole, so no row slice needs an addressable offset.
-        if tokens == 1 or (
-            tokens <= envs.SPYRE_MOE_GATHERED_MAX_TOKENS
-            and _rows_are_stick_addressable(x, router_logits, layer.spyre_moe_stick)
-        ):
+        if gathered:
             with moe_scope:
                 if tokens == 1:
                     return _region(layer, "gathered", _gathered)(layer, x, router_logits)

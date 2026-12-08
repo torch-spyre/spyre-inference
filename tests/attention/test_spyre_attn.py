@@ -1071,11 +1071,12 @@ def test_an_unstaged_query_reaches_the_batched_kernel_through_the_staging_buffer
         bpc,
         bs,
         out,
+        slot_row_ids=None,
         slot_onehot=None,
     ):
         batched_calls.append((query_dev, out))
         # The rows the kernel writes: the seq bucket's, or the shared-slot kernel's.
-        out[: b_seqs if slot_onehot is None else slot_onehot.shape[1]] = 7.0
+        out[: b_seqs if slot_onehot is None else slot_onehot.shape[2]] = 7.0
         return out
 
     def page_attn(query, row_table, k_pages, v_pages, index_table, mask, n, rng, width, out):

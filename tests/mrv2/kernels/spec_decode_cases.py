@@ -405,15 +405,20 @@ def _draft_decode(g, advance: bool):
     num_rejected = torch.randint(0, 3, (num_reqs,), generator=g, dtype=torch.int32)
 
     def run(s):
-        sp.prepare_decode_inputs(
+        sp._prepare_decode_inputs_kernel[(num_reqs + 1,)](
             draft_tokens[:num_reqs, 0],
+            draft_tokens.stride(0),
             target_seq_lens,
             num_rejected,
-            buffers,
+            buffers.input_ids,
+            buffers.positions,
             s["sample_src_positions"],
+            buffers.query_start_loc,
+            buffers.seq_lens,
             max_model_len,
             max_reqs,
-            advance_draft_positions=advance,
+            BLOCK_SIZE=1024,
+            ADVANCE_DRAFT_POSITIONS=advance,
         )
 
     return run, state

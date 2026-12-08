@@ -424,3 +424,30 @@ def test_split_puts_each_part_of_a_large_batch_on_the_shared_slot_kernels(
     md = _build([8 * BLOCK] * 48)
     assert _members(md) == [list(range(32)), list(range(32, 48))]
     assert [g.shared_slot_seqs for g in md.decode_groups] == [32, 32]
+
+
+def test_split_runs_a_part_past_one_shared_slot_call_as_several_calls(
+    shared_slot_config, monkeypatch
+):
+    """Split at 32, a part of 32 long sequences needs more slots than one shared-slot call
+    has, so the bucketer splits that part again. Every sequence still runs exactly once."""
+    from spyre_inference import envs
+    from spyre_inference.v1.attention import spyre_attn_bucketer
+
+    parts = []
+    split = spyre_attn_bucketer.SpyreAttnBucketer.shared_slot_call_groups
+
+    def record(self, blocks, *args, **kwargs):
+        parts.append(len(blocks))
+        return split(self, blocks, *args, **kwargs)
+
+    monkeypatch.setattr(spyre_attn_bucketer.SpyreAttnBucketer, "shared_slot_call_groups", record)
+    shared_slot_config.scheduler_config.max_num_seqs = 64
+    monkeypatch.setenv("SPYRE_DECODE_SPLIT", "32")
+    envs.clear_env_cache()
+    kv_lens = [256 * BLOCK - 7] * 40 + [8 * BLOCK] * 8
+    md = _build(kv_lens)
+    assert 32 in parts
+    members = _members(md)
+    assert len(members) > 2
+    assert sorted(r for g in members for r in g) == list(range(len(kv_lens)))

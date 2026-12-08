@@ -269,3 +269,15 @@ def test_unit_lower_inverse_matches_the_triangular_solve(repeated_keys):
     expected = torch.linalg.solve_triangular(eye + a, eye.expand_as(a), upper=False)
     got = _unit_lower_inverse(a, eye, tuple(inverse_quadrants(length)))
     torch.testing.assert_close(got, expected, atol=1e-5, rtol=1e-5)
+
+
+def test_cached_uploads_of_different_inputs_do_not_alias():
+    """Equal values for two kernel inputs stay two tensors: a compiled kernel guards on its
+    inputs aliasing, and warmup's null-block slots equal a one-row decode's row list, so a
+    shared tensor there left serving to recompile the kernels."""
+    from spyre_inference.custom_ops.mamba_utils import cached_upload
+
+    cpu = torch.device("cpu")
+    rows = cached_upload("rows", (0,), torch.int64, cpu)
+    assert cached_upload("slots", (0,), torch.int64, cpu) is not rows
+    assert cached_upload("rows", (0,), torch.int64, cpu) is rows

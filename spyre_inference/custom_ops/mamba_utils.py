@@ -41,10 +41,15 @@ def decode_buckets(max_num_seqs: int) -> list[int]:
 
 @lru_cache(maxsize=4096)
 def cached_upload(
-    values: tuple[float, ...], dtype: torch.dtype, device: torch.device
+    role: str, values: tuple[float, ...], dtype: torch.dtype, device: torch.device
 ) -> torch.Tensor:
     """A kernel's index or flag input. Every layer of a step reads the same ones, and each
     upload blocks the host, so a value is uploaded once rather than per layer.
+
+    ``role`` names the kernel input. Two inputs with equal values (a decode row list and
+    the null-block slots, a full chunk's read and write rows) would otherwise share one
+    tensor, and a compiled kernel guards on its inputs aliasing: warmup would compile the
+    aliased variant and serving recompile the other.
 
     An alternative is to build these tensors once per step in the layer's upstream metadata
     builder (``GDNAttentionMetadataBuilder``, ``Mamba2AttentionMetadataBuilder``), which

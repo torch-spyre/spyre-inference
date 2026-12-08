@@ -437,7 +437,7 @@ class SpyreQwenGatedDeltaNetAttention(SpyreMambaBase, QwenGatedDeltaNetAttention
         total = qkvz.shape[0]
         # Padded rows read the first pad row, write the scratch output row, and update
         # the null block, which no request reads.
-        row_ids = cached_upload((*range(bs), *[total] * (padded - bs)), torch.int64, device)
+        row_ids = cached_upload("rows", (*range(bs), *[total] * (padded - bs)), torch.int64, device)
         _decode_compiled(
             qkvz,
             ba,
@@ -448,7 +448,9 @@ class SpyreQwenGatedDeltaNetAttention(SpyreMambaBase, QwenGatedDeltaNetAttention
             output_staging(total, self.value_dim // self.tp_size, dtype, device),
             self.kv_cache[0],
             self.kv_cache[1],
-            cached_upload((*slots.tolist(), *[NULL_BLOCK_ID] * (padded - bs)), torch.int64, device),
+            cached_upload(
+                "slots", (*slots.tolist(), *[NULL_BLOCK_ID] * (padded - bs)), torch.int64, device
+            ),
             consts["conv_w"],
             consts["A_d"],
             consts["dt_bias_d"],
@@ -486,14 +488,16 @@ class SpyreQwenGatedDeltaNetAttention(SpyreMambaBase, QwenGatedDeltaNetAttention
                 ba,
                 pad_qkvz,
                 pad_ba,
-                cached_upload((*real, *range(total + n, total + chunk)), torch.int64, device),
-                cached_upload((*real, *[total] * (chunk - n)), torch.int64, device),
+                cached_upload(
+                    "rows", (*real, *range(total + n, total + chunk)), torch.int64, device
+                ),
+                cached_upload("out_rows", (*real, *[total] * (chunk - n)), torch.int64, device),
                 output_staging(total, self.value_dim // self.tp_size, dtype, device),
                 self.kv_cache[0],
                 self.kv_cache[1],
-                cached_upload((slot,), torch.int64, device),
-                cached_upload((init,), dtype, device),
-                cached_upload(tuple(range(n, n + taps)), torch.int64, device),
+                cached_upload("slots", (slot,), torch.int64, device),
+                cached_upload("init", (init,), dtype, device),
+                cached_upload("conv_rows", tuple(range(n, n + taps)), torch.int64, device),
                 consts["conv_w"],
                 consts["A"],
                 consts["dt_bias"],

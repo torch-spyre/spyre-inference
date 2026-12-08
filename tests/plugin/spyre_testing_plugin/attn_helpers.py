@@ -87,6 +87,7 @@ def _build_metadata(
     sliding_window: int | None = None,
     model_num_kv_heads: int | None = None,
     dtype: torch.dtype = torch.float16,
+    is_prefilling: torch.Tensor | None = None,
 ):
     """Use the real SpyreAttentionMetadataBuilder to construct metadata.
 
@@ -147,7 +148,7 @@ def _build_metadata(
         block_table_tensor=block_table,
         slot_mapping=slot_mapping,
         causal=True,
-        is_prefilling=(query_lens_per_seq > 1),
+        is_prefilling=(query_lens_per_seq > 1) if is_prefilling is None else is_prefilling,
     )
 
     return builder.build(
@@ -342,4 +343,88 @@ def _padded_mask_metadata(
         block_table=block_table,
         slot_mapping=slot_mapping,
         sliding_window=sliding_window,
+    )
+
+
+def python_for_each_tile(body, operands, *, dims, tile_size, init):
+    """`for_each_tile`'s reduction form as a plain Python loop over the same tiles.
+
+    Outside a compile the real op still traces its body through Dynamo into a `scan`,
+    which adds graphs to the compile counters and hides per-trip calls from tests.
+    """
+    (extent,) = {o.shape[d] for o, d in zip(operands, dims, strict=True) if d is not None}
+    assert extent % tile_size == 0, f"extent {extent} is not a multiple of {tile_size}"
+    carry = init
+    for start in range(0, extent, tile_size):
+        tiles = tuple(
+            o if d is None else o.narrow(d, start, tile_size)
+            for o, d in zip(operands, dims, strict=True)
+        )
+        carry, _ = body(carry, tiles)
+    return carry, None
+
+
+def use_python_for_each_tile(monkeypatch) -> None:
+    """Run the attention kernels' tile walks as `python_for_each_tile` for one test."""
+    from torch_spyre._inductor import wsr
+
+    monkeypatch.setattr(wsr, "for_each_tile", python_for_each_tile)
+
+
+def split_by_chunk(chunk_page_ids, mask_by_chunk, blocks_per_chunk):
+    """The builder's [C*J, B] batched-decode metadata in the kernel's per-chunk layout.
+
+    The reshape `_mirror_batched_decode_indices` uploads, without the device layout.
+    """
+    num_chunks, num_seqs = chunk_page_ids.shape[0] // blocks_per_chunk, chunk_page_ids.shape[1]
+    return (
+        chunk_page_ids.reshape(num_chunks, blocks_per_chunk * num_seqs, 1),
+        mask_by_chunk.reshape(num_chunks, blocks_per_chunk, *mask_by_chunk.shape[1:]),
+    )
+
+
+def drop_cpu_device_layouts(monkeypatch) -> None:
+    """Transfer to CPU without the Spyre-only device layout and dynamic reservation.
+
+    The batched decode index upload places both; the plain transfer carries the same values.
+    """
+    orig_to = torch.Tensor.to
+
+    def to(tensor, *args, device_layout=None, dynamic=None, **kwargs):
+        if device_layout is None and dynamic is None:
+            return orig_to(tensor, *args, **kwargs)
+        target = kwargs.get("device", args[0] if args else None)
+        if not isinstance(target, (str, torch.device)):
+            target = tensor.device
+        if torch.device(target).type != "spyre":
+            return orig_to(tensor, *args, **kwargs)
+        if device_layout is not None:
+            kwargs["device_layout"] = device_layout
+        if dynamic is not None:
+            kwargs["dynamic"] = dynamic
+        return orig_to(tensor, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "to", to)
+
+
+def use_static_pages(monkeypatch) -> None:
+    """Make metadata builders pad to the num_blocks buckets rather than use a page range."""
+    from spyre_inference.v1.attention.backends import spyre_attn
+    from spyre_inference.v1.attention.spyre_attn_bucketer import SpyreAttnBucketer
+
+    monkeypatch.setattr(
+        spyre_attn,
+        "SpyreAttnBucketer",
+        lambda vllm_config, **kw: SpyreAttnBucketer(vllm_config, **kw | {"declare_pages": False}),
+    )
+
+
+def use_per_bucket_decode(monkeypatch) -> None:
+    """Make bucketers built afterwards run batched decode on one kernel per num_seqs bucket,
+    as they do above the shared-slot kernels' batch sizes, rather than on the shared-slot
+    kernels."""
+    from spyre_inference.v1.attention import spyre_attn_bucketer
+
+    monkeypatch.setattr(
+        spyre_attn_bucketer, "_shared_slot_chunk_range", lambda *args, **kwargs: None
     )

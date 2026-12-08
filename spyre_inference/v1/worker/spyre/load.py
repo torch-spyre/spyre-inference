@@ -20,7 +20,9 @@ host, applies the shared fix-ups, moves the model to Spyre, compiles per block a
 returns the _SpyreModelWrapper. Everything upstream builds from ``self.model``
 afterwards (model state, sampler, pooling runner) therefore holds the wrapper.
 init_model_state and PoolingRunner are swapped for their Spyre counterparts for the
-duration of the call, and upstream's own whole-model stock compile is skipped.
+duration of the call, and upstream's own whole-model stock compile is skipped. A
+speculator's draft loads through vLLM's own get_model; the speculator moves it to
+Spyre (spec_decode.py).
 """
 
 import contextlib
@@ -32,12 +34,14 @@ from vllm.config import CompilationMode, LoadConfig, ModelConfig, VllmConfig
 from vllm.logger import init_logger
 from vllm.model_executor.model_loader.base_loader import BaseModelLoader
 from vllm.model_executor.model_loader.utils import get_model_architecture
+from vllm.model_executor.models.interfaces import supports_eagle3
 from vllm.v1.worker.gpu import model_runner as upstream_model_runner
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 from vllm.v1.worker.gpu.sample.prompt_logprob import CHUNK_SIZE as PROMPT_LOGPROBS_CHUNK_SIZE
 
 from spyre_inference.models import check_spyre_model
-from spyre_inference.multimodal import apply_multimodal_patches
+from spyre_inference.moe import prepare_moe_layers_on_threads
+from spyre_inference.multimodal import check_multimodal_towers
 from spyre_inference.v1.pool import configure_pooling_for_spyre
 from spyre_inference.v1.worker.compile_granularity import compile_for_spyre
 from spyre_inference.v1.worker.model_load import (
@@ -47,11 +51,8 @@ from spyre_inference.v1.worker.model_load import (
     resolve_kv_scales,
 )
 from spyre_inference.v1.worker.spyre.model_states import resolve_spyre_model_state
+from spyre_inference.v1.worker.spyre.model_wrapper import _SpyreModelWrapper, model_dtype
 from spyre_inference.v1.worker.spyre.pool.pooling_runner import SpyrePoolingRunner
-from spyre_inference.v1.worker.spyre_model_runner import (  # shared with V1; moves at the flip
-    _SpyreModelWrapper,
-    model_dtype,
-)
 from spyre_inference.v1.worker.spyre_shape_bucketer import (
     SpyreShapeBucketer,
     encoder_len_ladder,
@@ -62,6 +63,26 @@ if TYPE_CHECKING:
     from spyre_inference.v1.worker.spyre.model_runner import SpyreModelRunnerV2
 
 logger = init_logger(__name__)
+
+
+class _SpyreEagle3ModelWrapper(_SpyreModelWrapper):
+    """SupportsEagle3 is a runtime Protocol, so __getattr__ forwarding can't satisfy it."""
+
+    supports_eagle3 = True
+
+    @property
+    def has_own_lm_head(self) -> bool:
+        return self._model.has_own_lm_head
+
+    @property
+    def has_own_embed_tokens(self) -> bool:
+        return self._model.has_own_embed_tokens
+
+    def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
+        self._model.set_aux_hidden_state_layers(layers)
+
+    def get_eagle3_default_aux_hidden_state_layers(self) -> tuple[int, ...]:
+        return self._model.get_eagle3_default_aux_hidden_state_layers()
 
 
 class _SpyreModelLoaderWrapper:
@@ -80,7 +101,8 @@ class _SpyreModelLoaderWrapper:
     def load_model(self, *, vllm_config: VllmConfig, model_config: ModelConfig) -> nn.Module:
         runner = self._runner
         install_pad_loaders(self._loader, model_config)
-        model = self._loader.load_model(vllm_config=vllm_config, model_config=model_config)
+        with prepare_moe_layers_on_threads():
+            model = self._loader.load_model(vllm_config=vllm_config, model_config=model_config)
         check_spyre_model(model, get_model_architecture(model_config)[1])
         fix_padded_model(model, model_config)
         # Before any trace: resolved lazily inside the block graph, the scales become a
@@ -95,26 +117,31 @@ class _SpyreModelLoaderWrapper:
         )
         logger.info("Spyre-native layer weights moved to %s", runner.spyre_device)
 
-        # Patches instances/classes, so it runs after load and before compile wraps modules
-        # in OptimizedModule and breaks traversal.
-        apply_multimodal_patches(model, runner.spyre_device)
-        compiled, runner.compiled_tower_blocks = compile_for_spyre(model, vllm_config)
+        check_multimodal_towers(model)
+        compiled = compile_for_spyre(model, vllm_config)
 
         bucketer = SpyreShapeBucketer.for_config(vllm_config)
         row_buckets = []
         if bucketer is not None:
-            row_buckets = logits_row_buckets(bucketer.bucket_sizes, runner.max_num_reqs)
+            row_buckets = logits_row_buckets(
+                bucketer.bucket_sizes, runner.max_num_reqs, runner.num_speculative_steps
+            )
             if model_config.runner_type == "generate" and model_config.max_logprobs != 0:
                 # Prompt logprobs project the prompt rows in chunks of up to CHUNK_SIZE.
                 chunk = min(PROMPT_LOGPROBS_CHUNK_SIZE, runner.max_num_tokens)
                 row_buckets = sorted({*row_buckets, chunk})
-        return _SpyreModelWrapper(  # ty: ignore[invalid-return-type]
+        wrapper_cls = _SpyreEagle3ModelWrapper if supports_eagle3(model) else _SpyreModelWrapper
+        return wrapper_cls(  # ty: ignore[invalid-return-type]
             compiled,
             runner.spyre_device,
             keep_outputs_on_device=runner.pooling_on_spyre,
             logits_row_buckets=row_buckets,
             shape_bucketer=bucketer,
             model_dtype=model_dtype(model_config),
+            # Without a bucketer the body is unpadded, so every prompt length
+            # would compile a fresh gather.
+            sample_rows_on_device=model_config.runner_type == "generate" and bucketer is not None,
+            keep_aux_hidden_states_on_device=runner.use_aux_hidden_state_outputs,
         )
 
 
@@ -216,10 +243,6 @@ def load_and_wrap(runner: "SpyreModelRunnerV2", *args: Any, **kwargs: Any) -> No
     if runner.parallel_config.enable_batch_sharded_sampling:
         # Upstream calls model.compute_logits_local, past the wrapper's H2D and row buckets.
         raise NotImplementedError("Batch-sharded sampling is not supported on the Spyre V2 runner.")
-    if runner.speculator is not None:
-        # Upstream loads a draft model through its own loader, outside the swap.
-        raise NotImplementedError("Speculative decoding is not supported on the Spyre V2 runner.")
-
     with _patched(runner):
         GPUModelRunner.load_model(runner, *args, **kwargs)
     # The profiler measures host memory, which Spyre weights don't occupy.

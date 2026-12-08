@@ -22,7 +22,7 @@ from vllm.v1.worker.gpu.model_states import interface as upstream_interface
 
 from spyre_inference.v1.worker.spyre.mm.encoder_runner import SpyreEncoderRunner
 from spyre_inference.v1.worker.spyre.model_states.base import SpyreModelStateMixin
-from spyre_inference.v1.worker.spyre_model_runner import _SpyreModelWrapper
+from spyre_inference.v1.worker.spyre.model_wrapper import _SpyreModelWrapper
 
 from .fakes import FakeModel
 
@@ -47,6 +47,15 @@ def test_the_staging_buffer_lives_on_the_spyre_device() -> None:
     assert runner.inputs_embeds.device == torch.device("meta")
     assert tuple(runner.inputs_embeds.shape) == (_TOKENS, _HIDDEN)
     assert runner.inputs_embeds.dtype == torch.float16
+
+
+def test_the_staging_buffer_is_an_inference_tensor() -> None:
+    """Layer 0 reads it, every other layer a block output made under inference_mode. A plain
+    tensor carries ADInplaceOrView, and the dispatch-key guard gives layer 0 its own graph."""
+    # Built at model load, outside the inference_mode every test runs in.
+    with torch.inference_mode(False):
+        runner = _runner(_wrapper())
+    assert runner.inputs_embeds.is_inference()
 
 
 def test_the_wrapper_stages_into_the_runners_buffer() -> None:

@@ -19,7 +19,7 @@ dependencies = [
     # Only reaches wheel consumers: the `[tool.uv.sources]` pin below drops this
     # specifier from uv's own resolution. `>=0.5.0` would reject the 0.5.0rc1 release.
     "torch-spyre[cpsat]>=0.5.0rc1",
-    "vllm[grpc]>=0.33.0,<0.34",
+    "vllm[grpc]>=0.34.0,<0.35",
 
     # Direct dep so it's picked up from the pytorch-cpu index. Pinned to the
     # [build-system] torch: the csrc/ extension links libtorch, so wheel consumers
@@ -34,12 +34,8 @@ dependencies = [
     # 0.29.1 is the release built against torch 2.14.1. Power/Z have no wheels and
     # build it from source (see [tool.uv.sources]).
     "torchvision==0.29.1",
-
-    # vLLM 0.28.0 imports PixtralRotaryEmbedding, which transformers 5.17 renamed to
-    # PixtralVisionRotaryEmbedding; vLLM only floors transformers (>=5.5.3), so cap it here.
-    "transformers<5.17",
 ]
-requires-python = ">=3.11"
+requires-python = ">=3.11,<3.15"
 dynamic = ["version"]
 
 [project.urls]
@@ -72,6 +68,9 @@ local_scheme   = "_versioning:ci_local_scheme"
 [tool.uv]
 default-groups = ["dev"]
 
+# uv refuses to run outside this range; setup-uv installs the newest release in it.
+required-version = ">=0.13.7,<0.14"
+
 # Rebuild the csrc/ extension when its sources change, not just the metadata files.
 cache-keys = [
     { file = "pyproject.toml" },
@@ -91,9 +90,10 @@ required-environments = [
 ]
 
 override-dependencies = [
-    # triton-cpu on x86 only, for MRV2's Triton kernels until upstream's non-Triton ones
-    # exist (#906). Power/Z stay Triton-free; triton_gate hides it from V1.
-    "triton @ https://github.com/triton-lang/triton-cpu/releases/download/v3.8.0/triton-3.8.0+cpu-cp311-cp311-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl ; platform_machine == 'x86_64' and python_version == '3.11'",
+    # Any triton request resolves to triton-cpu, never PyPI's CUDA build. Only the triton-cpu
+    # group asks for it: the reference the MRV2 host kernels' parity tests run against.
+    # `< '3.12'`, not `== '3.11'`: the latter leaves an x86_64 python<3.11 fork that fails `uv lock --upgrade`.
+    "triton @ https://github.com/triton-lang/triton-cpu/releases/download/v3.8.0/triton-3.8.0+cpu-cp311-cp311-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl ; platform_machine == 'x86_64' and python_version < '3.12'",
     "triton @ https://github.com/triton-lang/triton-cpu/releases/download/v3.8.0/triton-3.8.0+cpu-cp312-abi3-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl ; platform_machine == 'x86_64' and python_version >= '3.12'",
 
     # Declared in [project.dependencies] too; this entry exists to neutralise any
@@ -120,6 +120,11 @@ override-dependencies = [
 
     # requests is used by many dependencies, make sure it's patched for CVEs
     "requests>=2.32.4",
+
+    # datasets caps fsspec<=2025.3.0, which is vulnerable to the Jinja2 SSTI RCE in
+    # ReferenceFileSystem (CVE-2026-104851 / GHSA-27vj-qcqg-25rc, fixed 2026.6.0);
+    # huggingface-hub and torch take fsspec with no upper bound.
+    "fsspec>=2026.6.0",
 
     # pyzmq (transitive vllm dep, built from sdist on ppc64le/s390x) <27.2.0 fails to build
     # against Cython 3.2+ (its bundled zmq/backend/cython/_zmq.py has Cython-invalid
@@ -155,20 +160,18 @@ CMAKE_ARGS = "--fresh"
 BUILD_VERSION = "0.29.1"
 PYTORCH_VERSION = "2.14.1"
 
-# Disable the torch-spyre build-time profiler. This fixes long model load times on Z, but needs further investigation
 [tool.uv.extra-build-variables.torch-spyre]
-USE_SPYRE_PROFILER = "0"
 # Must equal [tool.spyre-rpms] bundle: a change makes uv rebuild a cached torch-spyre wheel against the new RPMs.
-SPYRE_RPM_BUNDLE = "main_snap_2026_11_02_06"
+SPYRE_RPM_BUNDLE = "main_snap_2026_12_03_01"
 
 # vLLM and torch-spyre must be pulled from github to be built from source
 # NB: torch-spyre can only be compiled where `sendnn` is available
 [tool.uv.sources]
 vllm = [
   # Built from source with VLLM_TARGET_DEVICE=empty (no C kernels).
-  { git = "https://github.com/vllm-project/vllm", rev = "v0.33.0" },
+  { git = "https://github.com/vllm-project/vllm", rev = "v0.34.0" },
 ]
-torch-spyre = { git = "https://github.com/torch-spyre/torch-spyre", rev = "2c2cda371f0450b6e761396f9ca624d6ab4fedfd" }
+torch-spyre = { git = "https://github.com/torch-spyre/torch-spyre", rev = "57f6bd9547a8ef40b5a1980e4a6ba8a72fb261e2" }
 torch = [
   # Power has no prebuilt wheels on the pytorch-cpu index; build from source at the
   # tag matching the runtime pin. Everything else keeps the fast CPU-wheel path.
@@ -223,6 +226,22 @@ provides-extras = ["optree", "opt-einsum", "pyyaml"]
 
 # Vendored static metadata for the source-built (ppc64le/s390x) torchvision, copied
 # from torchvision 0.29.1 on PyPI.
+# xgrammar 0.2.8's own metadata, without `triton; platform_machine == "x86_64"`: it
+# imports Triton lazily for an optional bitmask kernel, and only the opt-in triton-cpu group
+# installs Triton (#1238).
+[[tool.uv.dependency-metadata]]
+name = "xgrammar"
+version = "0.2.8"
+requires-python = ">=3.8,<4"
+requires-dist = [
+    "apache-tvm-ffi>=0.1.11",
+    "pydantic",
+    "torch>=1.10.0",
+    "transformers>=4.38.0",
+    "numpy",
+    "typing-extensions>=4.9.0",
+]
+
 [[tool.uv.dependency-metadata]]
 name = "torchvision"
 version = "0.29.1"
@@ -239,7 +258,7 @@ provides-extras = ["gdown", "scipy"]
 # spyre-rpms.lock is generated from this; after editing, re-run
 # `python3 scripts/lock_spyre_rpms.py`. Bump SPYRE_RPM_BUNDLE above with `bundle`.
 [tool.spyre-rpms]
-bundle = "main_snap_2026_11_02_06"
+bundle = "main_snap_2026_12_03_01"
 packages = [
   "ibm-aiu-toolbox-e2e",
   "ibm-deeptools",
@@ -388,6 +407,7 @@ markers = [
     "rmsnorm: RMSNorm and GemmaRMSNorm custom-op tests (tests/custom_ops/test_rms_norm.py)",
     "granite_vision_e2e: End-to-end Granite Vision 4.1 tests (tests/e2e/test_granite_vision.py); slow, needs a card",
     "runtime: encoder inline-dispatch tests (tests/runtime/test_encoder_inline_dispatch.py); CPU-only",
+    "triton_cpu: MRV2 host-kernel parity against triton-cpu (tests/mrv2); opt-in, collected only when -m names it; skipped off x86, an error on x86 without the triton-cpu group",
 ]
 # --8<-- [end:test-markers-definition]
 
@@ -418,3 +438,5 @@ dev = [
     # pandas 3.1.0 fails to build from source on s390x (pandas-dev/pandas#71548)
     "pandas!=3.1.0; platform_machine == 's390x'",
 ]
+# Opt-in, x86 only: the MRV2 host kernels' parity reference. Not a default group.
+triton-cpu = ["triton; platform_machine == 'x86_64'"]

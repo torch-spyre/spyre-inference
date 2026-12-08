@@ -18,14 +18,14 @@
 Upstream's initialize_kv_cache runs as-is, so every attribute it sets stays
 upstream's. Its two module-level calls have no override hook, so they're swapped
 for the call: init_attn_backend gains the window split (attn_groups.py), and
-init_kv_cache allocates per-layer SpyrePagedKVCache pages on Spyre.
+init_kv_cache allocates SpyrePagedKVCache pages on Spyre at upstream's KVCacheTensor
+placement, draft layers included. The draft's own groups get the split in
+SpyreDFlashSpeculator.set_attn.
 
 The pages go on runner.spyre_kv_caches; upstream gets an empty dict back, since it
 filters by ``cache.device``, which the page tuple lacks. Only the KV connector and
 prefix-cache block copies read it, and neither is supported: init() refuses a KV
-transfer config and the runner refuses the copies (model_runner.py). init() also
-refuses speculative decoding, whose speculator calls init_attn_backend through its
-own import, outside the swap.
+transfer config and the runner refuses the copies (model_runner.py).
 """
 
 import contextlib
@@ -69,13 +69,10 @@ def _patched(runner: "SpyreModelRunnerV2") -> Iterator[None]:
                 forward_context,
                 get_shared_kv_cache_layers(vllm_config),
                 runner.spyre_device,
+                kernel_block_sizes,
             )
         bindable = {name: c for name, c in kv_caches.items() if name in forward_context}
-        bind_kv_cache_to_layers(
-            bindable,  # ty: ignore[invalid-argument-type]
-            forward_context,
-            kv_cache_groups=kv_cache_config.kv_cache_groups,
-        )
+        bind_kv_cache_to_layers(bindable, forward_context)  # ty: ignore[invalid-argument-type]
         runner.spyre_kv_caches = dict(kv_caches)
         return {}
 
@@ -90,11 +87,6 @@ def _patched(runner: "SpyreModelRunnerV2") -> Iterator[None]:
 
 def init(runner: "SpyreModelRunnerV2", kv_cache_config: KVCacheConfig, **kwargs: Any) -> None:
     """Upstream's initialize_kv_cache with the Spyre attention groups and pages."""
-    if runner.speculator is not None:
-        raise NotImplementedError(
-            "Speculative decoding is not supported on the Spyre V2 runner (#1240): the "
-            "draft model's attention groups would skip the sliding-window split."
-        )
     if not kwargs.get("is_profiling", False) and has_kv_transfer_group():
         raise NotImplementedError(
             "KV connectors are not supported on the Spyre V2 runner (#1240): the "

@@ -17,7 +17,7 @@ fake model: what a model author can rely on without touching any other file."""
 
 import dataclasses
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import pytest
 import torch
@@ -25,6 +25,12 @@ import torch.nn as nn
 from spyre_testing_plugin.pytest_plugin import spyre_available
 
 from spyre_inference.models._vision_encoder import SpyreVisionEncoderMixin, VisionBuffer
+from spyre_inference.v1.core.vision_slices import (
+    SpyreVisionSliceConnector,
+    VisionSlices,
+    VisionSliceStart,
+)
+from spyre_inference.v1.worker import spyre_encoder_graph as encoder_graph_module
 from spyre_inference.v1.worker.spyre_encoder_graph import SpyreEncoderGraphManager
 
 MERGE_PATCHES = 4  # 2x2 merge
@@ -95,18 +101,20 @@ class _FakeVisionModel(SpyreVisionEncoderMixin, _Upstream):
         return x.reshape(self.patches_per_token, -1, x.shape[-1]).mean(dim=0)
 
 
-def _vllm_config(budgets=None, tp_mode="weights", videos=0, max_items=0):
+def _vllm_config(budgets=None, tp_mode="weights", videos=0, max_items=0, max_model_len=4096):
     return SimpleNamespace(
         compilation_config=SimpleNamespace(
             encoder_cudagraph_token_budgets=budgets or [],
+            encoder_cudagraph_max_token_budget=5120,
             encoder_cudagraph_max_vision_items_per_batch=max_items,
             encoder_cudagraph_max_frames_per_batch=None,
         ),
         model_config=SimpleNamespace(
+            max_model_len=max_model_len,
             multimodal_config=SimpleNamespace(
                 get_limit_per_prompt=lambda modality: videos if modality == "video" else 4,
                 mm_encoder_tp_mode=tp_mode,
-            )
+            ),
         ),
         parallel_config=SimpleNamespace(tensor_parallel_size=2),
     )
@@ -122,6 +130,13 @@ def test_budgets_are_stick_aligned_and_cover_the_largest_item():
     manager = _manager(_FakeVisionModel(max_tokens=300))
     assert manager.token_budgets == [16, 32, 64, 128, 256, 304]
     assert all(b * MERGE_PATCHES % 64 == 0 for b in manager.token_budgets)
+
+
+def test_largest_budget_is_capped_at_max_model_len():
+    """An item longer than the context is rejected before the encoder, so no budget holds it."""
+    manager = _manager(_FakeVisionModel(max_tokens=300), max_model_len=128)
+    assert manager.token_budgets == [16, 32, 64, 128]
+    _manager(_FakeVisionModel(max_tokens=300), max_model_len=128, budgets=[64, 128])
 
 
 def test_user_budgets_below_the_largest_item_fail_at_startup():
@@ -156,11 +171,53 @@ def test_execute_packs_pads_per_block_and_splits_per_item():
     model.forward_patches.clear()
     outputs = manager.execute({"tokens": [10, 30]})
 
-    # Upstream splits rather than pad both items into 64: the 16 and 32 budgets sum to less.
-    assert model.forward_patches == [16 * MERGE_PATCHES, 32 * MERGE_PATCHES]
+    # 16 + 32 pads less than one replay at 64, so the batch splits as vLLM 0.33 did.
+    assert sorted(model.forward_patches) == [16 * MERGE_PATCHES, 32 * MERGE_PATCHES]
     assert [o.shape[0] for o in outputs] == [10, 30]
     for i, out in enumerate(outputs):
         assert out.device.type == "cpu"
+        torch.testing.assert_close(out, torch.full_like(out, float(i + 1)))
+
+
+@pytest.mark.parametrize(
+    ("tokens", "replays"),
+    [
+        ([10, 10], [32]),  # 16 + 16 is not below 32: one replay
+        ([10, 70], [128]),  # the item alone needs 128 already
+        ([60, 70], [64, 128]),  # 64 + 128 < 256
+        ([100, 30, 10], [16, 32, 128]),
+    ],
+)
+def test_batch_splits_where_vllm_033_split(tokens, replays):
+    model = _FakeVisionModel(max_tokens=300)
+    manager = _manager(model)
+    manager.capture(graph_pool=None)
+    model.forward_patches.clear()
+
+    outputs = manager.execute({"tokens": tokens})
+
+    assert sorted(model.forward_patches) == [r * MERGE_PATCHES for r in replays]
+    assert (manager.graph_hits, manager.graph_misses) == (len(tokens), 0)
+    assert [o.shape[0] for o in outputs] == tokens
+    for i, out in enumerate(outputs):
+        torch.testing.assert_close(out, torch.full_like(out, float(i + 1)))
+
+
+def test_a_batch_past_the_largest_budget_is_split_rather_than_run_eagerly():
+    """Upstream runs it eagerly in one forward: on Spyre, a shape warmup never compiled."""
+    model = _FakeVisionModel(max_tokens=300)
+    manager = _manager(model)
+    manager.capture(graph_pool=None)
+    model.forward_patches.clear()
+    largest = manager.token_budgets[-1]
+
+    outputs = manager.execute({"tokens": [200, 200, 30]})
+
+    assert all(p <= largest * MERGE_PATCHES for p in model.forward_patches)
+    assert len(model.forward_patches) == 2
+    assert (manager.graph_hits, manager.graph_misses) == (3, 0)
+    assert [o.shape[0] for o in outputs] == [200, 200, 30]
+    for i, out in enumerate(outputs):
         torch.testing.assert_close(out, torch.full_like(out, float(i + 1)))
 
 
@@ -478,15 +535,13 @@ def test_each_path_compiles_and_replays_from_its_own_staging():
     torch.testing.assert_close(out, torch.full_like(out, 1.0 + 101.0))
 
 
-def test_runner_warmup_builds_the_manager_and_serves_through_it():
+def test_runner_warmup_builds_the_manager_and_serves_through_it(monkeypatch):
     """The runner path: _record_vision_graphs compiles the model, builds the Spyre manager
     from the processor's largest item, captures every budget and warms the merge."""
     from vllm.config import CompilationMode
 
-    from spyre_inference.v1.worker.spyre_model_runner import (
-        TorchSpyreModelRunner,
-        _SpyreModelWrapper,
-    )
+    from spyre_inference.v1.worker.spyre import warmup
+    from spyre_inference.v1.worker.spyre.model_wrapper import _SpyreModelWrapper
 
     model = _FakeVisionModel()
     compiled = []
@@ -496,31 +551,40 @@ def test_runner_warmup_builds_the_manager_and_serves_through_it():
     vllm_config.compilation_config.inductor_compile_config = {}
     vllm_config.model_config.enforce_eager = False
     vllm_config.model_config.dtype = torch.float16
+    monkeypatch.setattr(
+        warmup,
+        "MultiModalBudget",
+        lambda *args, **kwargs: SimpleNamespace(
+            mm_max_toks_per_item={"image": 300}, mm_max_items_per_batch={"image": 2}
+        ),
+    )
 
-    runner = TorchSpyreModelRunner.__new__(TorchSpyreModelRunner)
-    runner.vllm_config = vllm_config
-    runner.compilation_config = vllm_config.compilation_config
-    runner.model_config = vllm_config.model_config
-    runner.supports_mm_inputs = True
-    runner.model = _SpyreModelWrapper(
+    wrapper = _SpyreModelWrapper(
         model,
         torch.device("cpu"),
         model_dtype=torch.float16,
         inputs_embeds_buffer=torch.zeros(16, 8, dtype=torch.float16),
     )
-    runner.spyre_shape_bucketer = SimpleNamespace(bucket_sizes=[1, 4, 16])
+    encoder_runner = SimpleNamespace(cudagraph_manager=None)
+    runner = SimpleNamespace(
+        vllm_config=vllm_config,
+        model_config=vllm_config.model_config,
+        supports_mm_inputs=True,
+        mm_registry=None,
+        model=wrapper,
+        get_model=lambda: model,
+        model_state=SimpleNamespace(encoder_runner=encoder_runner),
+        spyre_device=torch.device("cpu"),
+    )
     merged = []
     merge = model.vision_merge
     model.vision_merge = lambda text, image, mask: merged.append(text.shape[0]) or merge(
         text, image, mask
     )
-    runner.mm_budget = SimpleNamespace(mm_max_toks_per_item={"image": 300})
-    runner._spyre_device = torch.device("cpu")
-    runner.encoder_cudagraph_manager = None
 
-    runner._record_vision_graphs()
+    warmup._record_vision_graphs(runner, [1, 4, 16])
 
-    manager = runner.encoder_cudagraph_manager
+    manager = encoder_runner.cudagraph_manager
     assert compiled == [True]
     assert isinstance(manager, SpyreEncoderGraphManager)
     assert model.max_tokens_per_item == 300
@@ -531,6 +595,76 @@ def test_runner_warmup_builds_the_manager_and_serves_through_it():
     assert manager.graph_hits == 2 and manager.graph_misses == 0
     # Every bucket an image step can reach; the one-token bucket is never one.
     assert merged == [4, 16]
+
+
+def test_mrv2_encoder_runner_serves_through_the_captured_budgets(monkeypatch):
+    import vllm.v1.worker.gpu.mm.encoder_runner as encoder_runner_module
+    from vllm.v1.worker.gpu.mm.encoder_runner import EncoderRunner
+
+    model = _FakeVisionModel(max_tokens=300)
+    model.embed_multimodal = lambda **kwargs: pytest.fail("fell back to embed_multimodal")
+    manager = _manager(model)
+    assert not manager.is_captured()
+    manager.capture(graph_pool=None)
+    assert manager.is_captured()
+
+    monkeypatch.setattr(
+        encoder_runner_module,
+        "group_and_batch_mm_kwargs",
+        lambda items, **kwargs: [("image", len(items), {"tokens": [10, 30]})],
+    )
+    runner: Any = EncoderRunner.__new__(EncoderRunner)
+    runner.model = model
+    runner.device = torch.device("cpu")
+    runner.cudagraph_manager = manager
+
+    outputs = runner.execute_mm_encoder([("image", None), ("image", None)])
+
+    assert [o.shape[0] for o in outputs] == [10, 30]
+    assert (manager.graph_hits, manager.graph_misses) == (2, 0)
+    manager.clear()
+    assert not manager.is_captured()
+
+
+def test_mrv2_warmup_sets_both_item_limits_before_building_the_manager(monkeypatch):
+    """The manager's __init__ reads the budget range, which may read either limit (CLIP's
+    reads ``max_items_per_step``), so warmup sets both first."""
+    from spyre_inference.v1.worker.spyre import warmup
+
+    seen = {}
+
+    class _Manager:
+        def __init__(self, vllm_config, device, dtype, model):
+            seen.update(tokens=model.max_tokens_per_item, items=model.max_items_per_step)
+
+        def capture(self, graph_pool):
+            pass
+
+    monkeypatch.setattr(warmup, "SpyreEncoderGraphManager", _Manager)
+    monkeypatch.setattr(
+        warmup,
+        "MultiModalBudget",
+        lambda *a, **kw: SimpleNamespace(
+            mm_max_toks_per_item={"image": 300}, mm_max_items_per_batch={"image": 5}
+        ),
+    )
+    model = _FakeVisionModel()
+    del model.max_tokens_per_item
+    model.compile_vision_graphs = lambda: None
+    runner: Any = SimpleNamespace(
+        get_model=lambda: model,
+        supports_mm_inputs=True,
+        vllm_config=None,
+        mm_registry=None,
+        model_config=SimpleNamespace(dtype=torch.float16),
+        model_state=SimpleNamespace(encoder_runner=SimpleNamespace()),
+        spyre_device=torch.device("cpu"),
+        model=None,
+    )
+
+    warmup._record_vision_graphs(runner, sizes=[])
+
+    assert seen == {"tokens": 300, "items": 5}
 
 
 def _prompt(mask_rows: list[int], num_tokens: int = 12):
@@ -628,7 +762,7 @@ def test_upstream_returns_text_alone_when_handed_no_image_tokens():
 def test_wrapper_stages_an_image_step_at_two_rows_and_keeps_the_mask_on_the_host():
     """A one-token image step (a chunk ending on a placeholder) stages two rows, so neither the
     staging copy nor upstream's copy is a single row (torch-spyre#4883)."""
-    from spyre_inference.v1.worker.spyre_model_runner import _SpyreModelWrapper
+    from spyre_inference.v1.worker.spyre.model_wrapper import _SpyreModelWrapper
 
     model = _FakeVisionModel()
     seen = []
@@ -661,7 +795,7 @@ def test_compiled_merge_through_the_wrapper_on_spyre(monkeypatch, num_tokens):
         pytest.skip("Spyre device not available")
 
     from spyre_inference.custom_ops.utils import convert
-    from spyre_inference.v1.worker.spyre_model_runner import _SpyreModelWrapper
+    from spyre_inference.v1.worker.spyre.model_wrapper import _SpyreModelWrapper
 
     hidden = 128
     torch.manual_seed(0)
@@ -742,3 +876,144 @@ def test_eager_path_respects_the_items_per_call_cap():
     assert [o.shape[0] for o in outputs] == [5, 10, 15, 20, 25]
     for i, out in enumerate(outputs):
         torch.testing.assert_close(out, torch.full_like(out, float(i + 1)))
+
+
+def _ordered_blocks(model: _FakeVisionModel) -> None:
+    """Blocks that do not commute, so a block run twice, skipped or reordered shows."""
+    for i, block in enumerate(model.blocks):
+        block.forward = lambda x, offset, i=i: x * 2 + i
+
+
+@pytest.mark.parametrize("per_step", [1, 2, 3, 5, 100])
+def test_sliced_pass_matches_one_call(per_step):
+    """However the blocks are split over steps, the output and the taps are a single call's."""
+    model = _FakeVisionModel(num_blocks=5)
+    _ordered_blocks(model)
+    type(model).vision_taps = (-1, 0, 2)
+    try:
+        bufs = model._vision_empty(64)
+        bufs["patches"][:] = 1.0
+        whole = model.encoder_cudagraph_forward(bufs)
+
+        state = model.vision_start(bufs)
+        while state.done < 3:
+            model.vision_advance(state, per_step)
+        sliced = model.vision_finish(state)
+    finally:
+        del type(model).vision_taps
+    torch.testing.assert_close(sliced, whole)
+    assert len(model.seen_taps) == 2
+    for a, b in zip(*model.seen_taps, strict=True):
+        torch.testing.assert_close(a, b)
+
+
+def test_advance_never_runs_past_the_last_block():
+    model = _FakeVisionModel(num_blocks=3)
+    state = model.vision_start(model._vision_empty(64))
+    model.vision_advance(state, 2)
+    model.vision_advance(state, 2)
+    assert state.done == 3
+    model.vision_advance(state, 2)
+    assert state.done == 3
+
+
+def test_start_item_then_finish_item_matches_execute():
+    model = _FakeVisionModel(max_tokens=300, num_blocks=4)
+    _ordered_blocks(model)
+    manager = _manager(model)
+    manager.capture(graph_pool=None)
+    (expected,) = manager.execute({"tokens": [30]})
+    hits = manager.graph_hits
+
+    state = manager.start_item({"tokens": [30]})
+    model.vision_advance(state, 1)
+    model.vision_advance(state, 2)
+    out = manager.finish_item(state, {"tokens": [30]})
+
+    assert out.shape[0] == 30
+    torch.testing.assert_close(out, expected)
+    assert manager.graph_hits == hits + 1
+
+
+def test_run_slices_spreads_a_pass_and_drops_a_cancelled_one(monkeypatch):
+    """What the slicing connector runs on each worker: one pass over two steps, another
+    cancelled."""
+    monkeypatch.setattr(
+        encoder_graph_module,
+        "group_and_batch_mm_kwargs",
+        lambda items, **_: iter([(modality, 1, data) for modality, data in items]),
+    )
+    model = _FakeVisionModel(max_tokens=300, num_blocks=4)
+    _ordered_blocks(model)
+    manager = _manager(model)
+    manager.capture(graph_pool=None)
+    (expected,) = manager.execute({"tokens": [30]})
+    data = cast(Any, {"tokens": [30]})
+    cpu = torch.device("cpu")
+
+    starts = [VisionSliceStart("a", "image", data), VisionSliceStart("b", "image", data)]
+    assert manager.run_slices(VisionSlices(start=starts, run={"a": 2}), cpu) == {}
+    finished = manager.run_slices(VisionSlices(cancel=["b"], run={"a": None}), cpu)
+
+    assert list(finished) == ["a"]
+    torch.testing.assert_close(finished["a"], expected)
+    assert not manager._slice_passes
+
+
+def _active_connector(manager: SpyreEncoderGraphManager, monkeypatch) -> Any:
+    """MRV2's own EC connector hook, around the slicing connector on this manager."""
+    from vllm.config import ECTransferConfig
+    from vllm.distributed.ec_transfer.ec_connector.base import ECConnectorRole
+    from vllm.v1.worker.gpu import ec_connector as mrv2_ec_connector
+
+    config = SimpleNamespace(
+        ec_transfer_config=ECTransferConfig(
+            ec_connector=SpyreVisionSliceConnector.__name__,
+            ec_connector_module_path=SpyreVisionSliceConnector.__module__,
+            ec_role="ec_consumer",
+            ec_connector_extra_config={"blocks_per_step": 2, "steps": 2, "modalities": ["image"]},
+        )
+    )
+    connector = SpyreVisionSliceConnector(cast(Any, config), ECConnectorRole.WORKER)
+    connector.bind_encoder(manager, torch.device("cpu"))
+    monkeypatch.setattr(mrv2_ec_connector, "get_ec_transfer", lambda: connector)
+    return mrv2_ec_connector.ActiveECConnector(cast(Any, config), {})
+
+
+def test_mrv2_caches_a_finished_pass_before_it_gathers(monkeypatch):
+    """MRV2 loads around the step's gather, and on a step with no tokens through no_forward."""
+    monkeypatch.setattr(
+        encoder_graph_module,
+        "group_and_batch_mm_kwargs",
+        lambda items, **_: iter([(modality, 1, data) for modality, data in items]),
+    )
+    model = _FakeVisionModel(max_tokens=300, num_blocks=4)
+    _ordered_blocks(model)
+    manager = _manager(model)
+    manager.capture(graph_pool=None)
+    (expected,) = manager.execute({"tokens": [30]})
+    active = _active_connector(manager, monkeypatch)
+
+    def output(slices: VisionSlices) -> Any:
+        return SimpleNamespace(ec_connector_metadata=slices, finished_req_ids=set())
+
+    def step(slices: VisionSlices) -> dict[str, torch.Tensor]:
+        with active.maybe_get_output(output(slices)):
+            # Where MRV2 gathers the step's encoder outputs.
+            return dict(active.encoder_cache)
+
+    data = cast(Any, {"tokens": [30]})
+    assert step(VisionSlices(start=[VisionSliceStart("a", "image", data)], run={"a": 2})) == {}
+    seen = step(VisionSlices(run={"a": None}))
+    assert list(seen) == ["a"]
+    torch.testing.assert_close(seen["a"], expected)
+
+    active.no_forward(output(VisionSlices(start=[VisionSliceStart("b", "image", data)])))
+    active.no_forward(output(VisionSlices(run={"b": None})))
+    torch.testing.assert_close(active.encoder_cache["b"], expected)
+
+
+def test_start_item_needs_a_compiled_budget():
+    manager = _manager(_FakeVisionModel(max_tokens=300))
+    with pytest.raises(RuntimeError, match="30-token item"):
+        manager.start_item({"tokens": [30]})

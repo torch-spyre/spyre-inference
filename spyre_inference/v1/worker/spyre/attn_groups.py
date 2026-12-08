@@ -15,7 +15,7 @@
 """MRV2: attention-group construction (vllm/v1/worker/gpu/attn_utils.py:init_attn_backend).
 
 Upstream's init_attn_backend on a config whose per-layer specs cover the KV-sharing
-layers, then the sliding-window split; both are shared with V1.
+layers, then the sliding-window split (kv_cache_setup.py).
 """
 
 from collections.abc import Callable
@@ -49,6 +49,19 @@ def init(
     attn_groups, attn_cg_support, kernel_block_sizes = upstream_init_attn_backend(
         kv_cache_config, vllm_config, device, *args, **kwargs
     )
+    if split_by_window(attn_groups, vllm_config, device, kernel_block_sizes):
+        # Upstream computed it over the pre-split groups.
+        attn_cg_support = get_attn_cg_support(attn_groups, vllm_config)
+    return attn_groups, attn_cg_support, kernel_block_sizes
+
+
+def split_by_window(
+    attn_groups: list[list[AttentionGroup]],
+    vllm_config: VllmConfig,
+    device: torch.device,
+    kernel_block_sizes: list[int | None],
+) -> bool:
+    """Split groups by sliding window in place; True when any group split."""
     split_attn_groups_by_window(attn_groups, get_layers_from_vllm_config(vllm_config, Attention))
     # Upstream builds builders before the split, so the groups it creates have none.
     split = False
@@ -67,7 +80,4 @@ def init(
                 ),
                 num_metadata_builders=get_num_ubatches(vllm_config.parallel_config),
             )
-    if split:
-        # Upstream computed it over the pre-split groups.
-        attn_cg_support = get_attn_cg_support(attn_groups, vllm_config)
-    return attn_groups, attn_cg_support, kernel_block_sizes
+    return split

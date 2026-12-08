@@ -25,14 +25,37 @@ import gc
 import itertools
 import json
 import os
+import subprocess
 import sys
+import time
 import warnings
 from datetime import datetime
 from pathlib import Path
 
-# _ATTN_PROFILING is read at import time in spyre_attn, so set it before import.
-os.environ["SPYRE_ATTN_PROFILING"] = "1"
+# _ATTN_PROFILING is read at import time in spyre_attn, so the timing mode has to be
+# resolved from argv before any spyre_inference import, not in main().
+TIMING = "profiler"
+for _i, _a in enumerate(sys.argv[1:]):
+    if _a == "--timing" and _i + 2 <= len(sys.argv) - 1:
+        TIMING = sys.argv[_i + 2]
+    elif _a.startswith("--timing="):
+        TIMING = _a.split("=", 1)[1]
+if TIMING not in ("wall", "profiler"):
+    raise SystemExit(f"--timing must be wall or profiler, got {TIMING!r}")
+
+_THREADS = "1" if TIMING == "profiler" else "8"
+for _i, _a in enumerate(sys.argv[1:]):
+    if _a == "--threads" and _i + 2 <= len(sys.argv) - 1:
+        _THREADS = sys.argv[_i + 2]
+    elif _a.startswith("--threads="):
+        _THREADS = _a.split("=", 1)[1]
+
+os.environ["SPYRE_ATTN_PROFILING"] = "1" if TIMING == "profiler" else "0"
 os.environ.setdefault("VLLM_PLUGINS", "spyre_inference")
+# Assigned, not setdefault: an inherited SPYRE_NUM_CPUS or OMP_NUM_THREADS from the shell
+# would otherwise decide the thread count and the report would record a value that did
+# not apply.
+os.environ["SPYRE_NUM_CPUS"] = _THREADS
 for _k, _v in (
     ("RANK", "0"),
     ("LOCAL_RANK", "0"),
@@ -40,11 +63,16 @@ for _k, _v in (
     ("LOCAL_WORLD_SIZE", "1"),
     ("MASTER_ADDR", "127.0.0.1"),
     ("MASTER_PORT", "29500"),
-    ("OMP_NUM_THREADS", "1"),
-    ("OPENBLAS_NUM_THREADS", "1"),
-    ("MKL_NUM_THREADS", "1"),
 ):
     os.environ.setdefault(_k, _v)
+for _k in (
+    "OMP_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "NUMEXPR_NUM_THREADS",
+    "VECLIB_MAXIMUM_THREADS",
+):
+    os.environ[_k] = _THREADS
 
 import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
@@ -83,9 +111,7 @@ def register_variant(name, impl_label, compiled=True, batched=False, available_f
 
 register_variant("online_softmax_compiled", "Implementation.SPYRE_ONLINE_SOFTMAX", True)
 register_variant("online_softmax_eager", "Implementation.SPYRE_ONLINE_SOFTMAX_EAGER", False)
-register_variant(
-    "batched_decode_compiled", "Implementation.SPYRE_BATCHED_DECODE", True, batched=True
-)
+register_variant("batched_decode_compiled", "Implementation.BATCHED_DECODE", True, batched=True)
 
 
 @contextlib.contextmanager
@@ -414,6 +440,28 @@ def grid_to_requests(
     return query_lens, seq_lens
 
 
+def assert_extension_matches_timing(timing):
+    """Each timing mode needs the opposite torch-spyre build; fail early, not at report time.
+
+    Profiler mode reads device time from AIUPTI spans, so the extension must carry it.
+    Wall mode times a synchronized interval that the same instrumentation would inflate.
+    """
+    import torch_spyre
+
+    linked = "libaiupti" in subprocess.check_output(["ldd", torch_spyre._C.__file__], text=True)
+    if timing == "wall" and linked:
+        raise SystemExit(
+            "--timing wall needs a torch-spyre built with USE_SPYRE_PROFILER=0: the "
+            "AIUPTI instrumentation lands inside the measured interval and inflates it."
+        )
+    if timing == "profiler" and not linked:
+        raise SystemExit(
+            "--timing profiler needs a torch-spyre built with USE_SPYRE_PROFILER=1 "
+            "(see docs/user_guide/kineto_profiling.md sec 1.3); without libaiupti there "
+            "are no device spans to attribute."
+        )
+
+
 def assert_device_profiler_active(prof):
     """Abort unless the probe profile carries real Spyre device events."""
     total = sum(getattr(e, "self_device_time_total", 0.0) or 0.0 for e in prof.events())
@@ -568,6 +616,29 @@ def make_forward(
     return run, output, impl
 
 
+def measure_wall(run, iterations):
+    """Synchronized wall latency per forward, in microseconds.
+
+    No profiler: the fences bound exactly one forward, so dispatch and host work are
+    inside the number. Instrumentation would land in the same interval, which is why
+    this mode refuses a libaiupti build.
+    """
+    gc.collect()
+    gc.disable()
+    try:
+        samples = []
+        for _ in range(iterations):
+            torch.spyre.synchronize()
+            before = time.perf_counter_ns()
+            run()
+            torch.spyre.synchronize()
+            samples.append((time.perf_counter_ns() - before) / 1e3)
+    finally:
+        gc.enable()
+    zeros = [0.0] * len(samples)
+    return samples, zeros, list(samples), zeros, {}
+
+
 def measure(run, iterations, span=SPANS["layer"]):
     """Profile each forward in its own short window.
 
@@ -616,24 +687,14 @@ def record_padding(row, attn_metadata, query_lens, seq_lens, block_size, builder
     declared_blocks = [(s + block_size - 1) // block_size for s in seq_lens]
     declared_query = [max(1, q) for q in query_lens]
     if builder is not None and builder.sliding_window is not None:
-        # A window drops out-of-window blocks and pads back to its bucket maximum,
-        # so the identity does not hold; only the per-sequence bound is meaningful.
-        # The bound comes from the builder rather than being restated here, so the
-        # check cannot drift from the padding it verifies. It is asked for the same
-        # bucket build() used -- the padded block count, not the sequence's own.
-        for s, (realized, aligned) in enumerate(zip(realized_blocks, realized_query)):
-            bound = builder._max_active_blocks(builder._pad_num_blocks(declared_blocks[s]), aligned)
-            if realized > bound:
-                row["error"] = (
-                    f"windowed active blocks {realized} exceed the bucket bound {bound} "
-                    f"for sequence {s}"
-                )
-                print(f"    -> {row['error']}", flush=True)
-                return
-        if realized_query != declared_query:
-            row["error"] = f"query padding is not the identity: {declared_query}->{realized_query}"
-            print(f"    -> {row['error']}", flush=True)
-        return
+        # A window walks only the blocks it touches. Its padding repeats the last of them.
+        assert attn_metadata.active_block_indices is not None
+        declared_blocks = [len(set(active)) for active in attn_metadata.active_block_indices]
+    # A page count rounds onto the page range, or pads to the num_blocks bucket without one.
+    if builder is not None:
+        declared_blocks = [
+            builder._pad_num_blocks(n, q > 1) for n, q in zip(declared_blocks, declared_query)
+        ]
     if realized_blocks != declared_blocks or realized_query != declared_query:
         row["error"] = (
             f"padding is not the identity: blocks {declared_blocks}->{realized_blocks}, "
@@ -668,16 +729,12 @@ def expected_kernels(row, span):
 
     The loop runs one kernel per sequence; the batched path collapses the decode
     prefix's into one. Staging copies count as memory ops, so they are excluded.
-    The decode kernel emits its store as a second kernel per call, where the
-    batched-GQA prefill kernel fuses it into the attention one.
     """
     num_seqs, num_decode = row["num_reqs"], row["num_decode_seqs"]
     if row["attn_path"].startswith("batched"):
         attn = 1 + (num_seqs - num_decode)
     else:
         attn = num_seqs
-    if row["padded_query_len"] == 1:
-        attn *= 2
     write = 1 if row["kv_write"] else 0
     if span == SPANS["reshape_and_cache"]:
         return write
@@ -723,7 +780,8 @@ def run_config(entry, variant, cfg, records, csv_path, block_size=None):
         "dtype": str(DTYPE),
         "implementation": meta["impl_label"],
         "variant": variant,
-        "benchmark_mode": "BenchmarkMode.SPYRE_PROFILER",
+        "benchmark_mode": TIMING,
+        "threads": _THREADS,
         "span": span,
         "model": cfg.get("model", ""),
         "ms": float("nan"),
@@ -851,13 +909,18 @@ def run_config(entry, variant, cfg, records, csv_path, block_size=None):
         from torch._dynamo.utils import counters
 
         graphs_before = counters["stats"]["unique_graphs"]
-        dev_us, mem_us, cpu_us, n_kernels, by_op = measure(run, cfg.get("iterations", 10), span)
+        if TIMING == "wall":
+            dev_us, mem_us, cpu_us, n_kernels, by_op = measure_wall(run, cfg.get("iterations", 10))
+        else:
+            dev_us, mem_us, cpu_us, n_kernels, by_op = measure(run, cfg.get("iterations", 10), span)
         row["late_compile"] = counters["stats"]["unique_graphs"] != graphs_before
         if row["late_compile"]:
             print("    -> WARNING: a kernel compiled inside a measured window", flush=True)
         row["kernels_attributed"] = int(np.median(n_kernels))
         row["kernels_expected"] = expected_kernels(row, span)
-        if row["kernels_attributed"] != row["kernels_expected"]:
+        # Kernel attribution is a profiler-span property; wall mode has no spans, so the
+        # count is always 0 and comparing it would mark every row failed.
+        if TIMING == "profiler" and row["kernels_attributed"] != row["kernels_expected"]:
             row["error"] = (
                 f"attributed {row['kernels_attributed']} compute kernels, expected "
                 f"{row['kernels_expected']}; the span under-counts (use --span layer)"
@@ -992,10 +1055,10 @@ def _infer_type(query_lens):
 def derive_lattice(entries, max_batched_tokens):
     """The bucket lattice that makes the builder's padding the identity.
 
-    One bucket per declared length, so ``find_*_bucket`` returns it unchanged. The kv
-    ladder stays in tokens rather than block-aligned: ``num_blocks_buckets`` derives
-    from it through the builder's own ``ceil(len / block_size)``, so one lattice holds
-    for a whole ``block_sizes`` sweep, which ``envs`` caching on first read requires.
+    One bucket per declared length, so ``find_*_bucket`` returns it unchanged. Page counts
+    are not bucketed: each sequence walks its own, and ``max_model_len`` is the longest
+    declared one, so one lattice holds for a whole ``block_sizes`` sweep, which ``envs``
+    caching on first read requires.
     """
     kv = sorted({s for e in entries for s in e["seq_lens"]})
     # max_num_batched_tokens is pinned, not derived: staging_rows is it plus one and
@@ -1009,7 +1072,6 @@ def derive_lattice(entries, max_batched_tokens):
         "max_model_len": kv[-1],
         "max_num_batched_tokens": max_batched_tokens,
         "max_num_seqs": num_seqs[-1],
-        "SPYRE_ATTN_KV_BUCKETS": ",".join(map(str, kv)),
         "SPYRE_ATTN_QUERY_BUCKETS": ",".join(map(str, query)),
         "SPYRE_ATTN_NUM_SEQS_BUCKETS": ",".join(map(str, num_seqs)),
     }
@@ -1038,13 +1100,17 @@ def run_startup_guard(cfg, entries, block_size, span, args):
         kv_write=bool(cfg.get("kv_write", False)),
     )
     probe_run()
-    with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.PrivateUse1]) as prof:
-        probe_run()
-    assert_span_present(prof, span)
-    if not args.allow_empty_device_profile:
-        assert_device_profiler_active(prof)
-    total, _, _, _ = span_device_times(prof, span)
-    print(f"  [guard] profiler active; '{span}' device time = {total:.1f}us\n", flush=True)
+    if TIMING == "profiler":
+        with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.PrivateUse1]) as prof:
+            probe_run()
+        assert_span_present(prof, span)
+        if not args.allow_empty_device_profile:
+            assert_device_profiler_active(prof)
+        total, _, _, _ = span_device_times(prof, span)
+        print(f"  [guard] profiler active; '{span}' device time = {total:.1f}us\n", flush=True)
+    else:
+        torch.spyre.synchronize()
+        print("  [guard] wall timing; profiler span checks skipped\n", flush=True)
     del probe_inputs, probe_run
     gc.collect()
 
@@ -1052,6 +1118,21 @@ def run_startup_guard(cfg, entries, block_size, span, args):
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--config", required=True)
+    ap.add_argument(
+        "--timing",
+        choices=["wall", "profiler"],
+        default="profiler",
+        help="wall: synchronized perf_counter around one forward, needs a profiler-free "
+        "torch-spyre. profiler: device time from a record_function span, needs "
+        "USE_SPYRE_PROFILER=1. Parsed before imports; see the module header.",
+    )
+    ap.add_argument(
+        "--threads",
+        default=None,
+        help="CPU thread count. Defaults to 1 under --timing profiler (device time is "
+        "thread-insensitive, so fewer threads means less host jitter) and 8 under wall, "
+        "where host work is inside the measured interval.",
+    )
     ap.add_argument("--output-dir", default="./microbench_results")
     ap.add_argument("--variants", nargs="+", default=None)
     ap.add_argument("--iterations", type=int, default=None)
@@ -1088,6 +1169,8 @@ def main():
     ap.add_argument("--no-output", action="store_true")
     ap.add_argument("--allow-empty-device-profile", action="store_true")
     args = ap.parse_args()
+    # Mode already took effect at import (module header); this only verifies the wheel.
+    assert_extension_matches_timing(TIMING)
 
     with open(args.config) as f:
         cfg = json.load(f)
@@ -1137,15 +1220,6 @@ def main():
             "compiled and eager variants need separate runs (the compilation mode "
             "is fixed for the process). Re-run with --variants one at a time."
         )
-    # SPYRE_BATCHED_DECODE is cached on first read and sets the builder's
-    # reorder_batch_threshold, so it cannot vary within a process either.
-    batched_modes = {VARIANT_REGISTRY[v]["batched"] for v in variants}
-    if len(batched_modes) > 1:
-        raise SystemExit(
-            "batched and per-seq decode variants need separate runs "
-            "(SPYRE_BATCHED_DECODE is process-wide). Re-run with --variants one at a time."
-        )
-    os.environ["SPYRE_BATCHED_DECODE"] = "1" if next(iter(batched_modes)) else "0"
 
     entries = entries_from_config(cfg)
     limits = derive_lattice(entries, cfg["max_num_batched_tokens"])
@@ -1171,7 +1245,6 @@ def main():
     print(f"  kv write   : {bool(cfg.get('kv_write', False))}")
     print(f"  variants   : {variants}")
     print(f"  shapes     : {len(entries)}")
-    print(f"  kv buckets : {limits['SPYRE_ATTN_KV_BUCKETS']}")
     print(f"  q buckets  : {limits['SPYRE_ATTN_QUERY_BUCKETS']}")
     print(f"  seq buckets: {limits['SPYRE_ATTN_NUM_SEQS_BUCKETS']}")
     print(f"  iterations : {cfg.get('iterations', 10)} (warmup {cfg.get('warmup', 2)})")
@@ -1193,7 +1266,7 @@ def main():
 
             from spyre_inference.v1.attention.backends import spyre_attn as sa
 
-            if not sa._ATTN_PROFILING:
+            if TIMING == "profiler" and not sa._ATTN_PROFILING:
                 raise SystemExit("SPYRE_ATTN_PROFILING was not honoured; span will be absent.")
             print(
                 f"  limits     : max_model_len={vllm_config.model_config.max_model_len} "

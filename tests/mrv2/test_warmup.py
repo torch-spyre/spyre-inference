@@ -20,9 +20,12 @@ from types import SimpleNamespace
 import pytest
 import torch
 import torch.nn as nn
+from vllm.config import CompilationMode
 
+from spyre_inference.v1.attention.backends.spyre_attn import SpyreAttentionMetadataBuilder
 from spyre_inference.v1.worker.spyre import warmup
-from spyre_inference.v1.worker.spyre_model_runner import _SpyreModelWrapper
+from spyre_inference.v1.worker.spyre.model_wrapper import _SpyreModelWrapper
+from spyre_inference.v1.worker.spyre.spec_decode import SpyreDFlashSpeculator
 
 
 def _wrapper(**kwargs) -> _SpyreModelWrapper:
@@ -42,6 +45,8 @@ def _runner(*, pooling=False, eager=False, buckets=(1, 2, 4, 64, 512), max_reqs=
         is_pooling_model=pooling,
         max_num_reqs=max_reqs,
         max_num_tokens=max_tokens,
+        num_speculative_steps=0,
+        speculator=None,
     )
 
 
@@ -99,28 +104,75 @@ def test_a_decoder_dummy_publishes_null_slots_and_a_pooling_one_does_not(monkeyp
     assert seen == [(8, True, True), (16, False, True)]
 
 
-def test_a_pooling_dummy_hands_back_device_hidden_states(monkeypatch) -> None:
-    """Upstream gathers logits_indices on the host, so the wrapper is told to D2H for
-    the call; the pooler then reads the hidden states where it expects them."""
+class _DeviceOutput(nn.Module):
+    """Stands in for a Spyre model: its output layout is one a host copy doesn't keep."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.out = torch.arange(24, dtype=torch.float16).reshape(4, 6).t()
+
+    def forward(self, x):
+        return self.out
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_a_pooling_dummy_hands_the_pooler_the_raw_device_output(fail) -> None:
+    """Upstream gathers logits_indices on the host, so the wrapper D2Hs for the call; a
+    round trip would change the Spyre layout, so the pooler gets the model's own output."""
+    model = _DeviceOutput()
+    wrapper = _SpyreModelWrapper(
+        model, torch.device("cpu"), model_dtype=torch.float16, keep_outputs_on_device=True
+    )
     flags = []
-    wrapper = _wrapper(keep_outputs_on_device=True)
 
     def upstream(num_tokens, *, skip_attn, is_profile):
         flags.append(wrapper._keep_outputs_on_device)
-        return torch.zeros(num_tokens, 4), None
+        wrapper(torch.zeros(num_tokens))
+        if fail:
+            raise RuntimeError("dummy failed")
+        host = model.out.contiguous()
+        return host, host[-1:]
 
-    moved = []
-    monkeypatch.setattr(warmup, "convert", lambda t, device: moved.append(device) or t)
-    runner = SimpleNamespace(model=wrapper, _dummy_run=upstream, spyre_device="spyre")
+    runner = SimpleNamespace(model=wrapper, _dummy_run=upstream, spyre_device="cpu")
 
-    warmup._dummy_run(runner, 4, skip_attn=False)
-
+    if fail:
+        with pytest.raises(RuntimeError, match="dummy failed"):
+            warmup._dummy_run(runner, 6, skip_attn=False)
+    else:
+        hidden, last = warmup._dummy_run(runner, 6, skip_attn=False)
+        assert hidden is model.out
+        torch.testing.assert_close(last, model.out[-1:])
     assert flags == [False]
     assert wrapper._keep_outputs_on_device is True
-    assert moved == ["spyre"]
+    assert wrapper._model is model
 
 
-def _mm_runner(*, pooling=False, compiled_tower_blocks=0, encoder_only=False, mm=True):
+def test_a_pooling_warmup_warms_the_row_widths_on_the_recompacted_output(monkeypatch) -> None:
+    """LAST and token poolers read select_rows' output, whose layout can differ."""
+    hidden = torch.zeros(8, 4)
+    packed = torch.zeros(8, 4)
+    warmed = []
+    monkeypatch.setattr(
+        warmup, "encoder_shape_tables", lambda config: SimpleNamespace(rectangles=[(4, 2)])
+    )
+    monkeypatch.setattr(warmup, "select_rows", lambda source, rows: packed)
+    monkeypatch.setattr(
+        warmup, "warm_pooler_row_widths", lambda pooler, h, rects, n: warmed.append(h)
+    )
+    runner = SimpleNamespace(
+        pooling_runner=SimpleNamespace(dummy_pooler_run=lambda h: None),
+        pooling_on_spyre=True,
+        vllm_config=None,
+        get_model=lambda: SimpleNamespace(pooler=None),
+        max_num_reqs=2,
+    )
+
+    warmup._warm_pooling(runner, hidden)
+
+    assert len(warmed) == 2 and warmed[0] is hidden and warmed[1] is packed
+
+
+def _mm_runner(*, pooling=False, encoder_only=False, mm=True):
     wrapper = SimpleNamespace(embedded=[], encoded=[])
     wrapper.embed_input_ids = lambda ids, *a, **kw: wrapper.embedded.append(ids.shape[0])
     wrapper.embed_multimodal = lambda **kw: wrapper.encoded.append(kw)
@@ -133,69 +185,31 @@ def _mm_runner(*, pooling=False, compiled_tower_blocks=0, encoder_only=False, mm
         model_config=model_config,
         supports_mm_inputs=mm,
         is_pooling_model=pooling,
-        compiled_tower_blocks=compiled_tower_blocks,
-        vllm_config=None,
-        mm_registry=None,
-        device="cpu",
     )
 
 
-@pytest.fixture
-def mm_budget(monkeypatch):
-    """MultiModalBudget with image and video widths, one item per batch."""
-
-    class Budget:
-        mm_max_items_per_batch = {"image": 2, "video": 1}
-
-        def __init__(self, *args, **kwargs):
-            pass
-
-        def get_dummy_encoder_profile_inputs(self, modality, n):
-            return [(modality, n)]
-
-    monkeypatch.setattr(warmup, "MultiModalBudget", Budget)
-    monkeypatch.setattr(
-        warmup,
-        "group_and_batch_mm_kwargs",
-        lambda items, device: [(m, n, {"modality": m, "n": n}) for m, n in items],
-    )
-
-
-def test_a_text_only_model_warms_no_multimodal_path(mm_budget) -> None:
+def test_a_text_only_model_warms_no_multimodal_path() -> None:
     runner = _mm_runner(mm=False)
     warmup._warm_multimodal(runner, [8, 1])
     assert runner.model.embedded == [] and runner.model.encoded == []
 
 
-def test_a_generative_vlm_warms_the_embedding_and_its_compiled_image_tower(mm_budget) -> None:
-    """Only images: a video expands to a frame count the request sets."""
-    runner = _mm_runner(compiled_tower_blocks=4)
+def test_a_vlm_warms_the_embedding_and_leaves_its_tower_alone() -> None:
+    """An eager tower's ops compile per op on first use, which the guard expects."""
+    runner = _mm_runner()
     warmup._warm_multimodal(runner, [8, 1])
-    assert runner.model.embedded == [8, 1]
-    assert [(b["modality"], b["n"]) for b in runner.model.encoded] == [("image", 1), ("image", 2)]
+    assert runner.model.embedded == [8, 1] and runner.model.encoded == []
 
 
-def test_an_eager_tower_on_a_generative_vlm_is_left_alone(mm_budget) -> None:
-    """Its ops compile per op on first use, which the guard expects."""
-    runner = _mm_runner(compiled_tower_blocks=0)
-    warmup._warm_multimodal(runner, [8])
-    assert runner.model.embedded == [8] and runner.model.encoded == []
-
-
-def test_a_pooling_encoder_warms_every_modality_and_no_text_embedding(mm_budget) -> None:
-    """CLIP: an encoder-only model never embeds through embed_input_ids."""
+def test_a_pooling_encoder_warms_no_text_embedding() -> None:
+    """An encoder-only model never embeds through embed_input_ids."""
     runner = _mm_runner(pooling=True, encoder_only=True)
     warmup._warm_multimodal(runner, [128])
-    assert runner.model.embedded == []
-    assert [(b["modality"], b["n"]) for b in runner.model.encoded] == [
-        ("image", 1),
-        ("image", 2),
-        ("video", 1),
-    ]
+    assert runner.model.embedded == [] and runner.model.encoded == []
 
 
-def test_a_multimodal_encoder_forces_no_rectangle(monkeypatch) -> None:
-    """Its body arrives as inputs_embeds, so it always plans ragged."""
+@pytest.mark.parametrize("mm", [False, True], ids=["text", "multimodal"])
+def test_a_pooling_encoder_traces_its_rectangles_multimodal_or_not(monkeypatch, mm) -> None:
     forced = []
 
     def forced_plan(rect=None, ragged=False):
@@ -206,16 +220,37 @@ def test_a_multimodal_encoder_forces_no_rectangle(monkeypatch) -> None:
     monkeypatch.setattr(warmup, "encoder_shape_tables", lambda config: tables)
     monkeypatch.setattr(warmup, "encoder_inline_active", lambda: True)
     monkeypatch.setattr(warmup, "_dummy_run", lambda runner, n, skip_attn: None)
-    runner = SimpleNamespace(model_state=SimpleNamespace(forced_plan=forced_plan), vllm_config=None)
-
-    runner.supports_mm_inputs = True
-    warmup._warm_encoder_inline_paths(runner, {128})
-    assert forced == [(None, True)]
-
-    forced.clear()
-    runner.supports_mm_inputs = False
+    runner = SimpleNamespace(
+        model_state=SimpleNamespace(forced_plan=forced_plan),
+        vllm_config=None,
+        supports_mm_inputs=mm,
+    )
     warmup._warm_encoder_inline_paths(runner, {128})
     assert forced == [((64, 2), False), (None, True)]
+
+
+@pytest.mark.parametrize("mm", [False, True], ids=["text", "multimodal"])
+def test_a_multimodal_encoder_warms_the_embeds_gather_once_per_rectangle_body(
+    monkeypatch, mm
+) -> None:
+    gathers = []
+
+    def select_rows(src, idx):
+        gathers.append((src.shape[0], idx.shape[0]))
+        return src.clone()
+
+    monkeypatch.setattr(warmup, "select_rows", select_rows)
+    tables = SimpleNamespace(rectangles=[(64, 2), (32, 4), (64, 8)])
+    monkeypatch.setattr(warmup, "encoder_shape_tables", lambda config: tables)
+    buffer = torch.zeros(512, 4)
+    runner = SimpleNamespace(
+        model_state=SimpleNamespace(encoder_runner=SimpleNamespace(inputs_embeds=buffer)),
+        vllm_config=None,
+        supports_mm_inputs=mm,
+    )
+    # 512 is not a warmed body, and 64 is no rectangle's.
+    warmup._warm_encoder_embed_gather(runner, {64, 128})
+    assert gathers == ([(128, 128)] if mm else [])
 
 
 def test_run_warms_every_logits_row_bucket_including_the_prompt_logprobs_chunk(
@@ -255,3 +290,126 @@ def test_run_warms_every_logits_row_bucket_including_the_prompt_logprobs_chunk(
     assert dummies == [chunk, 1]
     assert sampled == [max_reqs, 1]
     assert projected == [chunk]
+
+
+def test_run_logs_the_warmup_line_the_bench_tooling_parses(monkeypatch) -> None:
+    """vllm-bench-serve's collect.py reads the model-graph warmup time from this line."""
+    import re
+
+    monkeypatch.setattr(warmup, "allocate_staging_buffers", lambda *args: None)
+    monkeypatch.setattr(
+        warmup, "_set_spyre_compilation_settings", lambda config: contextlib.nullcontext()
+    )
+    monkeypatch.setattr(
+        warmup, "_dummy_run", lambda runner, n, skip: (torch.zeros(n, 4), torch.zeros(1, 4))
+    )
+    lines = []
+    monkeypatch.setattr(warmup.logger, "info", lambda msg, *args: lines.append(msg % args))
+    runner = _runner(buckets=(1, 8), max_reqs=2, max_tokens=8)
+    runner.compilation_config = SimpleNamespace(static_forward_context={})
+    runner.pooling_runner = None
+    runner.supports_mm_inputs = False
+    runner.get_model = lambda: None
+    runner.spyre_kv_caches = {}
+    runner.spyre_device = torch.device("cpu")
+    runner.model = SimpleNamespace(_logits_row_buckets=[], compute_logits=lambda hidden: None)
+
+    warmup.run(runner)
+
+    pattern = re.compile(r"Warmup complete in ([\d.]+)s for (\d+) buckets")
+    assert [m.group(2) for line in lines if (m := pattern.search(line))] == ["2"]
+
+
+def test_run_warms_the_sampled_row_gathers_at_every_draft_width(monkeypatch) -> None:
+    """A spec-decode step samples every draft position and the bonus row per request."""
+    monkeypatch.setattr(warmup, "allocate_staging_buffers", lambda *args: None)
+    monkeypatch.setattr(
+        warmup, "_set_spyre_compilation_settings", lambda config: contextlib.nullcontext()
+    )
+    monkeypatch.setattr(
+        warmup, "_dummy_run", lambda runner, n, skip: (torch.zeros(n, 4), torch.zeros(1, 4))
+    )
+    widths = []
+    monkeypatch.setattr(
+        warmup, "warm_sample_row_gathers", lambda model, hidden, rows: widths.append(rows)
+    )
+    runner = _runner(buckets=(1, 4, 16, 64), max_reqs=4, max_tokens=64)
+    runner.num_speculative_steps = 3
+    runner.compilation_config = SimpleNamespace(static_forward_context={})
+    runner.pooling_runner = None
+    runner.supports_mm_inputs = False
+    runner.get_model = lambda: None
+    runner.spyre_kv_caches = {}
+    runner.spyre_device = torch.device("cpu")
+    runner.model = SimpleNamespace(_logits_row_buckets=[], compute_logits=lambda h: None)
+    runner._dummy_sampler_run = lambda hidden: None
+
+    warmup.run(runner)
+
+    assert widths and all(rows == [1, 4, 16] for rows in widths)
+
+
+def _builder() -> SpyreAttentionMetadataBuilder:
+    return SpyreAttentionMetadataBuilder.__new__(SpyreAttentionMetadataBuilder)
+
+
+def _group(names, builder) -> SimpleNamespace:
+    return SimpleNamespace(layer_names=list(names), metadata_builders=[builder])
+
+
+def test_draft_layers_record_with_the_drafts_builders_and_its_causality(monkeypatch) -> None:
+    """The target's group also lists the draft layers, which share its KV group; recording
+    them causal through the target's builder would trace a kernel serving never runs."""
+    target, draft = _builder(), _builder()
+    recorded = {}
+
+    def record(ctx, caches, builders, *, causal_by_layer):
+        recorded.update(builders=builders, causal=causal_by_layer)
+
+    monkeypatch.setattr(warmup, "record_attention_graphs", record)
+    model = SimpleNamespace(
+        get_draft_kv_cache_layer_names=lambda: ["draft.0", "draft.1"],
+        get_draft_attn_causal=lambda: [False, False],
+    )
+    runner = SimpleNamespace(
+        compilation_config=SimpleNamespace(
+            mode=CompilationMode.STOCK_TORCH_COMPILE, static_forward_context={}
+        ),
+        spyre_kv_caches={},
+        attn_groups=[[_group(["target.0", "draft.0", "draft.1"], target)]],
+        speculator=SimpleNamespace(
+            attn_groups=[[_group(["draft.0", "draft.1"], draft)]], model=model
+        ),
+    )
+
+    warmup._record_attention(runner)
+
+    assert recorded["builders"] == {"target.0": target, "draft.0": draft, "draft.1": draft}
+    assert recorded["causal"] == {"target.0": True, "draft.0": False, "draft.1": False}
+
+
+def test_run_warms_the_draft_batches_once(monkeypatch) -> None:
+    monkeypatch.setattr(warmup, "allocate_staging_buffers", lambda *args: None)
+    monkeypatch.setattr(
+        warmup, "_set_spyre_compilation_settings", lambda config: contextlib.nullcontext()
+    )
+    monkeypatch.setattr(
+        warmup, "_dummy_run", lambda runner, n, skip: (torch.zeros(n, 4), torch.zeros(1, 4))
+    )
+    warmed = []
+    speculator = SpyreDFlashSpeculator.__new__(SpyreDFlashSpeculator)
+    speculator.warm_draft_batches = lambda: warmed.append(True)
+    runner = _runner(buckets=(1,), max_reqs=1, max_tokens=1)
+    runner.speculator = speculator
+    runner.compilation_config = SimpleNamespace(static_forward_context={})
+    runner.pooling_runner = None
+    runner.supports_mm_inputs = False
+    runner.get_model = lambda: None
+    runner.spyre_kv_caches = {}
+    runner.spyre_device = torch.device("cpu")
+    runner.model = SimpleNamespace(_logits_row_buckets=[], compute_logits=lambda h: None)
+    runner._dummy_sampler_run = lambda hidden: None
+
+    warmup.run(runner)
+
+    assert warmed == [True]

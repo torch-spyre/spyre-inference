@@ -26,13 +26,15 @@ import pytest
 import torch
 import torch.nn as nn
 from vllm.config import CompilationMode
+from vllm.model_executor.models.interfaces import SupportsEagle3, supports_eagle3
 from vllm.v1.worker.gpu import model_runner as upstream
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import set_eagle3_aux_hidden_state_layers
 
 from spyre_inference.v1.worker.spyre import load
 from spyre_inference.v1.worker.spyre.model_states.base import SpyreModelStateMixin
+from spyre_inference.v1.worker.spyre.model_wrapper import _SpyreModelWrapper, unwrap_model
 from spyre_inference.v1.worker.spyre.pool.pooling_runner import SpyrePoolingRunner
-from spyre_inference.v1.worker.spyre_model_runner import _SpyreModelWrapper, unwrap_model
 
 from .fakes import FakeModel
 
@@ -50,6 +52,8 @@ def _runner(**attrs) -> SimpleNamespace:
         "max_num_tokens": 2048,
         "lora_config": None,
         "speculator": None,
+        "num_speculative_steps": 0,
+        "use_aux_hidden_state_outputs": False,
         "parallel_config": SimpleNamespace(enable_batch_sharded_sampling=False),
         "is_pooling_model": False,
         "compilation_config": SimpleNamespace(mode=CompilationMode.STOCK_TORCH_COMPILE),
@@ -99,14 +103,14 @@ def steps(monkeypatch: pytest.MonkeyPatch) -> list[str]:
         "fix_padded_model",
         "resolve_kv_scales",
         "move_model_to_spyre",
-        "apply_multimodal_patches",
+        "check_multimodal_towers",
     ):
         monkeypatch.setattr(load, name, record(name))
     monkeypatch.setattr(load, "get_model_architecture", lambda config: (None, "FakeModel"))
     monkeypatch.setattr(load, "configure_pooling_for_spyre", record("configure_pooling", True))
     monkeypatch.setattr(load, "encoder_len_ladder", lambda config: [])
     monkeypatch.setattr(
-        load, "compile_for_spyre", lambda model, config: calls.append("compile") or (model, 3)
+        load, "compile_for_spyre", lambda model, config: calls.append("compile") or model
     )
     monkeypatch.setattr(load.SpyreShapeBucketer, "for_config", staticmethod(lambda config: None))
     return calls
@@ -127,11 +131,11 @@ def test_the_loader_runs_the_shared_steps_and_returns_the_wrapper(steps) -> None
         "fix_padded_model",
         "resolve_kv_scales",
         "move_model_to_spyre",
-        "apply_multimodal_patches",
+        "check_multimodal_towers",
         "compile",
     ]
     assert isinstance(wrapper, _SpyreModelWrapper) and wrapper._model is model
-    assert runner.pooling_on_spyre is False and runner.compiled_tower_blocks == 3
+    assert runner.pooling_on_spyre is False
     assert wrapper._keep_outputs_on_device is False
 
 
@@ -170,6 +174,81 @@ def test_row_buckets_cover_the_prompt_logprobs_chunk(
     )
 
     assert wrapper._logits_row_buckets == want
+
+
+@pytest.mark.parametrize(
+    ("runner_type", "bucketed", "want"),
+    [
+        pytest.param("generate", True, True, id="generate"),
+        pytest.param("generate", False, False, id="unbucketed"),
+        pytest.param("pooling", True, False, id="pooling"),
+    ],
+)
+def test_a_bucketed_decoder_selects_sampled_rows_on_spyre(
+    steps, monkeypatch, runner_type, bucketed, want
+) -> None:
+    """As V1 does, so only the logits cross to the host, not the whole body output."""
+    bucketer = SimpleNamespace(bucket_sizes=[4, 512]) if bucketed else None
+    monkeypatch.setattr(load.SpyreShapeBucketer, "for_config", staticmethod(lambda c: bucketer))
+    config = _vllm_config(runner_type)
+
+    wrapper = _wrap(_Loader(FakeModel()), _runner()).load_model(
+        vllm_config=config, model_config=config.model_config
+    )
+
+    assert wrapper._sample_rows_on_device is want
+
+
+def test_row_buckets_cover_every_verified_draft_row(steps, monkeypatch) -> None:
+    """A verify step projects num_reqs x (drafts + 1) rows, not one row per request."""
+    bucketer = SimpleNamespace(bucket_sizes=[16, 32, 64, 128])
+    monkeypatch.setattr(load.SpyreShapeBucketer, "for_config", staticmethod(lambda c: bucketer))
+    config = _vllm_config(max_logprobs=0)
+    runner = _runner(num_speculative_steps=15, use_aux_hidden_state_outputs=True)
+
+    wrapper = _wrap(_Loader(FakeModel()), runner).load_model(
+        vllm_config=config, model_config=config.model_config
+    )
+
+    assert wrapper._logits_row_buckets == [16, 32, 64]
+    assert wrapper._keep_aux_hidden_states_on_device is True
+
+
+class _Eagle3Model(FakeModel, SupportsEagle3):
+    def __init__(self) -> None:
+        super().__init__()
+        self.aux_layers: tuple[int, ...] = ()
+
+    def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
+        self.aux_layers = layers
+
+    def get_eagle3_default_aux_hidden_state_layers(self) -> tuple[int, ...]:
+        return (1, 2)
+
+
+def test_upstreams_aux_layer_setup_accepts_an_eagle3_models_wrapper(steps) -> None:
+    """SupportsEagle3 is a runtime Protocol, which attribute forwarding alone doesn't
+    satisfy; upstream's set_eagle3_aux_hidden_state_layers raises on a plain wrapper."""
+    config = _vllm_config()
+    model = _Eagle3Model()
+    wrapper = _wrap(_Loader(model), _runner()).load_model(
+        vllm_config=config, model_config=config.model_config
+    )
+    spec = SimpleNamespace(draft_model_config=None)
+
+    set_eagle3_aux_hidden_state_layers(wrapper, spec)
+
+    assert isinstance(wrapper, _SpyreModelWrapper) and model.aux_layers == (1, 2)
+
+
+def test_a_model_without_the_interface_gets_the_plain_wrapper(steps) -> None:
+    config = _vllm_config()
+    wrapper = _wrap(_Loader(FakeModel()), _runner()).load_model(
+        vllm_config=config, model_config=config.model_config
+    )
+    assert not supports_eagle3(wrapper)
+    with pytest.raises(RuntimeError, match="EAGLE3 interface"):
+        set_eagle3_aux_hidden_state_layers(wrapper, SimpleNamespace(draft_model_config=None))
 
 
 def test_the_loader_forwards_everything_else() -> None:
@@ -220,7 +299,7 @@ def test_upstreams_stock_compile_is_a_no_op_inside(monkeypatch, stub_targets) ->
 
 @pytest.mark.parametrize(
     "bypassed",
-    ["get_model_loader", "init_model_state", "compile_model_with_stock_torch", "PoolingRunner"],
+    _ALL,
 )
 def test_a_swap_upstream_bypasses_fails_loudly(stub_targets, bypassed) -> None:
     """A vLLM bump that imports one of these locally would otherwise make the swap a
@@ -268,15 +347,13 @@ def test_a_failure_after_the_swaps_ran_adds_no_note(stub_targets) -> None:
     assert not getattr(info.value, "__notes__", None)
 
 
-def test_load_refuses_lora_spec_decode_and_caller_built_models() -> None:
+def test_load_refuses_lora_batch_sharding_and_caller_built_models() -> None:
     with pytest.raises(NotImplementedError, match="LoRA"):
         load.load_and_wrap(_runner(lora_config=object()))
     with pytest.raises(NotImplementedError, match="Batch-sharded sampling"):
         load.load_and_wrap(
             _runner(parallel_config=SimpleNamespace(enable_batch_sharded_sampling=True))
         )
-    with pytest.raises(NotImplementedError, match="Speculative decoding"):
-        load.load_and_wrap(_runner(speculator=object()))
     with pytest.raises(NotImplementedError, match="caller-built"):
         load.load_and_wrap(_runner(), model=FakeModel())
 
@@ -346,7 +423,7 @@ def test_load_model_through_upstreams_body() -> None:
         from spyre_inference.v1.worker.spyre import device_shims
         from spyre_inference.v1.worker.spyre.model_runner import SpyreModelRunnerV2
         from spyre_inference.v1.worker.spyre.model_states.base import SpyreModelStateMixin
-        from spyre_inference.v1.worker.spyre_model_runner import _SpyreModelWrapper
+        from spyre_inference.v1.worker.spyre.model_wrapper import _SpyreModelWrapper
 
         from spyre_inference.v1.worker.spyre import load
 
@@ -354,7 +431,7 @@ def test_load_model_through_upstreams_body() -> None:
         upstream.compile_model_with_stock_torch = lambda model, config: stock.append(model)
         # Not enforce_eager: that resets the mode to NONE and upstream's stock branch
         # would never run. The block compile itself is stubbed to keep the model on CPU.
-        load.compile_for_spyre = lambda model, config: (model, 0)
+        load.compile_for_spyre = lambda model, config: model
         device_shims.install()
         config = VllmConfig(
             model_config=ModelConfig(
@@ -384,7 +461,7 @@ def test_load_model_through_upstreams_body() -> None:
             [sys.executable, "-c", script.replace("{store}", os.path.join(tmp, "store"))],
             capture_output=True,
             text=True,
-            env={**os.environ, "SPYRE_MODEL_RUNNER": "v2"},
+            env=os.environ,
             timeout=600,
         )
     assert result.returncode == 0, result.stderr[-4000:]

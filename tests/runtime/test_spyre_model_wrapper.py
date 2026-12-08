@@ -18,14 +18,8 @@ from __future__ import annotations
 
 import torch
 import torch.nn as nn
-from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
-    KVCacheConfig,
-    KVCacheGroupSpec,
-    UniformTypeKVCacheSpecs,
-)
 
-from spyre_inference.v1.worker import spyre_model_runner as mr
+from spyre_inference.v1.worker.spyre import model_wrapper as mr
 
 
 def test_wrapper_converts_ints_to_int64(monkeypatch):
@@ -54,40 +48,6 @@ def test_wrapper_converts_ints_to_int64(monkeypatch):
     assert seen == [torch.int64, torch.int64]
     assert out["input_ids"].dtype == torch.int64
     assert out["positions"].dtype == torch.int64
-
-
-def test_kv_sharing_layer_gets_its_target_spec_for_attention_only(monkeypatch):
-    """Only the attention backend's copy gains the alias; the retained config is unchanged."""
-    owner, sharing = "layers.0.self_attn", "layers.1.self_attn"
-    spec = FullAttentionSpec(block_size=128, num_kv_heads=2, head_size=128, dtype=torch.float16)
-    uniform = UniformTypeKVCacheSpecs.from_specs({owner: spec})
-    assert uniform is not None
-    group = KVCacheGroupSpec(layer_names=[owner, sharing], kv_cache_spec=uniform)
-    config = KVCacheConfig(num_blocks=2, kv_cache_tensors=[], kv_cache_groups=[group])
-    runner = mr.TorchSpyreModelRunner.__new__(mr.TorchSpyreModelRunner)
-    runner.attn_groups = []
-    runner.vllm_config = None
-    seen = []
-    monkeypatch.setattr(
-        mr.GPUModelRunner,
-        "initialize_attn_backend",
-        lambda _self, cfg, is_profiling=False: seen.append(cfg),
-    )
-    monkeypatch.setattr(mr, "split_attn_groups_by_window", lambda *_: None)
-    monkeypatch.setattr("vllm.config.get_layers_from_vllm_config", lambda *_: {})
-
-    runner.shared_kv_cache_layers = {}
-    runner.initialize_attn_backend(config)
-    assert seen.pop() is config
-
-    runner.shared_kv_cache_layers = {sharing: owner}
-    runner.initialize_attn_backend(config)
-    assert seen.pop().kv_cache_groups[0].kv_cache_spec.kv_cache_specs == {
-        owner: spec,
-        sharing: spec,
-    }
-    assert config.kv_cache_groups == [group]
-    assert group.kv_cache_spec is uniform and uniform.kv_cache_specs == {owner: spec}
 
 
 def test_wrapper_recursively_converts_integer_inputs(monkeypatch):
@@ -280,3 +240,60 @@ def test_setattr_keeps_the_wrappers_own_state_off_the_model():
 
     wrapper.some_model_flag = 7
     assert model.some_model_flag == 7
+
+
+class _Recorder(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.seen: list[torch.Tensor] = []
+
+    def forward(self, input_ids=None, positions=None, inputs_embeds=None, **kwargs):
+        self.seen.append(inputs_embeds)
+        return inputs_embeds
+
+
+def test_a_prefix_of_the_staging_buffer_reaches_the_model_as_a_copy():
+    """Below the full buffer layer 0 reads a row prefix of it, which keeps the whole buffer's
+    device layout and would give layer 0 its own block graph at every such bucket."""
+    buf = torch.arange(32.0).reshape(8, 4)
+    model = _Recorder()
+    wrapper = mr._SpyreModelWrapper(
+        model, torch.device("cpu"), model_dtype=torch.float16, inputs_embeds_buffer=buf
+    )
+    other = torch.ones(3, 4)
+
+    wrapper(positions=torch.arange(3), inputs_embeds=buf[:3])
+    wrapper(positions=torch.arange(8), inputs_embeds=buf)
+    wrapper(positions=torch.arange(3), inputs_embeds=other)
+
+    prefix, full, unrelated = model.seen
+    assert prefix.data_ptr() != buf.data_ptr()
+    assert torch.equal(prefix, buf[:3])
+    # The whole buffer already has a block output's layout, and anything else is left alone.
+    assert full.data_ptr() == buf.data_ptr()
+    assert unrelated.data_ptr() == other.data_ptr()
+
+
+def test_the_copy_of_a_buffer_prefix_has_a_fresh_tensors_layout_on_spyre():
+    from spyre_testing_plugin.pytest_plugin import spyre_available
+
+    if not spyre_available():
+        import pytest
+
+        pytest.skip("Spyre device not available")
+    hidden = 128
+    buf = torch.zeros(16, hidden, dtype=torch.float16, device="spyre")
+    model = _Recorder()
+    wrapper = mr._SpyreModelWrapper(
+        model,
+        torch.device("spyre"),
+        model_dtype=torch.float16,
+        inputs_embeds_buffer=buf,
+        keep_outputs_on_device=True,
+    )
+
+    wrapper(positions=torch.arange(4), inputs_embeds=buf[:4])
+
+    fresh = torch.zeros(4, hidden, dtype=torch.float16).to("spyre")
+    assert buf[:4].device_tensor_layout() != fresh.device_tensor_layout()
+    assert model.seen[0].device_tensor_layout() == fresh.device_tensor_layout()

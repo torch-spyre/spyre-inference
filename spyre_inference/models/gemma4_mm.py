@@ -417,6 +417,8 @@ def _images(mm_kwargs: dict[str, Any]) -> list[tuple[torch.Tensor, torch.Tensor]
 
 class SpyreGemma4ForConditionalGeneration(SpyreVisionEncoderMixin, Gemma4ForConditionalGeneration):
     vision_max_items_per_call = SEGMENT_ITEMS
+    # Upstream would cap items per call at largest // smallest budget: 1 with the range below.
+    vision_items_limited_by_tokens = True
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         # Transformers builds the tower at vision_config.dtype (bf16), and bf16 + fp16 in a graph
@@ -520,6 +522,13 @@ class SpyreGemma4ForConditionalGeneration(SpyreVisionEncoderMixin, Gemma4ForCond
     def vision_pack_tokens(self) -> int:
         return self.max_tokens_per_item
 
+    def get_encoder_cudagraph_budget_range(self, vllm_config: VllmConfig) -> tuple[int, int]:
+        # One budget, the largest item's (320 at the default 280): every budget is another encoder
+        # compile at warmup, while padding a smaller image up to it costs little when serving.
+        # encoder_cudagraph_token_budgets lists more.
+        _, largest = super().get_encoder_cudagraph_budget_range(vllm_config)
+        return largest, largest
+
     def postprocess_encoder_output(
         self,
         outputs: dict[str, torch.Tensor],
@@ -593,7 +602,9 @@ class SpyreGemma4ForConditionalGeneration(SpyreVisionEncoderMixin, Gemma4ForCond
         )
         # [patch width, D] since process_weights_after_loading.
         patch_weight_t = cast(torch.Tensor, tower.patch_embedder.input_proj.weight)
-        x = (torch.matmul(values["patches"], patch_weight_t) + rows[:, :hidden]).unsqueeze(0)
+        # A batched matmul, not a 2-D one unsqueezed: it gives x the layout every block returns,
+        # so layer 0 shares the block graph instead of compiling its own.
+        x = torch.matmul(values["patches"].unsqueeze(0), patch_weight_t) + rows[:, :hidden]
         cos = rows[:, hidden : hidden + head_dim][None, :, None]
         sin = rows[:, hidden + head_dim :][None, :, None]
         mask = segment_mask(values["segments"], x.dtype)
@@ -606,3 +617,23 @@ class SpyreGemma4ForConditionalGeneration(SpyreVisionEncoderMixin, Gemma4ForCond
         """The pool only: the tail runs in ``postprocess_encoder_output``."""
         x = x.squeeze(0)
         return x.reshape(self.patches_per_token, -1, x.shape[-1]).sum(dim=0)
+
+    def vision_embed_text(
+        self, input_ids: torch.Tensor, is_multimodal: torch.Tensor | None
+    ) -> torch.Tensor:
+        # Upstream masks the image ids for the PLE lookup with a `where` on the host's bool
+        # mask, which does not lower on Spyre; an integer mask compared on the card does, so
+        # mask them here and hand upstream text only.
+        # The merge overwrites the image rows, so their token-0 text embedding never shows.
+        if (
+            self.per_layer_embeddings is not None
+            and is_multimodal is not None
+            and is_multimodal.any()
+        ):
+            mask = convert(is_multimodal, device=input_ids.device, dtype=input_ids.dtype)
+            input_ids = _ids_outside_mask(input_ids, mask)
+        return super().vision_embed_text(input_ids, None)
+
+
+def _ids_outside_mask(input_ids: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+    return torch.where(mask != 0, torch.zeros_like(input_ids), input_ids)

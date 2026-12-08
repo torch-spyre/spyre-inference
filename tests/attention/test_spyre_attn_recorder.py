@@ -14,12 +14,12 @@
 
 """Tests for the attention graph recorder.
 
-CPU-only: these check that recording compiles a graph for every variant the
-bucketer enumerates, and that a subsequent dispatch compiles nothing more. The
-count comes from Dynamo's own ``unique_graphs`` counter, since Dynamo is what
-decides whether a dispatch reuses a graph. The kernels run on CPU here (no
-Spyre), which is enough to exercise the metadata the recorder builds and the
-guards it trips.
+These check that recording compiles a graph for every variant the bucketer
+enumerates, and that a subsequent dispatch compiles nothing more. The count comes
+from Dynamo's own ``unique_graphs`` counter, since Dynamo is what decides whether a
+dispatch reuses a graph. The tests that record run on Spyre pages, so the guards
+are the ones serving trips. Tests that only check what gets recorded stub out
+``forward`` and compile nothing.
 """
 
 import logging
@@ -29,8 +29,14 @@ from unittest.mock import MagicMock
 
 import pytest
 import torch
+from spyre_testing_plugin.attn_helpers import (
+    use_per_bucket_decode,
+    use_python_for_each_tile,
+    use_static_pages,
+)
+from spyre_testing_plugin.pytest_plugin import spyre_available
 from torch._dynamo.utils import counters
-from vllm.config import CompilationMode, get_current_vllm_config
+from vllm.config import get_current_vllm_config
 from vllm.logger import _print_warning_once
 from vllm.v1.kv_cache_interface import AttentionSpec, FullAttentionSpec
 
@@ -39,18 +45,16 @@ from spyre_inference.v1.attention.backends.spyre_attn import (
     SpyreAttentionBackend,
     SpyreAttentionImpl,
     SpyreAttentionMetadataBuilder,
-    SpyrePagedKVCache,
     _build_query_row_tables,
     _mirror_mask_stack,
+    batched_decode,
 )
-from spyre_inference.v1.attention.ops import batched_decode, tile_loop
 from spyre_inference.v1.attention.ops.page_attn_prefill import (
     page_attn_prefill_kernel,
 )
 from spyre_inference.v1.attention.spyre_attn_bucketer import (
     SpyreAttnBucket,
     SpyreAttnBucketer,
-    batched_decode_chunking,
 )
 from spyre_inference.v1.attention.warmup import record_attention_graphs
 
@@ -61,6 +65,8 @@ NUM_KV_HEADS = 2
 HEAD_SIZE = 64
 BLOCK_SIZE = 64
 NUM_PAGES = 8
+# Touches 5 of NUM_PAGES pages for decode and 6 for a 64-token query.
+WINDOW = 4 * BLOCK_SIZE
 
 
 def compiles() -> int:
@@ -70,17 +76,12 @@ def compiles() -> int:
 
 @pytest.fixture()
 def impl(default_vllm_config, monkeypatch):
-    # CPU graph-reuse tests use the Python walk; Spyre e2e tests cover tiled lowering.
-    # The batched kernel reads its own copy of the flag.
-    monkeypatch.setattr(tile_loop, "USE_FOR_EACH_TILE", False)
-    monkeypatch.setattr(batched_decode, "USE_FOR_EACH_TILE", False)
+    # These tests check the num_blocks bucket, which a page range would replace.
+    use_static_pages(monkeypatch)
     # Dynamo caches on the kernel's code object, shared by every impl in the
     # process, so an earlier test's graphs would hide a recorder that compiled none.
     torch._dynamo.reset()
-    # The fixture's bare CompilationConfig leaves mode unset, which resolves to
-    # eager. __init__ reads the mode to pick its kernel, so set it before building.
-    get_current_vllm_config().compilation_config.mode = CompilationMode.STOCK_TORCH_COMPILE
-    # __init__ also reads the block size, which the decode kernel's page reshape bakes in.
+    # __init__ reads the block size, which the decode kernel's page reshape bakes in.
     get_current_vllm_config().cache_config.block_size = BLOCK_SIZE
     return SpyreAttentionImpl(
         num_heads=NUM_HEADS,
@@ -91,13 +92,27 @@ def impl(default_vllm_config, monkeypatch):
     )
 
 
+SPEC = AttentionSpec(
+    block_size=BLOCK_SIZE, num_kv_heads=NUM_KV_HEADS, head_size=HEAD_SIZE, dtype=torch.float16
+)
+
+
 @pytest.fixture()
-def kv_cache():
-    shape = (NUM_PAGES, NUM_KV_HEADS, BLOCK_SIZE, HEAD_SIZE)
-    return SpyrePagedKVCache(
-        k_pages=torch.zeros(shape, dtype=torch.float16),
-        v_pages=torch.zeros(shape, dtype=torch.float16),
-    )
+def spyre_device():
+    if not spyre_available():
+        pytest.skip("Spyre device not available")
+    return torch.device("spyre")
+
+
+@pytest.fixture()
+def stub_forward(impl, monkeypatch):
+    """Record without tracing: what gets recorded comes from build()'s metadata alone."""
+    monkeypatch.setattr(impl, "forward", MagicMock())
+
+
+@pytest.fixture()
+def kv_cache(spyre_device):
+    return SpyreAttentionImpl.allocate_pages(NUM_PAGES, SPEC, spyre_device)
 
 
 def _make_builder(kv_cache_spec, backend=SpyreAttentionBackend) -> SpyreAttentionMetadataBuilder:
@@ -105,6 +120,8 @@ def _make_builder(kv_cache_spec, backend=SpyreAttentionBackend) -> SpyreAttentio
     vllm_config.model_config.get_num_attention_heads = MagicMock(return_value=NUM_HEADS)
     vllm_config.model_config.get_num_kv_heads = MagicMock(return_value=NUM_KV_HEADS)
     vllm_config.cache_config.block_size = BLOCK_SIZE
+    # A sequence spans at most the cache, so every page count build() pads to records.
+    vllm_config.model_config.max_model_len = NUM_PAGES * BLOCK_SIZE
     return backend.get_builder_cls()(
         kv_cache_spec=kv_cache_spec,
         layer_names=["layers.0.self_attn"],
@@ -129,8 +146,7 @@ def builder(default_vllm_config):
 
 @pytest.fixture()
 def sliding_window_builder(default_vllm_config):
-    """A builder whose window leaves the active-block count unpadded, so several
-    requested buckets realize onto one kernel."""
+    """A builder whose layers attend through a ``WINDOW``-token sliding window."""
     return _make_builder(
         FullAttentionSpec(
             block_size=BLOCK_SIZE,
@@ -138,18 +154,35 @@ def sliding_window_builder(default_vllm_config):
             head_size=HEAD_SIZE,
             head_size_v=HEAD_SIZE,
             dtype=torch.float16,
-            sliding_window=BLOCK_SIZE,
+            sliding_window=WINDOW,
         )
     )
 
 
-def make_bucketer(max_model_len=256, max_num_batched_tokens=64, max_num_seqs=8):
+def make_bucketer(
+    max_model_len=256,
+    max_num_batched_tokens=64,
+    max_num_seqs=8,
+    declare_pages=False,
+    sliding_window=None,
+    # Too wide for two pages per core: 32 shared slots.
+    kv_row=(16, 128),
+):
     config = MagicMock()
     config.cache_config.block_size = BLOCK_SIZE
     config.model_config.max_model_len = max_model_len
     config.scheduler_config.max_num_batched_tokens = max_num_batched_tokens
     config.scheduler_config.max_num_seqs = max_num_seqs
-    return SpyreAttnBucketer(config)
+    return SpyreAttnBucketer(
+        config, declare_pages=declare_pages, sliding_window=sliding_window, kv_row=kv_row
+    )
+
+
+def make_window_bucketer():
+    """The bucketer of ``sliding_window_builder``'s window, over the whole cache."""
+    return make_bucketer(
+        max_model_len=NUM_PAGES * BLOCK_SIZE, declare_pages=True, sliding_window=WINDOW
+    )
 
 
 def _recordable(bucketer, pages: int = NUM_PAGES) -> list[SpyreAttnBucket]:
@@ -160,6 +193,7 @@ def _recordable(bucketer, pages: int = NUM_PAGES) -> list[SpyreAttnBucket]:
 def test_mixed_batch_mask_matches_recorded_strides(builder, monkeypatch, query_bucket):
     from spyre_testing_plugin.attn_helpers import _padded_mask_metadata
 
+    use_static_pages(monkeypatch)
     monkeypatch.setenv("SPYRE_ATTN_QUERY_BUCKETS", "1,16,64,128")
     envs.clear_env_cache()
     cfg = get_current_vllm_config()
@@ -176,7 +210,7 @@ def test_mixed_batch_mask_matches_recorded_strides(builder, monkeypatch, query_b
         max_num_blocks=4,
     )
     assert mixed.aligned_query_lens == [query_bucket, query_bucket]
-    assert mixed.padded_num_blocks == [1, 4]
+    assert mixed.padded_num_blocks == [NUM_PAGES, NUM_PAGES]
     torch.testing.assert_close(
         _mirror_mask_stack(mixed, 0, torch.device("cpu")),
         _mirror_mask_stack(recorded, 0, torch.device("cpu")),
@@ -194,12 +228,26 @@ def test_mask_mirror_normalizes_singleton_strides_and_keeps_its_cached_copy(shap
         shape, tuple(1 if size == 1 else stride for size, stride in zip(shape, stack.stride()))
     )
     metadata = SimpleNamespace(
-        attention_mask_stacks=[stack], attention_mask_stacks_device=None, num_seqs=1
+        attention_mask_stacks=[stack],
+        attention_mask_stacks_device=None,
+        num_seqs=1,
+        page_range=None,
+        seq_page_range=lambda seq_idx: None,
     )
     mirrored = _mirror_mask_stack(metadata, 0, torch.device("cpu"))
     torch.testing.assert_close(mirrored, stack, rtol=0, atol=0)
     assert mirrored.stride() == (shape[1] * shape[2], shape[2], 1)
     assert _mirror_mask_stack(metadata, 0, torch.device("cpu")) is mirrored
+
+
+@pytest.mark.parametrize("pinned", [True, False])
+def test_a_pinned_builder_ignores_the_metadatas_causality(builder, pinned):
+    """A draft's groups share one KV group, whose single causal value would otherwise
+    apply to every draft layer."""
+    builder.causal_override = pinned
+    bucket = SpyreAttnBucket(1, 16)
+    for requested in (True, False):
+        assert builder.build_for_variant(bucket, causal=requested).causal is pinned
 
 
 def test_non_causal_draft_variant_keeps_future_block_tokens_visible(
@@ -228,7 +276,7 @@ def test_non_causal_draft_variant_keeps_future_block_tokens_visible(
     assert mask[0, 0, -1] == torch.finfo(mask.dtype).min
 
     # Exercise the kernel bodies on CPU without the Spyre tiled-loop lowering.
-    monkeypatch.setattr(tile_loop, "USE_FOR_EACH_TILE", False)
+    use_python_for_each_tile(monkeypatch)
     shape = backend.get_kv_cache_shape(1, BLOCK_SIZE, NUM_KV_HEADS, HEAD_SIZE)
     k_pages, v_pages = (torch.zeros(shape, dtype=torch.float16) for _ in range(2))
     v_pages[0, :, -1] = 1
@@ -293,7 +341,7 @@ def test_recorder_passes_explicit_causality_to_metadata(
     builder._attn_bucketer = make_bucketer()
     forward = MagicMock()
     monkeypatch.setattr(impl, "forward", forward)
-    monkeypatch.setattr(impl, "_batched_decode_supported", lambda device: False)
+    monkeypatch.setattr(SpyreAttnBucketer, "batched_decode_variants", lambda self: [])
     impl.record_graphs(SimpleNamespace(), kv_cache, builder, causal=causal)
     assert forward.call_count > 0
     assert all(call.args[5].causal is causal for call in forward.call_args_list)
@@ -321,16 +369,48 @@ def _dispatch_batched(impl, builder, kv_cache, bucket):
     impl._record_batched_one(bucket, MagicMock(), kv_cache, builder, set(), sys.maxsize)
 
 
+def _run_step(impl, builder, kv_cache, seq_lens, per_seq_only=False):
+    """Run one real step of ``(query_len, kv_len)`` sequences, laid on consecutive pages."""
+    from vllm.v1.attention.backend import CommonAttentionMetadata
+
+    query_lens = torch.tensor([q for q, _ in seq_lens], dtype=torch.int32)
+    kv_lens = torch.tensor([kv for _, kv in seq_lens], dtype=torch.int32)
+    num_seqs, num_tokens = len(seq_lens), int(query_lens.sum())
+    max_blocks = -(-int(kv_lens.max()) // BLOCK_SIZE)
+    query_start_loc = torch.cat([torch.zeros(1, dtype=torch.int32), query_lens.cumsum(0)]).to(
+        torch.int32
+    )
+    metadata = builder.build(
+        common_prefix_len=0,
+        common_attn_metadata=CommonAttentionMetadata(
+            query_start_loc=query_start_loc,
+            query_start_loc_cpu=query_start_loc,
+            seq_lens=kv_lens,
+            num_reqs=num_seqs,
+            num_actual_tokens=num_tokens,
+            max_query_len=int(query_lens.max()),
+            max_seq_len=int(kv_lens.max()),
+            block_table_tensor=torch.arange(num_seqs * max_blocks, dtype=torch.int32).reshape(
+                num_seqs, max_blocks
+            ),
+            slot_mapping=torch.zeros(num_tokens, dtype=torch.int64),
+            causal=True,
+        ),
+        per_seq_only=per_seq_only,
+    )
+    q_staging, out_staging = impl._staging_buffers(kv_cache[0].device)
+    impl.forward(MagicMock(), q_staging, q_staging, q_staging, kv_cache, metadata, out_staging)
+    return metadata
+
+
 class TestRecordGraphs:
     @pytest.fixture(autouse=True)
     def _per_seq_only(self, monkeypatch):
         """These counts are the per-seq recorder's; the batched ones are
         TestRecordBatchedDecode's."""
-        monkeypatch.setenv("SPYRE_BATCHED_DECODE", "0")
-        envs.clear_env_cache()
-        yield
-        envs.clear_env_cache()
+        monkeypatch.setattr(SpyreAttnBucketer, "batched_decode_variants", lambda self: [])
 
+    @pytest.mark.usefixtures("stub_forward")
     def test_records_every_enumerated_variant(self, impl, kv_cache, builder):
         bucketer = builder._attn_bucketer = make_bucketer()
 
@@ -356,7 +436,7 @@ class TestRecordGraphs:
                     continue
                 padded_query_len = bucketer.find_query_bucket(query_len)
                 num_blocks = bucketer._round_up(
-                    (kv_len + BLOCK_SIZE - 1) // BLOCK_SIZE, bucketer.num_blocks_buckets
+                    (kv_len + BLOCK_SIZE - 1) // BLOCK_SIZE, bucketer.blocks_buckets(query_len > 1)
                 )
                 assert padded_query_len is not None and num_blocks is not None
                 if num_blocks > NUM_PAGES:
@@ -383,7 +463,7 @@ class TestRecordGraphs:
             scale=impl.scale,
             num_kv_heads=NUM_KV_HEADS,
         )
-        other_cache = SpyrePagedKVCache(*(torch.zeros_like(t) for t in kv_cache))
+        other_cache = SpyreAttentionImpl.allocate_pages(NUM_PAGES, SPEC, kv_cache[0].device)
         assert other.graph_key() == impl.graph_key()
 
         snapshot = compiles()
@@ -408,57 +488,101 @@ class TestRecordGraphs:
         )
         assert sink_impl.graph_key() != impl.graph_key()
 
-    def test_buckets_collapsing_onto_one_kernel_record_once(
+    def test_sliding_window_steps_run_the_recorded_graphs(
         self, impl, kv_cache, sliding_window_builder
     ):
-        """Deduping on the realized bucket must not drop a graph dispatch needs."""
-        bucketer = sliding_window_builder._attn_bucketer = make_bucketer()
+        """Every page count a window walks, up to the end of its range, runs a graph warmup
+        recorded."""
+        from torch_spyre._inductor import config as ts_config
 
-        recorded = _record(impl, kv_cache, sliding_window_builder)
+        # Not monkeypatch: its undo deletes a config-module entry, hiding it for later tests.
+        with ts_config.patch(min_reserved_dim_size=1, max_buckets=32):
+            bucketer = sliding_window_builder._attn_bucketer = make_window_bucketer()
+            assert _record(impl, kv_cache, sliding_window_builder) == len(_recordable(bucketer))
 
-        requested = _recordable(bucketer)
-        assert 0 < recorded < len(requested), "no buckets collapsed; nothing deduped"
+            snapshot = compiles()
+            walked: dict[bool, set[int]] = {False: set(), True: set()}
+            for query_len, kv_len in [
+                *[(1, kv_len) for kv_len in (1, 100, 192, 256, 300)],
+                *[(2, 2), (64, 150), (64, 200), (64, 300), (64, 400)],
+            ]:
+                # The per-sequence kernels, a decode included, as on a batched decode miss.
+                metadata = _run_step(
+                    impl, sliding_window_builder, kv_cache, [(query_len, kv_len)], per_seq_only=True
+                )
+                walked[query_len > 1].add(int(metadata.attention_mask_stacks[0].shape[0]))
+            assert compiles() == snapshot
 
-        snapshot = compiles()
-        for bucket in requested:
-            _dispatch(
-                impl,
-                sliding_window_builder,
-                kv_cache,
-                bucket.num_blocks,
-                bucket.padded_query_len,
-            )
-        assert compiles() == snapshot
+        assert walked == {False: {1, 2, 3, 4, 5}, True: {2, 3, 4, 5, 6}}
 
+    @pytest.mark.usefixtures("stub_forward")
     def test_collapsing_without_a_sliding_window_warns(
         self, impl, kv_cache, builder, caplog, monkeypatch
     ):
         """Without a window every bucket must realize onto itself; drift is a bug."""
         builder._attn_bucketer = make_bucketer()
-        monkeypatch.setattr(builder, "_pad_num_blocks", lambda n: min(n * 2, NUM_PAGES) if n else 0)
+        monkeypatch.setattr(
+            builder, "_pad_num_blocks", lambda n, prefill=False: min(n * 2, NUM_PAGES) if n else 0
+        )
 
         with caplog.at_level(logging.WARNING):
             _record(impl, kv_cache, builder)
 
         assert "bucketer and build() have diverged" in caplog.text
 
-    def test_collapsing_with_a_sliding_window_is_quiet(
+    @pytest.mark.usefixtures("stub_forward")
+    def test_a_sliding_window_records_at_the_end_of_its_range(
         self, impl, kv_cache, sliding_window_builder, caplog
     ):
-        sliding_window_builder._attn_bucketer = make_bucketer()
+        """A window walks fewer pages than its variants are recorded at, so warmup pads it
+        up to them: torch-spyre traces its kernels at the end of the range, as full
+        attention's, whatever it makes of the size a graph is traced at."""
+        from torch_spyre._inductor import config as ts_config
 
-        with caplog.at_level(logging.WARNING):
-            _record(impl, kv_cache, sliding_window_builder)
+        with ts_config.patch(min_reserved_dim_size=1, max_buckets=32):
+            bucketer = sliding_window_builder._attn_bucketer = make_window_bucketer()
+            for v in bucketer.variants():
+                metadata = sliding_window_builder.build_for_variant(v)
+                assert metadata.active_block_indices is not None
+                assert len(set(metadata.active_block_indices[0])) < v.num_blocks
+                assert metadata.attention_mask_stacks[0].shape[0] == v.num_blocks
+
+            with caplog.at_level(logging.WARNING):
+                _record(impl, kv_cache, sliding_window_builder)
 
         assert "diverged" not in caplog.text
 
+    @pytest.mark.usefixtures("stub_forward")
+    def test_prefill_rounding_onto_its_page_granularity_is_quiet(
+        self, impl, builder, caplog, spyre_device
+    ):
+        """With a page range build() rounds a prefill page count up to the prefill
+        granularity, which is not drift."""
+        from torch_spyre._inductor import config as ts_config
+
+        # Not monkeypatch: its undo deletes a config-module entry, hiding it for later tests.
+        with ts_config.patch(min_reserved_dim_size=2, max_buckets=32):
+            # 20 pages, which prefill rounds up to 24.
+            builder._attn_bucketer = make_bucketer(
+                max_model_len=20 * BLOCK_SIZE, max_num_batched_tokens=16, declare_pages=True
+            )
+            assert builder.attn_bucketer.prefill_page_range["max"] == 24
+            kv_cache = SpyreAttentionImpl.allocate_pages(24, SPEC, spyre_device)
+
+            with caplog.at_level(logging.WARNING):
+                recorded = _record(impl, kv_cache, builder)
+
+        assert recorded == len(builder.attn_bucketer.variants())
+        assert "diverged" not in caplog.text
+
+    @pytest.mark.usefixtures("stub_forward")
     def test_skips_variants_exceeding_the_page_allocation(self, impl, kv_cache, builder):
-        """Buckets sized from max_model_len can outrun a small KV cache."""
+        """A page count sized from max_model_len can outrun a small KV cache."""
         bucketer = builder._attn_bucketer = make_bucketer(max_model_len=4096)
 
         recorded = _record(impl, kv_cache, builder)
 
-        assert 0 < recorded == len(_recordable(bucketer)) < len(bucketer.variants())
+        assert bucketer.variants() and recorded == len(_recordable(bucketer)) == 0
 
     def test_real_metadata_dispatch_compiles_nothing(self, impl, kv_cache, builder):
         """The acceptance criterion, driven from real builder metadata.
@@ -486,7 +610,7 @@ class TestRecordGraphs:
             )
             assert metadata.padded_num_blocks is not None
             num_blocks = metadata.padded_num_blocks[0]
-            assert num_blocks in bucketer.num_blocks_buckets, (
+            assert num_blocks in bucketer.blocks_buckets(), (
                 f"kv_len={kv_len} produced an unrecorded block count {num_blocks}"
             )
             _dispatch(impl, builder, kv_cache, num_blocks, metadata.aligned_query_lens[0])
@@ -518,52 +642,6 @@ class TestRecordGraphs:
             _dispatch(impl, builder, kv_cache, num_blocks, aligned)
 
         assert compiles() == snapshot
-
-    def test_wide_chunk_beside_short_decode_stays_on_recorded_keys(
-        self, default_vllm_config, monkeypatch
-    ):
-        """The case that makes variants()' pruning load-bearing.
-
-        Pruning drops a (num_blocks, query bucket) pair on query_len <= kv_len,
-        which only holds within one sequence. It removes nothing until there are
-        three query buckets, and only bites when a chunk is wider than another
-        sequence's padded KV, so the other recorder tests never reach it.
-        """
-        from spyre_testing_plugin.attn_helpers import _padded_mask_metadata
-
-        cfg = get_current_vllm_config()
-        monkeypatch.setattr(cfg.scheduler_config, "max_num_batched_tokens", 2048)
-
-        chunk_len, chunk_kv, decode_kv = 600, 700, 200
-        metadata = _padded_mask_metadata(
-            [(chunk_len, chunk_kv), (1, decode_kv)],
-            block_size=128,
-            num_query_heads=NUM_HEADS,
-            num_kv_heads=NUM_KV_HEADS,
-            head_size=HEAD_SIZE,
-            max_num_blocks=16,
-        )
-
-        bucketer = SpyreAttnBucketer(cfg)
-        recorded = set(bucketer.variants())
-        assert len(recorded) < len(bucketer.query_buckets) * len(bucketer.num_blocks_buckets), (
-            "config prunes nothing, so this test would pass vacuously"
-        )
-
-        assert metadata.padded_num_blocks is not None
-        chunk_width = bucketer.find_query_bucket(chunk_len)
-        assert chunk_width is not None
-        assert metadata.aligned_query_lens == [chunk_width, 1]
-
-        # The variant a batch-wide width would have produced for the decode
-        # sequence. Pruned, so dispatching it means an Inductor compile in the
-        # serving path; asserted absent so this test fails loudly if the
-        # bucketer stops pruning it and the case goes uncovered.
-        assert SpyreAttnBucket(metadata.padded_num_blocks[1], chunk_width) not in recorded
-
-        for seq_idx, aligned in enumerate(metadata.aligned_query_lens):
-            variant = SpyreAttnBucket(metadata.padded_num_blocks[seq_idx], aligned)
-            assert variant in recorded, f"sequence {seq_idx} dispatches unrecorded {variant}"
 
     def test_mixed_batch_row_tables_keep_their_own_width(self, impl, kv_cache):
         """The recorded key is not enough: the row table's width is a guard too."""
@@ -609,20 +687,14 @@ class TestRecordGraphs:
         assert aligned[0] > 1 and aligned[1] == 1, "not a mixed batch"
 
         # The buffers attn_layer hands forward() in production.
-        q_staging, out_staging = impl._staging_buffers(torch.device("cpu"))
+        q_staging, out_staging = impl._staging_buffers(kv_cache[0].device)
 
         snapshot = compiles()
         impl.forward(MagicMock(), q_staging, q_staging, q_staging, kv_cache, metadata, out_staging)
 
         assert compiles() == snapshot
 
-    def test_eager_records_nothing(self, impl, kv_cache, builder):
-        impl._compile_attn = False
-        builder._attn_bucketer = make_bucketer()
-        snapshot = compiles()
-        assert _record(impl, kv_cache, builder) == 0
-        assert compiles() == snapshot
-
+    @pytest.mark.usefixtures("stub_forward")
     def test_a_failing_variant_does_not_abort_the_pass(self, impl, kv_cache, builder, monkeypatch):
         """One bad variant must not take down engine startup."""
         bucketer = builder._attn_bucketer = make_bucketer()
@@ -660,8 +732,6 @@ class TestRecordGraphs:
 def test_one_token_variant_records_the_per_seq_kernel(builder, monkeypatch, num_blocks):
     """Per-seq variants are built with the batched path off, so recording the one-token
     variant runs the per-seq loop rather than the batched decode kernel."""
-    monkeypatch.setenv("SPYRE_BATCHED_DECODE", "1")
-    envs.clear_env_cache()
 
     metadata = builder.build_for_variant(SpyreAttnBucket(num_blocks, 1))
 
@@ -669,6 +739,7 @@ def test_one_token_variant_records_the_per_seq_kernel(builder, monkeypatch, num_
 
 
 class TestRecompileLimit:
+    @pytest.mark.usefixtures("stub_forward")
     def test_limit_is_raised_during_recording_and_restored(self, impl, kv_cache, builder):
         """Dynamo's accumulated limit is global, so more buckets than it allows would
         otherwise stop compiling partway through and fall back to eager."""
@@ -709,20 +780,9 @@ class TestRecordBatchedDecode:
     # per-seq recorder is still bounded by NUM_PAGES, hence the two page counts.
     PAGES = 64
 
-    @pytest.fixture(autouse=True)
-    def _enabled(self, monkeypatch):
-        monkeypatch.setenv("SPYRE_BATCHED_DECODE", "1")
-        envs.clear_env_cache()
-        yield
-        envs.clear_env_cache()
-
     @pytest.fixture()
-    def wide_cache(self):
-        shape = (self.PAGES, NUM_KV_HEADS, BLOCK_SIZE, HEAD_SIZE)
-        return SpyrePagedKVCache(
-            k_pages=torch.zeros(shape, dtype=torch.float16),
-            v_pages=torch.zeros(shape, dtype=torch.float16),
-        )
+    def wide_cache(self, spyre_device):
+        return SpyreAttentionImpl.allocate_pages(self.PAGES, SPEC, spyre_device)
 
     @classmethod
     def _recordable_batched(cls, bucketer, pages: int | None = None) -> list:
@@ -734,6 +794,7 @@ class TestRecordBatchedDecode:
     def _expected(self, bucketer, batched: int) -> int:
         return len(_recordable(bucketer, self.PAGES)) + batched
 
+    @pytest.mark.usefixtures("stub_forward")
     def test_records_every_enumerated_batched_variant(self, impl, wide_cache, builder):
         bucketer = builder._attn_bucketer = make_bucketer()
 
@@ -745,15 +806,7 @@ class TestRecordBatchedDecode:
         )
         assert recorded == self._expected(bucketer, len(batched))
 
-    def test_records_nothing_batched_when_the_flag_is_off(
-        self, impl, wide_cache, builder, monkeypatch
-    ):
-        monkeypatch.setenv("SPYRE_BATCHED_DECODE", "0")
-        envs.clear_env_cache()
-        bucketer = builder._attn_bucketer = make_bucketer()
-
-        assert _record(impl, wide_cache, builder) == self._expected(bucketer, 0)
-
+    @pytest.mark.usefixtures("stub_forward")
     def test_skips_batched_variants_exceeding_the_page_allocation(self, impl, kv_cache, builder):
         """The gather's entry axis, not the block count, is what a small cache bounds."""
         bucketer = builder._attn_bucketer = make_bucketer()
@@ -764,44 +817,6 @@ class TestRecordBatchedDecode:
         assert len(batched) < len(bucketer.batched_decode_variants())
         assert recorded == len(_recordable(bucketer)) + len(batched)
 
-    def test_window_variants_over_the_requested_budget_still_record(
-        self, impl, sliding_window_builder
-    ):
-        """A window moves the realized entry axis, so the skip must key on that.
-
-        Keying on the bucket's window-agnostic ``blocks_per_chunk`` would drop
-        variants whose realized gather fits the cache, putting their compile back
-        in the serving path.
-        """
-        bucketer = sliding_window_builder._attn_bucketer = make_bucketer()
-        # Wide enough for what the window realizes, too narrow for what the buckets
-        # ask for. NUM_PAGES no longer straddles any variant once padding lifts the
-        # realized axis back to the bucket maximum.
-        pages = 12
-        shape = (pages, NUM_KV_HEADS, BLOCK_SIZE, HEAD_SIZE)
-        cache = SpyrePagedKVCache(
-            k_pages=torch.zeros(shape, dtype=torch.float16),
-            v_pages=torch.zeros(shape, dtype=torch.float16),
-        )
-        # Whether the realized gather fits is a question about build()'s output.
-        reachable = []
-        for v in bucketer.batched_decode_variants():
-            if v.num_seqs * v.blocks_per_chunk < pages:
-                continue
-            md = sliding_window_builder.build_for_batched_decode_variant(v)
-            assert md.padded_num_seqs is not None and md.blocks_per_chunk is not None
-            if md.padded_num_seqs * md.blocks_per_chunk < pages:
-                reachable.append(v)
-        assert reachable, "no over-budget variant realizes a gather that fits; nothing under test"
-
-        _record(impl, cache, sliding_window_builder)
-
-        # Each one must have been traced during recording, so dispatch compiles nothing.
-        snapshot = compiles()
-        for bucket in reachable:
-            _dispatch_batched(impl, sliding_window_builder, cache, bucket)
-        assert compiles() == snapshot
-
     def test_re_recording_compiles_nothing(self, impl, wide_cache, builder):
         builder._attn_bucketer = make_bucketer()
         first = _record(impl, wide_cache, builder)
@@ -810,25 +825,53 @@ class TestRecordBatchedDecode:
         assert _record(impl, wide_cache, builder) == first
         assert compiles() == snapshot
 
-    def test_batched_buckets_collapsing_onto_one_kernel_record_once(
-        self, impl, wide_cache, sliding_window_builder
+    @pytest.mark.parametrize("kernels", ["per_bucket", "shared_slots"])
+    def test_sliding_window_batches_run_the_recorded_graphs(
+        self, impl, wide_cache, sliding_window_builder, kernels, monkeypatch, caplog
     ):
-        """Deduping on the realized key must not drop a graph dispatch needs."""
-        bucketer = sliding_window_builder._attn_bucketer = make_bucketer()
-        requested = self._recordable_batched(bucketer)
+        """Decode batches under a window run graphs warmup recorded, at the end of their
+        chunk range, whichever chunk count their windows need."""
+        from torch_spyre._inductor import config as ts_config
 
-        recorded = _record(impl, wide_cache, sliding_window_builder)
-        # The window collapses both axes, so the total is below what either
-        # enumeration asks for on its own.
-        assert recorded < self._expected(bucketer, len(requested)), (
-            "nothing collapsed; the dedupe path is untested"
-        )
+        if kernels == "per_bucket":
+            use_per_bucket_decode(monkeypatch)
+        # Not monkeypatch: its undo deletes a config-module entry, hiding it for later tests.
+        with ts_config.patch(min_reserved_dim_size=1, max_buckets=32):
+            bucketer = sliding_window_builder._attn_bucketer = make_window_bucketer()
+            # Every step below is all decode, so the per-sequence kernels would go unused.
+            monkeypatch.setattr(bucketer, "variants", lambda: [])
+            batched = self._recordable_batched(bucketer)
+            assert len(batched) == len(bucketer.batched_decode_variants())
+            with caplog.at_level(logging.WARNING):
+                recorded = _record(impl, wide_cache, sliding_window_builder)
+            shared = bucketer.shared_slot_variants()
+            assert (kernels == "shared_slots") == bool(shared)
+            assert recorded == self._expected(bucketer, len(batched) + len(shared))
+            assert "diverged" not in caplog.text
 
-        # Every requested bucket must still reach a traced graph.
-        snapshot = compiles()
-        for bucket in requested:
-            _dispatch_batched(impl, sliding_window_builder, wide_cache, bucket)
-        assert compiles() == snapshot
+            snapshot = compiles()
+            plans = []
+            # Windows of 4 pages each, of 1 to 5, a smaller batch size, and of 5 pages each.
+            for kv_lens in (
+                [512] * 8,
+                [1, 100, 192, 256, 300, 320, 400, 512],
+                [300, 100, 1],
+                [400] * 8,
+            ):
+                metadata = _run_step(
+                    impl, sliding_window_builder, wide_cache, [(1, kv) for kv in kv_lens]
+                )
+                assert metadata.chunk_page_ids_cpu is not None and metadata.blocks_per_chunk
+                num_chunks = metadata.chunk_page_ids_cpu.shape[0] // metadata.blocks_per_chunk
+                plans.append((num_chunks, metadata.chunk_range is not None))
+            assert compiles() == snapshot
+
+        if kernels == "per_bucket":
+            # Only eight sequences need two chunks of 4 pages for 5.
+            assert plans == [(1, True), (2, True), (1, False), (2, True)]
+        else:
+            # Shared by length, 32 block slots hold every batch but eight windows of 5 pages.
+            assert plans == [(1, True), (1, True), (1, True), (2, True)]
 
     def test_batched_dispatch_after_recording_compiles_nothing(self, impl, wide_cache, builder):
         """The acceptance criterion: no batched decode batch compiles a new variant.
@@ -844,11 +887,33 @@ class TestRecordBatchedDecode:
             _dispatch_batched(impl, builder, wide_cache, bucket)
         assert compiles() == snapshot
 
-    def test_real_decode_batch_lands_on_a_recorded_key(self, builder):
+    def test_unstaged_decode_reaches_the_recorded_batched_kernels(self, impl, wide_cache, builder):
+        """An unstaged decode reaches the batched kernels warmup recorded."""
+        # Only the kernel's graphs are counted: the eager staging copies compile per row count.
+        from torch._dynamo.eval_frame import _debug_get_cache_entry_list
+
+        bucketer = builder._attn_bucketer = make_bucketer()
+        _record(impl, wide_cache, builder)
+        device = wide_cache[0].device
+
+        traced = len(_debug_get_cache_entry_list(batched_decode.__code__))
+        assert traced > 0
+        for bucket in self._recordable_batched(bucketer):
+            metadata = builder.build_for_batched_decode_variant(bucket)
+            rows = torch.zeros(bucket.num_seqs, NUM_HEADS, HEAD_SIZE, dtype=torch.float16)
+            query, output = rows.to(device), rows.clone().to(device)
+            impl.forward(MagicMock(), query, query, query, wide_cache, metadata, output)
+        assert len(_debug_get_cache_entry_list(batched_decode.__code__)) == traced
+
+    def test_real_decode_batch_lands_on_a_recorded_key(self, builder, monkeypatch):
         """A batch the scheduler could hand over must realize a key warmup enumerated."""
         from spyre_testing_plugin.attn_helpers import _padded_mask_metadata
 
-        bucketer = builder._attn_bucketer = make_bucketer()
+        # The per-bucket keys; test_shared_slot_dispatch_lands_on_a_recorded_shared_slot_kernel
+        # covers the shared-slot kernel. Rebuilt after the switch, from the live config
+        # _padded_mask_metadata builds from.
+        use_per_bucket_decode(monkeypatch)
+        bucketer = _make_builder(builder.kv_cache_spec).attn_bucketer
         keys = {
             (v.num_seqs, v.blocks_per_chunk, v.num_chunks)
             for v in bucketer.batched_decode_variants()
@@ -874,72 +939,72 @@ class TestRecordBatchedDecode:
                 assert key in keys, f"num_seqs={num_seqs} kv_len={kv_len} realized {key}"
 
 
-def test_large_batch_ladder_variants_build_onto_their_own_kernel(builder, monkeypatch):
-    """Warmup builds a large-batch bucket below the base bucket build() pads each sequence onto."""
-    monkeypatch.setenv("SPYRE_BATCHED_DECODE", "1")
-    monkeypatch.setenv("SPYRE_ATTN_KV_LADDER", "pow2")
-    monkeypatch.setenv("SPYRE_ATTN_KV_LADDER_LARGE_BATCH", "9_8")
-    monkeypatch.setenv("SPYRE_ATTN_LARGE_BATCH_MIN_SEQS", "4")
-    envs.clear_env_cache()
-    bucketer = builder._attn_bucketer = make_bucketer(max_model_len=1024)
-    assert set(bucketer.batched_blocks_buckets(8)) > set(bucketer.num_blocks_buckets)
-    for v in bucketer.batched_decode_variants():
-        md = builder.build_for_batched_decode_variant(v)
-        realized = (
-            md.padded_num_seqs,
-            md.blocks_per_chunk,
-            md.chunk_page_ids_cpu.shape[0] // md.blocks_per_chunk,
-        )
-        assert realized == (v.num_seqs, v.blocks_per_chunk, v.num_chunks), v
-
-
-@pytest.mark.parametrize("num_seqs", [4, 8])
-def test_large_batch_dispatch_lands_on_a_recorded_key(builder, monkeypatch, num_seqs):
-    """build() must dispatch onto the large-batch kernels warmup records, not the base ones."""
+@pytest.mark.parametrize("num_seqs", [1, 2, 4, 8])
+def test_dynamic_chunk_dispatch_lands_on_a_recorded_kernel(builder, monkeypatch, num_seqs):
+    """Every decode batch runs a kernel that warmup recorded: the dynamic kernel at a chunk
+    count in its range, a single chunk included, or the num_blocks bucket's kernel for a batch
+    size without a chunk range."""
+    from torch_spyre._inductor import config as ts_config
     from vllm.v1.attention.backend import CommonAttentionMetadata
 
-    monkeypatch.setenv("SPYRE_BATCHED_DECODE", "1")
-    monkeypatch.setenv("SPYRE_ATTN_KV_LADDER", "pow2")
-    monkeypatch.setenv("SPYRE_ATTN_KV_LADDER_LARGE_BATCH", "9_8")
-    monkeypatch.setenv("SPYRE_ATTN_LARGE_BATCH_MIN_SEQS", "4")
-    envs.clear_env_cache()
-    bucketer = builder._attn_bucketer = make_bucketer(max_model_len=1024)
-    keys = {
-        (v.num_seqs, v.blocks_per_chunk, v.num_chunks) for v in bucketer.batched_decode_variants()
-    }
-    max_blocks = 1024 // BLOCK_SIZE
+    # The per-bucket kernels; test_shared_slot_dispatch_lands_on_a_recorded_shared_slot_kernel
+    # covers the shared-slot kernels.
+    use_per_bucket_decode(monkeypatch)
+    max_model_len = 2048
+    max_blocks = max_model_len // BLOCK_SIZE
+    # Restores the limits the bucketer sets. Not monkeypatch: its undo deletes a
+    # config-module entry, hiding it for later tests.
+    with ts_config.patch(min_reserved_dim_size=8, max_buckets=32):
+        bucketer = builder._attn_bucketer = make_bucketer(
+            max_model_len=max_model_len, declare_pages=True
+        )
+        variants = bucketer.batched_decode_variants()
+        for v in variants:
+            md = builder.build_for_batched_decode_variant(v)
+            realized = (
+                md.blocks_per_chunk,
+                md.chunk_page_ids_cpu.shape[0] // md.blocks_per_chunk,
+                md.chunk_range is not None,
+            )
+            assert realized == (v.blocks_per_chunk, v.num_chunks, v.dynamic_chunks), v
+        bucketed = {
+            (v.num_seqs, v.blocks_per_chunk, v.num_chunks) for v in variants if not v.dynamic_chunks
+        }
+        dynamic = {
+            (v.num_seqs, v.blocks_per_chunk): v.num_chunks for v in variants if v.dynamic_chunks
+        }
 
-    realized = set()
-    for kv_len in range(65, 1025, 37):
-        seq_lens = torch.tensor([kv_len - 7 * i for i in range(num_seqs)], dtype=torch.int32)
-        md = builder.build(
-            common_prefix_len=0,
-            common_attn_metadata=CommonAttentionMetadata(
-                query_start_loc=torch.arange(num_seqs + 1, dtype=torch.int32),
-                query_start_loc_cpu=torch.arange(num_seqs + 1, dtype=torch.int32),
-                seq_lens=seq_lens,
-                num_reqs=num_seqs,
-                num_actual_tokens=num_seqs,
-                max_query_len=1,
-                max_seq_len=int(seq_lens.max()),
-                block_table_tensor=torch.arange(num_seqs * max_blocks, dtype=torch.int32).reshape(
-                    num_seqs, max_blocks
+        for kv_len in range(65, max_model_len + 1, 97):
+            seq_lens = torch.tensor(
+                [max(1, kv_len - 50 * i) for i in range(num_seqs)], dtype=torch.int32
+            )
+            md = builder.build(
+                common_prefix_len=0,
+                common_attn_metadata=CommonAttentionMetadata(
+                    query_start_loc=torch.arange(num_seqs + 1, dtype=torch.int32),
+                    query_start_loc_cpu=torch.arange(num_seqs + 1, dtype=torch.int32),
+                    seq_lens=seq_lens,
+                    num_reqs=num_seqs,
+                    num_actual_tokens=num_seqs,
+                    max_query_len=1,
+                    max_seq_len=int(seq_lens.max()),
+                    block_table_tensor=torch.arange(
+                        num_seqs * max_blocks, dtype=torch.int32
+                    ).reshape(num_seqs, max_blocks),
+                    slot_mapping=torch.zeros(num_seqs, dtype=torch.int64),
+                    causal=True,
+                    is_prefilling=torch.zeros(num_seqs, dtype=torch.bool),
                 ),
-                slot_mapping=torch.zeros(num_seqs, dtype=torch.int64),
-                causal=True,
-                is_prefilling=torch.zeros(num_seqs, dtype=torch.bool),
-            ),
-        )
-        assert md.padded_num_seqs is not None, "builder declined the batched path"
-        key = (
-            md.padded_num_seqs,
-            md.blocks_per_chunk,
-            md.chunk_page_ids_cpu.shape[0] // md.blocks_per_chunk,
-        )
-        assert key in keys, f"num_seqs={num_seqs} kv_len={kv_len} realized {key}"
-        realized.add(key)
-
-    base = {
-        (num_seqs, *batched_decode_chunking(num_seqs, nb)) for nb in bucketer.num_blocks_buckets
-    }
-    assert realized - base, "dispatch never used a large-batch bucket"
+            )
+            assert md.padded_num_seqs is not None, "builder declined the batched path"
+            num_chunks = md.chunk_page_ids_cpu.shape[0] // md.blocks_per_chunk
+            if md.chunk_range is None:
+                key = (md.padded_num_seqs, md.blocks_per_chunk, num_chunks)
+                assert key in bucketed, f"{kv_len=} realized {key}"
+                continue
+            key = (md.padded_num_seqs, md.blocks_per_chunk)
+            assert key in dynamic, f"{kv_len=} realized {key}"
+            assert md.chunk_range["min"] <= num_chunks <= dynamic[key]
+            # Only the chunks the longest sequence needs, past the range minimum.
+            needed = -(-int(seq_lens.max()) // (BLOCK_SIZE * md.blocks_per_chunk))
+            assert num_chunks == max(needed, md.chunk_range["min"]), f"{kv_len=}"

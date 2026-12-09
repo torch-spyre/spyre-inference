@@ -371,8 +371,8 @@ also overrides `get_encoder_cudagraph_budget_range` to compile one budget, the l
 (235–276 tokens at 280), so a smaller budget would only spare some images their padding, at
 the cost of another encoder compile at warmup. Pixtral overrides it to start the doubling at
 2048 tokens (`[2048, 3040]` at 1540 px), so smaller images pad up to 2048. The eager
-(`enforce_eager`) path runs the same hooks uncompiled. Upstream's processor, weight mapper, placeholders and `embed_input_ids` are
-inherited unchanged.
+(`enforce_eager`) path runs the same hooks uncompiled. Upstream's processor, weight mapper,
+placeholders and `embed_input_ids` are inherited unchanged.
 
 Constraints the layout follows:
 

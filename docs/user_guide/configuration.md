@@ -90,8 +90,9 @@ every image that size.
 ## Ministral-3: image budgets
 
 The vision tower compiles two budgets by default, `[2048, 3040]` at 1540 px, and each image
-pads up to the next one, so images under 2048 tokens pad up to 2048. To serve small images,
-list smaller budgets:
+pads up to the next one, so images under 2048 tokens pad up to 2048: a 256-token image then
+runs the whole tower at 8x its patches, and attention costs grow faster than that. To serve
+small images, list smaller budgets:
 
 ```bash
 vllm serve mistralai/Ministral-3-14B-Instruct-2512 --tensor-parallel-size 4 \

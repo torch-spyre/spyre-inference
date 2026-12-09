@@ -34,12 +34,12 @@ def _layers(num_seqs=(1,)):
     for i in range(2):
         impl = object.__new__(SpyreAttentionImpl)
         impl.graph_key = lambda: "same"
-        impl._batched_decode_supported = lambda: True
         static_ctx[f"l{i}"] = SimpleNamespace(impl=impl)
     builder = SimpleNamespace(
         attn_bucketer=SimpleNamespace(
             # 9 blocks do not fit the 4 KV pages, so that variant is skipped.
             variants=lambda: [SimpleNamespace(num_blocks=n) for n in (1, 2, 9)],
+            shared_slot_variants=lambda: [],
             batched_decode_variants=lambda: [
                 SimpleNamespace(num_blocks=1, num_seqs=n) for n in num_seqs
             ],

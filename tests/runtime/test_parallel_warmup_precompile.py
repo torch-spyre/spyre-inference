@@ -36,7 +36,7 @@ class _Pool:
     """What fork_inner_compiles yields: counts one submitted compile per cold dummy run."""
 
     def __init__(self):
-        self.submitted = self.ok = self.failed = self.time_limited = 0
+        self.submitted = self.ok = self.failed = self.time_limited = self.left = 0
 
 
 def _runner(monkeypatch, *, cold, workers="3", time_limited=0, failed=0):
@@ -45,10 +45,11 @@ def _runner(monkeypatch, *, cold, workers="3", time_limited=0, failed=0):
     pools, checks, resets, in_pool = [], [], [], []
 
     @contextlib.contextmanager
-    def fork_inner_compiles(n, timeout_s, placeholders):
+    def fork_inner_compiles(n, timeout_s, placeholders, ranks=None):
         assert placeholders is True
         pool = _Pool()
         pool.workers = n
+        pool.ranks = ranks
         pools.append(pool)
         in_pool.append(True)
         try:
@@ -184,3 +185,42 @@ def test_lx_context_switching_is_off_only_for_the_workers_at_tp(
     parallel_precompile.keep_collectives_out_of_lx(tp)
 
     assert os.environ.get("ENABLE_LX_CONTEXT_SWITCHING") == expected
+
+
+def _tp(monkeypatch, *, rank, world):
+    import vllm.distributed
+
+    monkeypatch.setattr(vllm.distributed, "get_tensor_model_parallel_rank", lambda: rank)
+    monkeypatch.setattr(vllm.distributed, "get_tensor_model_parallel_world_size", lambda: world)
+    barriers = []
+    group = types.SimpleNamespace(barrier=lambda: barriers.append(True))
+    monkeypatch.setattr(vllm.distributed, "get_tp_group", lambda: group)
+    return barriers
+
+
+def test_tp_ranks_split_the_graphs_with_a_device_agnostic_cache(monkeypatch, caplog):
+    from torch_spyre._inductor import config as spyre_config
+
+    barriers = _tp(monkeypatch, rank=2, world=4)
+    runner, _, pools, _, _ = _runner(monkeypatch, cold=True)
+    with spyre_config.patch(device_agnostic_cache=True), caplog.at_level("INFO"):
+        runner.warming_up_model()
+
+    assert pools[0].ranks == (2, 4)
+    assert len(barriers) == 2
+    assert any("0 left to the other ranks" in r.message for r in caplog.records)
+
+
+@pytest.mark.parametrize(
+    ("agnostic", "world"), [(False, 4), (True, 1)], ids=["option_off", "one_rank"]
+)
+def test_without_the_option_or_at_tp1_every_rank_compiles_every_graph(monkeypatch, agnostic, world):
+    from torch_spyre._inductor import config as spyre_config
+
+    barriers = _tp(monkeypatch, rank=0, world=world)
+    runner, _, pools, _, _ = _runner(monkeypatch, cold=True)
+    with spyre_config.patch(device_agnostic_cache=agnostic):
+        runner.warming_up_model()
+
+    assert pools[0].ranks is None
+    assert barriers == []

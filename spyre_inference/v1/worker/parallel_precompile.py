@@ -60,6 +60,20 @@ def keep_collectives_out_of_lx(tensor_parallel_size: int) -> None:
     )
 
 
+def _tp_ranks() -> tuple[int, int] | None:
+    from torch_spyre._inductor import config as spyre_config
+
+    if not spyre_config.device_agnostic_cache:
+        return None
+    from vllm.distributed import (
+        get_tensor_model_parallel_rank,
+        get_tensor_model_parallel_world_size,
+    )
+
+    world = get_tensor_model_parallel_world_size()
+    return (get_tensor_model_parallel_rank(), world) if world > 1 else None
+
+
 def precompile_in_workers(
     trace: Callable[[Any], bool], warm_regions: Callable[[], None]
 ) -> Any | None:
@@ -92,10 +106,19 @@ def precompile_in_workers(
     t0 = time.time()
     # At TP > 1 every rank precompiles, so stay within this rank's CPU share.
     workers = max(1, min(envs.SPYRE_PARALLEL_WARMUP_PRECOMPILE, torch.get_num_threads()))
-    with fork_inner_compiles(workers, timeout_s=1800.0, placeholders=True) as pool:
+    ranks = _tp_ranks()
+    if ranks is not None:
+        from vllm.distributed import get_tp_group
+
+        # The ranks must see the same cache when their pools open, and each rank's second
+        # pass needs the graphs the other ranks compiled.
+        get_tp_group().barrier()
+    with fork_inner_compiles(workers, timeout_s=1800.0, placeholders=True, ranks=ranks) as pool:
         warm = trace(pool)
         if not warm:
             warm_regions()
+    if ranks is not None:
+        get_tp_group().barrier()
     if not warm:
         # Forget the stand-in graphs; the normal pass retraces the buckets into cache hits.
         # A warm start traced real graphs, which the normal pass reuses.
@@ -104,7 +127,8 @@ def precompile_in_workers(
         "Parallel warm-up precompile: %s in %.1fs.",
         "skipped, the caches are warm"
         if warm
-        else f"{pool.submitted} graphs compiled in {workers} workers ({pool.failed} failed)",
+        else f"{pool.submitted} graphs compiled in {workers} workers ({pool.failed} failed"
+        + (f", {pool.left} left to the other ranks)" if ranks is not None else ")"),
         time.time() - t0,
     )
     if warm:

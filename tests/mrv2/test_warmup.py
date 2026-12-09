@@ -451,7 +451,7 @@ def _parallel_runner(monkeypatch, *, cold, max_reqs=2, chunk=8):
     runs, pools, checks, resets, in_pool = [], [], [], [], []
 
     @contextlib.contextmanager
-    def fork_inner_compiles(n, timeout_s, placeholders):
+    def fork_inner_compiles(n, timeout_s, placeholders, ranks=None):
         assert placeholders is True
         pool = SimpleNamespace(submitted=0, ok=0, failed=0, time_limited=0, workers=n)
         pools.append(pool)

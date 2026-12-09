@@ -225,7 +225,9 @@ on, a worker can cache a graph that calls an all-reduce on a buffer it never all
 its time limit, since that plan is kept in the cache, and when a worker's compile fails (each
 worker takes about 1 GB of host memory). The workers stay off under `--enforce-eager`, with the
 FX graph cache disabled (the second pass could not reuse their work) and under
-`TORCH_CACHING_PRECOMPILE`.
+`TORCH_CACHING_PRECOMPILE`. With torch-spyre's `SPYRE_DEVICE_AGNOSTIC_CACHE=1` the TP ranks
+share one cache and split the graphs between them (`fork_inner_compiles(ranks=)`), with a
+barrier before the pool and before the second pass.
 
 The relayout and copy of one layer's stacks are independent of every other layer's, so loading
 prepares the layers on `SPYRE_MOE_PREP_THREADS` threads (default `min(8, torch threads)`, this

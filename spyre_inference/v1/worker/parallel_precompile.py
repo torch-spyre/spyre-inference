@@ -130,4 +130,6 @@ def precompile_in_workers(
             time_limited,
             pool.submitted,
         )
-    return SecondPassCheck(expected=pool.ok)
+    # Warn only on graphs the normal pass compiles: its FX cache hits can be fewer than
+    # the workers' compiles with nothing lost.
+    return SecondPassCheck()

@@ -362,11 +362,14 @@ def run(runner: "SpyreModelRunnerV2") -> None:
             )
             if widest is None:
                 widest = sample_hidden_states
-        if widest is not None:
-            _warm_logits_widths(runner, widest)
         if check is not None:
             # Before the paths the pool pass does not trace, so its counts are the pool's.
+            # The logits widths come after it: at TP > 1 their copies of the gathered logits
+            # follow a collective the pool replaces with stand-ins, so the pool never reaches
+            # them.
             check.finish()
+        if widest is not None:
+            _warm_logits_widths(runner, widest)
         if isinstance(runner.speculator, SpyreDFlashSpeculator):
             runner.speculator.warm_draft_batches()
         if runner.pooling_runner is not None and not runner.model_config.enforce_eager:

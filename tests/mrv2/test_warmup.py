@@ -462,7 +462,7 @@ def _parallel_runner(monkeypatch, *, cold, max_reqs=2, chunk=8):
             in_pool.pop()
         pool.ok = pool.submitted
 
-    def second_pass_check(expected):
+    def second_pass_check(expected=None):
         check = SimpleNamespace(expected=expected, finished=False)
         check.finish = lambda: setattr(check, "finished", True)
         checks.append(check)
@@ -519,7 +519,7 @@ def test_run_precompiles_the_dummies_in_workers_then_runs_the_normal_pass(monkey
     ]
     assert pools[0].workers == 3 and pools[0].submitted == 2
     assert resets == [True]  # the stand-in graphs are forgotten before the normal pass
-    assert checks[0].expected == 2 and checks[0].finished
+    assert checks[0].expected is None and checks[0].finished  # it warns on misses only
 
 
 def test_run_on_warm_caches_stops_the_pool_pass_after_the_first_bucket(monkeypatch) -> None:
@@ -540,6 +540,21 @@ def test_run_finishes_the_second_pass_check_before_the_paths_the_pool_skips(monk
     warmup.run(runner)
 
     assert seen == [True]  # the vision graphs do not count as the pool's misses
+
+
+def test_run_warms_the_logits_widths_after_the_second_pass_check(monkeypatch) -> None:
+    runner, runs, pools, checks, resets = _parallel_runner(monkeypatch, cold=True)
+    seen = []
+    monkeypatch.setattr(
+        warmup,
+        "_warm_logits_widths",
+        lambda *args: seen.append(checks[0].finished if checks else "pool"),
+    )
+
+    warmup.run(runner)
+
+    # At TP > 1 the copies after the logits all-gather compile only in the normal pass.
+    assert seen == ["pool", True]
 
 
 def test_run_with_enforce_eager_starts_no_workers(monkeypatch) -> None:

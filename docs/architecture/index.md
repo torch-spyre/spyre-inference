@@ -223,7 +223,8 @@ stand-in block never reaches, so the first pass ends by running those experts it
 on, a worker can cache a graph that calls an all-reduce on a buffer it never allocated
 (torch-spyre/torch-spyre#6563). The warm-up logs a warning when a worker's LX planning stops at
 its time limit, since that plan is kept in the cache, and when a worker's compile fails (each
-worker takes about 1 GB of host memory). The workers stay off under `--enforce-eager`, with the
+worker takes about 1 GB of host memory), and when the second pass compiles any decoder graph,
+since a worker's compile was then not reused. The workers stay off under `--enforce-eager`, with the
 FX graph cache disabled (the second pass could not reuse their work) and under
 `TORCH_CACHING_PRECOMPILE`.
 

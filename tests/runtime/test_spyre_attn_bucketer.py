@@ -912,6 +912,19 @@ class TestSlidingWindowPages:
         assert b.prefill_page_range == {"min": 1, "max": 11, "granularity": 1}
         assert [b.find_declared_pages(n, prefill=True) for n in (1, 3, 9, 11)] == [2, 3, 9, 11]
 
+    def test_a_verification_window_bounds_the_decode_pages(self):
+        b = SpyreAttnBucketer(
+            make_config(max_model_len=8192, num_speculative_tokens=3),
+            declare_pages=True,
+            sliding_window=128,
+            kv_row=NARROW_KV_ROW,
+        )
+        # Four verification rows' windows span 128 + 4 - 1 positions: one page past a
+        # one-token window's 3, or the batched kernel has no bucket for them.
+        assert b.page_range == {"min": 1, "max": 4, "granularity": 1}
+        assert max(v.num_blocks for v in b.batched_decode_variants()) == 4
+        assert b.find_batched_blocks_bucket(4, b.num_seqs_buckets[-1]) is not None
+
     def test_a_window_wider_than_the_context_walks_the_context(self):
         b = SpyreAttnBucketer(
             make_config(max_model_len=2048),

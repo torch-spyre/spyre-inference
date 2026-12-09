@@ -481,11 +481,15 @@ class SpyreAttnBucketer:
 
         # num_blocks is what the kernel specializes on: the most pages a sequence walks,
         # those of max_model_len, or under a sliding window those its widest query's
-        # windows touch. A decode sequence's one-token window touches fewer.
+        # windows touch. A decode sequence's windows, one token's or a verification's
+        # 1 + k, touch fewer.
         context_pages = (max_model_len + block_size - 1) // block_size
         decode_pages = prefill_pages = context_pages
         if sliding_window is not None:
-            decode_pages = min(context_pages, _window_pages(sliding_window, 1, block_size))
+            decode_pages = min(
+                context_pages,
+                _window_pages(sliding_window, self._batched_decode_query_len, block_size),
+            )
             prefill_pages = min(
                 context_pages, _window_pages(sliding_window, self._query_buckets[-1], block_size)
             )

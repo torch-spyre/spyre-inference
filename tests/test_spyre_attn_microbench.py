@@ -138,6 +138,15 @@ out["span_device_times"] = {
     "ops": sorted(by_op),
 }
 
+launchers_only = types.SimpleNamespace(events=lambda: [event("launch::Compute", 0, 1, 50.0, cpu)])
+out["profiler_active"] = []
+for p in (prof, launchers_only):
+    try:
+        mod.assert_device_profiler_active(p)
+        out["profiler_active"].append(True)
+    except SystemExit:
+        out["profiler_active"].append(False)
+
 print("MBPROBE" + json.dumps(out))
 """
 
@@ -216,3 +225,7 @@ def test_span_device_time_counts_device_events_only(probe):
         "n_compute": 1,
         "ops": ["Memcpy (HtoD)", "spyre_kernel_attn"],
     }
+
+
+def test_profiler_check_needs_device_events_not_launchers(probe):
+    assert probe["profiler_active"] == [True, False]

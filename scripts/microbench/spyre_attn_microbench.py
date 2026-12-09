@@ -77,7 +77,7 @@ for _k in (
 import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
 import torch  # noqa: E402
-from torch.autograd import DeviceType  # noqa: E402
+from torch.autograd.profiler import DeviceType  # noqa: E402
 from torch.profiler import ProfilerActivity, profile  # noqa: E402
 
 SPANS = {
@@ -465,7 +465,11 @@ def assert_extension_matches_timing(timing):
 
 def assert_device_profiler_active(prof):
     """Abort unless the probe profile carries real Spyre device events."""
-    total = sum(getattr(e, "self_device_time_total", 0.0) or 0.0 for e in prof.events())
+    total = sum(
+        getattr(e, "self_device_time_total", 0.0) or 0.0
+        for e in prof.events()
+        if e.device_type != DeviceType.CPU
+    )
     if total <= 0.0:
         raise SystemExit(
             "No Spyre device events in the probe profile. The AIUPTI backend is "

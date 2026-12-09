@@ -42,8 +42,14 @@ def make_config(
     block_size=BLOCK_SIZE,
     max_num_seqs=8,
     runner_type="generate",
+    num_speculative_tokens=None,
 ):
     config = MagicMock()
+    if num_speculative_tokens is None:
+        config.speculative_config = None
+    else:
+        config.speculative_config.num_speculative_tokens = num_speculative_tokens
+        config.speculative_config.max_num_new_slots_for_drafting = 0
     config.cache_config.block_size = block_size
     config.model_config.max_model_len = max_model_len
     config.model_config.runner_type = runner_type
@@ -69,6 +75,27 @@ class TestBuckets:
     def test_query_buckets_lead_with_decode_case(self, bucketer):
         assert bucketer.query_buckets[0] == 1
         assert bucketer.query_buckets == [1, 512]
+
+    @pytest.mark.parametrize("k", [1, 3, 7])
+    def test_speculative_verification_width_gets_its_own_query_bucket(self, k):
+        b = SpyreAttnBucketer(make_config(num_speculative_tokens=k))
+        assert b.query_buckets == [1, 1 + k, 512]
+        for query_len in range(2, k + 2):
+            assert b.find_query_bucket(query_len) == 1 + k
+
+    def test_speculative_width_beyond_the_prefill_cap_is_clamped(self):
+        b = SpyreAttnBucketer(make_config(max_num_batched_tokens=4, num_speculative_tokens=7))
+        assert b.query_buckets == [1, 4]
+
+    def test_speculative_width_equal_to_the_step_adds_no_bucket(self):
+        b = SpyreAttnBucketer(make_config(num_speculative_tokens=511))
+        assert b.query_buckets == [1, 512]
+
+    def test_env_override_wins_over_the_speculative_default(self, monkeypatch):
+        monkeypatch.setenv("SPYRE_ATTN_QUERY_BUCKETS", "1,512")
+        envs.clear_env_cache()
+        b = SpyreAttnBucketer(make_config(num_speculative_tokens=3))
+        assert b.query_buckets == [1, 512]
 
     def test_query_buckets_are_multiples_of_the_step(self):
         b = SpyreAttnBucketer(make_config(max_num_batched_tokens=2048))

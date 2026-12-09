@@ -101,6 +101,9 @@ class Floats {
   const float* f32() const {
     return type_ == at::kFloat ? static_cast<const float*>(data_) : nullptr;
   }
+  const uint16_t* f16() const {
+    return type_ == at::kHalf ? static_cast<const uint16_t*>(data_) : nullptr;
+  }
 
  private:
   const void* data_;
@@ -367,6 +370,13 @@ void mrv2_compute_local_logits_stats(
         const int64_t v = first_nan_or_max(t32 + row, begin, end);
         t_argmax.set(i * target_local_argmax_stride + blk, v);
         t_max[i * target_local_max_stride + blk] = t32[row + v];
+        continue;
+      }
+      // Greedy rows skip sampling-param processing, so their logits stay fp16.
+      if (const uint16_t* t16 = target.f16(); t16 && temp == 0.0f) {
+        const int64_t v = mrv2_vx::first_nan_or_max_f16(t16 + row, begin, end);
+        t_argmax.set(i * target_local_argmax_stride + blk, v);
+        t_max[i * target_local_max_stride + blk] = target[row + v];
         continue;
       }
       if (t32 && (!HAS_DRAFT_LOGITS || d32)) {

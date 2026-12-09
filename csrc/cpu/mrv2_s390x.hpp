@@ -98,6 +98,45 @@ inline int64_t first_nan_or_max(const float* row, int64_t begin, int64_t end) {
   return first_equal(row, begin, end, row_max(row, begin, end));
 }
 
+using vu16 = __vector unsigned short;
+using vs16 = __vector signed short;
+
+// first_nan_or_max over fp16 bits, 8 lanes, with no conversion: flipping a negative
+// value's bits and setting a positive one's sign bit gives keys that order as the
+// values do, NaN aside. ±0 compare equal, so a zero max returns the first zero.
+inline int64_t first_nan_or_max_f16(const uint16_t* row, int64_t begin, int64_t end) {
+  const vu16 abs_mask = vec_splats(uint16_t(0x7fff)), inf = vec_splats(uint16_t(0x7c00));
+  const vu16 sign = vec_splats(uint16_t(0x8000));
+  auto key = [&](vu16 x) { return x ^ ((vu16)((vs16)x >> 15) | sign); };
+  auto key1 = [](uint16_t x) { return uint16_t(x & 0x8000 ? ~x : x | 0x8000); };
+  vu16 m0 = vec_splats(uint16_t(0)), m1 = m0;
+  int64_t v = begin;
+  for (; v + 16 <= end; v += 16) {
+    const vu16 a = vec_xl(0, row + v), b = vec_xl(0, row + v + 8);
+    if (vec_any_gt(a & abs_mask, inf) || vec_any_gt(b & abs_mask, inf)) break;
+    m0 = vec_max(m0, key(a));
+    m1 = vec_max(m1, key(b));
+  }
+  uint16_t m = 0;
+  const vu16 mm = vec_max(m0, m1);
+  for (int i = 0; i < 8; ++i) m = std::max<uint16_t>(m, mm[i]);
+  for (; v < end; ++v) {
+    if ((row[v] & 0x7fff) > 0x7c00) {
+      // The first NaN of the whole row: none before v, as the vector loop stopped here.
+      return v;
+    }
+    m = std::max(m, key1(row[v]));
+  }
+  const uint16_t bits = m & 0x8000 ? m & 0x7fff : uint16_t(~m);
+  // The max is in [begin, end), so both scans stop inside it.
+  if ((bits & 0x7fff) == 0) {
+    for (v = begin; v < end && (row[v] & 0x7fff) != 0; ++v) {}
+    return v;
+  }
+  for (v = begin; v < end && row[v] != bits; ++v) {}
+  return v;
+}
+
 // Lane i of a 4-token step is allowed by bit i of `bits`.
 inline vb32 lane_bits_set(uint32_t bits) {
   const vu32 lane_bit = {1u, 2u, 4u, 8u};

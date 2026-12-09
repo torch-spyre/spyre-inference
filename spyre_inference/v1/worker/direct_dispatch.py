@@ -23,14 +23,17 @@ the first call with a signature goes through Dynamo and all its guards, which ma
 for every later call with that signature.
 
 The signature covers what the call passes: each tensor's size, stride, dtype, storage
-offset, device and ``requires_grad``, scalar values, module identity and training flag,
-and grad and inference mode. torch-spyre's layout guard (layout, sharding, ``dynamic=``
+offset, device, ``requires_grad`` and whether an earlier argument passed the same object,
+scalar values, module identity and training flag, and grad and inference mode. Each
+remembered entry also re-checks the global state it ran under, through the same
+``GlobalStateGuard`` Dynamo's own lookup uses (default dtype, deterministic algorithms,
+grad mode, autocast, ...). torch-spyre's layout guard (layout, sharding, ``dynamic=``
 reservation) still runs on every call for the Spyre tensors passed, and a call under
-autocast always takes the guarded path. State a graph reads through ``self`` or globals
-(weights, KV scales, the step's slot tensors) is not part of it: the full guards check it
-when a signature is first seen, and not again. Changing it after warmup is what
-``compile_guard.allow_compile`` is for, which suspends direct dispatch and drops what it
-remembered.
+autocast or an active torch function mode always takes the guarded path. State a graph
+reads through ``self`` or globals (weights, KV scales, the step's slot tensors) is not
+part of it: the full guards check it when a signature is first seen, and not again.
+Changing it after warmup is what ``compile_guard.allow_compile`` is for, which suspends
+direct dispatch and drops what it remembered.
 """
 
 from __future__ import annotations
@@ -46,6 +49,7 @@ from typing import Any
 
 import torch
 import torch.nn as nn
+from torch._C._dynamo.guards import GlobalStateGuard
 from torch.nn.modules import module as _nn_module
 from vllm.logger import init_logger
 
@@ -65,11 +69,16 @@ _active = False
 _UNSEEN = object()
 
 
-def _arg_key(value: Any, spyre: list[torch.Tensor]) -> Any:
+def _arg_key(value: Any, spyre: list[torch.Tensor], seen: list[torch.Tensor]) -> Any:
     if isinstance(value, torch.Tensor):
         device = value.device
         if device.type == "spyre":
             spyre.append(value)
+        # Dynamo guards duplicate inputs by identity: a graph compiled for f(x, x) may
+        # bake the aliasing in, so it must not run for f(x, y) with y's metadata equal
+        # to x's. `seen` holds the tensors, so `is` cannot hit a reused id.
+        alias = next((i for i, t in enumerate(seen) if t is value), None)
+        seen.append(value)
         return (
             value.shape,
             value.stride(),
@@ -77,6 +86,7 @@ def _arg_key(value: Any, spyre: list[torch.Tensor]) -> Any:
             value.storage_offset(),
             device,
             value.requires_grad,
+            alias,
         )
     # The class keeps True, 1 and 1.0 apart, as Dynamo's guards do.
     if value is None or isinstance(
@@ -84,11 +94,11 @@ def _arg_key(value: Any, spyre: list[torch.Tensor]) -> Any:
     ):
         return (value.__class__, value)
     if isinstance(value, (list, tuple)):
-        return (value.__class__, tuple(_arg_key(v, spyre) for v in value))
+        return (value.__class__, tuple(_arg_key(v, spyre, seen) for v in value))
     if isinstance(value, dict):
         if not all(isinstance(k, str) for k in value):
             raise _Unkeyable
-        return (dict, tuple((k, _arg_key(v, spyre)) for k, v in value.items()))
+        return (dict, tuple((k, _arg_key(v, spyre, seen)) for k, v in value.items()))
     # Guarded through its attributes, which the first call's full guard check covers.
     if isinstance(value, nn.Module):
         return (nn.Module, id(value), value.training)
@@ -98,16 +108,18 @@ def _arg_key(value: Any, spyre: list[torch.Tensor]) -> Any:
 def _call_key(
     owner: nn.Module | None, args: tuple, kwargs: dict, spyre: list[torch.Tensor]
 ) -> tuple:
-    # Dynamo guards the autocast state too; serving never runs under autocast.
-    if torch._C._is_any_autocast_enabled():
+    # Dynamo guards the autocast state and the torch function mode stack, which the
+    # signature does not capture; serving never runs under either.
+    if torch._C._is_any_autocast_enabled() or torch._C._len_torch_function_stack():
         raise _Unkeyable
     key: list[Any] = [torch.is_grad_enabled(), torch.is_inference_mode_enabled()]
     if owner is not None:
         key.append(owner.training)
-    key.extend(_arg_key(a, spyre) for a in args)
+    seen: list[torch.Tensor] = []
+    key.extend(_arg_key(a, spyre, seen) for a in args)
     for name, value in kwargs.items():
         key.append(name)
-        key.append(_arg_key(value, spyre))
+        key.append(_arg_key(value, spyre, seen))
     return tuple(key)
 
 
@@ -172,12 +184,19 @@ class _Dispatcher:
         self._module_cls = type(module) if module is not None else None
         self.label = label
         self._signature = inspect.signature(func)
-        # The compiled code, its profiler region name and the layout guards of the Spyre
-        # tensors passed, by position. None: the signature has no entry direct dispatch can
-        # run (a graph break), so it takes the guarded path without being resolved again.
+        # The compiled code, its profiler region name, the layout guards of the Spyre
+        # tensors passed (by position) and the global state the entry ran under. None:
+        # the signature has no entry direct dispatch can run (a graph break), so it
+        # takes the guarded path without being resolved again.
         self._memo: dict[
             tuple,
-            tuple[Callable[..., Any], str, tuple[tuple[int, _LayoutGuard], ...]] | None,
+            tuple[
+                Callable[..., Any],
+                str,
+                tuple[tuple[int, _LayoutGuard], ...],
+                GlobalStateGuard,
+            ]
+            | None,
         ] = {}
         self._broken = False
         with _lock:
@@ -204,7 +223,11 @@ class _Dispatcher:
             return self._call_and_remember(key, spyre, args, kwargs)
         if hit is None:
             return self._compiled(*args, **kwargs)
-        fn, region, layouts = hit
+        fn, region, layouts, state = hit
+        # Another global state (default dtype, deterministic algorithms, ...): Dynamo
+        # picks its entry, or compiles and the compile guard reports.
+        if not state.check():
+            return self._compiled(*args, **kwargs)
         # Another layout: Dynamo picks its entry, or compiles and the compile guard reports.
         if layouts and not all(guard(spyre[i]) for i, guard in layouts):
             return self._compiled(*args, **kwargs)
@@ -236,6 +259,7 @@ class _Dispatcher:
             layouts = tuple(
                 (i, guard) for i, t in enumerate(spyre) if (guard := _layout_guard(t)) is not None
             )
+            state = GlobalStateGuard()
         except Exception:
             logger.warning(
                 "Direct dispatch is off for %s: cannot bind its call to the traced frame "
@@ -257,7 +281,7 @@ class _Dispatcher:
             )
             self._broken = True
             return out
-        self._memo[key] = None if hit is None else (*hit, layouts)
+        self._memo[key] = None if hit is None else (*hit, layouts, state)
         return out
 
     def _resolve(self, f_locals: dict[str, Any]) -> tuple[Callable[..., Any], str] | None:

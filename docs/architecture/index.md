@@ -319,15 +319,18 @@ layout of every Spyre tensor a graph reads, weights included, so a block call pa
 them on the critical path. After warmup (`SPYRE_DIRECT_DISPATCH=1`, the default) the blocks, the
 attention kernels, the MoE regions and the outer-layer kernels skip that, as upstream's
 `VLLM_USE_BYTECODE_HOOK` does for its single dynamic-shape graph
-(`v1/worker/direct_dispatch.py`). Each call site keys on its call signature: tensor size,
-stride, dtype, offset and device, scalar values, module identity and training flag, grad mode.
-torch-spyre's layout guard still runs on the Spyre tensors passed, so one with another layout,
-sharding or reservation goes back through Dynamo. A signature's first call goes through Dynamo
-with all guards, so a missing bucket still compiles and the compile guard still reports it; the
-cache entry that ran is then called directly for later calls with that signature. What a graph
-reads through `self` or globals is checked only on that first call, so a change to it after
-warmup goes through `compile_guard.allow_compile` (as the weight reload does), which suspends
-direct dispatch and drops what it remembered. Calls under autocast, graph-broken entries and
+(`v1/worker/direct_dispatch.py`). Each call site keys on its call signature: tensor size, stride,
+dtype, offset and device, whether an argument passes the same tensor as an earlier one (Dynamo
+guards that separately, because the graph may bake the aliasing in), scalar values, module
+identity and training flag, grad mode. torch-spyre's layout guard still runs on the Spyre tensors
+passed, so one with another layout, sharding or reservation goes back through Dynamo, as does a
+call whose global state changed (default dtype, deterministic algorithms, ...), re-checked through
+Dynamo's own `GlobalStateGuard`. A signature's first call goes through Dynamo with all guards, so
+a missing bucket still compiles and the compile guard still reports it; the cache entry that ran
+is then called directly for later calls with that signature. What a graph reads through `self` or
+globals is checked only on that first call, so a change to it after warmup goes through
+`compile_guard.allow_compile` (as the weight reload does), which suspends direct dispatch and
+drops what it remembered. Calls under autocast or a torch function mode, graph-broken entries and
 modules with hooks stay on Dynamo's path, as does the whole-model graph.
 
 ## Vision encoders

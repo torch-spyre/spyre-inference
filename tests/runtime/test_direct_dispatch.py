@@ -249,6 +249,32 @@ def test_scalar_and_dict_arguments_are_part_of_the_signature():
             torch.testing.assert_close(run(**kwargs), kernel(**kwargs))
 
 
+def test_a_tensor_passed_twice_is_not_two_tensors(lookups):
+    """Dynamo compiles f(x, x) separately from f(x, y): the graph may bake the input
+    aliasing in, which a metadata-only signature cannot tell apart."""
+
+    def kernel(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+        x.add_(1.0)
+        return x + y
+
+    run = direct_dispatch.wrap(
+        torch.compile(kernel, backend="eager", fullgraph=True, dynamic=False), kernel, "k"
+    )
+    x = torch.ones(4)
+    run(x, x)
+    _serve()
+    run(x, x)
+
+    before = lookups()
+    a, b = torch.ones(4), torch.ones(4)
+    out = run(a, b)  # same metadata, two tensors: the duplicate-input guard must fire
+
+    assert lookups() > before
+    torch.testing.assert_close(out, torch.full((4,), 3.0))
+    y = torch.ones(4)
+    torch.testing.assert_close(run(y, y), torch.full((4,), 4.0))
+
+
 def test_the_profiler_still_names_the_compiled_region():
     """Kineto analyses attribute host time by this event, which Dynamo emits itself."""
     block = _block()
@@ -284,6 +310,47 @@ def test_a_call_under_autocast_checks_guards(lookups):
 
     before = lookups()
     with torch.autocast("cpu", dtype=torch.bfloat16):
+        block(*args)
+
+    assert lookups() > before
+
+
+def test_a_global_state_change_checks_guards(lookups):
+    """Dynamo guards the default dtype and other global state, which the signature
+    does not capture; the remembered entry re-checks it."""
+    block = _block()
+    args = _inputs(4)
+    block(*args)
+    _serve()
+    block(*args)
+
+    before = lookups()
+    torch.set_default_dtype(torch.float64)
+    try:
+        out = block(*args)
+    finally:
+        torch.set_default_dtype(torch.float32)
+
+    assert lookups() > before
+    torch.testing.assert_close(out, _eager(block, *args))
+
+
+def test_a_call_under_a_torch_function_mode_checks_guards(lookups):
+    """Dynamo guards the torch function mode stack, which neither the signature nor
+    the GlobalStateGuard captures."""
+
+    class Passthrough(torch.overrides.TorchFunctionMode):
+        def __torch_function__(self, func, types, args=(), kwargs=None):
+            return func(*args, **(kwargs or {}))
+
+    block = _block()
+    args = _inputs(4)
+    block(*args)
+    _serve()
+    block(*args)
+
+    before = lookups()
+    with Passthrough():
         block(*args)
 
     assert lookups() > before

@@ -25,13 +25,12 @@ registered via PyTorch's `REGISTER_PRIVATEUSE1_PROFILER` macro. The
 Python-facing API is unchanged — you still use
 `torch.profiler.profile(activities=[CPU, PrivateUse1])`.
 
-The AIUPTI backend is compiled in **only** when torch-spyre is built
-with `USE_SPYRE_PROFILER=1`. The `spyre-inference` `pyproject.toml`
-currently pins this flag to `"0"` (under
-`[tool.uv.extra-build-variables.torch-spyre]`) to avoid a long
-model-load stall on Z, so a plain `uv sync` produces a torch-spyre
-wheel with **no AIU device events** in the trace — CPU-side rows are
-present, the device row is empty, and no error is raised.
+The AIUPTI backend is compiled in when torch-spyre is built with
+`USE_SPYRE_PROFILER=1`, which is torch-spyre's default. `spyre-inference`
+no longer overrides it, so a plain `uv sync` produces a torch-spyre wheel
+with AIUPTI linked in. A wheel built without it still runs, but the trace
+has **no AIU device events** — CPU-side rows are present, the device row
+is empty, and no error is raised.
 
 ### 1.2 Requirements on the target system
 
@@ -54,56 +53,29 @@ present, the device row is empty, and no error is raised.
 
 3. **`uv` is available** (or an equivalent Python package installer).
 
-### 1.3 Enabling the AIUPTI backend
+### 1.3 Building with the AIUPTI backend
 
-For pinned-RPM installs, select matching runtime headers before either rebuild option:
+For pinned-RPM installs, select matching runtime headers before building:
 
 ```bash
 source ~/spyre-libs/env.sh
 export SEN_COMMON_HEADERS="${SENTIENT_BASE_INSTALL_DIR}/runtime/include"
 ```
 
-**Option A — persistent (`pyproject.toml` flip):**
+uv rebuilds torch-spyre when its build variables change, so a `uv sync`
+after the override was dropped replaces an older profiler-free wheel. If
+`ldd` (§1.4) still shows no `libaiupti`, force it:
 
-Edit `pyproject.toml` in `spyre-inference`:
+```bash
+uv cache clean torch-spyre && uv sync --reinstall-package torch-spyre
+```
+
+To build without the profiler, opt out in `pyproject.toml`:
 
 ```toml
 [tool.uv.extra-build-variables.torch-spyre]
-USE_SPYRE_PROFILER = "1"   # was "0"
+USE_SPYRE_PROFILER = "0"
 ```
-
-Then rebuild with `uv cache clean torch-spyre && uv sync --reinstall-package torch-spyre`
-to avoid reusing a wheel built with the old flag. The resulting wheel has AIUPTI compiled
-in. This is the right path for anyone using this venv for profiling long-term.
-Because the flag was originally set to `"0"` to work around long Z
-model-load times, flipping it in-tree is a project-level decision, not
-a silent local edit.
-
-**Option B — rebuild in place after each pod recreate:**
-
-If you want to leave `pyproject.toml` alone, force-reinstall
-torch-spyre with the flag set:
-
-```bash
-RUNTIME_DIR="${SENTIENT_BASE_INSTALL_DIR:-/opt/ibm/spyre}/runtime"
-USE_SPYRE_PROFILER=1 \
-  LIBAIUPTI_INSTALL_DIR="$RUNTIME_DIR" \
-  LD_LIBRARY_PATH="$RUNTIME_DIR/lib:${LD_LIBRARY_PATH:-}" \
-  /path/to/your-venv/bin/python -m pip install \
-    --no-deps --force-reinstall --no-cache-dir \
-    "torch-spyre @ git+https://github.com/torch-spyre/torch-spyre@<rev>"
-```
-
-Pin `<rev>` to whatever commit `[tool.uv.sources.torch-spyre]` in
-`pyproject.toml` resolves to. Do **not** pass `--no-build-isolation`:
-the build system's `torch~=2.14.0` requirement needs an isolated env,
-and the venv's torch is not trusted for build. Build isolation
-downloads ~1 GB of torch into `/tmp/pip-build-env-*/` and cleans up
-after; watch `/tmp` space on tight pods.
-
-`uv sync` / `uv run` will silently re-install the pinned non-profiler
-wheel on top of this — invoke Python from the venv directly, or use
-`uv run --no-sync …`, when iterating.
 
 ### 1.4 Verify installation
 

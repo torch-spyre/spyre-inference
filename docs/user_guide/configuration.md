@@ -87,6 +87,20 @@ needs chunked MM input, so `--disable-chunked-mm-input` with it fails at startup
 Raising the engine-wide `--mm-processor-kwargs '{"max_soft_tokens": 560}'` instead makes
 every image that size.
 
+## Ministral-3: image budgets
+
+The vision tower compiles two budgets by default, `[2048, 3040]` at 1540 px, and each image
+pads up to the next one, so images under 2048 tokens pad up to 2048. To serve small images,
+list smaller budgets:
+
+```bash
+vllm serve mistralai/Ministral-3-14B-Instruct-2512 --tensor-parallel-size 4 \
+  -cc '{"encoder_cudagraph_token_budgets": [256, 512, 1024, 2048, 3040]}'
+```
+
+The list must reach the largest image (3040 at 1540 px), or startup fails rather than compile
+mid-request.
+
 ## Decoder compile buckets
 
 The body pads the packed token count to the next `compile_sizes` bucket, and warmup

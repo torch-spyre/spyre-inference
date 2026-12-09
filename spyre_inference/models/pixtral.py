@@ -239,6 +239,11 @@ class SpyrePixtralForConditionalGeneration(
             for img in _images(mm_kwargs)
         ]
 
+    def get_encoder_cudagraph_budget_range(self, vllm_config: VllmConfig) -> tuple[int, int]:
+        # Each budget is an encoder compile at warmup; smaller images pad up to 2048.
+        _, largest = super().get_encoder_cudagraph_budget_range(vllm_config)
+        return min(2048, largest), largest
+
     def vision_inputs(self, mm_kwargs: dict[str, Any]) -> dict[str, torch.Tensor]:
         """Offset-major patches of one image, each flattened as ``(c, py, px)`` like the conv
         weight, with its RoPE position."""
@@ -263,7 +268,8 @@ class SpyrePixtralForConditionalGeneration(
         tower = self.vision_encoder
         # [patch width, D] since process_weights_after_loading.
         patch_weight_t = cast(torch.Tensor, tower.patch_conv.weight)
-        x = tower.ln_pre(torch.matmul(values["patches"], patch_weight_t).unsqueeze(0))
+        # Batched, not 2-D unsqueezed: x gets the blocks' layout, so layer 0 shares their graph.
+        x = tower.ln_pre(torch.matmul(values["patches"].unsqueeze(0), patch_weight_t))
         mask = values["key_pad"].to(x.dtype)[None, None, None, :]
         rope = self.spyre_rope_table.gather(values["positions"])
         freqs_cis = (rope[:, : self._head_dim], rope[:, self._head_dim :])

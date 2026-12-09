@@ -369,8 +369,9 @@ the pooler's `sqrt(hidden_size)` scale can leave the fp16 range, so the scale, s
 also overrides `get_encoder_cudagraph_budget_range` to compile one budget, the largest image's
 (320 at `max_soft_tokens=280`): its processor scales every image to fill `max_soft_tokens`
 (235–276 tokens at 280), so a smaller budget would only spare some images their padding, at
-the cost of another encoder compile at warmup. The eager (`enforce_eager`) path runs the same
-hooks uncompiled. Upstream's processor, weight mapper, placeholders and `embed_input_ids` are
+the cost of another encoder compile at warmup. Pixtral overrides it to start the doubling at
+2048 tokens (`[2048, 3040]` at 1540 px), so smaller images pad up to 2048. The eager
+(`enforce_eager`) path runs the same hooks uncompiled. Upstream's processor, weight mapper, placeholders and `embed_input_ids` are
 inherited unchanged.
 
 Constraints the layout follows:

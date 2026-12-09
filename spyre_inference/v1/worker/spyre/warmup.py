@@ -36,6 +36,7 @@ from vllm.logger import init_logger
 from vllm.model_executor.models.interfaces_base import VllmModelForPooling
 from vllm.multimodal.encoder_budget import MultiModalBudget
 
+from spyre_inference import envs
 from spyre_inference.models._vision_encoder import SpyreVisionEncoderMixin
 from spyre_inference.v1.attention import attn_layer
 from spyre_inference.v1.attention.backends.spyre_attn import (
@@ -47,6 +48,7 @@ from spyre_inference.v1.attention.warmup import record_attention_graphs
 from spyre_inference.v1.core.vision_slices import SpyreVisionSliceConnector
 from spyre_inference.v1.pool import select_rows
 from spyre_inference.v1.pool.warmup import warm_pooler_row_widths
+from spyre_inference.v1.sample import device_greedy
 from spyre_inference.v1.worker.compile_granularity import compile_granularity
 from spyre_inference.v1.worker.spyre.model_wrapper import (
     _SpyreModelWrapper,
@@ -278,6 +280,8 @@ def _set_spyre_compilation_settings(config: VllmConfig):
 def run(runner: "SpyreModelRunnerV2") -> None:
     """Execute plan(runner), then record attention and the sampler dummy."""
     allocate_staging_buffers(runner.compilation_config.static_forward_context, runner.spyre_device)
+    runner.device_greedy_ready = False
+    greedy_ok = envs.SPYRE_DEVICE_GREEDY and runner.pooling_runner is None
     calls = plan(runner)
     logger.info("MRV2 warmup: %d dummy runs %s", len(calls), [c.num_tokens for c in calls])
     t0 = time.time()
@@ -319,6 +323,10 @@ def run(runner: "SpyreModelRunnerV2") -> None:
             for rows in sorted(wrapper._logits_row_buckets, reverse=True):
                 if rows <= widest.shape[0]:
                     runner._dummy_sampler_run(widest[:rows])
+                    if greedy_ok:
+                        greedy_ok = device_greedy.warm_and_check(
+                            wrapper.compute_logits, widest[:rows]
+                        )
                 else:
                     # Wider than any sampled batch: the prompt-logprobs chunk, which
                     # only goes through compute_logits, never the sampler.
@@ -329,4 +337,5 @@ def run(runner: "SpyreModelRunnerV2") -> None:
             _record_attention(runner)
         if not runner.model_config.enforce_eager:
             _record_vision_graphs(runner, [c.num_tokens for c in calls])
+    runner.device_greedy_ready = greedy_ok and widest is not None
     logger.info("MRV2 warmup done in %.3fs.", time.time() - t0)

@@ -250,6 +250,57 @@ def test_the_tp_aware_gemma_norm_folds_its_weight(activation_norms):
 
 
 @pytest.mark.rmsnorm
+def test_an_opted_in_gemma_norm_without_the_fold_raises(activation_norms):
+    """A norm the loader never folded refuses to run instead of dropping its weight.
+
+    ``forward_oot`` before ``process_weights_after_loading``, or a parent whose
+    ``quant_method`` hides the norm from ``finalize_model_weights`` (it skips such
+    modules' children), would otherwise normalize with no weight multiply at all.
+    """
+    torch.manual_seed(0)
+    layer = _gemma_norm_with_weight(256, torch.randn(256, dtype=torch.float16))
+    assert layer.spyre_activation_dtype
+    assert layer.spyre_weight is None
+
+    with pytest.raises(RuntimeError, match="process_weights_after_loading"):
+        layer.forward_oot(torch.randn(4, 256, dtype=torch.float16))
+
+
+@pytest.mark.rmsnorm
+def test_a_gemma_norm_under_a_quantized_parent_raises(activation_norms):
+    """A quantized parent starves the fold hook for good, and the norm says so.
+
+    ``finalize_model_weights`` skips the children of any module whose
+    ``quant_method`` is a ``QuantizeMethodBase`` (their quant method processes
+    them instead), so no reload ever folds the norm's ``1 + w`` and
+    ``forward_oot`` raises rather than normalize without its weight.
+    """
+    from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
+    from vllm.model_executor.model_loader.weight_utils import finalize_model_weights
+
+    class _StubQuantMethod(QuantizeMethodBase):
+        def create_weights(self, layer, *args, **kwargs):
+            raise NotImplementedError
+
+        def apply(self, layer, *args, **kwargs):
+            raise NotImplementedError
+
+    class _Quantized(torch.nn.Module):
+        def __init__(self, norm):
+            super().__init__()
+            self.norm = norm
+            self.quant_method = _StubQuantMethod()
+
+    torch.manual_seed(0)
+    layer = _gemma_norm_with_weight(256, torch.randn(256, dtype=torch.float16))
+    finalize_model_weights(torch.nn.Sequential(_Quantized(layer)))
+    assert layer.spyre_weight is None, "the walker folded a quantized parent's child"
+
+    with pytest.raises(RuntimeError, match="process_weights_after_loading"):
+        layer.forward_oot(torch.randn(4, 256, dtype=torch.float16))
+
+
+@pytest.mark.rmsnorm
 @pytest.mark.parametrize("use_residual", [False, True])
 @pytest.mark.parametrize(
     "dtype",

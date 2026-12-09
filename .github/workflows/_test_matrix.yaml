@@ -472,7 +472,8 @@ jobs:
           name: sampling-kernels-wheel
           path: ${{ runner.temp }}/kernels-wheel
           if-no-files-found: error
-          retention-days: 1
+          # retention must outlast the run's legs and their pod retries, which download this
+          retention-days: 14
 
   test:
     name: '${{ matrix.cfg }}'

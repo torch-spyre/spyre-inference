@@ -84,3 +84,42 @@ perspectives:
       runner, or a marker that no Makefile test target selects, means CI never runs the
       test. A test that fails or skips here, a test CI would never run, or device code no
       test exercises on the card, is changes_requested. Cite the node ID and the job
+
+  - name: architecture-decisions
+    focus: >-
+      whether the PR is consistent with the architecture decision records in
+      docs/architecture/adr/ and with the rules for them in the "Architecture decision
+      records" section of AGENTS.md. Read the records whose area the diff touches (the
+      index is docs/architecture/adr/README.md). Flag three things. First, a change that
+      reverses or contradicts an Accepted record without a new record that supersedes it:
+      quote the record's Decision sentence and the diff lines that go against it; this is
+      changes_requested. Second, a change that passes both tests in AGENTS.md (it is
+      architectural, and it is a real choice that will be revisited) but adds no record and
+      doesn't say in its body why it needs none: name the decision it makes. Third, a record
+      the PR adds or edits that it doesn't need (the change is on AGENTS.md's never list,
+      the PR adds a second record, or it should update a Proposed record it follows up), or
+      that describes implementation instead of a decision: file, class or function names
+      that aren't the contract, follow-ups, test inventories, version numbers, or sentences
+      a rewrite of the code would make false. Also flag an Accepted record whose Decision
+      the PR edits in place. When the PR body says it is unsure whether a record is needed,
+      give a verdict with the reason. Don't ask for a record for anything on the never list
+
+  - name: upstream-workarounds
+    focus: >-
+      whether every workaround the PR adds for a gap in torch-spyre, the Spyre runtime or
+      upstream vLLM is tracked by a probe, so it is removed once the gap closes. A workaround
+      is code that avoids what the stack can't do yet: a host bounce or .cpu() round trip,
+      padding or reshaping to dodge a layout limit, a different op sequence, a forced
+      compile or forced eager path, a skipped feature, or a comment citing torch-spyre#N or
+      a vLLM issue. Each one needs a probe under tests/probes/: a minimal test of the
+      primitive itself (not of the plugin code around it), marked
+      pytest.mark.xfail(strict=True) with a reason naming the upstream issue, so an upstream
+      fix turns into an XPASS failure in the probe job. Non-strict is allowed only when the
+      outcome depends on the host rather than the stack, such as a timing probe. Flag: a new
+      workaround with no probe, or a probe that tests the plugin's code instead of the
+      primitive; a probe that is not strict without that reason; a PR that removes a
+      workaround without the probe having flipped; and a PR that flips a probe (drops its
+      xfail) but leaves the workaround or the docs that cite the probe by name. A flipped
+      probe stays as a regression guard of the primitive, never deleted. Cite the file:line
+      of the workaround and the probe node ID. A new workaround with no probe is
+      changes_requested

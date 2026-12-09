@@ -19,6 +19,20 @@
 
 **Attention notes:** FlashAttention-style online softmax walking the pages of dense per-layer K and V tensors (indirect page gather, no compact copy), KV length not bucketed: each sequence walks its own page count under a declared page range, which a sliding-window layer ends at the pages its window touches, so one compiled kernel per query bucket serves every length, query bucketed to `[1] + multiples of min(512, max_num_batched_tokens)`, a batched decode kernel eligible even for one sequence when its other dispatch conditions hold.
 
+## Architecture decision records
+
+The plugin's major architectural decisions are recorded in [`docs/architecture/adr/`](docs/architecture/adr/README.md), in Michael Nygard's format (Title, Status, Context, Decision, Consequences). There are few of them on purpose: a record is for a decision that shapes the plugin for a long time, not a log of what changed. `docs/architecture/index.md` keeps the how; commit messages and PR descriptions keep everything else.
+
+- **Before changing an area, read the ADRs that cover it.** Don't reverse a recorded decision silently. If a change needs to go against one, say so and supersede it (below).
+- **The default is no ADR.** Most changes don't need one, large features included. Write one only when the change makes a decision that passes both tests:
+  1. **It is architectural.** It changes how the plugin meets vLLM (which plug points we use, the runner we build on, what we vendor), how it meets torch-spyre and the card (what runs on Spyre and what on the host, what is compiled and at which granularity, the dtypes and layouts we commit to, which shapes reach the compiler), what it supports or refuses (parallelism, dtypes, features rejected at startup), or what it depends on and ships (a new runtime dependency, the native extension the plugin builds).
+  2. **It is a real choice that will be revisited.** There were real alternatives, or it works around a torch-spyre, vLLM or hardware limit in a way the code doesn't explain, and someone reading only the code would be tempted to undo it.
+- **It never needs one** for model enablement (a new model, or one model's adaptation), perf work and kernel tuning, bucket or ladder defaults, a new env var with an obvious default, a torch-spyre workaround that a probe already tracks, vLLM or torch-spyre bumps, how versions are pinned, CI plumbing, bug fixes (including fixes to how an existing decision is implemented), refactors that keep the decisions, or removing a path whose replacement already has a record. These are most of this repo's PRs.
+- **One record per decision, and at most one per PR.** If the PR, or the work it follows up, already has a `Proposed` record, update that record instead of adding one. Supersede a record only when the decision itself changes.
+- **Record the decision, not the implementation.** Context is forces (what vLLM, torch-spyre or the card can and can't do), not code paths. The Decision says what was chosen and why, in a few sentences, with no file, class or function names unless they are the contract. Alternatives and the costs in Consequences are the payload: nothing else in the repo keeps them. Leave out follow-ups, test inventories and version numbers, which go stale first. Test each sentence: would a rewrite of the code under it (such as the move from the V1 runner to MRV2) make it false? If so, it belongs in `docs/architecture/index.md` or a code comment.
+- **When unsure, don't write it.** Say in the PR body that the change might deserve an ADR, and let the reviewers decide.
+- **How:** copy `docs/architecture/adr/template.md` to `docs/architecture/adr/NNNN-short-title.md` with the next number, write it in full sentences, and add it to the index in its `README.md`. Put it in the same PR as the change, `Proposed` until the reviewers agree, then `Accepted`. To change a decision, write a new ADR and set the old one's status to `Superseded by [NNNN](NNNN-....md)`; never edit an accepted record's decision or reuse its number. When a section of `docs/architecture/index.md` rests on a record, link it at the top of that section.
+
 ## Development Commands
 
 ```bash

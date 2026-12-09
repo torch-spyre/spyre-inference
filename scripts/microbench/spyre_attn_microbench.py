@@ -90,6 +90,11 @@ SPANS = {
 }
 OUTER_SPANS = (SPANS["forward"], SPANS["layer"])
 MEMORY_OP_MARKERS = ("memcpy", "memset", "restickify", "stickif", "copy_from_d2d")
+# The CPU op that launches each kind of device event; memsets have none.
+LAUNCHERS = {
+    "launch::Compute": lambda name: not name.startswith(("Memcpy", "Memset")),
+    "launch::H2D": lambda name: name == "Memcpy (HtoD)",
+}
 
 # Spyre requires float16 (platform.py raises otherwise).
 DTYPE = torch.float16
@@ -490,15 +495,40 @@ def assert_span_present(prof, span):
         )
 
 
+def _dev_time(e):
+    return getattr(e, "self_device_time_total", 0.0) or 0.0
+
+
+def launch_starts(events):
+    """CPU start of the launch op of each device event that has one, keyed by id(event)."""
+    # The device runs work in launch order, so the k-th launch op pairs with the k-th
+    # event it can launch. A launcher whose events do not pair up is not used.
+    by_start = sorted(events, key=lambda e: e.time_range.start)
+    starts = {}
+    for launcher, launches in LAUNCHERS.items():
+        ops = [e for e in by_start if e.name == launcher and _dev_time(e) > 0]
+        launched = [
+            e
+            for e in by_start
+            if e.device_type != DeviceType.CPU and _dev_time(e) > 0 and launches(e.name)
+        ]
+        if len(ops) == len(launched) and all(
+            abs(_dev_time(o) - _dev_time(k)) < 0.01 for o, k in zip(ops, launched)
+        ):
+            starts.update((id(k), o.time_range.start) for o, k in zip(ops, launched))
+    return starts
+
+
 def span_device_times(prof, span=SPANS["layer"]):
     """Device time (us) attributed to `span`, and its memory-op subtotal.
 
-    Kineto does not propagate device time to record_function parents, so attribute
-    each kernel to the innermost span containing its *start* (dispatch is async, so
-    containment would drop kernels that finish after the span closes). CPU events are
-    skipped: the ops that launch a kernel (``launch::Compute``) carry its device time too.
+    Kineto does not propagate device time to record_function parents, so each device
+    event goes to the innermost span containing the CPU start of its launch op, or its
+    own start when it has none. CPU events are skipped: the launch ops carry the same
+    device time.
     """
     events = list(prof.events())
+    launched_at = launch_starts(events)
     spans = sorted(
         ((e.name, e.time_range) for e in events if e.name.startswith("spyre_attn::")),
         key=lambda item: item[1].end - item[1].start,  # innermost first
@@ -523,10 +553,10 @@ def span_device_times(prof, span=SPANS["layer"]):
         slot[1] += 1
 
     for e in events:
-        dev = getattr(e, "self_device_time_total", 0.0) or 0.0
+        dev = _dev_time(e)
         if dev <= 0 or e.device_type == DeviceType.CPU:
             continue
-        start = e.time_range.start
+        start = launched_at.get(id(e), e.time_range.start)
         if outer:
             # forward encloses the leaf spans, so credit every kernel starting
             # inside any forward window rather than to the innermost child.
@@ -1149,7 +1179,7 @@ def main():
         default=None,
         help="record_function scope to attribute device time to. Default 'layer' is the "
         "whole emulated attention layer, and the only span that closes after a device "
-        "sync, so it is the only one whose total cannot silently drop a kernel.",
+        "sync, so it is the only one whose total cannot silently drop device work.",
     )
     ap.add_argument(
         "--kv-write",

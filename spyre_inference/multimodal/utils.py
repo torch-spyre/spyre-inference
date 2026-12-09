@@ -147,8 +147,8 @@ def _key_pad_mask_key(seq: int, seq_pad: int, dtype: torch.dtype, device: torch.
     """Build the row for this key if it is missing, then return the key.
 
     The row is `[1, 1, 1, seq_pad]` and broadcasts over batch, heads, and queries.
-    `finfo.min / 2` matches `encoder_key_pad_mask`: a full `finfo.min` saturates to
-    `-inf` in fp16 and NaNs SDPA.
+    `finfo.min / 2`, not `finfo.min`: a full `finfo.min` saturates to `-inf` in fp16 and
+    NaNs SDPA.
 
     Runs once at trace time: Dynamo traces through `lru_cache` (pytorch/pytorch#152994)
     and the tail write cannot lower on Spyre. The key, not the row, is the constant: a

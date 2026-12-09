@@ -110,30 +110,23 @@ attn_detail: "Decoder Attention Pipeline" {
   S1 -> S2 -> S3 -> S4
 }
 
-encoder_attn: "SpyreEncoderAttentionImpl (no KV cache)\nUnaligned head dims: host padding/narrowing on either path" {
+encoder_attn: "SpyreEncoderAttentionImpl (per-step K/V, no KV cache)\nHeads padded to whole sticks before construction" {
   label.near: bottom-center
   style.fill: "#e0e0e0"
   style.stroke: "#9e9e9e"
   style.font-color: "#212121"
 
-  E1: "Plan once per step (host): rectangle if\nbatch fits a [B·L] grid, else ragged\ngroups of equal extent; convert one mask\nfor rectangle, mask + row table per group" {
+  E1: "Plan once per step (host): requests on\n64-row tile boundaries of a fixed body;\npage ids + masks per tile" {
     style.fill: "#2e7d32"
     style.stroke: "#1b5e20"
     style.font-color: "#ffffff"
   }
-  E2: "Rectangle: one F.sdpa over the grid\n(traced into the block graph when\ncompiled with a stick-aligned head size)" {
+  E2: "Block slots: the decoder's batched\ndecode kernel, one slot per query tile\nover its request's 64-row pages,\n32 tiles per call; a long request's\ncalls read two shared pages per trip" {
     style.fill: "#1565c0"
     style.stroke: "#0d47a1"
     style.font-color: "#ffffff"
   }
-  E3: "Ragged: per group, one fused\ngather → F.sdpa → index_copy_ kernel" {
-    style.fill: "#1565c0"
-    style.stroke: "#0d47a1"
-    style.font-color: "#ffffff"
-  }
-
-  E1 -> E2: "fits a rectangle"
-  E1 -> E3: "too wide"
+  E1 -> E2: "every request"
 }
 
 bookends.EMB -> granite: "hidden states"

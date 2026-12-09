@@ -35,6 +35,7 @@ if sys.platform.startswith("darwin"):
 from vllm.logger import init_logger
 from vllm.platforms import PlatformEnum
 from vllm.platforms.cpu import CpuPlatform
+from vllm.utils.mem_constants import GiB_bytes
 from vllm.v1.attention.backends.registry import AttentionBackendEnum, register_backend
 
 from spyre_inference import envs
@@ -278,10 +279,9 @@ class TorchSpyrePlatform(CpuPlatform):
     # `check_max_model_len` runs only in vLLM's model-derived branch.
     _DEFAULT_DERIVED_MAX_MODEL_LEN = 2048
 
-    # Applied only when the user didn't pass `--max-num-seqs`; vLLM's own
-    # LLM_CLASS default is 256, which is heavy for CI/fixtures. Enforced by
-    # `pre_register_and_update`.
-    _DEFAULT_MAX_NUM_SEQS = 4
+    # Cap on upstream's get_batch_defaults max_num_seqs, whose Spyre tier gives 1024. Past 32,
+    # a wide KV row's decode leaves the shared-slot kernels for far slower per-bucket ones.
+    _MAX_DEFAULT_MAX_NUM_SEQS = 32
 
     # A `--max-num-batched-tokens` the user passes (recorded by `pre_register_and_update`) wins.
     _DEFAULT_PREFILL_BUCKET = 512
@@ -318,6 +318,21 @@ class TorchSpyrePlatform(CpuPlatform):
         # to CpuPlatform.
         from vllm.engine.arg_utils import EngineArgs
 
+        get_batch_defaults = EngineArgs.__dict__["get_batch_defaults"].__func__
+        if not getattr(get_batch_defaults, "_spyre_patched", False):
+
+            @functools.wraps(get_batch_defaults)
+            def _spyre_get_batch_defaults(engine_args_cls, world_size):
+                max_num_batched_tokens, max_num_seqs = get_batch_defaults(
+                    engine_args_cls, world_size
+                )
+                return max_num_batched_tokens, {
+                    ctx: min(n, cls._MAX_DEFAULT_MAX_NUM_SEQS) for ctx, n in max_num_seqs.items()
+                }
+
+            _spyre_get_batch_defaults._spyre_patched = True
+            EngineArgs.get_batch_defaults = classmethod(_spyre_get_batch_defaults)  # ty: ignore[invalid-assignment]
+
         original = EngineArgs._set_default_max_num_seqs_and_batched_tokens_args
         if getattr(original, "_spyre_patched", False):
             return
@@ -327,16 +342,16 @@ class TorchSpyrePlatform(CpuPlatform):
             user_supplied = self.max_num_seqs is not None
             cls._user_max_num_batched_tokens = self.max_num_batched_tokens
             original(self, usage_context, model_config, parallel_config)
-            if not user_supplied and self.max_num_seqs is not None:
-                default = cls._DEFAULT_MAX_NUM_SEQS
-                if getattr(model_config, "runner_type", None) == "pooling":
-                    from spyre_inference.v1.worker.spyre_shape_bucketer import (
-                        pooling_default_max_num_seqs,
-                    )
+            if (
+                not user_supplied
+                and self.max_num_seqs is not None
+                and getattr(model_config, "runner_type", None) == "pooling"
+            ):
+                from spyre_inference.v1.worker.spyre_shape_bucketer import (
+                    pooling_default_max_num_seqs,
+                )
 
-                    # Only widen: a long model keeps batching short documents.
-                    default = max(default, pooling_default_max_num_seqs(model_config.max_model_len))
-                self.max_num_seqs = min(self.max_num_seqs, default)
+                self.max_num_seqs = min(self.max_num_seqs, pooling_default_max_num_seqs())
 
         _spyre_patched._spyre_patched = True
         EngineArgs._set_default_max_num_seqs_and_batched_tokens_args = _spyre_patched  # ty: ignore[invalid-assignment]
@@ -377,6 +392,12 @@ class TorchSpyrePlatform(CpuPlatform):
     @classmethod
     def get_device_name(cls, device_id: int = 0) -> str:
         return "torch-spyre"
+
+    @classmethod
+    def get_device_total_memory(cls, device_id: int = 0) -> int:
+        # One card's tensor memory, as torch.accelerator.get_memory_info reports it. A constant:
+        # that query opens the card, which the engine process must leave to the workers.
+        return 96 * GiB_bytes
 
     @classmethod
     def device_count(cls) -> int:
@@ -450,6 +471,9 @@ class TorchSpyrePlatform(CpuPlatform):
         # subprocess), while enforce_eager persists, so it's the only stable signal.
         if vllm_config.model_config.enforce_eager:
             vllm_config.compilation_config.mode = CompilationMode.NONE
+            # Encoder attention runs on fixed bodies in eager mode too.
+            if vllm_config.model_config.runner_type == "pooling":
+                cls._apply_pooling_shape_defaults(vllm_config)
         else:
             if vllm_config.compilation_config.mode in (
                 CompilationMode.DYNAMO_TRACE_ONCE,
@@ -539,22 +563,19 @@ class TorchSpyrePlatform(CpuPlatform):
 
     @classmethod
     def _apply_pooling_shape_defaults(cls, vllm_config: VllmConfig) -> None:
-        """Normalise the pooling limits onto the declared encoder shapes.
+        """Normalise the pooling limits onto the encoder bodies, eager or compiled.
 
-        ``max_num_seqs`` is lowered to the widest short rectangle. ``compile_sizes`` is
-        one entry when the model fits in the 2048-row body, and one entry per body when
-        ``max_model_len`` is longer — a step pads to the smallest of those.
-
-        The scheduler token cap stays the largest body, so one max-length sequence can
-        be scheduled. The ragged path still covers a batch no rectangle holds.
+        ``compile_sizes`` is one body when the model fits in the 2048-row body, and one per
+        power of two up to ``max_model_len`` when it is longer: a step pads to the smallest
+        that holds it, every request on a 64-row tile boundary. ``max_num_seqs`` is at most
+        one request per tile of the largest body. The scheduler token cap stays the largest
+        body, so one max-length sequence can be scheduled.
         """
         from spyre_inference.v1.worker.spyre_shape_bucketer import (
-            ENCODER_SEQ_ALIGNMENT,
+            ENCODER_TILE_ROWS,
             POOLING_FAST_BODY_ROWS,
+            encoder_body_budgets,
             encoder_budget_rows,
-            encoder_group_shapes,
-            encoder_rectangles,
-            encoder_shape_tables,
         )
 
         scheduler_config = vllm_config.scheduler_config
@@ -570,40 +591,37 @@ class TorchSpyrePlatform(CpuPlatform):
         full_budget = encoder_budget_rows(
             max_model_len, scheduler_config.max_num_batched_tokens, prev_num_seqs
         )
-
-        # The shortest length carries the widest rectangle, so no batch ever needs more
-        # width than the ladder offers.
-        widest = max(1, full_budget // ENCODER_SEQ_ALIGNMENT)
+        widest = max(1, full_budget // ENCODER_TILE_ROWS)
         if prev_num_seqs > widest:
             logger.warning(
-                "Lowering pooling max_num_seqs %d -> %d: the token budget holds at most "
-                "that many sequences even at the shortest declared length. Raise "
-                "--max-num-batched-tokens to widen it.",
+                "Lowering pooling max_num_seqs %d -> %d: a request takes at least one "
+                "%d-row tile of the body. Raise --max-num-batched-tokens to widen it.",
                 prev_num_seqs,
                 widest,
+                ENCODER_TILE_ROWS,
             )
             scheduler_config.max_num_seqs = widest
-
-        # Restore the scheduler cap before the tables are memoised. The worker reads
-        # the same limits, and a table built against the temporary 2048 cap would be a
-        # different cache entry from the one serving uses. That restored cap is the
-        # largest body, so the tables do not change it again.
         scheduler_config.max_num_batched_tokens = full_budget
-        tables = encoder_shape_tables(vllm_config)
-        # A user-set list still wins, including an empty one to opt out (#911).
-        if vllm_config.compilation_config.compile_sizes is None:
-            vllm_config.compilation_config.compile_sizes = list(tables.budgets)
 
+        compile_sizes = vllm_config.compilation_config.compile_sizes
+        if compile_sizes is None:
+            compile_sizes = list[int | str](
+                encoder_body_budgets(max_model_len, full_budget, scheduler_config.max_num_seqs)
+            )
+            vllm_config.compilation_config.compile_sizes = compile_sizes
+        if not compile_sizes or any(int(s) % ENCODER_TILE_ROWS for s in compile_sizes):
+            raise ValueError(
+                f"Spyre pooling needs compile_sizes of whole {ENCODER_TILE_ROWS}-row tiles, the "
+                f"bodies a step pads to; got {compile_sizes}."
+            )
         logger.info(
             "Pooling encoder shapes for max_model_len=%d, max_num_seqs=%d, "
-            "max_num_batched_tokens=%d: bodies %s; rectangles (L, B) %s; "
-            "ragged groups (width, extent) %s.",
+            "max_num_batched_tokens=%d: bodies %s, every request on a %d-row tile boundary.",
             max_model_len,
             scheduler_config.max_num_seqs,
-            tables.budget,
-            list(tables.budgets),
-            encoder_rectangles(vllm_config),
-            encoder_group_shapes(vllm_config) or "none reachable",
+            full_budget,
+            sorted(int(s) for s in compile_sizes),
+            ENCODER_TILE_ROWS,
         )
 
     @classmethod

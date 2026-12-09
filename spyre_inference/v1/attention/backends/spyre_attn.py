@@ -78,10 +78,7 @@ from spyre_inference.v1.attention.spyre_attn_bucketer import (
 from spyre_inference.v1.worker import compile_guard
 
 if TYPE_CHECKING:
-    from spyre_inference.v1.attention.backends.spyre_encoder_attn import (
-        EncoderGroupPlan,
-        EncoderRectPlan,
-    )
+    from spyre_inference.v1.attention.backends.spyre_encoder_attn import EncoderAttnPlan
 
 logger = init_logger(__name__)
 
@@ -354,14 +351,26 @@ _SPYRE_CORES = 32
 _LX_ATTN_CORES = 8
 _PAGE_GROUP = 8
 _PAGE_GROUP_MAX_QUERY_WIDTH = 1024
+_WIDE_PAGE_GROUP = 4
+_WIDE_PAGE_GROUP_MIN_PAGES = 32
+_WIDE_PAGE_GROUP_MAX_HEAD_SIZE = 128
 _T = TypeVar("_T")
 
 
-def _prefill_page_group(num_blocks: int, num_heads: int, head_size: int) -> int:
-    # Measured: grouping helps every shape up to num_heads * head_size = 1024 and regresses some
-    # beyond it. A group over most of a short context is slower too.
-    if num_heads * head_size > _PAGE_GROUP_MAX_QUERY_WIDTH:
+def _wide_page_group(num_blocks: int, head_size: int) -> int:
+    # Measured on granite-4.2-8b (32 heads, D 128): four pages per trip cost a quarter less per
+    # page but more per walk, a gain only from 32 pages on.
+    if head_size > _WIDE_PAGE_GROUP_MAX_HEAD_SIZE or num_blocks < _WIDE_PAGE_GROUP_MIN_PAGES:
         return 1
+    return _WIDE_PAGE_GROUP
+
+
+def _prefill_page_group(num_blocks: int, num_heads: int, head_size: int) -> int:
+    # Measured: grouping helps every shape up to num_heads * head_size = 1024; a wider query
+    # gains only over long walks. A group over most of a short context is slower too.
+    if num_heads * head_size > _PAGE_GROUP_MAX_QUERY_WIDTH:
+        group = _wide_page_group(num_blocks, head_size)
+        return group if num_blocks % group == 0 else 1
     # A divisor of num_blocks itself, which need not be a multiple of the group.
     return math.gcd(_PAGE_GROUP, num_blocks, max(1, num_blocks // 4))
 
@@ -370,7 +379,8 @@ def _prefill_page_group_for_range(page_range: DynamicRange, num_heads: int, head
     """Return the prefill page group for a page range: a divisor of its granularity, so it
     divides every page count in the range."""
     if num_heads * head_size > _PAGE_GROUP_MAX_QUERY_WIDTH:
-        return 1
+        group = _wide_page_group(page_range["max"], head_size)
+        return group if page_range["granularity"] % group == 0 else 1
     return math.gcd(_PAGE_GROUP, page_range["granularity"])
 
 
@@ -537,10 +547,10 @@ class SpyreAttentionMetadata(AttentionMetadata):
     slot_onehot_dev: torch.Tensor | None = None
     decode_groups: list[BatchedDecodeGroup] | None = None
 
-    # Which one it is *is* the path selection: one rectangle for the dense path, a list
-    # of groups for the ragged one. Imported under TYPE_CHECKING only -- the encoder
-    # backend imports from this module, not the other way round.
-    encoder_plan: "EncoderRectPlan | list[EncoderGroupPlan] | None" = None
+    # The step's encoder attention plan, built by the encoder model state before the
+    # forward. Imported under TYPE_CHECKING only -- the encoder backend imports from this
+    # module, not the other way round.
+    encoder_plan: "EncoderAttnPlan | None" = None
 
     @property
     def query_lens(self) -> torch.Tensor:
@@ -629,7 +639,7 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
         # Imported here, not at module scope: spyre_encoder_attn imports this module.
         from spyre_inference.v1.attention.backends.spyre_encoder_attn import install_encoder
 
-        self._encoder_grid = install_encoder(own_layers)
+        install_encoder(own_layers)
 
         # record_graphs() enumerates this same instance, so the buckets warmup
         # compiles are exactly the ones build() can round onto.
@@ -946,8 +956,8 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
         if self._encoder_only:
             # Everything below is KV-cache state -- block counts, per-block mask
             # tiles, page-index tables, batched-decode precomputes -- and
-            # SpyreEncoderAttentionImpl reads none of it, deriving its own packed
-            # grid from seq_lens and query_start_loc. Besides the per-step waste,
+            # SpyreEncoderAttentionImpl reads none of it: the encoder model state plans
+            # its tiles from query_start_loc. Besides the per-step waste,
             # _pad_num_blocks would reject the batch: its bucket comes from
             # max_model_len while a pooling model's body buckets come from
             # max_num_batched_tokens, and warmup profiles every sequence at the full

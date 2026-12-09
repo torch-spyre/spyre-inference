@@ -73,16 +73,15 @@ def test_pooling_dummies_keep_attention() -> None:
     assert [(c.num_tokens, c.skip_attn) for c in calls] == [(2048, False)]
 
 
-@pytest.mark.parametrize(
-    "runner",
-    [
-        pytest.param(_runner(buckets=()), id="no-bucketer"),
-        pytest.param(_runner(pooling=True, eager=True), id="eager-pooling"),
-    ],
-)
-def test_without_buckets_one_short_dummy_runs(runner) -> None:
-    calls = warmup.plan(runner)
+def test_without_buckets_one_short_dummy_runs() -> None:
+    calls = warmup.plan(_runner(buckets=()))
     assert [c.num_tokens for c in calls] == [16]
+
+
+def test_eager_pooling_warms_every_body_too() -> None:
+    """Encoder attention runs on fixed bodies whatever the mode, so eager pads to them."""
+    calls = warmup.plan(_runner(pooling=True, eager=True, buckets=(2048, 4096)))
+    assert [(c.num_tokens, c.skip_attn) for c in calls] == [(4096, False), (2048, False)]
 
 
 def test_a_decoder_dummy_publishes_null_slots_and_a_pooling_one_does_not(monkeypatch) -> None:
@@ -152,13 +151,8 @@ def test_a_pooling_warmup_warms_the_row_widths_on_the_recompacted_output(monkeyp
     hidden = torch.zeros(8, 4)
     packed = torch.zeros(8, 4)
     warmed = []
-    monkeypatch.setattr(
-        warmup, "encoder_shape_tables", lambda config: SimpleNamespace(rectangles=[(4, 2)])
-    )
     monkeypatch.setattr(warmup, "select_rows", lambda source, rows: packed)
-    monkeypatch.setattr(
-        warmup, "warm_pooler_row_widths", lambda pooler, h, rects, n: warmed.append(h)
-    )
+    monkeypatch.setattr(warmup, "warm_pooler_row_widths", lambda pooler, h, n: warmed.append(h))
     runner = SimpleNamespace(
         pooling_runner=SimpleNamespace(dummy_pooler_run=lambda h: None),
         pooling_on_spyre=True,
@@ -209,30 +203,7 @@ def test_a_pooling_encoder_warms_no_text_embedding() -> None:
 
 
 @pytest.mark.parametrize("mm", [False, True], ids=["text", "multimodal"])
-def test_a_pooling_encoder_traces_its_rectangles_multimodal_or_not(monkeypatch, mm) -> None:
-    forced = []
-
-    def forced_plan(rect=None, ragged=False):
-        forced.append((rect, ragged))
-        return contextlib.nullcontext()
-
-    tables = SimpleNamespace(rectangles=[(64, 2)], tier_groups=[(128, ((64, 2),))])
-    monkeypatch.setattr(warmup, "encoder_shape_tables", lambda config: tables)
-    monkeypatch.setattr(warmup, "encoder_inline_active", lambda: True)
-    monkeypatch.setattr(warmup, "_dummy_run", lambda runner, n, skip_attn: None)
-    runner = SimpleNamespace(
-        model_state=SimpleNamespace(forced_plan=forced_plan),
-        vllm_config=None,
-        supports_mm_inputs=mm,
-    )
-    warmup._warm_encoder_inline_paths(runner, {128})
-    assert forced == [((64, 2), False), (None, True)]
-
-
-@pytest.mark.parametrize("mm", [False, True], ids=["text", "multimodal"])
-def test_a_multimodal_encoder_warms_the_embeds_gather_once_per_rectangle_body(
-    monkeypatch, mm
-) -> None:
+def test_a_multimodal_encoder_warms_the_embeds_gather_once_per_body(monkeypatch, mm) -> None:
     gathers = []
 
     def select_rows(src, idx):
@@ -240,17 +211,14 @@ def test_a_multimodal_encoder_warms_the_embeds_gather_once_per_rectangle_body(
         return src.clone()
 
     monkeypatch.setattr(warmup, "select_rows", select_rows)
-    tables = SimpleNamespace(rectangles=[(64, 2), (32, 4), (64, 8)])
-    monkeypatch.setattr(warmup, "encoder_shape_tables", lambda config: tables)
     buffer = torch.zeros(512, 4)
     runner = SimpleNamespace(
         model_state=SimpleNamespace(encoder_runner=SimpleNamespace(inputs_embeds=buffer)),
         vllm_config=None,
         supports_mm_inputs=mm,
     )
-    # 512 is not a warmed body, and 64 is no rectangle's.
     warmup._warm_encoder_embed_gather(runner, {64, 128})
-    assert gathers == ([(128, 128)] if mm else [])
+    assert gathers == ([(64, 64), (128, 128)] if mm else [])
 
 
 def test_run_warms_every_logits_row_bucket_including_the_prompt_logprobs_chunk(

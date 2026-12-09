@@ -19,6 +19,10 @@ from vllm.v1.core.sched.scheduler import Scheduler
 
 from spyre_inference import envs
 from spyre_inference.v1.core.vision_slices import SpyreVisionSliceConnector
+from spyre_inference.v1.worker.spyre_shape_bucketer import (
+    encoder_bodies,
+    encoder_tile_rows,
+)
 
 
 class TorchSpyreScheduler(Scheduler):
@@ -41,6 +45,13 @@ class TorchSpyreScheduler(Scheduler):
         # Upstream builds the connector before it has a scheduler to hand it.
         if isinstance(self.ec_connector, SpyreVisionSliceConnector):
             self.ec_connector.bind_scheduler(self)
+        # Every pooling request starts on a tile boundary of its step's body, so a step needs
+        # more rows than tokens; these are the bodies it pads to (none outside pooling).
+        self.encoder_bodies = (
+            encoder_bodies(self.vllm_config)
+            if self.vllm_config.model_config.runner_type == "pooling"
+            else ()
+        )
 
     def reset_encoder_cache(self) -> None:
         super().reset_encoder_cache()
@@ -50,6 +61,8 @@ class TorchSpyreScheduler(Scheduler):
             self.ec_connector.reset()
 
     def schedule(self, *args, **kwargs) -> SchedulerOutput:
+        if self.encoder_bodies:
+            return self._schedule_on_tiles(*args, **kwargs)
         if self.max_num_partial_prefills <= 0:
             return super().schedule(*args, **kwargs)
 
@@ -68,6 +81,32 @@ class TorchSpyreScheduler(Scheduler):
             max_num_active_reqs,
             len(self.running) + self.num_waiting_for_streaming_input + free_slots,
         )
+        try:
+            return super().schedule(*args, **kwargs)
+        finally:
+            self.max_num_active_reqs = max_num_active_reqs
+
+    def _schedule_on_tiles(self, *args, **kwargs) -> SchedulerOutput:
+        """Admit the head of the waiting queue only as far as its requests, each rounded up to
+        whole tiles, fit the body their token count pads to.
+
+        Upstream counts tokens, which a tile-aligned body exceeds by up to a tile less a row
+        per request, and the runner picks the body by tokens. The admission loop takes the
+        queue in this order, so capping how many it may admit bounds the rows; requests
+        already running hold no rows, since a pooling request is scheduled whole.
+        """
+        tokens = rows = admit = 0
+        for request in self.waiting:
+            n = request.num_tokens - request.num_computed_tokens
+            tokens += n
+            rows += encoder_tile_rows([n])
+            body = next((b for b in self.encoder_bodies if b >= tokens), None)
+            if body is None or rows > body:
+                break
+            admit += 1
+        max_num_active_reqs = self.max_num_active_reqs
+        num_running = len(self.running) + self.num_waiting_for_streaming_input
+        self.max_num_active_reqs = min(max_num_active_reqs, num_running + max(admit, 1))
         try:
             return super().schedule(*args, **kwargs)
         finally:

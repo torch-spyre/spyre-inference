@@ -12,13 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Spyre pooler: CLS/LAST via index_select, MEAN per rectangle lane or on host, L2 via rsqrt."""
+"""Spyre pooler: CLS/LAST via index_select, MEAN on host, L2 via rsqrt."""
 
 from __future__ import annotations
 
 import copy
 from collections.abc import Sequence
-from dataclasses import dataclass
 from typing import cast
 
 import torch
@@ -43,7 +42,6 @@ from vllm.model_executor.layers.pooler.tokwise.methods import AllPool
 from vllm.model_executor.layers.pooler.tokwise.poolers import TokenPooler
 from vllm.model_executor.models.roberta import RobertaClassificationHead
 from vllm.v1.outputs import PoolerOutput
-from vllm.v1.pool.metadata import PoolingCursor
 
 from spyre_inference.custom_ops.linear import _PAD_ROWS, spyre_linear_t
 from spyre_inference.custom_ops.utils import convert
@@ -191,9 +189,8 @@ def select_rows(hidden_states: torch.Tensor, row_indices: torch.Tensor) -> torch
 class SpyreCLSPool(CLSPool):
     """CLS via ``index_select`` (keeps upstream ``isinstance`` checks).
 
-    Reads ``first_token_indices_gpu``, which the runner builds on the host. On a
-    rectangle the runner sets it to the grid rows (sequence ``i`` at row
-    ``i * extent``) and skips the unpad gather.
+    Reads ``first_token_indices_gpu``, which the runner builds on the host. On an encoder
+    step the runner sets it to each request's start row and skips the unpad gather.
     """
 
     def __init__(self, defer_trim: bool = False) -> None:
@@ -231,49 +228,33 @@ class SpyreLastPool(LastPool):
 
 @torch.compile(backend="inductor", dynamic=False)
 def _mean_pool_row_mask_mul(hidden_states: torch.Tensor, row_mask: torch.Tensor) -> torch.Tensor:
-    """``[T, H]`` hidden states times a ``[T, 1]`` 0/1 mask, zeroing each lane's pad rows.
+    """``[R, H]`` hidden states times a ``[R, 1]`` 0/1 mask, zeroing the body's pad rows.
 
     Chaining the reduce directly onto this product crashes the backend compiler
-    (``dbo-opt``), so ``.contiguous()`` and the caller's ``.clone()`` keep a real
-    boundary between the two kernels. The mask is per row, not ``[lanes, extent]``:
-    the latter, broadcast across the hidden (stick) dim after a lane ``view``, has no
-    restickify on Spyre.
+    (``dbo-opt``), so ``.contiguous()`` and the caller's ``.clone()`` keep a real boundary.
     """
     return (hidden_states * row_mask).contiguous()
 
 
 @torch.compile(backend="inductor", dynamic=False)
-def _mean_pool_grid_reduce(prod: torch.Tensor, lens: torch.Tensor, extent: int) -> torch.Tensor:
-    """fp32 round-trip mean (torch-spyre#2619) of the first ``len(lens)`` grid lanes.
-
-    fp16 in, fp16 out, accumulating in fp32 in between; see ``SpyreMeanPool``.
-    """
-    grid = prod.view(-1, extent, prod.shape[-1])[: lens.shape[0]]
-    return (grid.to(torch.float32).sum(dim=1) / lens).to(prod.dtype)
+def _mean_pool_tile_reduce(prod: torch.Tensor, counts: torch.Tensor) -> torch.Tensor:
+    """fp32 round-trip mean (torch-spyre#2619) of every 64-row tile of the body: ``[tiles, H]``."""
+    tiles = prod.view(-1, _TILE_ROWS, prod.shape[-1])
+    return (tiles.to(torch.float32).sum(dim=1) / counts).to(prod.dtype)
 
 
-compile_guard.watch(_mean_pool_row_mask_mul, "mean-pool rectangle row mask")
-compile_guard.watch(_mean_pool_grid_reduce, "mean-pool rectangle fp32 sum")
-
-
-@dataclass
-class SpyrePoolingCursor(PoolingCursor):
-    """``PoolingCursor`` plus the rectangle extent; set only on a rectangular MEAN step."""
-
-    spyre_grid_extent: int | None = None
+compile_guard.watch(_mean_pool_row_mask_mul, "mean-pool row mask")
+compile_guard.watch(_mean_pool_tile_reduce, "mean-pool tile fp32 sum")
+_TILE_ROWS = 64
 
 
 class SpyreMeanPool(MeanPool):
-    """MEAN per rectangle lane on device; one packed D2H and the upstream reduce otherwise.
+    """MEAN per 64-row tile on device, combined per request on the host.
 
-    On the rectangular path the runner leaves ``hidden_states`` as the grid (lane ``i``
-    = sequence ``i``) and hands over a ``SpyrePoolingCursor``, so each lane reduces in
-    place. The sum is torch-spyre#2619's fp16->fp32->sum->fp16 round trip inside one
-    graph: a raw device fp32 sum is unsafe to move or cast (torch-spyre#2971), and an
-    fp16-accumulator matmul loses precision over a deep reduction.
-
-    Off the rectangular path (ragged steps, mixed-task batches) there is no grid, so
-    the buffer goes to the host for ``MeanPool``.
+    On an encoder step every request starts on a tile boundary of the body, so the device
+    reduces each tile over its valid rows and only ``[tiles, H]`` comes back; the host
+    weights each request's tile means by their valid rows. Without a layout (a profile run)
+    the packed body goes to the host for the upstream reduce.
     """
 
     def __init__(self, defer_trim: bool = False) -> None:
@@ -284,40 +265,39 @@ class SpyreMeanPool(MeanPool):
         cursor = pooling_metadata.get_pooling_cursor()
         prompt_lens = cursor.prompt_lens_cpu.to(torch.int64)
         num_seqs = prompt_lens.numel()
-        row_idx, n_rows = pad_row_count_to_bucket(torch.arange(num_seqs, dtype=torch.int64))
-        extent = getattr(cursor, "spyre_grid_extent", None)
+        row_idx, _ = pad_row_count_to_bucket(torch.arange(num_seqs, dtype=torch.int64))
+        layout = getattr(cursor, "spyre_tile_layout", None)
+        if layout is not None and num_seqs and hidden_states.device.type == "spyre":
+            pooled = self._tile_mean(hidden_states, layout)
+            return pooled[row_idx] if self.defer_trim else pooled
+        # Upstream MeanPool assumes hidden_states.shape[0] == sum(prompt_lens).
+        hidden_states = convert(hidden_states, "cpu")
+        total = int(prompt_lens.sum().item()) if num_seqs else 0
+        if hidden_states.shape[0] > total:
+            hidden_states = hidden_states[:total]
+        pooled = super().forward(hidden_states, pooling_metadata)
+        # Pad on the host too, so a device head still sees only bucket widths.
+        return pooled[row_idx] if self.defer_trim and num_seqs else pooled
 
-        if hidden_states.device.type != "spyre" or extent is None:
-            # Upstream MeanPool assumes hidden_states.shape[0] == sum(prompt_lens). Crop
-            # the trailing encoder pad after the D2H; on device it would be a
-            # real-length gather, specialized per prompt length.
-            hidden_states = convert(hidden_states, "cpu")
-            total = int(prompt_lens.sum().item()) if num_seqs else 0
-            if hidden_states.shape[0] > total:
-                hidden_states = hidden_states[:total]
-            pooled = super().forward(hidden_states, pooling_metadata)
-            # Pad on the host too, so a device head still sees only bucket widths.
-            return pooled[row_idx] if self.defer_trim and num_seqs else pooled
-
+    @staticmethod
+    def _tile_mean(hidden_states: torch.Tensor, layout) -> torch.Tensor:
+        rows = hidden_states.shape[0]
+        n_tiles = rows // _TILE_ROWS
+        valid = torch.zeros(rows, dtype=torch.bool)
+        for start, n in zip(layout.starts, layout.query_lens):
+            valid[start : start + n] = True
+        per_tile = valid.view(n_tiles, _TILE_ROWS).sum(dim=1)
         device = hidden_states.device
-        lanes = hidden_states.shape[0] // extent
-        # A non-power-of-two grid can be narrower than the bucket; lanes past the real
-        # count are dropped by the trim either way.
-        bucket_lens = prompt_lens[row_idx][:lanes]
-        lane_lens = torch.zeros(lanes, dtype=torch.int64)
-        lane_lens[:num_seqs] = prompt_lens
-        cols = torch.arange(extent, dtype=torch.int64)
-        row_mask = (cols.unsqueeze(0) < lane_lens.unsqueeze(1)).reshape(-1, 1)
-        mask = convert(row_mask.to(torch.float16), device)
-        # clamp(min=1) makes a zero-length segment pool to 0 rather than upstream's
-        # NaN (0/0); fine since pooling requests always have at least one token.
-        lens = convert(bucket_lens.clamp(min=1).to(torch.float32).unsqueeze(1), device)
-
+        mask = convert(valid.to(hidden_states.dtype).unsqueeze(1), device)
+        counts = convert(per_tile.clamp(min=1).to(torch.float32).unsqueeze(1), device)
         prod = _mean_pool_row_mask_mul(hidden_states, mask).clone()
-        pooled = _mean_pool_grid_reduce(prod, lens, extent)
-        if self.defer_trim:
-            return pooled
-        return pooled[:n_rows] if pooled.shape[0] != n_rows else pooled
+        means = convert(_mean_pool_tile_reduce(prod, counts), "cpu").to(torch.float32)
+        weighted = means * per_tile.to(torch.float32).unsqueeze(1)
+        pooled = [
+            weighted[start // _TILE_ROWS : (start + n - 1) // _TILE_ROWS + 1].sum(dim=0) / n
+            for start, n in zip(layout.starts, layout.query_lens)
+        ]
+        return torch.stack(pooled).to(hidden_states.dtype)
 
 
 class SpyreSequencePooler(SequencePooler):
@@ -357,8 +337,7 @@ class SpyreDispatchPooler(DispatchPooler):
 
     Safe because CLS and LAST address valid rows through cursor indices (CLS uses
     ``first_token_indices_gpu``; LAST derives indices from CPU counts), while MEAN
-    masks each grid lane to its real length or crops to the real prefix on the
-    host. None reads trailing padding.
+    crops to the real prefix on the host. None reads trailing padding.
 
     Only the single-task-group case is handled. With several groups each one
     starts at a nonzero token offset and upstream rebases the cursor's row
@@ -823,8 +802,7 @@ def configure_pooling_for_spyre(
 ) -> bool:
     """Patch CLS/LAST/MEAN/token AllPool. True if hidden states stay on Spyre.
 
-    CLS/LAST gather on device. MEAN reduces each rectangle lane on device and
-    falls back to a host reduce off the rectangular path -- see ``SpyreMeanPool``.
+    CLS/LAST gather on device. MEAN reduces on the host -- see ``SpyreMeanPool``.
     Classifier / reranker heads are downcast to fp16 (no native fp32 matmul,
     torch-spyre#1794). False if the pooling method is unknown.
 

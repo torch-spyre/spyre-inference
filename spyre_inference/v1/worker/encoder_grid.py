@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Host-side encoder step helpers: the rectangular path's dense grid, and dispatch stats."""
+"""Host-side encoder step helpers: laying a step out in its body, and dispatch stats."""
 
 from __future__ import annotations
 
@@ -24,19 +24,10 @@ from vllm.logger import init_logger
 
 from spyre_inference.custom_ops.utils import convert
 from spyre_inference.v1.pool.spyre_pooler import select_rows
-from spyre_inference.v1.worker.spyre_shape_bucketer import (
-    encoder_grid_source_rows,
-    expand_packed_to_encoder_grid,
-)
+from spyre_inference.v1.worker.spyre_shape_bucketer import EncoderRows, expand_packed_to_rows
 
 if TYPE_CHECKING:
     from vllm.config import ModelConfig
-
-    # Not imported at runtime: spyre_encoder_attn is imported lazily.
-    from spyre_inference.v1.attention.backends.spyre_encoder_attn import (
-        EncoderGroupPlan,
-        EncoderRectPlan,
-    )
 
 logger = init_logger(__name__)
 
@@ -47,106 +38,86 @@ def encoder_pad_token_id(model_config: ModelConfig) -> int:
     return int(pad) if isinstance(pad, int) else 0
 
 
-def expand_body_to_grid(
+def expand_body_to_rows(
     input_ids: torch.Tensor | None,
     inputs_embeds: torch.Tensor | None,
     positions: torch.Tensor,
-    grid: tuple[int, int, list[int]],
+    layout: EncoderRows,
     *,
     pad_token_id: int,
     position_offset: int,
 ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor]:
-    """``(input_ids, inputs_embeds, positions)`` for the ``(extent, width, query_lens)`` grid.
+    """``(input_ids, inputs_embeds, positions)`` laid out as ``layout``, every request on a
+    tile boundary.
 
     The `input_ids` path packs only integer tensors (tens of KB), avoiding a per-layer
     activation gather. Multimodal pooling with only `inputs_embeds` instead gathers the
-    embeddings into the grid on the device, with an index built on the host, so they
+    embeddings into the layout on the device, with an index built on the host, so they
     never round-trip through the host. Each result is on its input's device.
     """
-    extent, width, query_lens = grid
-    num_tokens = sum(query_lens)
+    num_tokens = layout.num_tokens
 
     if input_ids is not None:
-        ids, pos = expand_packed_to_encoder_grid(
+        ids, pos = expand_packed_to_rows(
             input_ids[:num_tokens].cpu(),
             positions[:num_tokens].cpu(),
-            query_lens,
-            width,
-            extent,
+            layout,
             pad_token_id=pad_token_id,
             position_offset=position_offset,
         )
-        assert ids.shape[0] == width * extent, (ids.shape[0], width * extent)
         return convert(ids, input_ids.device), inputs_embeds, convert(pos, positions.device)
 
     # A multimodal pooling model (e.g. CLIP) preprocesses straight to embeddings; expand
     # those instead of ids. Positions still need the same padding, so reuse that helper
     # with dummy ids (discarded).
     assert inputs_embeds is not None, "upstream must supply ids or embeds"
-    _, pos = expand_packed_to_encoder_grid(
+    _, pos = expand_packed_to_rows(
         torch.zeros(num_tokens, dtype=torch.int64),
         positions[:num_tokens].cpu(),
-        query_lens,
-        width,
-        extent,
+        layout,
         position_offset=position_offset,
     )
     # Gathered from the whole body buffer, not a `[:num_tokens]` slice: the gather
     # specialises on its source's row count, which then stays fixed.
-    grid_embeds = select_rows(
-        inputs_embeds,
-        torch.tensor(encoder_grid_source_rows(query_lens, width, extent), dtype=torch.int64),
-    )
-    assert grid_embeds.shape[0] == width * extent, (grid_embeds.shape[0], width * extent)
+    grid_embeds = select_rows(inputs_embeds, torch.tensor(layout.source_rows(), dtype=torch.int64))
+    assert grid_embeds.shape[0] == layout.rows, (grid_embeds.shape[0], layout.rows)
     return None, grid_embeds, convert(pos, positions.device)
 
 
-# Steps between encoder dispatch-ratio log lines.
+# Steps between encoder occupancy log lines.
 _ENCODER_DISPATCH_LOG_EVERY = 200
 
 
 @dataclass
 class EncoderDispatchStats:
-    """Path counts and body occupancy of the encoder steps, logged periodically.
+    """Body occupancy of the encoder steps, logged periodically.
 
     The counters live in the worker process, so a log line is the only way they reach
-    whoever is running a benchmark. Occupancy is the number worth watching: each step
-    pads to one body, so a step that is narrow or short pays for rows of that body it
-    does not use. That is the cost the rectangular path trades away per-layer data
-    movement for.
+    whoever is running a benchmark. Each step pads to one body, and each request to whole
+    tiles, so a narrow or short step pays for rows it does not use.
     """
 
-    rect_steps: int = 0
-    ragged_steps: int = 0
+    steps: int = 0
     real_tokens: int = 0
+    tile_rows: int = 0
     body_rows: int = 0
     seqs: int = 0
 
-    def record(self, plan: EncoderRectPlan | list[EncoderGroupPlan] | None, rows: int) -> None:
-        if plan is None:
-            return
-        if isinstance(plan, list):
-            self.ragged_steps += 1
-            query_lens = [length for group in plan for length in group.query_lens]
-            num_seqs = sum(group.group for group in plan)
-        else:
-            self.rect_steps += 1
-            query_lens = plan.query_lens
-            num_seqs = len(plan.query_lens)
-        self.real_tokens += sum(query_lens)
-        self.body_rows += rows
-        self.seqs += num_seqs
-        steps = self.rect_steps + self.ragged_steps
-        if steps % _ENCODER_DISPATCH_LOG_EVERY:
+    def record(self, layout: EncoderRows) -> None:
+        self.steps += 1
+        self.real_tokens += layout.num_tokens
+        self.tile_rows += sum(end - start for start, end in zip(layout.starts, layout.span_ends()))
+        self.body_rows += layout.rows
+        self.seqs += len(layout.query_lens)
+        if self.steps % _ENCODER_DISPATCH_LOG_EVERY:
             return
         logger.info(
-            "Encoder dispatch over %d steps: %d fast, %d slow; mean %.2f seqs/step; "
-            "body occupancy %.1f%% (%d real tokens in %d rows).",
-            steps,
-            self.rect_steps,
-            self.ragged_steps,
-            self.seqs / steps,
+            "Encoder steps: %d; mean %.2f seqs/step; body occupancy %.1f%% (%d real tokens, "
+            "%d in whole tiles, %d body rows).",
+            self.steps,
+            self.seqs / self.steps,
             100.0 * self.real_tokens / max(1, self.body_rows),
             self.real_tokens,
+            self.tile_rows,
             self.body_rows,
         )

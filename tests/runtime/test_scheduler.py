@@ -552,3 +552,26 @@ def test_vision_slicing_is_off_for_an_eager_tower_or_a_one_step_k(slicing_config
     slicing_config.compilation_config.mode = CompilationMode.STOCK_TORCH_COMPILE
     monkeypatch.setattr(envs, "SPYRE_VISION_BLOCKS_PER_STEP", 24, raising=False)
     assert vision_slicing(slicing_config) is None
+
+
+def test_block_slot_cap_admits_only_what_fits_on_tile_boundaries():
+    """A 65-token request takes two 64-row tiles on block slots: three fit the 256-token
+    budget upstream counts, but not a 256-row body with every request on a tile boundary,
+    so the step admits two and leaves the cap as it was."""
+    scheduler = _scheduler()
+    scheduler.encoder_bodies = (256,)
+    cap = scheduler.max_num_active_reqs
+    for i in range(3):
+        scheduler.add_request(
+            Request(
+                request_id=f"r{i}",
+                prompt_token_ids=list(range(65)),
+                sampling_params=SamplingParams(max_tokens=1),
+                pooling_params=None,
+            )
+        )
+
+    scheduled = scheduler.schedule().num_scheduled_tokens
+
+    assert sorted(scheduled.values()) == [65, 65]
+    assert scheduler.max_num_active_reqs == cap

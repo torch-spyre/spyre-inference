@@ -110,8 +110,7 @@ class _SpyreModelLoaderWrapper:
         resolve_kv_scales(model, vllm_config.compilation_config.static_forward_context)
         move_model_to_spyre(model, runner.spyre_device)
 
-        # CLS/LAST gather on Spyre. MEAN reduces each rectangle lane on Spyre and
-        # falls back to the host elsewhere. FP32 linear heads stay on CPU.
+        # CLS/LAST gather on Spyre, MEAN reduces on the host. FP32 linear heads stay on CPU.
         runner.pooling_on_spyre = model_config.runner_type == "pooling" and (
             configure_pooling_for_spyre(model, runner.spyre_device, encoder_len_ladder(vllm_config))
         )

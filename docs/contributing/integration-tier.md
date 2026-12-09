@@ -33,8 +33,8 @@ Tag a row with `marks=pytest.mark.e2e_smoke` (or a whole function with
 
 - **Names a distinct path.** The entry covers a Spyre-specific path: a kernel, lowering,
   layout, cache, padding pass or parallel mode. No current `e2e_smoke` entry covers the same
-  path. "Another model" is not a path; "the `head_size=32` opaque encoder-attention
-  fallback" is.
+  path. "Another model" is not a path; "the encoder's 32-tile
+  block-slot groups" is.
 - **Not already covered more cheaply.** If a unit-level or model-level test already in the
   tier (`tests/custom_ops/`, `tests/models/`, `tests/attention/` via `attention_smoke`)
   reaches that path on card, don't admit it. For example, the compiled Pixtral graphs are

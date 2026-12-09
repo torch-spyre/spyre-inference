@@ -1973,8 +1973,10 @@ def test_prefill_page_group_matches_one_page_per_update(monkeypatch, page_group,
         (17, 4, 256, 1),
         (18, 8, 128, 2),
         (256, 4, 256, 8),
-        (256, 16, 128, 1),
-        (256, 32, 128, 1),
+        (256, 16, 128, 4),
+        (256, 32, 128, 4),
+        (16, 32, 128, 1),
+        (34, 32, 128, 1),
         (256, 4, 512, 1),
     ],
 )
@@ -1991,7 +1993,7 @@ def test_prefill_page_group_divides_every_block_count():
 
 @pytest.mark.parametrize(
     "granularity, num_heads, head_size, expected",
-    [(8, 8, 128, 8), (1, 8, 128, 1), (8, 16, 128, 1)],
+    [(8, 8, 128, 8), (1, 8, 128, 1), (8, 16, 128, 4), (2, 32, 128, 1), (8, 4, 512, 1)],
 )
 def test_prefill_page_group_for_range_divides_the_granularity(
     granularity, num_heads, head_size, expected
@@ -2006,8 +2008,8 @@ def test_prefill_page_group_must_divide_num_blocks():
         page_attn_prefill_kernel(**_prefill_case(6, 4, 0.0))
 
 
-def test_prefill_page_group_keeps_the_group_as_a_batch_axis(monkeypatch):
-    """No traced tensor merges the group into the token axis; one K/V gather per group."""
+def test_prefill_page_group_lays_the_pages_along_the_key_axis(monkeypatch):
+    """A group is one score tile over all of its keys, from one K/V gather."""
     from torch.fx.experimental.proxy_tensor import make_fx
 
     use_python_for_each_tile(monkeypatch)
@@ -2021,10 +2023,12 @@ def test_prefill_page_group_keeps_the_group_as_a_batch_axis(monkeypatch):
     )
 
     merged = page_group * block_size
-    for node in traced.graph.nodes:
-        value = node.meta.get("val")
-        if isinstance(value, torch.Tensor):
-            assert merged not in tuple(value.shape), f"{node.format_node()} merged the group axis"
+    shapes = [
+        n.meta["val"].shape
+        for n in traced.graph.nodes
+        if isinstance(n.meta.get("val"), torch.Tensor)
+    ]
+    assert any(s[-1] == merged for s in shapes), "no score tile spans the group's keys"
     gathers = [n for n in traced.graph.nodes if "index_select" in str(n.target)]
     assert len(gathers) == 2 * (num_blocks // page_group) + 1
 

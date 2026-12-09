@@ -31,6 +31,7 @@ from spyre_inference.v1.pool.spyre_pooler import SpyreCLSPool, SpyreLastPool
 from spyre_inference.v1.worker.spyre.model_wrapper import _SpyreModelWrapper
 from spyre_inference.v1.worker.spyre.pool import pooling_runner
 from spyre_inference.v1.worker.spyre.pool.pooling_runner import SpyrePoolingRunner
+from spyre_inference.v1.worker.spyre_shape_bucketer import EncoderRows
 
 _HIDDEN = 4
 
@@ -43,7 +44,7 @@ class _Head(nn.Module):
 
 
 def _runner(
-    pooling: nn.Module, grid: tuple[int, int, list[int]] | None, device: str = "cpu"
+    pooling: nn.Module, layout: EncoderRows | None, device: str = "cpu"
 ) -> SpyrePoolingRunner:
     """The pooler path on ``device``: "cpu" checks the row logic without a card."""
     runner = SpyrePoolingRunner.__new__(SpyrePoolingRunner)
@@ -52,7 +53,7 @@ def _runner(
     runner.max_num_reqs = 8
     runner.pooling_on_spyre = True
     runner.spyre_device = torch.device(device)
-    plan = types.SimpleNamespace(grid=grid) if grid is not None else None
+    plan = types.SimpleNamespace(layout=layout) if layout is not None else None
     runner.encoder_plan_source = lambda: plan  # ty: ignore[invalid-assignment]
     runner.late_interaction_runner = LateInteractionRunner()
     runner.prompt_token_ids = {}
@@ -84,20 +85,19 @@ def _with_state(runner: SpyrePoolingRunner) -> SpyrePoolingRunner:
     return runner
 
 
-def test_grid_cls_reads_each_lanes_first_row() -> None:
-    extent, query_lens = 8, [3, 1, 2]
-    grid = (extent, 3, query_lens)
-    runner = _with_state(_runner(SpyreCLSPool(), grid))
+def test_tile_cls_reads_each_requests_start_row() -> None:
+    query_lens = [3, 1, 2]
+    runner = _with_state(_runner(SpyreCLSPool(), EncoderRows.tiles(query_lens, 192)))
     batch, req_states = _batch(runner, query_lens)
-    hidden = torch.arange(3 * extent, dtype=torch.float32).unsqueeze(1).expand(-1, _HIDDEN)
+    hidden = torch.arange(192, dtype=torch.float32).unsqueeze(1).expand(-1, _HIDDEN)
 
     pooled, finished = runner.pool(hidden, batch, req_states)
 
     assert finished == [True, True, True]
-    assert torch.stack(list(pooled))[:, 0].tolist() == [0, 8, 16]
+    assert torch.stack(list(pooled))[:, 0].tolist() == [0, 64, 128]
 
 
-def test_ragged_cls_reads_packed_rows() -> None:
+def test_without_a_layout_cls_reads_packed_rows() -> None:
     query_lens = [3, 1, 2]
     runner = _with_state(_runner(SpyreCLSPool(), None))
     batch, req_states = _batch(runner, query_lens)
@@ -108,18 +108,16 @@ def test_ragged_cls_reads_packed_rows() -> None:
     assert torch.stack(list(pooled))[:, 0].tolist() == [0, 3, 4]
 
 
-def test_grid_last_unpads_before_pooling() -> None:
-    """LAST can't read the grid, so the grid is re-compacted to packed order first."""
-    extent, query_lens = 8, [3, 1, 2]
-    grid = (extent, 3, query_lens)
-    runner = _with_state(_runner(SpyreLastPool(), grid))
+def test_tile_last_unpads_before_pooling() -> None:
+    """LAST reads packed rows, so the tile layout is re-compacted to packed order first."""
+    query_lens = [3, 1, 2]
+    runner = _with_state(_runner(SpyreLastPool(), EncoderRows.tiles(query_lens, 192)))
     batch, req_states = _batch(runner, query_lens)
-    hidden = torch.arange(3 * extent, dtype=torch.float32).unsqueeze(1).expand(-1, _HIDDEN)
+    hidden = torch.arange(192, dtype=torch.float32).unsqueeze(1).expand(-1, _HIDDEN)
 
     pooled, _ = runner.pool(hidden, batch, req_states)
 
-    # Last real row of each lane: 2, 8, 17.
-    assert torch.stack(list(pooled))[:, 0].tolist() == [2, 8, 17]
+    assert torch.stack(list(pooled))[:, 0].tolist() == [2, 64, 129]
 
 
 def test_finished_mask_comes_from_the_cursor() -> None:
@@ -133,21 +131,21 @@ def test_finished_mask_comes_from_the_cursor() -> None:
     assert finished == [True, False]
 
 
-def test_host_pooling_unpads_the_grid_then_defers_to_upstream(monkeypatch) -> None:
+def test_host_pooling_unpads_the_tiles_then_defers_to_upstream(monkeypatch) -> None:
     """FP32 heads pool on the host through upstream's own pool()."""
-    extent, query_lens = 4, [2, 1]
-    runner = _with_state(_runner(SpyreCLSPool(), (extent, 2, query_lens)))
+    query_lens = [2, 1]
+    runner = _with_state(_runner(SpyreCLSPool(), EncoderRows.tiles(query_lens, 128)))
     runner.pooling_on_spyre = False
     seen = []
     monkeypatch.setattr(
         "vllm.v1.worker.gpu.pool.pooling_runner.PoolingRunner.pool",
         lambda self, hidden, batch, req_states: seen.append(hidden) or ("out", [True]),
     )
-    hidden = torch.arange(2 * extent, dtype=torch.float32).unsqueeze(1)
+    hidden = torch.arange(128, dtype=torch.float32).unsqueeze(1)
 
     assert runner.pool(hidden, *_batch(runner, query_lens)) == ("out", [True])
-    # Packed rows 0, 1 (lane 0) and 4 (lane 1), padded to the grid's row count.
-    assert seen[0][:3, 0].tolist() == [0, 1, 4]
+    # Rows 0, 1 (request 0) and 64 (request 1), packed first.
+    assert seen[0][:3, 0].tolist() == [0, 1, 64]
 
 
 def test_supported_tasks_see_through_the_wrapper(monkeypatch) -> None:
@@ -220,21 +218,20 @@ def test_dummy_run_on_the_host_defers_to_upstream(monkeypatch) -> None:
 
 
 @pytest.mark.spyre_device
-def test_grid_cls_on_spyre_matches_the_host() -> None:
-    """The device path: a CPU body is moved to Spyre, then CLS reads the grid there."""
+def test_tile_cls_on_spyre_matches_the_host() -> None:
+    """The device path: a CPU body is moved to Spyre, then CLS reads the start rows there."""
     if not spyre_available():
         pytest.skip("Spyre device not available")
-    extent, query_lens = 8, [3, 1, 2]
-    grid = (extent, 3, query_lens)
+    query_lens = [3, 1, 2]
     torch.manual_seed(0)
-    hidden = torch.randn(3 * extent, 64, dtype=torch.float16)
-    runner = _with_state(_runner(SpyreCLSPool(), grid, device="spyre"))
+    hidden = torch.randn(192, 64, dtype=torch.float16)
+    runner = _with_state(
+        _runner(SpyreCLSPool(), EncoderRows.tiles(query_lens, 192), device="spyre")
+    )
     batch, req_states = _batch(runner, query_lens)
 
     pooled, finished = runner.pool(hidden, batch, req_states)
 
     assert finished == [True, True, True]
     assert all(t.device.type == "spyre" for t in pooled)
-    torch.testing.assert_close(
-        torch.stack([t.cpu() for t in pooled]), hidden[[0, extent, 2 * extent]]
-    )
+    torch.testing.assert_close(torch.stack([t.cpu() for t in pooled]), hidden[[0, 64, 128]])

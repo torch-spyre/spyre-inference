@@ -15,9 +15,9 @@
 """MRV2: encoder-only model state (vllm/v1/worker/gpu/model_states/encoder_only.py:
 EncoderOnlyModelState).
 
-Dispatches through an EncoderPlan (rectangular grid vs. ragged rows)
-instead of upstream's non-causal metadata path directly. Plan selection and
-grid expansion are shared functions (spyre_encoder_attn.py, encoder_grid.py).
+Plans every step's encoder attention (``plan_encoder_step``) and lays the packed batch out
+in the step's body with each request on a 64-row tile boundary (``EncoderRows``), the layout
+the attention kernels and the poolers read.
 
 MRV2 calls prepare_attn before prepare_inputs, so the plan is built first.
 """
@@ -29,7 +29,7 @@ from typing import Any, cast
 import torch
 import torch.nn as nn
 from vllm.config import VllmConfig
-from vllm.config.compilation import CompilationMode, CUDAGraphMode
+from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
@@ -40,20 +40,21 @@ from vllm.v1.worker.utils import AttentionGroup
 
 from spyre_inference.models.roberta import offset_host_positions, roberta_position_delta
 from spyre_inference.v1.attention.backends.spyre_encoder_attn import (
+    encoder_body_shapes,
+    forced_encoder_lens,
+    inline_warmup_kinds,
     plan_encoder_step,
-    publish_encoder_grid,
 )
 from spyre_inference.v1.worker.encoder_grid import (
     EncoderDispatchStats,
     encoder_pad_token_id,
-    expand_body_to_grid,
+    expand_body_to_rows,
 )
 from spyre_inference.v1.worker.spyre.model_states.base import SpyreModelStateMixin
 from spyre_inference.v1.worker.spyre.model_states.encoder_plan import EncoderPlan
 from spyre_inference.v1.worker.spyre_shape_bucketer import (
-    encoder_shape_tables,
-    expand_packed_token_types,
-    group_width_caps,
+    encoder_bodies,
+    expand_token_types_to_rows,
 )
 
 
@@ -69,62 +70,41 @@ class SpyreEncoderOnlyModelState(SpyreModelStateMixin, EncoderOnlyModelState):
         spyre_device: torch.device,
     ) -> None:
         super().__init__(vllm_config, model, encoder_cache, device, spyre_device)
-        tables = encoder_shape_tables(vllm_config)
-        self._rectangles = list(tables.rectangles)
-        # Per body, ascending. A step padded to 2048 must not use the 8192 caps.
-        self._width_caps_by_rows = {
-            body: group_width_caps(groups) for body, groups in tables.tier_groups
+        self._max_model_len = int(self.model_config.max_model_len)
+        self._shapes = {
+            rows: encoder_body_shapes(self._max_model_len, rows)
+            for rows in encoder_bodies(vllm_config)
         }
-        self._bodies = tuple(body for body, _groups in tables.tier_groups)
-        # Grouping only pays off through the compiled kernels.
-        self._batched = vllm_config.compilation_config.mode is CompilationMode.STOCK_TORCH_COMPILE
         # The platform sets float16 for every engine run; the field is typed wider.
         self._mask_dtype = cast(torch.dtype, self.dtype)
         self._position_offset = roberta_position_delta(
             getattr(self.model_config, "hf_config", None)
         )
         self._pad_token_id = encoder_pad_token_id(self.model_config)
-
-        # Warmup only, set through forced_plan(); a forced rectangle wins over ragged.
-        self._forced_rect: tuple[int, int] | None = None
-        self._force_ragged = False
+        # Warmup only, set through forced_plan(): None or a forced_encoder_lens kind.
+        self._forced: str | None = None
 
         self.encoder_plan: EncoderPlan | None = None
-        # profile_run skips prepare_attn, so its batch must not inherit the last grid.
+        # profile_run skips prepare_attn, so its batch must not inherit the last layout.
         self._planned_batch: InputBatch | None = None
         self.dispatch_stats = EncoderDispatchStats()
 
     @contextmanager
-    def forced_plan(
-        self, rect: tuple[int, int] | None = None, ragged: bool = False
-    ) -> Generator[None]:
-        """Warmup only: plan every step inside as ``rect``, a declared ``(extent, width)``
-        rectangle, or as ragged, whatever the dummy batch's own shape."""
-        if rect is not None and rect not in self._rectangles:
-            raise ValueError(f"{rect} is not a declared (extent, width): {self._rectangles}")
-        previous = self._forced_rect, self._force_ragged
-        self._forced_rect, self._force_ragged = rect, ragged
+    def forced_plan(self, *, kind: str = "work") -> Generator[None]:
+        """Warmup only: plan every step inside as ``forced_encoder_lens(kind=kind)``, by
+        default at the most work its body's kernels run, whatever the dummy batch's own
+        shape."""
+        previous, self._forced = self._forced, kind
         try:
             yield
         finally:
-            self._forced_rect, self._force_ragged = previous
+            self._forced = previous
 
-    def _width_caps_for(self, rows: int) -> dict[int, int]:
-        """Caps of the body this step belongs to.
-
-        A rectangle's row count is its body, so that key is exact. A ragged step's
-        row count is the packed token count, which is not itself a body: 192 tokens
-        against a 512-row body still use that body's caps, or same-extent requests
-        stop grouping.
-        """
-        if rows in self._width_caps_by_rows:
-            return self._width_caps_by_rows[rows]
-        for body in self._bodies:
-            if body >= rows:
-                return self._width_caps_by_rows[body]
-        if self._bodies:
-            return self._width_caps_by_rows[self._bodies[-1]]
-        return {}
+    def inline_warmup_kinds(self, rows: int) -> tuple[str, ...]:
+        """The further forced plans a ``rows`` body needs, one per block graph of its inline
+        steps (``inline_warmup_kinds``)."""
+        shapes = self._shapes.get(rows)
+        return () if shapes is None else inline_warmup_kinds(shapes)
 
     def prepare_attn(
         self,
@@ -151,33 +131,30 @@ class SpyreEncoderOnlyModelState(SpyreModelStateMixin, EncoderOnlyModelState):
             model_specific_attn_metadata,
         )
         rows = input_batch.num_tokens_after_padding
-        # The expansion is an identity only over a body exactly the forced size.
-        # That size is the rectangle's own grid, not the largest tier.
-        if self._forced_rect is not None:
-            extent, width = self._forced_rect
-            body = extent * width
-            if rows != body:
-                raise RuntimeError(f"forced {self._forced_rect} needs {body} rows, got {rows}")
-        # A rectangle is its body. A 2048 or 4096 step on an 8K model still has one;
-        # offering the whole ladder would lay a short grid over a longer buffer.
-        rectangles = (
-            []
-            if self._force_ragged
-            else [(length, batch) for length, batch in self._rectangles if length * batch == rows]
-        )
-        attn_plan = plan_encoder_step(
-            attn_metadata.values(),
-            rectangles=rectangles,
-            width_cap_for=self._width_caps_for(rows),
-            device=self.spyre_device,
-            dtype=self._mask_dtype,
-            batched=self._batched,
-            forced_rect=self._forced_rect,
-        )
+        shapes = self._shapes.get(rows)
+        if shapes is None:
+            raise RuntimeError(
+                f"a {rows}-row encoder step is not a declared body {sorted(self._shapes)}"
+            )
+        try:
+            attn_plan = plan_encoder_step(
+                attn_metadata.values(),
+                shapes=shapes,
+                device=self.spyre_device,
+                dtype=self._mask_dtype,
+                forced_lens=forced_encoder_lens(self._max_model_len, rows, kind=self._forced)
+                if self._forced
+                else None,
+            )
+        except ValueError as exc:
+            # TorchSpyreScheduler admits only what fits on tile boundaries.
+            raise RuntimeError(
+                f"encoder step does not fit its body on tile boundaries: {exc}"
+            ) from exc
         plan = None
         if attn_plan is not None:
             plan = EncoderPlan(attn_plan=attn_plan)
-            self.dispatch_stats.record(attn_plan, rows)
+            self.dispatch_stats.record(attn_plan.layout)
         self._set_plan(plan, input_batch)
         return attn_metadata
 
@@ -190,26 +167,23 @@ class SpyreEncoderOnlyModelState(SpyreModelStateMixin, EncoderOnlyModelState):
         embeds = super().prepare_inputs_embeds(scheduled_encoder_inputs, input_batch, req_states)
         if self._planned_batch is not input_batch or self.encoder_plan is None:
             return embeds
-        grid = self.encoder_plan.grid
-        if grid is None:
-            return embeds
-        _, grid_embeds, _ = expand_body_to_grid(
+        _, laid_out, _ = expand_body_to_rows(
             None,
             embeds,
             input_batch.positions,
-            grid,
+            self.encoder_plan.layout,
             pad_token_id=self._pad_token_id,
             position_offset=self._position_offset,
         )
-        assert grid_embeds is not None
+        assert laid_out is not None
         # The gather returns an inference tensor; the blocks were traced on the buffer.
-        embeds.copy_(grid_embeds)
+        embeds.copy_(laid_out)
         return embeds
 
     def prepare_inputs(
         self, input_batch: InputBatch, req_states: RequestState
     ) -> dict[str, torch.Tensor | None]:
-        """Lay the packed body out as the rectangle's grid; offset RoBERTa positions."""
+        """Lay the packed batch out on tile boundaries; offset RoBERTa positions."""
         model_inputs = super().prepare_inputs(input_batch, req_states)
         if self._planned_batch is not input_batch:
             self._set_plan(None, None)
@@ -217,22 +191,24 @@ class SpyreEncoderOnlyModelState(SpyreModelStateMixin, EncoderOnlyModelState):
         if positions is None:
             positions = input_batch.positions
 
-        grid = self.encoder_plan.grid if self.encoder_plan is not None else None
+        layout = self.encoder_plan.layout if self.encoder_plan is not None else None
         # A model that masks multimodal rows after embedding (CLIP, models/clip.py)
         # needs its mask in the same row layout as the embeddings.
         align_token_mask = getattr(self.model, "spyre_align_token_mask", None)
         if align_token_mask is not None:
-            align_token_mask(input_batch.num_tokens if grid is None else sum(grid[2]), grid)
-        if grid is None:
+            align_token_mask(
+                input_batch.num_tokens if layout is None else layout.num_tokens, layout
+            )
+        if layout is None:
             if self._position_offset:
                 model_inputs["positions"] = offset_host_positions(positions, self._position_offset)
             return model_inputs
 
-        ids, _, pos = expand_body_to_grid(
+        ids, _, pos = expand_body_to_rows(
             input_batch.input_ids,
             None,
             positions,
-            grid,
+            layout,
             pad_token_id=self._pad_token_id,
             position_offset=self._position_offset,
         )
@@ -240,13 +216,11 @@ class SpyreEncoderOnlyModelState(SpyreModelStateMixin, EncoderOnlyModelState):
         model_inputs["positions"] = pos
         token_types = model_inputs.get("token_type_ids")
         if token_types is not None:
-            extent, width, query_lens = grid
-            model_inputs["token_type_ids"] = expand_packed_token_types(
-                token_types[: sum(query_lens)].cpu(), query_lens, width, extent
+            model_inputs["token_type_ids"] = expand_token_types_to_rows(
+                token_types[: layout.num_tokens].cpu(), layout
             ).to(token_types.device)
         return model_inputs
 
     def _set_plan(self, plan: EncoderPlan | None, input_batch: InputBatch | None) -> None:
         self.encoder_plan = plan
         self._planned_batch = input_batch
-        publish_encoder_grid(plan.attn_plan if plan is not None else None)

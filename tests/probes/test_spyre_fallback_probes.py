@@ -965,18 +965,6 @@ def test_spyre_in_graph_slice_of_stacked_page_index(spyre_device):
     torch.testing.assert_close(fn(pages, table).cpu(), expected, atol=0, rtol=0)
 
 
-@pytest.mark.skip(
-    reason="faults the card after a large matmul earlier in the process (torch-spyre#6957)"
-)
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "An in-graph row slice of a stacked [num_blocks, KV, 1] int32 table gathers the "
-        "wrong rows -- silently, with no compile error. The [num_blocks, 1] form above "
-        "works, so the head-major kv_index_tables cannot be collapsed into one transfer "
-        "the way its page indices can."
-    ),
-)
 def test_spyre_in_graph_slice_of_stacked_kv_row_index(spyre_device):
     """The same idea at a [KV, 1] entry shape, the 2-D form batched decode gathers with.
 
@@ -1002,16 +990,6 @@ def test_spyre_in_graph_slice_of_stacked_kv_row_index(spyre_device):
     torch.testing.assert_close(fn(pages, table).cpu(), expected, atol=0, rtol=0)
 
 
-@pytest.mark.skip(
-    reason="faults the card after a large matmul earlier in the process (torch-spyre#6957)"
-)
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "torch-spyre#3851: an index that is a row of a 2-D table is followed for its first "
-        "int32 stick only; the entries past it are dropped, silently. Offset 0 fails too."
-    ),
-)
 def test_spyre_scatter_index_row_of_2d_table(spyre_device):
     """index_copy_ with row 0 of a [2, 64] table, the form a [KV, T] head-major write index takes.
 

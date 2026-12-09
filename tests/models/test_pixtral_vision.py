@@ -327,28 +327,18 @@ def test_compiled_pipeline_matches_upstream_on_spyre(tp_group, token_budget):
     assert _cosine(actual, expected) > 0.995
 
 
-def test_compiled_manager_runs_one_call_per_image_on_spyre(tp_group):
-    """Two images through ``SpyreEncoderGraphManager`` at compiled budgets: one budget
-    graph per image, and each output still matches upstream."""
-    if not spyre_available():
-        pytest.skip("Spyre device not available")
-
+def _manager(model, budgets=(), max_model_len=4096, device="cpu"):
     from spyre_inference.v1.worker.spyre_encoder_graph import SpyreEncoderGraphManager
 
-    args = _args()
-    images = _images()
-    model = _spyre_model(args).to("spyre")
-    model.compile_vision_graphs()
-    model.max_tokens_per_item = max(model.vision_item_tokens({"images": images}))
     vllm_config = SimpleNamespace(
         compilation_config=SimpleNamespace(
-            encoder_cudagraph_token_budgets=[],
+            encoder_cudagraph_token_budgets=list(budgets),
             encoder_cudagraph_max_token_budget=5120,
             encoder_cudagraph_max_vision_items_per_batch=0,
             encoder_cudagraph_max_frames_per_batch=None,
         ),
         model_config=SimpleNamespace(
-            max_model_len=4096,
+            max_model_len=max_model_len,
             multimodal_config=SimpleNamespace(
                 get_limit_per_prompt=lambda modality: 0 if modality == "video" else 2,
                 mm_encoder_tp_mode="weights",
@@ -356,7 +346,46 @@ def test_compiled_manager_runs_one_call_per_image_on_spyre(tp_group):
         ),
         parallel_config=SimpleNamespace(tensor_parallel_size=1),
     )
-    manager = SpyreEncoderGraphManager(vllm_config, torch.device("spyre"), torch.float16, model)
+    return SpyreEncoderGraphManager(vllm_config, torch.device(device), torch.float16, model)
+
+
+@pytest.mark.parametrize(
+    ("max_tokens", "max_model_len", "expected"),
+    [
+        # Ministral-3's largest image, 1540 px: 55 x 55 tokens.
+        (3025, 32768, [2048, 3040]),
+        (3025, 2048, [2048]),
+        (1000, 32768, [1008]),
+    ],
+)
+def test_default_budgets_start_at_the_floor(max_tokens, max_model_len, expected):
+    model = _spyre_model(_args(num_layers=1))
+    model.max_tokens_per_item = max_tokens
+    manager = _manager(model, max_model_len=max_model_len)
+    assert manager.token_budgets == expected
+    assert manager.max_batch_size == 1
+
+
+def test_listed_budgets_replace_the_default():
+    model = _spyre_model(_args(num_layers=1))
+    model.max_tokens_per_item = 3025
+    small = [256, 512, 1024]
+    assert _manager(model, (*small, 2048, 3025)).token_budgets == [*small, 2048, 3040]
+    assert _manager(model, (2048, 2560, 3025)).token_budgets == [2048, 2560, 3040]
+
+
+def test_compiled_manager_runs_one_call_per_image_on_spyre(tp_group):
+    """Two images through ``SpyreEncoderGraphManager`` at compiled budgets: one budget
+    graph per image, and each output still matches upstream."""
+    if not spyre_available():
+        pytest.skip("Spyre device not available")
+
+    args = _args()
+    images = _images()
+    model = _spyre_model(args).to("spyre")
+    model.compile_vision_graphs()
+    model.max_tokens_per_item = max(model.vision_item_tokens({"images": images}))
+    manager = _manager(model, device="spyre")
     assert manager.max_batch_size == 1
 
     with torch.inference_mode():

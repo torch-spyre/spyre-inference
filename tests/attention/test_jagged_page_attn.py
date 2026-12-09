@@ -20,6 +20,7 @@ import torch
 from spyre_testing_plugin.pytest_plugin import spyre_available
 
 from spyre_inference.custom_ops.utils import convert, row_outermost_layout
+from spyre_inference.v1.attention.backends.spyre_attn import _upload_index_rows
 from spyre_inference.v1.attention.ops.jagged_decode_attn import jagged_decode_attn_kernel
 from spyre_inference.v1.attention.ops.jagged_tile_attn import jagged_tile_attn_kernel
 from spyre_inference.v1.attention.ops.layout import INT32_ELEMS_PER_STICK
@@ -175,17 +176,16 @@ def build_tables(
             vis = vis & (key_pos > q_abs[..., None] - window)
     masks[:] = np.where(vis, np.float16(0.0), hidden)
     keys_ok[:] = np.where(visible, np.float16(0.0), np.float16(-1))
-    axes = (1, 2) if parallel_entries is not None else 1
-    per_group = page_counts_padded[tile_ids].max(axis=axes)
+    walked = int(page_counts_padded.max(initial=1))
     if parallel_entries is not None:
-        per_group = -(-per_group // max(1, page_capacity // page_ids.shape[1]))
+        walked = -(-walked // max(1, page_capacity // page_ids.shape[1]))
     return (
         torch.from_numpy(q_ids),
         torch.from_numpy(out_ids),
         torch.from_numpy(page_ids),
         torch.from_numpy(masks),
         torch.from_numpy(keys_ok),
-        active_count_table([max(1, int(c)) for c in np.atleast_1d(per_group)]),
+        active_count_table(page_ids.shape[0], walked),
     )
 
 
@@ -276,15 +276,18 @@ def test_unwritten_cache_slots_do_not_poison_the_output():
 
 @pytest.mark.skipif(not spyre_available(), reason="needs a Spyre card")
 @pytest.mark.xfail(
-    reason="the packed row gather does not lower inside a counted loop: "
-    "'counted-loop indirect index rows require adjacent physical sticks' "
-    "(torch_spyre/_inductor/spyre_kernel.py:1098)",
+    reason="a packed call of more than one query-tile trip faults the device "
+    "(ComputeHardwareError) once the outer for_each_tile runs a second trip, so "
+    "the groups cannot share one launch yet; compiles and runs at one trip",
     strict=True,
 )
 @pytest.mark.parametrize("width", [64, 128])
 def test_tile_kernel_on_spyre_reuses_one_graph_across_page_counts(width):
     """One recorded graph per width: only the active_count differs between steps."""
     q, k, v, starts, lengths, pages = packed_case(dtype=torch.float16)
+    # The page gather must stay a strict subset of the cache (torch-spyre#4033).
+    k = torch.cat([k, torch.zeros_like(k)])
+    v = torch.cat([v, torch.zeros_like(v)])
     compiled = torch.compile(jagged_tile_attn_kernel, dynamic=False, fullgraph=True)
     expected = dense_reference(
         q.float(), k.float(), v.float(), starts, lengths, pages, causal=True, window=None, cap=0.0
@@ -306,12 +309,19 @@ def test_tile_kernel_on_spyre_reuses_one_graph_across_page_counts(width):
             torch.device("spyre"),
             device_layout=row_outermost_layout(q.shape, q.dtype),
         )
+        dev = torch.device("spyre")
+        q_ids, out_ids, pages_t, masks, keys_ok, counts = tables
         with torch.no_grad():
             compiled(
-                q.to("spyre"),
-                k.to("spyre"),
-                v.to("spyre"),
-                *(t.to("spyre") for t in tables),
+                convert(q, dev, device_layout=row_outermost_layout(q.shape, q.dtype)),
+                convert(k, dev),
+                convert(v, dev),
+                _upload_index_rows(q_ids, dev),
+                _upload_index_rows(out_ids, dev),
+                convert(pages_t, dev),
+                convert(masks, dev),
+                convert(keys_ok, dev),
+                convert(counts, dev),
                 64**-0.5,
                 out=out,
             )

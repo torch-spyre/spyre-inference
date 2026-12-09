@@ -64,6 +64,7 @@ from spyre_inference.v1.attention.ops.jagged_tile_attn import (
 )
 from spyre_inference.v1.attention.ops.layout import (
     INT32_ELEMS_PER_STICK,
+    group_major_index_layout,
     head_major_kv_layout,
     temporary_chunk_major_page_index_layout,
 )
@@ -378,6 +379,22 @@ _jagged_tile_attn_compiled = torch.compile(jagged_tile_attn_kernel, dynamic=Fals
 _jagged_decode_attn_compiled = torch.compile(
     jagged_decode_attn_kernel, dynamic=False, fullgraph=True
 )
+
+
+def _upload_index_rows(table: torch.Tensor, device: torch.device) -> torch.Tensor:
+    """Upload a ``[groups, width]`` int32 index table with the group axis outermost.
+
+    Viewed as whole int32 sticks for the upload and back to its logical shape after,
+    so the device layout has no axis between the row's outer- and inner-stick axes.
+    """
+    groups, width = table.shape
+    if width % INT32_ELEMS_PER_STICK:
+        return convert(table, device=device)
+    sticks = width // INT32_ELEMS_PER_STICK
+    shape = (groups, sticks, INT32_ELEMS_PER_STICK)
+    return convert(
+        table.reshape(shape), device=device, device_layout=group_major_index_layout(shape)
+    ).reshape(groups, width)
 
 
 def _prefill_page_capacity(
@@ -1746,25 +1763,18 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
                 vis = vis & (key_pos > q_abs[..., None] - window)
         masks[:] = np.where(vis, np.float16(0.0), hidden)
         keys_ok[:] = np.where(visible, np.float16(0.0), np.float16(-1))
-        # The inner walk runs to page_capacity and stops here; pow-2 so every group of a
-        # width lands on the same recorded trip count ladder.
-        per_group = (
-            page_counts_padded[tile_ids].max(axis=(1, 2))
-            if parallel_entries is not None
-            else page_counts_padded[tile_ids].max(axis=1)
-        )
-        counts = (
-            -(-per_group // max(1, page_capacity // page_ids.shape[1]))
-            if parallel_entries is not None
-            else per_group
-        )
+        # One trip count for the whole call (see active_count_table): the most pages
+        # any of its tiles walks. A shorter tile walks the rest as masked pages.
+        walked = int(page_counts_padded.max(initial=1))
+        if parallel_entries is not None:
+            walked = -(-walked // max(1, page_capacity // page_ids.shape[1]))
         return (
             torch.from_numpy(q_ids),
             torch.from_numpy(out_ids),
             torch.from_numpy(page_ids),
             torch.from_numpy(masks),
             torch.from_numpy(keys_ok),
-            active_count_table([max(1, int(c)) for c in np.atleast_1d(counts)]),
+            active_count_table(page_ids.shape[0], walked),
         )
 
     def _prefill_groups(
@@ -2745,18 +2755,18 @@ class SpyreAttentionImpl(AttentionImpl[SpyreAttentionMetadata]):
         return all(g.page_capacity < kv_pages.shape[0] for g in groups)
 
     def _mirror_prefill_group(self, group: PrefillGroup, device: torch.device) -> None:
-        """Upload one group's tables, once per step, shared by every layer."""
+        """Upload one group's tables, once per step, shared by every layer.
+
+        The query and output index rows carry a group-major layout: a counted loop's
+        indirect index must advance through adjacent sticks, and the default tiled
+        layout puts the group axis between the row's stick axes, which then fails to
+        lower inside ``for_each_tile``.
+        """
         if group.query_indices_dev is not None:
             return
-        group.query_indices_dev = convert(group.query_indices_cpu, device=device)
-        group.output_indices_dev = convert(group.output_indices_cpu, device=device)
-        group.page_indices_dev = convert(
-            group.page_indices_cpu,
-            device=device,
-            layout=temporary_chunk_major_page_index_layout(
-                group.page_indices_cpu[..., 0].numel(), 1
-            ),
-        )
+        group.query_indices_dev = _upload_index_rows(group.query_indices_cpu, device)
+        group.output_indices_dev = _upload_index_rows(group.output_indices_cpu, device)
+        group.page_indices_dev = convert(group.page_indices_cpu, device=device)
         group.mask_tiles_dev = convert(group.mask_tiles_cpu, device=device)
         group.key_valid_dev = convert(group.key_valid_cpu, device=device)
         group.active_counts_dev = convert(group.active_counts_cpu, device=device)

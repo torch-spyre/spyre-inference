@@ -33,14 +33,14 @@ def compensated_add(total, error, increment, rescale):
     return updated, (updated - scaled) - delta
 
 
-def active_count_table(counts: list[int]) -> torch.Tensor:
-    """Return the ``[len(counts), 1, ACTIVE_COUNT_STICK]`` fp32 trip counts a packed
-    group's inner walk stops at.
+def active_count_table(rows: int, count: int) -> torch.Tensor:
+    """Return the ``[rows, 1, ACTIVE_COUNT_STICK]`` fp32 trip count the inner walk
+    of a packed call stops at.
 
-    torch-spyre reads an ``active_count`` on the device as one fp32 stick per row, and
-    a nested loop's count is one row of this table.
+    torch-spyre reads a nested loop's ``active_count`` as one fp32 stick per outer
+    trip, and every row must hold the SAME count: a per-trip count faults the device
+    (ComputeHardwareError), as does a count read whole instead of per trip. So one
+    call carries one trip count -- the most pages any of its groups needs -- and a
+    shorter group walks the remainder as fully masked pages.
     """
-    table = torch.zeros(len(counts), 1, ACTIVE_COUNT_STICK, dtype=torch.float32)
-    for i, count in enumerate(counts):
-        table[i].fill_(float(max(1, count)))
-    return table
+    return torch.full((rows, 1, ACTIVE_COUNT_STICK), float(max(1, count)), dtype=torch.float32)

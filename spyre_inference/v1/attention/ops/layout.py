@@ -22,18 +22,33 @@ import torch
 INT32_ELEMS_PER_STICK = 32
 
 
-def slot_major_kv_layout(num_slots: int, num_kv_heads: int, head_size: int, dtype: torch.dtype):
-    """Slot-axis-outermost layout. The default tiled layout spreads the slot index
-    across two device dims, making the indirect store write to the wrong rows
-    (torch-spyre#3705)."""
-    from torch_spyre._C import SpyreTensorLayout, get_device_dtype, get_elem_in_stick
+def group_major_index_layout(shape):
+    """Int32 index layout with every leading axis outside the stick axis.
 
-    eps = get_elem_in_stick(dtype)
-    sticks = (head_size + eps - 1) // eps
+    ``shape`` is ``[*lead, INT32_ELEMS_PER_STICK]``. A counted loop's indirect index
+    rows must advance through adjacent physical sticks, so no trip or batch axis may
+    sit between the row's outer-stick and inner-stick axes
+    (``spyre_kernel.py::_check_indirect_index_step``). The default tiled layout puts
+    one there for a packed group's ``[groups, width]`` query index, which then fails
+    to lower inside ``for_each_tile``.
+    """
+    from torch_spyre._C import SpyreTensorLayout, get_device_dtype
+
+    *lead, width = shape
+    if width != INT32_ELEMS_PER_STICK:
+        raise ValueError(f"index rows must be one whole int32 stick wide, got {width}")
+    strides, acc = [], 1
+    for d in reversed(lead):
+        strides.append(acc)
+        acc *= d
+    strides.reverse()
+    valid_elements = {(i,): d for i, d in enumerate(lead)}
+    valid_elements[(len(lead),)] = 1
     return SpyreTensorLayout(
-        device_size=[num_slots, num_kv_heads, sticks, eps],
-        stride_map=[num_kv_heads * sticks * eps, sticks * eps, eps, 1],
-        device_dtype=get_device_dtype(dtype),
+        [*lead, INT32_ELEMS_PER_STICK],
+        [*strides, 0],
+        get_device_dtype(torch.int32),
+        valid_elements,
     )
 
 
@@ -49,8 +64,9 @@ def temporary_chunk_major_page_index_layout(num_chunks: int, entries_per_chunk: 
 
     return SpyreTensorLayout(
         [num_chunks, 1, entries_per_chunk, INT32_ELEMS_PER_STICK],
-        [entries_per_chunk, -1, 1, -1],
+        [entries_per_chunk, 0, 1, 0],
         get_device_dtype(torch.int32),
+        {(0,): num_chunks, (2,): entries_per_chunk, (1, 3): 1},
     )
 
 
@@ -77,6 +93,7 @@ def head_major_kv_layout(num_pages: int, block_size: int, head_size: int, dtype:
         device_size=[num_pages, block_size, sticks, eps],
         stride_map=[block_size * head_size, head_size, eps, 1],
         device_dtype=get_device_dtype(dtype),
+        valid_elements={(0,): num_pages, (1,): block_size, (2, 3): head_size},
         element_arrangement=(
             ElementArrangement.QFP8CH
             if dtype == torch.float8_e4m3fn

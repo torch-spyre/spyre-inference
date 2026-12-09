@@ -171,14 +171,14 @@ class PrefillGroup:
     query_indices_cpu: torch.Tensor
     output_indices_cpu: torch.Tensor
     page_indices_cpu: torch.Tensor
-    query_bounds_cpu: torch.Tensor
-    key_offsets_cpu: torch.Tensor
+    mask_tiles_cpu: torch.Tensor
+    key_valid_cpu: torch.Tensor
     active_counts_cpu: torch.Tensor
     query_indices_dev: torch.Tensor | None = None
     output_indices_dev: torch.Tensor | None = None
     page_indices_dev: torch.Tensor | None = None
-    query_bounds_dev: torch.Tensor | None = None
-    key_offsets_dev: torch.Tensor | None = None
+    mask_tiles_dev: torch.Tensor | None = None
+    key_valid_dev: torch.Tensor | None = None
     active_counts_dev: torch.Tensor | None = None
 
 
@@ -1650,8 +1650,8 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
             query_shape = output_shape = (tile_capacity, width)
             tile_ids = np.arange(tile_capacity)[:, None]
             page_slots = np.arange(page_capacity)[None, :]
-            bounds_shape = (*table_shape, 2, width)
-            offsets_shape = (*table_shape, block_size)
+            mask_shape = (*table_shape, width, block_size)
+            valid_shape = (*table_shape, block_size)
         else:
             # Short queries: `entries` slots hold queries x parallel page walks, so one
             # query's pages split across cores and merge once at the end.
@@ -1672,14 +1672,14 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
             page_slots = (
                 np.arange(chunks)[None, :, None] * slots + lane[None, None, :] // queries_per_group
             )
-            bounds_shape = (*table_shape, 2)
-            offsets_shape = (*table_shape, block_size)
+            mask_shape = (*table_shape, block_size)
+            valid_shape = mask_shape
 
         q_ids = np.zeros(query_shape, dtype=np.int32)
         out_ids = np.zeros(output_shape, dtype=np.int32)
         page_ids = np.zeros((*table_shape, INT32_ELEMS_PER_STICK), dtype=np.int32)
-        q_bounds = np.full(bounds_shape, -1, dtype=np.float16)
-        k_offsets = np.full(offsets_shape, -1, dtype=np.float16)
+        masks = np.zeros(mask_shape, dtype=np.float16)
+        keys_ok = np.full(valid_shape, -1, dtype=np.float16)
 
         # A lane with no live query reads the group's first row and writes the scratch
         # row the staging buffer reserves, so no real row is written twice.
@@ -1717,37 +1717,35 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
             raise ValueError("active block_table entries must be nonnegative")
         page_ids[:] = np.where(active, physical, 0)[..., None]
 
-        relative = q_pos[tile_ids] - logical * block_size
-        if parallel_entries is None:
-            relative = relative[..., None] + q_lanes
-            live = active[..., None] & (q_lanes < q_count[tile_ids][..., None])
-            upper = (
-                np.clip(relative, -1, block_size - 1).astype(np.float16)
-                if causal
-                else np.float16(block_size - 1)
-            )
-            q_bounds[..., 0, :] = np.where(live, upper, np.float16(-1))
-            if window is not None:
-                lower = np.clip(relative - window, -1, block_size - 1).astype(np.float16)
-                q_bounds[..., 1, :] = np.where(live, lower, np.float16(-1))
-        else:
-            upper = (
-                np.clip(relative, -1, block_size - 1).astype(np.float16)
-                if causal
-                else np.float16(block_size - 1)
-            )
-            q_bounds[..., 0] = np.where(active, upper, np.float16(-1))
-            if window is not None:
-                lower = np.clip(relative - window, -1, block_size - 1).astype(np.float16)
-                q_bounds[..., 1] = np.where(active, lower, np.float16(-1))
-
+        # The visibility grid, materialized: an additive 0 where a key is visible and
+        # the dtype's min where it is not. A compact per-axis bound compare would be
+        # far cheaper to build, but two vectors on different stick axes no longer lower
+        # into one compare, so the grid is built here as main's per-seq kernel does.
         k_lanes = np.arange(block_size)
         written = lengths[tile_seqs[tile_ids]] - logical * block_size
-        k_offsets[:] = np.where(
-            active[..., None] & (k_lanes < written[..., None]),
-            k_lanes.astype(np.float16),
-            np.float16(-1),
-        )
+        hidden = np.float16(np.finfo(np.float16).min)
+        key_pos = logical[..., None] * block_size + k_lanes
+        # A slot the sequence never wrote can hold anything, NaN included, so it is
+        # masked rather than merely zero-weighted.
+        visible = active[..., None] & (k_lanes < written[..., None])
+        if parallel_entries is None:
+            q_abs = q_pos[tile_ids][..., None] + q_lanes
+            live = active[..., None] & (q_lanes < q_count[tile_ids][..., None])
+            # [tiles, pages, width, block]
+            vis = visible[..., None, :] & live[..., :, None]
+            if causal:
+                vis &= key_pos[..., None, :] <= q_abs[..., :, None]
+            if window is not None:
+                vis &= key_pos[..., None, :] > q_abs[..., :, None] - window
+        else:
+            q_abs = q_pos[tile_ids]
+            vis = visible
+            if causal:
+                vis = vis & (key_pos <= q_abs[..., None])
+            if window is not None:
+                vis = vis & (key_pos > q_abs[..., None] - window)
+        masks[:] = np.where(vis, np.float16(0.0), hidden)
+        keys_ok[:] = np.where(visible, np.float16(0.0), np.float16(-1))
         # The inner walk runs to page_capacity and stops here; pow-2 so every group of a
         # width lands on the same recorded trip count ladder.
         per_group = (
@@ -1756,7 +1754,7 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
             else page_counts_padded[tile_ids].max(axis=1)
         )
         counts = (
-            per_group // max(1, page_capacity // page_ids.shape[1])
+            -(-per_group // max(1, page_capacity // page_ids.shape[1]))
             if parallel_entries is not None
             else per_group
         )
@@ -1764,8 +1762,8 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
             torch.from_numpy(q_ids),
             torch.from_numpy(out_ids),
             torch.from_numpy(page_ids),
-            torch.from_numpy(q_bounds),
-            torch.from_numpy(k_offsets),
+            torch.from_numpy(masks),
+            torch.from_numpy(keys_ok),
             active_count_table([max(1, int(c)) for c in np.atleast_1d(counts)]),
         )
 
@@ -1837,8 +1835,8 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
                     query_indices_cpu=fields[0],
                     output_indices_cpu=fields[1],
                     page_indices_cpu=fields[2],
-                    query_bounds_cpu=fields[3],
-                    key_offsets_cpu=fields[4],
+                    mask_tiles_cpu=fields[3],
+                    key_valid_cpu=fields[4],
                     active_counts_cpu=fields[5],
                 )
             )
@@ -2759,8 +2757,8 @@ class SpyreAttentionImpl(AttentionImpl[SpyreAttentionMetadata]):
                 group.page_indices_cpu[..., 0].numel(), 1
             ),
         )
-        group.query_bounds_dev = convert(group.query_bounds_cpu, device=device)
-        group.key_offsets_dev = convert(group.key_offsets_cpu, device=device)
+        group.mask_tiles_dev = convert(group.mask_tiles_cpu, device=device)
+        group.key_valid_dev = convert(group.key_valid_cpu, device=device)
         group.active_counts_dev = convert(group.active_counts_cpu, device=device)
 
     def _run_grouped_prefill(
@@ -2797,8 +2795,8 @@ class SpyreAttentionImpl(AttentionImpl[SpyreAttentionMetadata]):
                 group.query_indices_dev,
                 group.output_indices_dev,
                 group.page_indices_dev,
-                group.query_bounds_dev,
-                group.key_offsets_dev,
+                group.mask_tiles_dev,
+                group.key_valid_dev,
                 group.active_counts_dev,
                 scale,
                 logits_soft_cap=self.logits_soft_cap,

@@ -19,6 +19,7 @@ import pytest
 import torch
 from spyre_testing_plugin.pytest_plugin import spyre_available
 
+from spyre_inference.custom_ops.utils import convert, row_outermost_layout
 from spyre_inference.v1.attention.ops.jagged_decode_attn import jagged_decode_attn_kernel
 from spyre_inference.v1.attention.ops.jagged_tile_attn import jagged_tile_attn_kernel
 from spyre_inference.v1.attention.ops.layout import INT32_ELEMS_PER_STICK
@@ -96,7 +97,8 @@ def build_tables(
         query_shape = output_shape = (tile_capacity, width)
         tile_ids = np.arange(tile_capacity)[:, None]
         page_slots = np.arange(page_capacity)[None, :]
-        bounds_shape = (*table_shape, 2, width)
+        mask_shape = (*table_shape, width, block_size)
+        valid_shape = (*table_shape, block_size)
     else:
         slots = max(1, parallel_entries // max(1, real_tiles))
         queries_per_group = max(1, parallel_entries // slots)
@@ -115,13 +117,14 @@ def build_tables(
         page_slots = (
             np.arange(chunks)[None, :, None] * slots + lane[None, None, :] // queries_per_group
         )
-        bounds_shape = (*table_shape, 2)
+        mask_shape = (*table_shape, block_size)
+        valid_shape = mask_shape
 
     q_ids = np.zeros(query_shape, dtype=np.int32)
     out_ids = np.zeros(output_shape, dtype=np.int32)
     page_ids = np.zeros((*table_shape, INT32_ELEMS_PER_STICK), dtype=np.int32)
-    q_bounds = np.full(bounds_shape, -1, dtype=np.float16)
-    k_offsets = np.full((*table_shape, block_size), -1, dtype=np.float16)
+    masks = np.zeros(mask_shape, dtype=np.float16)
+    keys_ok = np.full(valid_shape, -1, dtype=np.float16)
 
     fallback_row = int(q_start[0]) if real_tiles else 0
     q_ids.fill(fallback_row)
@@ -150,37 +153,28 @@ def build_tables(
     physical = pages[tile_seqs[tile_ids], np.where(active, logical, 0)]
     page_ids[:] = np.where(active, physical, 0)[..., None]
 
-    relative = q_pos[tile_ids] - logical * block_size
-    if parallel_entries is None:
-        relative = relative[..., None] + q_lanes
-        live = active[..., None] & (q_lanes < q_count[tile_ids][..., None])
-        upper = (
-            np.clip(relative, -1, block_size - 1).astype(np.float16)
-            if causal
-            else np.float16(block_size - 1)
-        )
-        q_bounds[..., 0, :] = np.where(live, upper, np.float16(-1))
-        if window:
-            lower = np.clip(relative - window, -1, block_size - 1).astype(np.float16)
-            q_bounds[..., 1, :] = np.where(live, lower, np.float16(-1))
-    else:
-        upper = (
-            np.clip(relative, -1, block_size - 1).astype(np.float16)
-            if causal
-            else np.float16(block_size - 1)
-        )
-        q_bounds[..., 0] = np.where(active, upper, np.float16(-1))
-        if window:
-            lower = np.clip(relative - window, -1, block_size - 1).astype(np.float16)
-            q_bounds[..., 1] = np.where(active, lower, np.float16(-1))
-
     k_lanes = np.arange(block_size)
     written = lengths[tile_seqs[tile_ids]] - logical * block_size
-    k_offsets[:] = np.where(
-        active[..., None] & (k_lanes < written[..., None]),
-        k_lanes.astype(np.float16),
-        np.float16(-1),
-    )
+    hidden = np.float16(np.finfo(np.float16).min)
+    key_pos = logical[..., None] * block_size + k_lanes
+    visible = active[..., None] & (k_lanes < written[..., None])
+    if parallel_entries is None:
+        q_abs = q_pos[tile_ids][..., None] + q_lanes
+        live = active[..., None] & (q_lanes < q_count[tile_ids][..., None])
+        vis = visible[..., None, :] & live[..., :, None]
+        if causal:
+            vis &= key_pos[..., None, :] <= q_abs[..., :, None]
+        if window:
+            vis &= key_pos[..., None, :] > q_abs[..., :, None] - window
+    else:
+        q_abs = q_pos[tile_ids]
+        vis = visible
+        if causal:
+            vis = vis & (key_pos <= q_abs[..., None])
+        if window:
+            vis = vis & (key_pos > q_abs[..., None] - window)
+    masks[:] = np.where(vis, np.float16(0.0), hidden)
+    keys_ok[:] = np.where(visible, np.float16(0.0), np.float16(-1))
     axes = (1, 2) if parallel_entries is not None else 1
     per_group = page_counts_padded[tile_ids].max(axis=axes)
     if parallel_entries is not None:
@@ -189,8 +183,8 @@ def build_tables(
         torch.from_numpy(q_ids),
         torch.from_numpy(out_ids),
         torch.from_numpy(page_ids),
-        torch.from_numpy(q_bounds),
-        torch.from_numpy(k_offsets),
+        torch.from_numpy(masks),
+        torch.from_numpy(keys_ok),
         active_count_table([max(1, int(c)) for c in np.atleast_1d(per_group)]),
     )
 
@@ -281,6 +275,12 @@ def test_unwritten_cache_slots_do_not_poison_the_output():
 
 
 @pytest.mark.skipif(not spyre_available(), reason="needs a Spyre card")
+@pytest.mark.xfail(
+    reason="the packed row gather does not lower inside a counted loop: "
+    "'counted-loop indirect index rows require adjacent physical sticks' "
+    "(torch_spyre/_inductor/spyre_kernel.py:1098)",
+    strict=True,
+)
 @pytest.mark.parametrize("width", [64, 128])
 def test_tile_kernel_on_spyre_reuses_one_graph_across_page_counts(width):
     """One recorded graph per width: only the active_count differs between steps."""
@@ -300,7 +300,12 @@ def test_tile_kernel_on_spyre_reuses_one_graph_across_page_counts(width):
             page_capacity=8,
             scratch_row=q.shape[0] - 1,
         )
-        out = torch.zeros_like(q).to("spyre")
+        # The scatter needs the row axis outermost, as the real staging buffers have.
+        out = convert(
+            torch.zeros(q.shape, dtype=q.dtype),
+            torch.device("spyre"),
+            device_layout=row_outermost_layout(q.shape, q.dtype),
+        )
         with torch.no_grad():
             compiled(
                 q.to("spyre"),

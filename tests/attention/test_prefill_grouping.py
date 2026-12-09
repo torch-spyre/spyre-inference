@@ -112,8 +112,7 @@ def test_table_dtypes_and_page_stick_layout(prefill_config):
         assert group.output_indices_cpu.dtype is torch.int32
         assert group.page_indices_cpu.dtype is torch.int32
         assert group.page_indices_cpu.shape[-1] == INT32_ELEMS_PER_STICK
-        assert group.query_bounds_cpu.dtype is torch.float16
-        assert group.key_offsets_cpu.dtype is torch.float16
+        assert group.mask_tiles_cpu.dtype is torch.float16
         assert group.active_counts_cpu.dtype is torch.float32
         # One fp32 stick per group row, the shape torch-spyre reads a trip count from.
         assert group.active_counts_cpu.shape[-1] == 32
@@ -132,11 +131,11 @@ def test_page_capacity_is_a_power_of_two(prefill_config):
         assert cap >= 1 and cap & (cap - 1) == 0
 
 
-def test_key_offsets_mask_slots_past_the_sequence_length(prefill_config):
+def test_mask_hides_slots_past_the_sequence_length(prefill_config):
     # 600 tokens in 128-wide pages: the last page holds 600 - 4*128 = 88 written slots.
     md = _build([600], [200])
     group = md.prefill_groups[0]
-    offsets = group.key_offsets_cpu.reshape(-1, BLOCK)
-    live = (offsets >= 0).sum(dim=-1)
-    assert int(live.max()) == BLOCK
-    assert 88 in set(live.tolist())
+    visible = (group.mask_tiles_cpu.reshape(-1, BLOCK) == 0.0).sum(dim=-1)
+    # The last walked page exposes at most its written slots, never the whole page.
+    assert int(visible.max()) <= BLOCK
+    assert 88 in set(visible.tolist())

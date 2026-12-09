@@ -17,6 +17,9 @@
 A group's ``entries`` slots hold ``queries_per_group`` queries times
 ``page_slots`` page walks, so a short query's pages run in parallel across cores
 and their softmax states merge once per query at the end.
+
+Visibility arrives as a materialized additive mask per slot, for the same reason as
+the tile kernel: a compact per-axis bound compare no longer lowers.
 """
 
 import torch
@@ -32,8 +35,8 @@ def jagged_decode_attn_kernel(
     query_indices,
     output_indices,
     page_indices,
-    query_bounds,
-    key_offsets,
+    mask_tiles,
+    key_valid,
     active_counts,
     scale: float,
     *,
@@ -48,8 +51,8 @@ def jagged_decode_attn_kernel(
         query_indices: [G, E] int32, the row each slot reads
         output_indices: [G, queries_per_group] int32, the rows the group writes
         page_indices: [G, P, E, INT32_ELEMS_PER_STICK] int32
-        query_bounds: [G, P, E, 2] fp16 page-relative causal upper / window lower
-        key_offsets: [G, P, E, block_size] fp16 page-relative key positions
+        mask_tiles: [G, P, E, block_size] additive mask per slot
+        key_valid: [G, P, E, block_size] fp16, negative at an unwritten cache slot
         active_counts: [G, 1, 32] fp32, the pages each slot walks
         out: destination the groups scatter into, or None to return a stacked result
     """
@@ -59,7 +62,7 @@ def jagged_decode_attn_kernel(
     entries = query_indices.shape[1]
     queries_per_group = output_indices.shape[1]
     page_slots = entries // queries_per_group
-    block_size = key_offsets.shape[-1]
+    block_size = mask_tiles.shape[-1]
     state_shape = (entries, num_kv_heads, group_size, 1)
     output_shape = (entries, num_kv_heads, group_size, head_size)
     state_kwargs = {"dtype": query.dtype, "device": query.device}
@@ -67,39 +70,33 @@ def jagged_decode_attn_kernel(
     floor = torch.finfo(query.dtype).min
 
     def query_body(destination, tiles):
-        q_ids, out_ids, page_ids, q_bounds, k_pos, count, query, k_pages, v_pages = tiles
+        q_ids, out_ids, page_ids, masks, keys_ok, count, query, k_pages, v_pages = tiles
         q = query.index_select(0, q_ids[0, :entries])
         q = q.reshape(entries, num_kv_heads, group_size, head_size)
 
         def page_body(carry, page_tiles):
             tile_max, tile_sum, tile_sum_error, tile_output, tile_output_error = carry
-            page_ids, bounds, offsets, q, k_pages, v_pages = page_tiles
-            page_ids, bounds, offsets = page_ids[0, 0], bounds[0, 0], offsets[0, 0]
+            page_ids, mask, valid, q, k_pages, v_pages = page_tiles
+            page_ids, mask, valid = page_ids[0, 0], mask[0, 0], valid[0, 0]
             # Keep each page index in its own stick so page slots can split
             # across cores, as in the existing batched head-major decode.
             indices = page_ids[:, 0:1].clone(memory_format=torch.contiguous_format)
             k = k_pages[indices].squeeze(1)
-            upper = bounds[:, 0].reshape(entries, 1, 1, 1)
-            lower = bounds[:, 1].reshape(entries, 1, 1, 1)
-            offsets = offsets.reshape(entries, 1, 1, block_size)
-            valid_keys = (offsets >= 0).reshape(entries, 1, block_size, 1)
-            zero = torch.zeros((), **state_kwargs)
-            masked_score = torch.full((), floor, **state_kwargs)
-            k = torch.where(valid_keys, k, zero)
-            visible = (offsets <= upper) & (offsets > lower)
+            keep = (valid >= 0.0).reshape(entries, 1, block_size, 1)
+            k = torch.where(keep, k, 0.0)
+            mask = mask.reshape(entries, 1, 1, block_size)
             scores = torch.matmul(q, k.transpose(-2, -1)) * scale
             if logits_soft_cap > 0.0:
                 scores = torch.tanh(scores / logits_soft_cap) * logits_soft_cap
-            scores = torch.where(visible, scores, masked_score)
+            scores = scores + mask
             scores_max = scores.amax(dim=-1, keepdim=True)
             rescale = torch.exp(-torch.relu(scores_max - tile_max))
             new_max = torch.maximum(tile_max, scores_max)
-            probs = torch.where(visible, torch.exp(scores - new_max), zero)
+            probs = torch.exp(scores - new_max)
             new_sum, new_sum_error = compensated_add(
                 tile_sum, tile_sum_error, probs.sum(dim=-1, keepdim=True) * sum_scale, rescale
             )
-            v = v_pages[indices].squeeze(1)
-            v = torch.where(valid_keys, v, zero)
+            v = torch.where(keep, v_pages[indices].squeeze(1), 0.0)
             new_output, new_output_error = compensated_add(
                 tile_output,
                 tile_output_error,
@@ -110,9 +107,10 @@ def jagged_decode_attn_kernel(
 
         (tile_max, tile_sum, _, tile_output, _), _ = for_each_tile(
             page_body,
-            (page_ids, q_bounds, k_pos, q, k_pages, v_pages),
+            (page_ids, masks, keys_ok, q, k_pages, v_pages),
             dims=(1, 1, 1, None, None, None),
-            tile_size=1,            init=(
+            tile_size=1,
+            init=(
                 torch.full(state_shape, floor, **state_kwargs),
                 torch.zeros(state_shape, **state_kwargs),
                 torch.zeros(state_shape, **state_kwargs),
@@ -145,8 +143,8 @@ def jagged_decode_attn_kernel(
         query_indices,
         output_indices,
         page_indices,
-        query_bounds,
-        key_offsets,
+        mask_tiles,
+        key_valid,
         active_counts,
         query,
         k_pages,

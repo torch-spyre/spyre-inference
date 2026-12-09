@@ -21,8 +21,11 @@ Prefill processes one chunk supplied by the caller, padding its final token tile
 to 512 rows. Prepared token-id capacity is `512 * ceil(E/K)` (8192 at E=128,
 K=8); larger inputs must be chunked by the caller. The MoE graph has no chunk loop.
 The revised list build scans membership per expert, adds expert bases, and
-selects top-k **address values** per token. It scatters only `Tq*K` token sticks
-into expert-major lists initialized with pad token `Tq`. Weights stay in
+selects top-k **address values** per token. A17b uses
+`destination.index_put((addresses,), token_ids)`: `[Tq,K]` row indices and
+`[Tq,1,32]` int32 token ids broadcast over K. Only `Tq*K` sticks are written
+into expert-major lists initialized with pad token `Tq`; no expanded scatter
+index or repeated source gather is needed. Weights stay in
 token-major `[Tq+16,E,64]` df16 sticks and are gathered per tile. Selected ids
 from the router preserve K finite keys even when a selected weight underflows
 to zero. Padding rows retain unique K-selected ids and zero weights.
@@ -39,12 +42,13 @@ The scan/count APIs are called directly, using keyword arguments:
 `count_non_zero_div_ceil(x, divisor=512, dim=0)` for prefill. Decode scans
 along experts with `padval=E` and counts with `divisor=1`. This code supplies
 no replacement kernels and performs no manual unstaggering or index-to-address conversion.
-Dummy fp32 stick dimensions have 32 elements. The `aten.scatter` boundary casts
-scan positions to logical int64 indices, which Spyre stores as int32.
+Dummy fp32 stick dimensions have 32 elements. PyTorch indexing boundaries cast
+scan positions to logical int64 indices, which Spyre stores as int32. The
+broadcast `index_put` pattern depends on torch-spyre #6830.
 
 The paths are for compiler bring-up and depend on unmerged torch-spyre
 scan/count, scatter, layout, active-count, and native-transfer fixes. The
-single-card development stack passes isolated routing/FFN probes for 512- and
+earlier single-card development stack passed isolated routing/FFN probes for 512- and
 1024-token prefill, partial chunks, and decode batches 1, 8, and 32. Gemma4
 model-dimension prefill executes at 8192 tokens, but model-dimension batch-8
 decode still rejects an indirect routing-weight restickify. These results do
@@ -55,11 +59,22 @@ path. Accumulator layout and allocation reuse need work. Partial-chunk
 padding currently contributes synthetic selected-ID membership and can add
 expert tiles despite zero routing weights. Excluding these rows from
 membership/counts and token-list entries remains a follow-up. The
-broadcast-source gather and cast-before-padding arrangements are workarounds
-for backend layout and compiler environment-recovery failures.
+cast-before-padding arrangement remains a workaround for compiler
+environment-recovery failures.
 
 TP expert sharding and reduction remain owned by vLLM. Gemma4 coalesces its
 dense/routed reductions through a stacked all-reduce, then applies their
 separate normalizations. A reduction of summed branch partials before those
 normalizations would change model semantics. Multi-card execution has not
 been validated; CPU partial-sum checks do not establish collective behavior.
+
+The December 9 A17b update removes the expanded packing index and repeated
+source gather. With torch-spyre #6830 applied, both helpers produce exact
+lists, weight pools, and tile counts at 512 and 8192 tokens, including skewed
+routing. These checks include runtime-produced FP32 scan/top-k addresses.
+Integrated prefill at 512, 1024, and 8192 tokens (E=128, K=8, H=M=64) still
+reports a device compute fault. On the same compiler stack, the previous
+packing expression and loops supplied with independently prepared route
+pools pass. Explicit clones of the packed output or broadcast source do not
+clear the fault. This composition issue needs further compiler/backend work
+before rerunning Gemma model-dimension or performance tests.

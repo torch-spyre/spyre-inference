@@ -102,9 +102,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "SPYRE_JAGGED_PREFILL": lambda: bool(int(os.getenv("SPYRE_JAGGED_PREFILL", "0"))),
     # Pages the short-query packed kernel walks in parallel per group slot. Rounded down
     # to a power of two and bounded by the pages a sequence can hold.
-    "SPYRE_JAGGED_PARALLEL_ENTRIES": lambda: int(
-        os.getenv("SPYRE_JAGGED_PARALLEL_ENTRIES", "64")
-    ),
+    "SPYRE_JAGGED_PARALLEL_ENTRIES": lambda: int(os.getenv("SPYRE_JAGGED_PARALLEL_ENTRIES", "64")),
     # The most chunks, the for_each_tile loop count, one shared-slot batched decode call runs:
     # "32" by default. A shorter range costs every launch less host time; a batch needing more
     # chunks runs as several calls. Raised to what one max_model_len sequence needs if it is

@@ -59,7 +59,7 @@ def _runner(monkeypatch, *, cold, workers="3", time_limited=0, failed=0):
         pool.failed = failed
         pool.time_limited = time_limited
 
-    def second_pass_check(expected):
+    def second_pass_check(expected=None):
         check = types.SimpleNamespace(expected=expected, finished=False)
         check.finish = lambda: setattr(check, "finished", True)
         checks.append(check)
@@ -152,7 +152,7 @@ def test_workers_that_fail_are_reported(monkeypatch, caplog):
         runner.warming_up_model()
 
     assert any("4 of 4 graphs failed in the workers" in r.message for r in caplog.records)
-    assert checks[0].expected == 0
+    assert checks[0].expected is None
 
 
 def test_solves_that_stop_at_the_time_limit_are_reported(monkeypatch, caplog):

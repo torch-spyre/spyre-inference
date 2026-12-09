@@ -3078,9 +3078,10 @@ the pooler's <code>sqrt(hidden_size)</code> scale can leave the fp16 range, so t
 also overrides <code>get_encoder_cudagraph_budget_range</code> to compile one budget, the largest image's
 (320 at <code>max_soft_tokens=280</code>): its processor scales every image to fill <code>max_soft_tokens</code>
 (235–276 tokens at 280), so a smaller budget would only spare some images their padding, at
-the cost of another encoder compile at warmup. The eager (<code>enforce_eager</code>) path runs the same
-hooks uncompiled. Upstream's processor, weight mapper, placeholders and <code>embed_input_ids</code> are
-inherited unchanged.</p>
+the cost of another encoder compile at warmup. Pixtral overrides it to start the doubling at
+2048 tokens (<code>[2048, 3040]</code> at 1540 px), so smaller images pad up to 2048. The eager
+(<code>enforce_eager</code>) path runs the same hooks uncompiled. Upstream's processor, weight mapper,
+placeholders and <code>embed_input_ids</code> are inherited unchanged.</p>
 <p>Constraints the layout follows:</p>
 <ul>
 <li>The doubling's largest budget is the largest item the model's upstream processor can produce

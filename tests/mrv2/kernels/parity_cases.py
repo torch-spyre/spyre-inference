@@ -32,14 +32,14 @@ from spyre_inference.v1.worker.spyre import kernels
 CASES: dict[str, Callable[[torch.Generator], tuple[Callable[[], Any], dict[str, Any]]]] = {}
 
 
-def case(*kernel_names: str, xfail: str | None = None):
-    """Register a case covering ``kernel_names`` (keys of kernels.HOST_KERNELS); ``xfail``,
-    the reason triton-cpu itself can get the case wrong."""
+def case(*kernel_names: str, serial: bool = False):
+    """Register a case covering ``kernel_names`` (keys of kernels.HOST_KERNELS). A ``serial``
+    case runs on one OpenMP thread, so triton-cpu runs its programs in grid order."""
 
     def register(fn):
         CASES[fn.__name__] = fn
         fn.kernels = kernel_names
-        fn.xfail = xfail
+        fn.serial = serial
         return fn
 
     return register

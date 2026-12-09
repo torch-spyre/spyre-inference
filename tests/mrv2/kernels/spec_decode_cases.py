@@ -321,11 +321,10 @@ _INGEST = f"{_SUF}._suffix_ingest_kernel"
 _HASH_MUL = 0x9E3779B97F4A7C15 - (1 << 64)
 _SLOTS = 8
 _NUM_BUCKETS = 16
-# Seen on an AVX-512 host; the race is between ingest programs, so it comes and goes.
-_TRITON_CPU_SEPARATOR_RACE = (
-    "triton-cpu ignores the scalar mask on the ingest kernel's separator store, so a "
-    "separator can overwrite a later document's token"
-)
+# triton-cpu ignores the scalar mask on the ingest kernel's separator store (seen on an
+# AVX-512 host), so with programs on several threads an earlier document's separator can
+# land on a later document's token. Cases where one batch overwrites its own documents run
+# serial: in grid order the later document always writes last, as upstream intends.
 
 
 def _po2(n: int) -> int:
@@ -544,7 +543,7 @@ def suffix_local_scan_long_histories(g):
     )
 
 
-@case(_INGEST, xfail=_TRITON_CPU_SEPARATOR_RACE)
+@case(_INGEST, serial=True)
 def suffix_ingest(g):
     """Random docs into a ring that wraps and overwrites, starting mid-ring, into a table
     already holding older entries."""
@@ -562,7 +561,7 @@ def suffix_ingest(g):
     )
 
 
-@case(_INGEST)
+@case(_INGEST, serial=True)
 def suffix_ingest_placement(g):
     """Ring placement edge cases, one doc batch each."""
     scenarios = [
@@ -660,7 +659,7 @@ def suffix_finalize(g):
     return run, state
 
 
-@case(_INGEST, _SCAN, _FINALIZE, xfail=_TRITON_CPU_SEPARATOR_RACE)
+@case(_INGEST, _SCAN, _FINALIZE, serial=True)
 def suffix_propose(g):
     """Ingest, scan and finalize chained on random histories, some of them ingested."""
     parts = []
@@ -683,7 +682,7 @@ def suffix_propose(g):
     return _each(parts)
 
 
-@case(_INGEST, _SCAN, _FINALIZE)
+@case(_INGEST, _SCAN, _FINALIZE, serial=True)
 def suffix_propose_scenarios(g):
     """Draft-selection edge cases through the chained kernels."""
     return _each(

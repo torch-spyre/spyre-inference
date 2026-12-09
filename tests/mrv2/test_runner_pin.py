@@ -238,6 +238,64 @@ def test_kernels_changed_after_import_are_rejected(
         TorchSpyrePlatform.check_and_update_config(vllm_config)
 
 
+def _clean_hazard_env(monkeypatch: pytest.MonkeyPatch, flex_device: str | None) -> None:
+    """A PF host's plugin import may have run the defaults already; start from scratch."""
+    monkeypatch.setattr(triton_gate, "close", lambda: None)
+    monkeypatch.setattr(triton_gate, "open", lambda: None)
+    monkeypatch.delenv("SPYRE_HAZARD_TRACKER", raising=False)
+    monkeypatch.delenv("SPYRE_HAZARD_COMPLETED_READS", raising=False)
+    if flex_device is None:
+        monkeypatch.delenv("FLEX_DEVICE", raising=False)
+    else:
+        monkeypatch.setenv("FLEX_DEVICE", flex_device)
+
+
+def test_register_defaults_the_hazard_tracker_on_a_pf_device(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """flex and torch-spyre both default the hazard tracker off, so every PF serving run
+    depended on someone setting it by hand; register() is that someone, before the device
+    runtime starts in each worker and reads the variables once."""
+    import os
+
+    _clean_hazard_env(monkeypatch, "PF")
+
+    spyre_inference.register()
+
+    assert os.environ["SPYRE_HAZARD_TRACKER"] == "1"
+    assert os.environ["SPYRE_HAZARD_COMPLETED_READS"] == "1"
+
+
+def test_register_keeps_an_explicit_hazard_tracker_choice(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An explicit value, including a deliberate off, must survive the defaulting."""
+    import os
+
+    _clean_hazard_env(monkeypatch, "PF")
+    monkeypatch.setenv("SPYRE_HAZARD_TRACKER", "0")
+
+    spyre_inference.register()
+
+    assert os.environ["SPYRE_HAZARD_TRACKER"] == "0"
+    assert os.environ["SPYRE_HAZARD_COMPLETED_READS"] == "1"
+
+
+@pytest.mark.parametrize("flex_device", [None, "VF"])
+def test_register_leaves_the_hazard_tracker_alone_off_a_pf_device(
+    monkeypatch: pytest.MonkeyPatch, flex_device: str | None
+) -> None:
+    """The tracker is the preferred setting on a PF only; a VF host keeps its own choice."""
+    import os
+
+    _clean_hazard_env(monkeypatch, flex_device)
+
+    spyre_inference.register()
+
+    assert "SPYRE_HAZARD_TRACKER" not in os.environ
+    assert "SPYRE_HAZARD_COMPLETED_READS" not in os.environ
+
+
 def test_register_logs_a_gate_error_and_keeps_the_platform(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

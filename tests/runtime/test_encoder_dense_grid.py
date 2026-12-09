@@ -19,18 +19,29 @@ re-compacts the grid, while CLS selects its first rows directly and MEAN reduces
 each lane in place.
 """
 
+from dataclasses import fields
+
 import numpy as np
 import pytest
 import torch
 import torch.nn as nn
 from vllm.model_executor.layers.pooler.seqwise.poolers import SequencePooler
 from vllm.pooling_params import PoolingParams
-from vllm.v1.pool.metadata import PoolingMetadata, PoolingStates
+from vllm.v1.pool.metadata import PoolingCursor, PoolingMetadata, PoolingStates
 
 from spyre_inference.models.bert import SpyreBertEmbedding
 from spyre_inference.models.roberta import SpyreRobertaEmbedding
-from spyre_inference.v1.pool.encoder_grid import rect_pooling_method, unpad_encoder_grid
-from spyre_inference.v1.pool.spyre_pooler import SpyreCLSPool, SpyreLastPool, SpyreMeanPool
+from spyre_inference.v1.pool.encoder_grid import (
+    pool_rows_for,
+    rect_pooling_method,
+    unpad_encoder_grid,
+)
+from spyre_inference.v1.pool.spyre_pooler import (
+    SpyreCLSPool,
+    SpyreLastPool,
+    SpyreMeanPool,
+    SpyrePoolingCursor,
+)
 from spyre_inference.v1.worker.encoder_grid import expand_body_to_grid
 from spyre_inference.v1.worker.spyre_shape_bucketer import (
     encoder_cls_rows,
@@ -378,3 +389,67 @@ def test_rectangular_cls_matches_unpad_then_gather():
     torch.testing.assert_close(from_grid, from_unpad)
     # Sequence starts: rows 0, 8 and 16 of the grid.
     assert from_grid[:, 0].tolist() == [0, 8, 16]
+
+
+def _grid_pooling_case():
+    extent, width, query_lens = 8, 3, [3, 1, 2]
+    hidden = (
+        torch.arange(width * extent, dtype=torch.float32).unsqueeze(1).expand(-1, 4).contiguous()
+    )
+    metadata = _pooling_metadata(query_lens)
+    return hidden, metadata, (extent, width, query_lens)
+
+
+def test_pool_rows_for_points_cls_at_the_grid_rows():
+    """The runner's dispatch, not a hand-rolled cursor: CLS keeps the grid buffer and
+    reads each lane's first row through the repointed cursor."""
+    hidden, metadata, grid = _grid_pooling_case()
+
+    out = pool_rows_for(
+        hidden, SequencePooler(pooling=SpyreCLSPool(), head=nn.Identity()), metadata, grid
+    )
+
+    assert out is hidden
+    assert metadata.get_pooling_cursor().first_token_indices_gpu.tolist() == [0, 8, 16]
+
+
+def test_pool_rows_for_hands_mean_a_cursor_naming_the_extent():
+    """MEAN reduces each lane in place, so it needs the extent through the cursor. The
+    swap must carry every other cursor field, or the pooler reads a half-built cursor."""
+    hidden, metadata, grid = _grid_pooling_case()
+    before = metadata.get_pooling_cursor()
+
+    out = pool_rows_for(
+        hidden, SequencePooler(pooling=SpyreMeanPool(), head=nn.Identity()), metadata, grid
+    )
+
+    assert out is hidden
+    cursor = metadata.get_pooling_cursor()
+    assert isinstance(cursor, SpyrePoolingCursor)
+    assert cursor.spyre_grid_extent == grid[0]
+    for field in fields(PoolingCursor):
+        old, new = getattr(before, field.name), getattr(cursor, field.name)
+        if isinstance(old, torch.Tensor):
+            assert torch.equal(new, old), field.name
+        else:
+            assert new == old, field.name
+
+
+def test_pool_rows_for_unpads_what_cannot_read_the_grid():
+    """LAST gets packed-order rows at the buffer's row count; a ragged step is already
+    packed, so it keeps its buffer."""
+    hidden, metadata, grid = _grid_pooling_case()
+
+    out = pool_rows_for(
+        hidden, SequencePooler(pooling=SpyreLastPool(), head=nn.Identity()), metadata, grid
+    )
+    assert out is not hidden
+    assert out.shape == hidden.shape
+    # Packed order: lane 0 rows 0-2, lane 1 row 8, lane 2 rows 16-17, then pad.
+    assert out[:6, 0].tolist() == [0, 1, 2, 8, 16, 17]
+    assert out[6:, 0].tolist() == [0] * (hidden.shape[0] - 6)
+
+    ragged = pool_rows_for(
+        hidden, SequencePooler(pooling=SpyreMeanPool(), head=nn.Identity()), metadata, None
+    )
+    assert ragged is hidden

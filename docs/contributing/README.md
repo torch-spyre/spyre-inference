@@ -82,6 +82,17 @@ pytest --upstream -m "attention"
 coverage into the `integration` tier. Adding a test to either is an admission decision; see
 [The Integration Tier](integration-tier.md).
 
+#### Distributed tests need a large `/dev/shm`
+
+Every `distributed` (TP≥2) test starts a vLLM multiproc engine whose message queues live in
+shared memory: a 160 MiB scheduler broadcast buffer (`VLLM_MQ_MAX_CHUNK_BYTES_MB` × 10 chunks)
+plus a 240 MiB response queue per worker (24 MiB × 10 chunks, no env override) — roughly
+650 MiB for a TP=2 run. Containers and Kubernetes pods default `/dev/shm` to 64 MiB, which
+kills every TP≥2 engine at startup with `Insufficient space in /dev/shm`; TP=1 is unaffected
+(no multiproc executor). CI's runner pods are sized for it — locally, raise the limit
+(`--shm-size` / `--ipc=host` in Docker, a `medium: Memory` emptyDir with `sizeLimit` on
+Kubernetes).
+
 #### Model Output Quality Gate
 
 The quality gate holds the product models to their output, and runs as one suite of two

@@ -69,3 +69,13 @@ For workflows that require a different number of Spyre cards we also have:
 - spyre_pf_x8
 - spyre_pf_x12
 ```
+
+## Test legs: first attempt and pod-level retry
+
+Every test leg runs as a `continue-on-error` first attempt followed by a pod-level
+retry on a fresh pod (`.github/workflows/_test_leg.yaml`). Only the retry decides
+the leg's contribution to the required `tests / Run Spyre unit tests` check, so a
+red `build and run tests (<cfg>)` check whose log ends in a bare non-zero exit
+(seen in practice as exit code 2) with no test-level annotations is a runner that
+died without reporting, not a test failure. Any push re-runs the leg; the failure
+is attributable to the change under test only when the retry fails too.

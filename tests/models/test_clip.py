@@ -12,8 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tests for `spyre_inference/models/clip.py`. `get_config` is monkeypatched
-to a stub -- no real HF config fetch -- and only the layout test needs a card."""
+"""Tests for `spyre_inference/models/clip.py`. The checkpoint config is a stub -- no
+real HF config fetch -- and only the layout test needs a card."""
 
 from __future__ import annotations
 
@@ -35,91 +35,77 @@ from spyre_inference.models.clip import (
     force_disable_chunked_prefill,
     has_text_tokens,
     merge_text_and_vision,
-    select_class_rows,
 )
 from spyre_inference.v1.attention.backends.spyre_encoder_attn import build_encoder_plan
 
 
-def _fake_engine_args(model_type: str | None, enable_chunked_prefill=None):
-    return types.SimpleNamespace(
-        enable_chunked_prefill=enable_chunked_prefill,
-        hf_config_path=None,
-        model="some/model",
-        trust_remote_code=False,
-        revision=None,
-        code_revision=None,
-        config_format="auto",
-        hf_token=None,
-        _model_type=model_type,
-    )
+def _fake_engine_args(enable_chunked_prefill=None):
+    return types.SimpleNamespace(enable_chunked_prefill=enable_chunked_prefill)
 
 
-def _patch_get_config(monkeypatch, model_type: str | None):
-    import spyre_inference.models.clip as clip_mod
-
-    def _fake_get_config(*args, **kwargs):
-        return types.SimpleNamespace(model_type=model_type)
-
-    monkeypatch.setattr(
-        "vllm.transformers_utils.config.get_config", _fake_get_config, raising=False
-    )
-    return clip_mod
+def _config(model_type: str | None):
+    return types.SimpleNamespace(model_type=model_type)
 
 
-def test_disables_chunked_prefill_for_clip(monkeypatch):
-    _patch_get_config(monkeypatch, "clip")
-    args = _fake_engine_args("clip")
+def test_disables_chunked_prefill_for_clip():
+    args = _fake_engine_args()
 
-    force_disable_chunked_prefill(args)
+    force_disable_chunked_prefill(args, _config("clip"))
 
     assert args.enable_chunked_prefill is False
 
 
-def test_leaves_non_clip_models_untouched(monkeypatch):
-    _patch_get_config(monkeypatch, "bert")
-    args = _fake_engine_args("bert")
+def test_leaves_non_clip_models_untouched():
+    args = _fake_engine_args()
 
-    force_disable_chunked_prefill(args)
+    force_disable_chunked_prefill(args, _config("bert"))
 
     assert args.enable_chunked_prefill is None
 
 
-def test_respects_an_explicit_user_choice(monkeypatch):
-    _patch_get_config(monkeypatch, "clip")
-    args = _fake_engine_args("clip", enable_chunked_prefill=True)
+def test_respects_an_explicit_user_choice():
+    args = _fake_engine_args(enable_chunked_prefill=True)
 
-    force_disable_chunked_prefill(args)
+    force_disable_chunked_prefill(args, _config("clip"))
 
     assert args.enable_chunked_prefill is True
 
 
-def test_tolerates_config_load_failure(monkeypatch):
-    def _raise(*args, **kwargs):
-        raise RuntimeError("no network")
+def _build_with_stub_upstream(monkeypatch, seen: dict) -> SpyreCLIPEmbeddingModel:
+    def init(self, *, vllm_config, prefix=""):
+        torch.nn.Module.__init__(self)
+        seen["attention"] = vllm_clip.Attention
+        self.text_model = torch.nn.Module()
+        self.text_model.final_layer_norm = torch.nn.LayerNorm(64, eps=1e-5)
 
-    monkeypatch.setattr("vllm.transformers_utils.config.get_config", _raise, raising=False)
-    args = _fake_engine_args(None)
-
-    force_disable_chunked_prefill(args)  # must not raise
-
-    assert args.enable_chunked_prefill is None
+    monkeypatch.setattr(CLIPEmbeddingModel, "__init__", init)
+    monkeypatch.setattr(SpyreCLIPEmbeddingModel, "_init_spyre_vision", lambda *a: None)
+    return SpyreCLIPEmbeddingModel(vllm_config=types.SimpleNamespace(quant_config=None))
 
 
-def test_text_tower_is_built_with_causal_encoder_attention(monkeypatch):
+def test_text_tower_is_built_with_causal_encoder_attention(default_vllm_config, monkeypatch):
     """The text tower takes its layers from the clip module's ``Attention``, and the
     swap is undone once the model is built."""
     upstream = vllm_clip.Attention
     seen = {}
-
-    def init(self, *, vllm_config, prefix=""):
-        torch.nn.Module.__init__(self)
-        seen["attention"] = vllm_clip.Attention
-
-    monkeypatch.setattr(CLIPEmbeddingModel, "__init__", init)
-    SpyreCLIPEmbeddingModel(vllm_config=None)
+    _build_with_stub_upstream(monkeypatch, seen)
 
     assert seen["attention"] is CausalEncoderOnlyAttention
     assert vllm_clip.Attention is upstream
+
+
+def test_text_tower_final_norm_is_built_as_spyre_layer_norm(default_vllm_config, monkeypatch):
+    """Built before weights load, under its upstream name: the post-load patch path does not
+    run for a mixin model."""
+    from spyre_inference.custom_ops.layer_norm import SpyreLayerNorm
+
+    model = _build_with_stub_upstream(monkeypatch, {})
+    norm = model.text_model.final_layer_norm
+    assert isinstance(norm, SpyreLayerNorm)
+    assert norm.normalized_shape == (64,) and norm.eps == 1e-5
+    assert {"text_model.final_layer_norm.weight", "text_model.final_layer_norm.bias"} <= set(
+        model.state_dict()
+    )
 
 
 @pytest.mark.parametrize("runner_causal", [True, False])
@@ -216,12 +202,6 @@ def test_merge_output_keeps_the_standard_device_layout():
     mask[[0, 100]] = True
     out = merge_text_and_vision(text, vision, mask)
     assert out.device_tensor_layout().stride_map == text.device_tensor_layout().stride_map
-
-
-@pytest.mark.parametrize("batch", [1, 3])
-def test_select_class_rows_matches_the_class_token_slice(batch):
-    feats = torch.randn(batch, 50, 8)
-    assert torch.equal(select_class_rows(feats), feats[:, :1, :])
 
 
 def _align(mask: torch.Tensor, num_tokens: int, grid=None) -> types.SimpleNamespace:

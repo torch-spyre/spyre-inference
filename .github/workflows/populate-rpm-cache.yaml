@@ -66,7 +66,7 @@ jobs:
       - image_torch_spyre
 
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
 
       # For workflow_dispatch events relayed from fork PRs: overwrite the
       # checked-out (main branch) lock file with the PR's version. Only
@@ -117,8 +117,10 @@ jobs:
             [[ -z "$relpath" ]] && continue
             fn="$(basename "$relpath")"
             echo "Downloading ${fn} ..."
-            curl -fSL -H "Authorization: Bearer ${ARTIFACTORY_TOKEN}" \
-              -o "${DEST}/${fn}" "${BASE}/${relpath}"
+            # Token on stdin, not argv: argv is world-readable via /proc on a shared runner.
+            curl -fSL -K - -o "${DEST}/${fn}" "${BASE}/${relpath}" <<CURL_CONFIG
+          header = "Authorization: Bearer ${ARTIFACTORY_TOKEN}"
+          CURL_CONFIG
           done < /tmp/rpm-relpaths.txt
 
       - name: Save RPM cache

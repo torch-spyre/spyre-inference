@@ -87,6 +87,21 @@ needs chunked MM input, so `--disable-chunked-mm-input` with it fails at startup
 Raising the engine-wide `--mm-processor-kwargs '{"max_soft_tokens": 560}'` instead makes
 every image that size.
 
+## Ministral-3: image budgets
+
+The vision tower compiles two budgets by default, `[2048, 3040]` at 1540 px, and each image
+pads up to the next one, so images under 2048 tokens pad up to 2048: a 256-token image then
+runs the whole tower at 8x its patches, and attention costs grow faster than that. To serve
+small images, list smaller budgets:
+
+```bash
+vllm serve mistralai/Ministral-3-14B-Instruct-2512 --tensor-parallel-size 4 \
+  -cc '{"encoder_cudagraph_token_budgets": [256, 512, 1024, 2048, 3040]}'
+```
+
+The list must reach the largest image (3040 at 1540 px), or startup fails rather than compile
+mid-request.
+
 ## Default batch size
 
 An unset `--max-num-seqs` comes from vLLM's own table of memory tiers per usage context,
@@ -241,14 +256,17 @@ does not take) do not bucket the KV length. Warmup compiles one kernel per query
 sequence length up to `--max-model-len`.
 
 Prefill sequences are padded to a multiple of 8 pages, so the prefill kernel can read 8 pages
-per loop step at every sequence length. When `--max-model-len` is too short for that, prefill
-keeps its own page count, but covers at least two pages. Decode sequences keep their own page
+per loop step at every sequence length. A query wider than 1024 elements (`num_heads *
+head_size`, after the tensor-parallel split) reads one page per loop step, so its prefill
+sequences keep their own page count, as they do when `--max-model-len` is too short for 8
+pages. Either way, prefill covers at least two pages. Decode sequences keep their own page
 count.
 
 The page tables and mask stacks are copied to the device with torch-spyre's
 `tensor.to("spyre", dynamic=...)`. For this, the plugin sets torch-spyre's
 `MIN_RESERVED_DIM_SIZE` to 1 and raises its `MAX_BUCKETS` cap to at least
-`--max-model-len / block_size` rounded up to a multiple of 8, whether or not you export them.
+`--max-model-len / block_size`, rounded up to a multiple of 8 when prefill reads 8 pages per
+loop step, whether or not you export them.
 
 A `--max-model-len` of one page has no page range: every sequence runs that one page.
 

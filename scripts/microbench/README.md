@@ -258,14 +258,14 @@ so it accumulates across a sweep; affected rows get
 
 ## Attribution
 
-Two Kineto limitations, both confirmed on hardware, force interval-overlap
-attribution:
+Kineto does not propagate device time to `record_function` parents — every span
+reports `self_device_time_total == 0.0` — so device time is attributed by interval
+overlap. The CPU ops that launch a kernel or copy (`launch::Compute`, `launch::H2D`,
+`aiuIssueCallback`) do carry its device time, so only device events are counted.
+Keying each kernel on its launch op, whose CPU start lies inside the span, would
+remove the closing-edge race below; that change is left to a follow-up.
 
-1. Device time is not propagated to `record_function` parents — every span reports
-   `self_device_time_total == 0.0`.
-2. AIUPTI populates no correlation ids, so there is no CPU↔device linkage.
-
-Each kernel is therefore attributed to the innermost span containing the kernel's
+Each kernel is for now attributed to the innermost span containing the kernel's
 **start** timestamp. Start-based rather than containment-based because dispatch is
 async: a kernel can start inside a span and end after it closes.
 

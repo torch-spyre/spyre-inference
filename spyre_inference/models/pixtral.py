@@ -239,6 +239,11 @@ class SpyrePixtralForConditionalGeneration(
             for img in _images(mm_kwargs)
         ]
 
+    def get_encoder_cudagraph_budget_range(self, vllm_config: VllmConfig) -> tuple[int, int]:
+        # Each budget is an encoder compile at warmup; smaller images pad up to 2048.
+        _, largest = super().get_encoder_cudagraph_budget_range(vllm_config)
+        return min(2048, largest), largest
+
     def vision_inputs(self, mm_kwargs: dict[str, Any]) -> dict[str, torch.Tensor]:
         """Offset-major patches of one image, each flattened as ``(c, py, px)`` like the conv
         weight, with its RoPE position."""

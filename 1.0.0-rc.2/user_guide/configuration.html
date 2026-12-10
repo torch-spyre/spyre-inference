@@ -1,0 +1,3016 @@
+
+<!doctype html>
+<html lang="en" class="no-js">
+  <head>
+    
+      <meta charset="utf-8">
+      <meta name="viewport" content="width=device-width,initial-scale=1">
+      
+      
+      
+        <link rel="canonical" href="https://torch-spyre.github.io/spyre-inference/1.0.0-rc.2/user_guide/configuration.html">
+      
+      
+        <link rel="prev" href="../architecture/index.html">
+      
+      
+        <link rel="next" href="env_vars.html">
+      
+      
+        
+      
+      
+      <link rel="icon" href="../assets/images/favicon.png">
+      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.8.2">
+    
+    
+      
+        <title>Configuration - Spyre Inference</title>
+      
+    
+    
+      <link rel="stylesheet" href="../assets/stylesheets/main.57a0d79d.min.css">
+      
+        
+        <link rel="stylesheet" href="../assets/stylesheets/palette.fb2fffe2.min.css">
+      
+      
+
+
+    
+    
+      
+    
+    
+      
+        
+        
+        <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+        <link rel="stylesheet" href="https://fonts.googleapis.com/css?family=Roboto:300,300i,400,400i,700,700i%7CRoboto+Mono:400,400i,700,700i&display=fallback">
+        <style>:root{--md-text-font:"Roboto";--md-code-font:"Roboto Mono"}</style>
+      
+    
+    
+      <link rel="stylesheet" href="../assets/_mkdocstrings.css">
+    
+    <script>__md_scope=new URL("..",location),__md_hash=e=>[...e].reduce(((e,_)=>(e<<5)-e+_.charCodeAt(0)),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
+    
+      
+
+    
+    
+  </head>
+  
+  
+    
+    
+      
+    
+    
+    
+    
+    <body dir="ltr" data-md-color-scheme="default" data-md-color-primary="indigo" data-md-color-accent="indigo">
+  
+    
+    <input class="md-toggle" data-md-toggle="drawer" type="checkbox" id="__drawer" autocomplete="off">
+    <input class="md-toggle" data-md-toggle="search" type="checkbox" id="__search" autocomplete="off">
+    <label class="md-overlay" for="__drawer"></label>
+    <div data-md-component="skip">
+      
+        
+        <a href="#configuration" class="md-skip">
+          Skip to content
+        </a>
+      
+    </div>
+    <div data-md-component="announce">
+      
+        <aside class="md-banner">
+          <div class="md-banner__inner md-grid md-typeset">
+            
+            
+  <p id="dev-banner" style="display:none">
+    You are viewing development docs. <a href="https://torch-spyre.github.io/spyre-inference/1.0.0-rc.2stable/">Click here</a> to view docs for the latest stable release.
+  </p>
+  <script>
+    if (globalThis.location.pathname.includes('/latest/')) {
+      document.getElementById('dev-banner').style.display = '';
+    }
+  </script>
+
+          </div>
+          
+        </aside>
+      
+    </div>
+    
+    
+      
+
+  
+
+<header class="md-header md-header--shadow md-header--lifted" data-md-component="header">
+  <nav class="md-header__inner md-grid" aria-label="Header">
+    <a href=".." title="Spyre Inference" class="md-header__button md-logo" aria-label="Spyre Inference" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
+
+    </a>
+    <label class="md-header__button md-icon" for="__drawer">
+      
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M3 6h18v2H3zm0 5h18v2H3zm0 5h18v2H3z"/></svg>
+    </label>
+    <div class="md-header__title" data-md-component="header-title">
+      <div class="md-header__ellipsis">
+        <div class="md-header__topic">
+          <span class="md-ellipsis">
+            Spyre Inference
+          </span>
+        </div>
+        <div class="md-header__topic" data-md-component="header-topic">
+          <span class="md-ellipsis">
+            
+              Configuration
+            
+          </span>
+        </div>
+      </div>
+    </div>
+    
+      
+        <form class="md-header__option" data-md-component="palette">
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="(prefers-color-scheme)" data-md-color-scheme="default" data-md-color-primary="indigo" data-md-color-accent="indigo"  aria-label="Switch to light mode"  type="radio" name="__palette" id="__palette_0">
+    
+      <label class="md-header__button md-icon" title="Switch to light mode" for="__palette_1" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="m14.3 16-.7-2h-3.2l-.7 2H7.8L11 7h2l3.2 9zM20 8.69V4h-4.69L12 .69 8.69 4H4v4.69L.69 12 4 15.31V20h4.69L12 23.31 15.31 20H20v-4.69L23.31 12zm-9.15 3.96h2.3L12 9z"/></svg>
+      </label>
+    
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="(prefers-color-scheme: light)" data-md-color-scheme="default" data-md-color-primary="white" data-md-color-accent="indigo"  aria-label="Switch to dark mode"  type="radio" name="__palette" id="__palette_1">
+    
+      <label class="md-header__button md-icon" title="Switch to dark mode" for="__palette_2" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a4 4 0 0 0-4 4 4 4 0 0 0 4 4 4 4 0 0 0 4-4 4 4 0 0 0-4-4m0 10a6 6 0 0 1-6-6 6 6 0 0 1 6-6 6 6 0 0 1 6 6 6 6 0 0 1-6 6m8-9.31V4h-4.69L12 .69 8.69 4H4v4.69L.69 12 4 15.31V20h4.69L12 23.31 15.31 20H20v-4.69L23.31 12z"/></svg>
+      </label>
+    
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="(prefers-color-scheme: dark)" data-md-color-scheme="slate" data-md-color-primary="black" data-md-color-accent="indigo"  aria-label="Switch to system preference"  type="radio" name="__palette" id="__palette_2">
+    
+      <label class="md-header__button md-icon" title="Switch to system preference" for="__palette_0" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M10 2c-1.82 0-3.53.5-5 1.35C8 5.08 10 8.3 10 12s-2 6.92-5 8.65C6.47 21.5 8.18 22 10 22a10 10 0 0 0 10-10A10 10 0 0 0 10 2"/></svg>
+      </label>
+    
+  
+</form>
+      
+    
+    
+      <script>var palette=__md_get("__palette");if(palette&&palette.color){if("(prefers-color-scheme)"===palette.color.media){var media=matchMedia("(prefers-color-scheme: light)"),input=document.querySelector(media.matches?"[data-md-color-media='(prefers-color-scheme: light)']":"[data-md-color-media='(prefers-color-scheme: dark)']");palette.color.media=input.getAttribute("data-md-color-media"),palette.color.scheme=input.getAttribute("data-md-color-scheme"),palette.color.primary=input.getAttribute("data-md-color-primary"),palette.color.accent=input.getAttribute("data-md-color-accent")}for(var[key,value]of Object.entries(palette.color))document.body.setAttribute("data-md-color-"+key,value)}</script>
+    
+    
+    
+      
+      
+        <label class="md-header__button md-icon" for="__search">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        </label>
+        <div class="md-search" data-md-component="search" role="dialog">
+  <label class="md-search__overlay" for="__search"></label>
+  <div class="md-search__inner" role="search">
+    <form class="md-search__form" name="search">
+      <input type="text" class="md-search__input" name="query" aria-label="Search" placeholder="Search" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false" data-md-component="search-query" required>
+      <label class="md-search__icon md-icon" for="__search">
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
+      </label>
+      <nav class="md-search__options" aria-label="Search">
+        
+          <a href="javascript:void(0)" class="md-search__icon md-icon" title="Share" aria-label="Share" data-clipboard data-clipboard-text="" data-md-component="search-share" tabindex="-1">
+            
+            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M18 16.08c-.76 0-1.44.3-1.96.77L8.91 12.7c.05-.23.09-.46.09-.7s-.04-.47-.09-.7l7.05-4.11c.54.5 1.25.81 2.04.81a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3c0 .24.04.47.09.7L8.04 9.81C7.5 9.31 6.79 9 6 9a3 3 0 0 0-3 3 3 3 0 0 0 3 3c.79 0 1.5-.31 2.04-.81l7.12 4.15c-.05.21-.08.43-.08.66 0 1.61 1.31 2.91 2.92 2.91s2.92-1.3 2.92-2.91A2.92 2.92 0 0 0 18 16.08"/></svg>
+          </a>
+        
+        <button type="reset" class="md-search__icon md-icon" title="Clear" aria-label="Clear" tabindex="-1">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>
+        </button>
+      </nav>
+      
+    </form>
+    <div class="md-search__output">
+      <div class="md-search__scrollwrap" tabindex="0" data-md-scrollfix>
+        <div class="md-search-result" data-md-component="search-result">
+          <div class="md-search-result__meta">
+            Initializing search
+          </div>
+          <ol class="md-search-result__list" role="presentation"></ol>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+      
+    
+    
+      <div class="md-header__source">
+        <a href="https://github.com/torch-spyre/spyre-inference" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    GitHub
+  </div>
+</a>
+      </div>
+    
+  </nav>
+  
+    
+      
+<nav class="md-tabs" aria-label="Tabs" data-md-component="tabs">
+  <div class="md-grid">
+    <ul class="md-tabs__list">
+      
+        
+  
+  
+  
+  
+    
+    
+      <li class="md-tabs__item">
+        <a href="../index.html" class="md-tabs__link">
+          
+  
+  
+  Home
+
+        </a>
+      </li>
+    
+  
+
+      
+        
+  
+  
+  
+  
+    
+    
+      <li class="md-tabs__item">
+        <a href="../getting_started/installation.html" class="md-tabs__link">
+          
+  
+  
+  Getting Started
+
+        </a>
+      </li>
+    
+  
+
+      
+        
+  
+  
+  
+  
+    
+    
+      <li class="md-tabs__item">
+        <a href="../architecture/index.html" class="md-tabs__link">
+          
+  
+  
+  Architecture
+
+        </a>
+      </li>
+    
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href=".." class="md-tabs__link">
+        
+  
+  
+    
+  
+  Examples
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+    
+  
+  
+    
+    
+      <li class="md-tabs__item md-tabs__item--active">
+        <a href="configuration.html" class="md-tabs__link">
+          
+  
+  
+  User Guide
+
+        </a>
+      </li>
+    
+  
+
+      
+        
+  
+  
+  
+  
+    
+    
+      <li class="md-tabs__item">
+        <a href="../contributing/index.html" class="md-tabs__link">
+          
+  
+  
+  Developer Guide
+
+        </a>
+      </li>
+    
+  
+
+      
+    </ul>
+  </div>
+</nav>
+    
+  
+</header>
+    
+    <div class="md-container" data-md-component="container">
+      
+      
+        
+      
+      <main class="md-main" data-md-component="main">
+        <div class="md-main__inner md-grid">
+          
+            
+              
+              <div class="md-sidebar md-sidebar--primary" data-md-component="sidebar" data-md-type="navigation" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+
+  
+
+
+<nav class="md-nav md-nav--primary md-nav--lifted" aria-label="Navigation" data-md-level="0">
+  <label class="md-nav__title" for="__drawer">
+    <a href=".." title="Spyre Inference" class="md-nav__button md-logo" aria-label="Spyre Inference" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
+
+    </a>
+    Spyre Inference
+  </label>
+  
+    <div class="md-nav__source">
+      <a href="https://github.com/torch-spyre/spyre-inference" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    GitHub
+  </div>
+</a>
+    </div>
+  
+  <ul class="md-nav__list" data-md-scrollfix>
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+      
+      
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_1" >
+        
+          
+          <label class="md-nav__link" for="__nav_1" id="__nav_1_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Home
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_1_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_1">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Home
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../index.html" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Spyre Inference
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    
+    
+    
+    
+      
+      
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_1_2" >
+        
+          
+          <label class="md-nav__link" for="__nav_1_2" id="__nav_1_2_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Getting Started
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="2" aria-labelledby="__nav_1_2_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_1_2">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Getting Started
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../getting_started/installation.html" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Installation
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    
+    
+    
+    
+      
+      
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_1_3" >
+        
+          
+          <label class="md-nav__link" for="__nav_1_3" id="__nav_1_3_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Architecture
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="2" aria-labelledby="__nav_1_3_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_1_3">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Architecture
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../architecture/index.html" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Plugin Overview
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    
+    
+    
+    
+      
+      
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_1_4" >
+        
+          
+          <label class="md-nav__link" for="__nav_1_4" id="__nav_1_4_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Examples
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="2" aria-labelledby="__nav_1_4_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_1_4">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Examples
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    
+    
+    
+    
+      
+      
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_1_4_1" >
+        
+          
+          <label class="md-nav__link" for="__nav_1_4_1" id="__nav_1_4_1_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Offline Inference
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="3" aria-labelledby="__nav_1_4_1_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_1_4_1">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Offline Inference
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../examples/offline_inference/profile_spyre_inference.html" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Profile Spyre Inference
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../examples/offline_inference/setup_profile_env.html" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Setup Profile Env
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../examples/offline_inference/torch_spyre_inference.html" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Torch Spyre Inference
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../examples/offline_inference/torch_spyre_multimodal_inference.html" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Torch Spyre Multimodal Inference
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    
+    
+    
+    
+      
+      
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_1_5" >
+        
+          
+          <label class="md-nav__link" for="__nav_1_5" id="__nav_1_5_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    User Guide
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="2" aria-labelledby="__nav_1_5_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_1_5">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    User Guide
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+    
+  
+  
+  
+    <li class="md-nav__item md-nav__item--active">
+      
+      <input class="md-nav__toggle md-toggle" type="checkbox" id="__toc">
+      
+      
+        
+      
+      
+        <label class="md-nav__link md-nav__link--active" for="__toc">
+          
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Configuration
+  
+
+    
+  </span>
+  
+  
+
+          <span class="md-nav__icon md-icon"></span>
+        </label>
+      
+      <a href="configuration.html" class="md-nav__link md-nav__link--active">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Configuration
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+      
+        
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#plugin-setup" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Plugin Setup
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#usage" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Usage
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#gemma-4-text-only-use-of-a-vision-checkpoint" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Gemma-4: text-only use of a vision checkpoint
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#gemma-4-per-request-image-sizes" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Gemma-4: per-request image sizes
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#ministral-3-image-budgets" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Ministral-3: image budgets
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#decoder-compile-buckets" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Decoder compile buckets
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#encoder-pooling-compile-buckets" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Encoder / pooling compile buckets
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#tuning-buckets-for-padding" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Tuning buckets for padding
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Tuning buckets for padding">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#one-per-sequence-kernel-for-every-page-count" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        One per-sequence kernel for every page count
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="One per-sequence kernel for every page count">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#one-batched-decode-kernel-for-every-batch-size" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        One batched decode kernel for every batch size
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#kv-cache-size" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        KV cache size
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#fp8-kv-cache" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        FP8 KV cache
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#model-runner" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Model runner
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#multithreaded-weight-loading" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Multithreaded weight loading
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#offline-engine-in-the-calling-process" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Offline engine in the calling process
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#pyprojecttoml-reference" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        pyproject.toml Reference
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="pyproject.toml Reference">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#build-configuration" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Build Configuration
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#source-repositories" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Source Repositories
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#pytorch-cpu-index" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        PyTorch CPU Index
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+      
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="env_vars.html" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Environment Variables
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="kineto_profiling.html" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Kineto Profiling
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="speculative_decoding.html" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Speculative Decoding
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    
+    
+    
+    
+      
+      
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_1_6" >
+        
+          
+          <label class="md-nav__link" for="__nav_1_6" id="__nav_1_6_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Developer Guide
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="2" aria-labelledby="__nav_1_6_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_1_6">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Developer Guide
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../contributing/index.html" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Contributing
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../contributing/integration-tier.html" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    The Integration Tier
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../contributing/vllm-upgrade-procedure.html" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    vLLM Upgrade Procedure
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+      
+      
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_2" >
+        
+          
+          <label class="md-nav__link" for="__nav_2" id="__nav_2_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Getting Started
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_2_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_2">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Getting Started
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../getting_started/installation.html" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Installation
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+      
+      
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_3" >
+        
+          
+          <label class="md-nav__link" for="__nav_3" id="__nav_3_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Architecture
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_3_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_3">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Architecture
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../architecture/index.html" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Plugin Overview
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href=".." class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Examples
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+    
+  
+  
+  
+    
+    
+    
+    
+      
+        
+        
+      
+      
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--active md-nav__item--section md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_5" checked>
+        
+          
+          <label class="md-nav__link" for="__nav_5" id="__nav_5_label" tabindex="">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    User Guide
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_5_label" aria-expanded="true">
+          <label class="md-nav__title" for="__nav_5">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    User Guide
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+    
+  
+  
+  
+    <li class="md-nav__item md-nav__item--active">
+      
+      <input class="md-nav__toggle md-toggle" type="checkbox" id="__toc">
+      
+      
+        
+      
+      
+        <label class="md-nav__link md-nav__link--active" for="__toc">
+          
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Configuration
+  
+
+    
+  </span>
+  
+  
+
+          <span class="md-nav__icon md-icon"></span>
+        </label>
+      
+      <a href="configuration.html" class="md-nav__link md-nav__link--active">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Configuration
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+      
+        
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#plugin-setup" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Plugin Setup
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#usage" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Usage
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#gemma-4-text-only-use-of-a-vision-checkpoint" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Gemma-4: text-only use of a vision checkpoint
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#gemma-4-per-request-image-sizes" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Gemma-4: per-request image sizes
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#ministral-3-image-budgets" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Ministral-3: image budgets
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#decoder-compile-buckets" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Decoder compile buckets
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#encoder-pooling-compile-buckets" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Encoder / pooling compile buckets
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#tuning-buckets-for-padding" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Tuning buckets for padding
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Tuning buckets for padding">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#one-per-sequence-kernel-for-every-page-count" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        One per-sequence kernel for every page count
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="One per-sequence kernel for every page count">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#one-batched-decode-kernel-for-every-batch-size" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        One batched decode kernel for every batch size
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#kv-cache-size" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        KV cache size
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#fp8-kv-cache" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        FP8 KV cache
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#model-runner" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Model runner
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#multithreaded-weight-loading" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Multithreaded weight loading
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#offline-engine-in-the-calling-process" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Offline engine in the calling process
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#pyprojecttoml-reference" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        pyproject.toml Reference
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="pyproject.toml Reference">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#build-configuration" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Build Configuration
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#source-repositories" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Source Repositories
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#pytorch-cpu-index" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        PyTorch CPU Index
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+      
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="env_vars.html" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Environment Variables
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="kineto_profiling.html" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Kineto Profiling
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="speculative_decoding.html" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Speculative Decoding
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+      
+      
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_6" >
+        
+          
+          <label class="md-nav__link" for="__nav_6" id="__nav_6_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Developer Guide
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_6_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_6">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Developer Guide
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../contributing/index.html" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Contributing
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../contributing/integration-tier.html" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    The Integration Tier
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../contributing/vllm-upgrade-procedure.html" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    vLLM Upgrade Procedure
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+  </ul>
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+            
+              
+              <div class="md-sidebar md-sidebar--secondary" data-md-component="sidebar" data-md-type="toc" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#plugin-setup" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Plugin Setup
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#usage" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Usage
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#gemma-4-text-only-use-of-a-vision-checkpoint" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Gemma-4: text-only use of a vision checkpoint
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#gemma-4-per-request-image-sizes" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Gemma-4: per-request image sizes
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#ministral-3-image-budgets" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Ministral-3: image budgets
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#decoder-compile-buckets" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Decoder compile buckets
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#encoder-pooling-compile-buckets" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Encoder / pooling compile buckets
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#tuning-buckets-for-padding" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Tuning buckets for padding
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Tuning buckets for padding">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#one-per-sequence-kernel-for-every-page-count" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        One per-sequence kernel for every page count
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="One per-sequence kernel for every page count">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#one-batched-decode-kernel-for-every-batch-size" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        One batched decode kernel for every batch size
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#kv-cache-size" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        KV cache size
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#fp8-kv-cache" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        FP8 KV cache
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#model-runner" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Model runner
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#multithreaded-weight-loading" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Multithreaded weight loading
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#offline-engine-in-the-calling-process" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Offline engine in the calling process
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#pyprojecttoml-reference" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        pyproject.toml Reference
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="pyproject.toml Reference">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#build-configuration" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Build Configuration
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#source-repositories" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Source Repositories
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#pytorch-cpu-index" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        PyTorch CPU Index
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+          
+          
+            <div class="md-content" data-md-component="content">
+              
+              <article class="md-content__inner md-typeset">
+                
+                  
+
+
+  
+  
+
+
+<h1 id="configuration">Configuration<a class="headerlink" href="#configuration" title="Permanent link">&para;</a></h1>
+<h2 id="plugin-setup">Plugin Setup<a class="headerlink" href="#plugin-setup" title="Permanent link">&para;</a></h2>
+<p>To load the plugin, set the <code>VLLM_PLUGINS</code> environment variable before running vLLM:</p>
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="nb">export</span><span class="w"> </span><span class="nv">VLLM_PLUGINS</span><span class="o">=</span>spyre_inference
+</span></code></pre></div>
+<p><code>spyre_inference</code> names both the platform plugin and the general plugin: the first
+activates the platform, and the second registers the OOT custom ops and the Spyre
+model adaptations, including the Spyre Transformers backend (used for
+<code>model_impl="transformers"</code>).</p>
+<h2 id="usage">Usage<a class="headerlink" href="#usage" title="Permanent link">&para;</a></h2>
+<p>You can then use vLLM as usual:</p>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-1-1"><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">vllm</span><span class="w"> </span><span class="kn">import</span> <span class="n">LLM</span>
+</span><span id="__span-1-2"><a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a>
+</span><span id="__span-1-3"><a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a><span class="n">llm</span> <span class="o">=</span> <span class="n">LLM</span><span class="p">(</span>
+</span><span id="__span-1-4"><a id="__codelineno-1-4" name="__codelineno-1-4" href="#__codelineno-1-4"></a>    <span class="n">model</span><span class="o">=</span><span class="s2">"ibm-ai-platform/micro-g3.3-8b-instruct-1b"</span><span class="p">,</span>
+</span><span id="__span-1-5"><a id="__codelineno-1-5" name="__codelineno-1-5" href="#__codelineno-1-5"></a>    <span class="n">max_model_len</span><span class="o">=</span><span class="mi">128</span><span class="p">,</span>
+</span><span id="__span-1-6"><a id="__codelineno-1-6" name="__codelineno-1-6" href="#__codelineno-1-6"></a>    <span class="n">max_num_seqs</span><span class="o">=</span><span class="mi">2</span><span class="p">,</span>
+</span><span id="__span-1-7"><a id="__codelineno-1-7" name="__codelineno-1-7" href="#__codelineno-1-7"></a><span class="p">)</span>
+</span></code></pre></div>
+<p>See the <a href="../examples/offline_inference/torch_spyre_inference.html">Examples</a> page for more usage patterns.</p>
+<h2 id="gemma-4-text-only-use-of-a-vision-checkpoint">Gemma-4: text-only use of a vision checkpoint<a class="headerlink" href="#gemma-4-text-only-use-of-a-vision-checkpoint" title="Permanent link">&para;</a></h2>
+<p>Every Gemma-4 repository carries a <code>vision_config</code>, so <code>google/gemma-4-31B</code>,
+<code>google/gemma-4-26B-A4B</code>, <code>google/gemma-4-E2B</code> and <code>google/gemma-4-E4B</code> load as
+<code>Gemma4ForConditionalGeneration</code> and build a vision tower — weights to load and graphs to
+warm up that a text-only workload never runs.</p>
+<p>To use one of those repositories for text only, pin its decoder architecture:</p>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-2-1"><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="n">llm</span> <span class="o">=</span> <span class="n">LLM</span><span class="p">(</span>
+</span><span id="__span-2-2"><a id="__codelineno-2-2" name="__codelineno-2-2" href="#__codelineno-2-2"></a>    <span class="n">model</span><span class="o">=</span><span class="s2">"google/gemma-4-26B-A4B"</span><span class="p">,</span>
+</span><span id="__span-2-3"><a id="__codelineno-2-3" name="__codelineno-2-3" href="#__codelineno-2-3"></a>    <span class="n">hf_overrides</span><span class="o">=</span><span class="p">{</span><span class="s2">"architectures"</span><span class="p">:</span> <span class="p">[</span><span class="s2">"Gemma4ForCausalLM"</span><span class="p">]},</span>
+</span><span id="__span-2-4"><a id="__codelineno-2-4" name="__codelineno-2-4" href="#__codelineno-2-4"></a>    <span class="n">tensor_parallel_size</span><span class="o">=</span><span class="mi">2</span><span class="p">,</span>
+</span><span id="__span-2-5"><a id="__codelineno-2-5" name="__codelineno-2-5" href="#__codelineno-2-5"></a><span class="p">)</span>
+</span></code></pre></div>
+<p>That is also the configuration the tensor-parallel and compile e2e tests run these
+checkpoints under. A repository with no vision tower gets the override by default, so
+this is only needed for the multimodal ones.</p>
+<h2 id="gemma-4-per-request-image-sizes">Gemma-4: per-request image sizes<a class="headerlink" href="#gemma-4-per-request-image-sizes" title="Permanent link">&para;</a></h2>
+<p>The vision tower is compiled per token budget at warmup, for the image size the engine runs
+at: <code>max_soft_tokens</code> from <code>--mm-processor-kwargs</code>, default 280. A request can ask for a
+larger size (560 or 1120) in its own <code>mm_processor_kwargs</code>: offline through <code>LLM.chat</code> or
+<code>LLM.generate</code>, and online only when the server runs with <code>--trust-request-mm-kwargs</code>.</p>
+<p>By default one budget is compiled, the largest image's (<code>[320]</code> at 280), and smaller images pad
+up to it. <code>encoder_cudagraph_token_budgets</code> replaces that list, so more budgets trade warmup time
+for less padding when serving. Square images come out at 256 tokens (about a quarter of photos);
+to give them their own budget, at one more encoder compile at warmup:</p>
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-3-1"><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a>vllm<span class="w"> </span>serve<span class="w"> </span>google/gemma-4-26B-A4B-it<span class="w"> </span><span class="se">\</span>
+</span><span id="__span-3-2"><a id="__codelineno-3-2" name="__codelineno-3-2" href="#__codelineno-3-2"></a><span class="w">  </span>-cc<span class="w"> </span><span class="s1">'{"encoder_cudagraph_token_budgets": [256, 280]}'</span>
+</span></code></pre></div>
+<p>Each larger size needs its own budget, compiled at warmup, so they are opt-in through
+<code>encoder_cudagraph_token_budgets</code>. To serve requests up to 1120:</p>
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-4-1"><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a>vllm<span class="w"> </span>serve<span class="w"> </span>google/gemma-4-26B-A4B-it<span class="w"> </span>--tensor-parallel-size<span class="w"> </span><span class="m">4</span><span class="w"> </span><span class="se">\</span>
+</span><span id="__span-4-2"><a id="__codelineno-4-2" name="__codelineno-4-2" href="#__codelineno-4-2"></a><span class="w">  </span>--trust-request-mm-kwargs<span class="w"> </span><span class="se">\</span>
+</span><span id="__span-4-3"><a id="__codelineno-4-3" name="__codelineno-4-3" href="#__codelineno-4-3"></a><span class="w">  </span>-cc<span class="w"> </span><span class="s1">'{"encoder_cudagraph_token_budgets": [280, 576, 1152]}'</span>
+</span></code></pre></div>
+<p>The list replaces the default, one budget for the largest image (<code>[320]</code> at 280), so keep that
+in it: 280 covers the engine's own 280, 576 covers 560 and 1152 covers 1120. A request asking
+for a smaller size (70 or 140) pads up to 320, for most images about 5x (70) or 2.5x (140) the
+encoder work, unless 64 and 128 are listed too. Each budget is rounded up to a whole patch group.
+An image larger than the largest entry, as listed, is rejected with a 400 (<code>VLLMValidationError</code>
+offline) rather than compiled mid-request, and the encoder cache is raised to hold one at that
+size. An entry above <code>max_num_batched_tokens</code> (512 unless <code>--max-num-batched-tokens</code> sets it)
+needs chunked MM input, so <code>--disable-chunked-mm-input</code> with it fails at startup.
+Raising the engine-wide <code>--mm-processor-kwargs '{"max_soft_tokens": 560}'</code> instead makes
+every image that size.</p>
+<h2 id="ministral-3-image-budgets">Ministral-3: image budgets<a class="headerlink" href="#ministral-3-image-budgets" title="Permanent link">&para;</a></h2>
+<p>The vision tower compiles two budgets by default, <code>[2048, 3040]</code> at 1540 px, and each image
+pads up to the next one, so images under 2048 tokens pad up to 2048: a 256-token image then
+runs the whole tower at 8x its patches, and attention costs grow faster than that. To serve
+small images, list smaller budgets:</p>
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-5-1"><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a>vllm<span class="w"> </span>serve<span class="w"> </span>mistralai/Ministral-3-14B-Instruct-2512<span class="w"> </span>--tensor-parallel-size<span class="w"> </span><span class="m">4</span><span class="w"> </span><span class="se">\</span>
+</span><span id="__span-5-2"><a id="__codelineno-5-2" name="__codelineno-5-2" href="#__codelineno-5-2"></a><span class="w">  </span>-cc<span class="w"> </span><span class="s1">'{"encoder_cudagraph_token_budgets": [256, 512, 1024, 2048, 3040]}'</span>
+</span></code></pre></div>
+<p>The list must reach the largest image (3040 at 1540 px), or startup fails rather than compile
+mid-request.</p>
+<h2 id="decoder-compile-buckets">Decoder compile buckets<a class="headerlink" href="#decoder-compile-buckets" title="Permanent link">&para;</a></h2>
+<p>The body pads the packed token count to the next <code>compile_sizes</code> bucket, and warmup
+dummies every bucket. The lm_head sits outside every body graph and compiles its own, so
+it needs the same treatment: it projects one row per <em>sampled</em> request, a width that
+would otherwise take every value in <code>1..--max-num-seqs</code> as requests finish. Those rows
+pad onto <em>row buckets</em>: the <code>compile_sizes</code> buckets capped at <code>--max-num-seqs</code> times one
+plus the number of speculative tokens, for example <code>{1, 2, 4, 8}</code> at <code>--max-num-seqs 8</code>.
+Warmup projects each width, so no shape reaches the lm_head uncompiled. Pad rows are dropped before sampling.</p>
+<p>The sampled rows are gathered on Spyre, so only the logits are copied to the host.
+Warmup compiles that gather, and the lm_head on its output, for every row bucket at
+every body bucket it fits in. The lm_head then sees a different device layout than the
+host path gives it, so logits can differ at fp16 rounding level. The host gather is used without
+buckets (<code>--enforce-eager</code> or an empty <code>compile_sizes</code>), for prompt-logprob rows, for
+auxiliary hidden-state outputs, and in the V2 model runner.</p>
+<h2 id="encoder-pooling-compile-buckets">Encoder / pooling compile buckets<a class="headerlink" href="#encoder-pooling-compile-buckets" title="Permanent link">&para;</a></h2>
+<p>Spyre compile is on by default (<code>STOCK_TORCH_COMPILE</code>, <code>dynamic=False</code>). Pass
+<code>--enforce-eager</code> to disable it.</p>
+<p>Everything derives from one number, <code>R</code> — the token budget. It is
+<code>--max-num-batched-tokens</code>, capped at 2048 (the measured throughput argmax across
+pooling models), floored at <code>--max-model-len</code> rounded up to a power-of-two multiple of
+64, and capped again at what <code>--max-num-seqs</code> sequences of that length could carry, then
+floored to a whole multiple of it so that every length divides <code>R</code>. <code>--max-num-seqs</code> is
+then lowered to <code>R / 64</code> if it was higher, since no batch wider than that fits.</p>
+<ul>
+<li><strong>Body</strong> (Linear / LN): one shape, <code>R</code> rows. Every pooling step pads to it.
+  Fixing it is what keeps the attention kernels keyed on sequence shapes alone.</li>
+<li><strong>Lengths</strong>: powers of two from 64 (one Spyre stick) up to <code>--max-model-len</code>, rounded
+  up to a power-of-two multiple of 64. Every length is then <code>64 * 2^k</code>, so each divides
+  <code>R</code> and each rectangle covers the body exactly. <code>SPYRE_ATTN_QUERY_BUCKETS</code> overrides the
+  ladder, rounded the same way.</li>
+<li><strong>Attention, rectangular path</strong>: for each length <code>L</code>, one rectangle <code>B = R / L</code>. The
+  runner pads every sequence to <code>L</code> and the batch to <code>B</code>, so Q/K/V <em>are</em> the grid:
+  one reshape, one <code>F.scaled_dot_product_attention</code>, one store, no data movement
+  inside the layer. Taken whenever <code>num_seqs &lt;= B</code>.</li>
+<li><strong>Attention, ragged path</strong>: for a batch too wide for any rectangle, Q/K/V stay
+  packed and requests are split into <em>groups</em> — the requests sharing one padded
+  length. Each group is one fused gather/attend/scatter keyed on <code>(group width,
+  extent)</code>, so a ragged step makes one kernel call per group rather than per
+  request. Widths are powers of two up to <code>B</code>; a wider group is chunked into
+  descending powers of two.</li>
+</ul>
+<p>With <code>--max-model-len 512 --max-num-seqs 32 --max-num-batched-tokens 2048</code> that is
+23 shapes: one body, four rectangles (<code>(64,32) (128,16) (256,8) (512,4)</code>, each
+exactly 2048 rows), and 18 group pairs. At <code>--max-num-seqs 4</code> the group family is
+empty — no batch that narrow can miss the rectangular path — leaving five shapes.
+Those counts assume the rectangular path is opaque; traced into the block graph (see
+below), each rectangle is a block graph of its own rather than an attention kernel.</p>
+<p>The choice is made once per step from the step's metadata, before the forward, and the
+runner counts it in <code>spyre_encoder_stats</code> (<code>rect_steps</code> / <code>ragged_steps</code>). The
+ragged path always runs behind the opaque attention op. When compiled and the head size
+fills whole 64-element sticks, the rectangular path is traced into the block graph
+instead, so each rectangle is its own block graph. In eager mode both paths stay
+opaque, with no block graph; a compiled, unpadded sub-stick head size also keeps
+both paths opaque, sharing one block graph. Pooling models such as granite-30m
+pad their native 32-wide heads to 64 before construction.</p>
+<p>Compiled pooling warmup runs one dummy at the body shape. With the rectangular path
+opaque, the first attention call in it traces every declared rectangle and group pair,
+against that call's own tensors (a Spyre tensor's device layout is part of its cache
+key). With it traced in, warmup adds one dummy per rectangle, plus one forced onto the
+ragged path (when any group is reachable) that traces the group pairs. A multimodal
+pooling model (CLIP) also warms its embeddings-to-grid gather once per rectangle body.
+Eager pooling uses one short dummy and always takes the packed path.</p>
+<p>Example:</p>
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-6-1"><a id="__codelineno-6-1" name="__codelineno-6-1" href="#__codelineno-6-1"></a>vllm<span class="w"> </span>serve<span class="w"> </span>ibm-granite/granite-embedding-125m-english<span class="w"> </span><span class="se">\</span>
+</span><span id="__span-6-2"><a id="__codelineno-6-2" name="__codelineno-6-2" href="#__codelineno-6-2"></a><span class="w">  </span>--runner<span class="w"> </span>pooling<span class="w"> </span>--max-num-seqs<span class="w"> </span><span class="m">4</span><span class="w"> </span>--max-model-len<span class="w"> </span><span class="m">512</span>
+</span></code></pre></div>
+<h2 id="tuning-buckets-for-padding">Tuning buckets for padding<a class="headerlink" href="#tuning-buckets-for-padding" title="Permanent link">&para;</a></h2>
+<p>Bucketing trades warmup time for per-request padding. A request is padded up to the next
+bucket on each axis and the padding is masked out, so buckets far above your real shapes
+waste compute, while buckets that hug your workload cut that waste but add graphs to
+compile at warmup. Full-attention layers have no KV-length buckets (see below); their query and
+num-sequences buckets each add recorded variants, so keep those lists short.</p>
+<p><strong>Decoder body (packed token count).</strong> Override the defaults with <code>compile_sizes</code>; the
+platform clamps <code>--max-num-batched-tokens</code> to the largest entry. A decode-heavy run at
+<code>--max-num-seqs 8</code> rarely needs the full power-of-two ladder:</p>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-7-1"><a id="__codelineno-7-1" name="__codelineno-7-1" href="#__codelineno-7-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">vllm</span><span class="w"> </span><span class="kn">import</span> <span class="n">LLM</span>
+</span><span id="__span-7-2"><a id="__codelineno-7-2" name="__codelineno-7-2" href="#__codelineno-7-2"></a>
+</span><span id="__span-7-3"><a id="__codelineno-7-3" name="__codelineno-7-3" href="#__codelineno-7-3"></a><span class="n">llm</span> <span class="o">=</span> <span class="n">LLM</span><span class="p">(</span>
+</span><span id="__span-7-4"><a id="__codelineno-7-4" name="__codelineno-7-4" href="#__codelineno-7-4"></a>    <span class="n">model</span><span class="o">=</span><span class="s2">"ibm-ai-platform/micro-g3.3-8b-instruct-1b"</span><span class="p">,</span>
+</span><span id="__span-7-5"><a id="__codelineno-7-5" name="__codelineno-7-5" href="#__codelineno-7-5"></a>    <span class="n">max_num_seqs</span><span class="o">=</span><span class="mi">8</span><span class="p">,</span>
+</span><span id="__span-7-6"><a id="__codelineno-7-6" name="__codelineno-7-6" href="#__codelineno-7-6"></a>    <span class="n">max_model_len</span><span class="o">=</span><span class="mi">2048</span><span class="p">,</span>
+</span><span id="__span-7-7"><a id="__codelineno-7-7" name="__codelineno-7-7" href="#__codelineno-7-7"></a>    <span class="n">compilation_config</span><span class="o">=</span><span class="p">{</span><span class="s2">"compile_sizes"</span><span class="p">:</span> <span class="p">[</span><span class="mi">1</span><span class="p">,</span> <span class="mi">8</span><span class="p">,</span> <span class="mi">512</span><span class="p">]},</span>
+</span><span id="__span-7-8"><a id="__codelineno-7-8" name="__codelineno-7-8" href="#__codelineno-7-8"></a><span class="p">)</span>
+</span></code></pre></div>
+<p><code>1</code> and <code>8</code> cover decode steps (one token per running sequence, up to 8); <code>512</code> is the
+prefill bucket.</p>
+<p>The default prefill bucket is 512 tokens, but larger ones compile. For prompts of many
+thousands of tokens, a 1024-token prefill chunk shortens time to first token, on dense
+models such as granite-3.3-8b as well as on MoE models such as gemma-4, where each
+prefill step reads every expert's weights however many tokens it carries. Pass a larger
+<code>--max-num-batched-tokens</code> to get one; the default buckets then keep <code>512</code> too, so short
+prefills don't pad up to the larger one:</p>
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-8-1"><a id="__codelineno-8-1" name="__codelineno-8-1" href="#__codelineno-8-1"></a>vllm<span class="w"> </span>serve<span class="w"> </span>google/gemma-4-26B-A4B<span class="w"> </span>-tp<span class="w"> </span><span class="m">4</span><span class="w"> </span>--max-model-len<span class="w"> </span><span class="m">32768</span><span class="w"> </span><span class="se">\</span>
+</span><span id="__span-8-2"><a id="__codelineno-8-2" name="__codelineno-8-2" href="#__codelineno-8-2"></a><span class="w">    </span>--max-num-batched-tokens<span class="w"> </span><span class="m">1024</span><span class="w"> </span><span class="se">\</span>
+</span><span id="__span-8-3"><a id="__codelineno-8-3" name="__codelineno-8-3" href="#__codelineno-8-3"></a><span class="w">    </span>--limit-mm-per-prompt<span class="w"> </span><span class="s1">'{"image": 0, "video": 0, "audio": 0}'</span>
+</span></code></pre></div>
+<p>Warmup takes longer, and for prompts under a few thousand tokens it gains little; decode
+can get slightly slower. At a long <code>--max-model-len</code>, a 2048-token bucket can push the
+largest attention variants past torch-spyre's 60 s backend compile limit at warmup, so
+they are left to compile on first use (torch-spyre#5250 makes that limit configurable).</p>
+<p><strong>Attention (query length and batch size).</strong> Set the buckets as comma-separated lists.
+Each is clamped to its limit: entries above <code>--max-num-batched-tokens</code> (query) or
+<code>--max-num-seqs</code> (num-sequences) are dropped, and the limit is appended if missing, so every
+schedulable length keeps a bucket.</p>
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-9-1"><a id="__codelineno-9-1" name="__codelineno-9-1" href="#__codelineno-9-1"></a><span class="nb">export</span><span class="w"> </span><span class="nv">SPYRE_ATTN_QUERY_BUCKETS</span><span class="o">=</span><span class="m">1</span>,512<span class="w">         </span><span class="c1"># 1 = decode; 512 = prefill chunk</span>
+</span><span id="__span-9-2"><a id="__codelineno-9-2" name="__codelineno-9-2" href="#__codelineno-9-2"></a><span class="nb">export</span><span class="w"> </span><span class="nv">SPYRE_ATTN_NUM_SEQS_BUCKETS</span><span class="o">=</span><span class="m">1</span>,4,8<span class="w">      </span><span class="c1"># default: powers of two up to --max-num-seqs</span>
+</span></code></pre></div>
+<p>Warmup records one per-sequence kernel per query bucket and one batched-decode kernel per
+num-sequences bucket.</p>
+<h3 id="one-per-sequence-kernel-for-every-page-count">One per-sequence kernel for every page count<a class="headerlink" href="#one-per-sequence-kernel-for-every-page-count" title="Permanent link">&para;</a></h3>
+<p>The per-sequence kernels (<code>page_attn_prefill</code>, which also runs any decode that batched decode
+does not take) do not bucket the KV length. Warmup compiles one kernel per query bucket, and that kernel runs any
+sequence length up to <code>--max-model-len</code>.</p>
+<p>Prefill sequences are padded to a multiple of 8 pages, so the prefill kernel can read 8 pages
+per loop step at every sequence length. When <code>--max-model-len</code> is too short for that, prefill
+keeps its own page count, but covers at least two pages. Decode sequences keep their own page
+count.</p>
+<p>The page tables and mask stacks are copied to the device with torch-spyre's
+<code>tensor.to("spyre", dynamic=...)</code>. For this, the plugin sets torch-spyre's
+<code>MIN_RESERVED_DIM_SIZE</code> to 1 and raises its <code>MAX_BUCKETS</code> cap to at least
+<code>--max-model-len / block_size</code> rounded up to a multiple of 8, whether or not you export them.</p>
+<p>A <code>--max-model-len</code> of one page has no page range: every sequence runs that one page.</p>
+<p>A sliding-window layer reads only the pages its window touches, so its page range ends there
+instead of at <code>--max-model-len</code>: at <code>ceil(window / block_size) + 1</code> pages for decode, and at
+<code>ceil((window + max_num_batched_tokens - 1) / block_size) + 1</code> for prefill. The extra page is
+the one a window straddles when it does not start on a page boundary. For example, gemma-4's
+1024-token window at block size 128 and 512-token batches gives 9 pages for decode and 13 for
+prefill. Prefill keeps its own page count there, at least two pages, rather than a multiple
+of 8.</p>
+<p>The batched decode kernel takes its chunk count at run time in the same way, and under the
+same conditions. The kernel reads the KV cache one <em>chunk</em> per loop step: the next
+<code>32 / num_seqs</code> pages (at least one) of every sequence in the batch, so that each of the 32
+cores reads one page. For example, a batch of 8 sequences reads 4 pages of each per chunk,
+and if its longest sequence has 256 pages, the batch runs 64 chunks. Shorter sequences are
+masked past their own length. The same kernel runs a batch that fits in one chunk, so warmup
+compiles one batched kernel per num-sequences bucket. A num-sequences bucket whose
+<code>--max-model-len</code> fits in one chunk, or any bucket under the conditions above, pads every
+batch to the page count of <code>--max-model-len</code> instead. A sliding-window layer uses the decode
+end of its page range here in place of <code>--max-model-len</code>.</p>
+<h4 id="one-batched-decode-kernel-for-every-batch-size">One batched decode kernel for every batch size<a class="headerlink" href="#one-batched-decode-kernel-for-every-batch-size" title="Permanent link">&para;</a></h4>
+<p>Batched decode of up to 64 sequences (or up to <code>--max-num-seqs</code>, if that is lower) does not
+compile kernels per num-sequences bucket.</p>
+<p>Each chunk of these kernels reads 64 pages, two per core. Each of these reads is a <em>block
+slot</em>. A layer group whose per-card KV heads times head size is too wide for two pages per
+core (for example 16 KV heads of 128 at TP1) reads 32, one per core, and serves up to 32
+sequences. So does a KV cache of 64 pages or fewer, since a chunk must not gather the whole
+cache; a cache of 32 pages or fewer runs the per-bucket kernels below instead. The per-bucket kernels above give every sequence the same number of block slots, 32
+divided by the bucket. These kernels share their block slots by length instead, at every step:
+a long sequence gets many, a short one gets few. So a batch runs only as many chunks as all
+its pages need together, not as many as its longest sequence needs.</p>
+<p>For example, take one sequence of 235 pages and four of 5 pages. The kernel for the bucket of
+8 sequences gives each sequence 4 block slots, so the batch runs 59 chunks, most of them
+reading nothing but padding. Shared by length over 32 block slots, the long sequence gets 27
+and each short one gets 1, and the batch runs 9 chunks; over 64, it runs 5.</p>
+<p>Warmup compiles a single such kernel for all batch sizes up to 64, instead of one per
+num-sequences bucket. It runs every chunk count, from a batch that fits in a single chunk up to
+every sequence at <code>--max-model-len</code>.</p>
+<p>Every launch of that kernel prepares data on the host for every chunk in its range, so a long
+range costs every call. <code>SPYRE_ATTN_SHARED_SLOT_MAX_CHUNKS</code>, 32 by default, caps the range at
+that many chunks; a range that <code>--max-model-len</code> and <code>--max-num-seqs</code> keep shorter stays as it
+is. A batch that needs more chunks than the cap runs as several calls, whether or not
+<code>SPYRE_JAGGED_DECODE</code> is set. A cap below what one sequence at <code>--max-model-len</code> needs is raised
+to that, since no call can split a sequence. <code>0</code> or below turns the cap off, so the range
+reaches what every sequence at <code>--max-model-len</code> needs and a batch never splits.</p>
+<p>Batches of more than 64 sequences keep their per-bucket kernels. On a sliding-window layer, each
+sequence counts only the pages a one-token window touches, which shortens the range. These
+kernels need the same torch-spyre as the dynamic chunk count above.</p>
+<h2 id="kv-cache-size">KV cache size<a class="headerlink" href="#kv-cache-size" title="Permanent link">&para;</a></h2>
+<p>The KV cache is sized by vLLM's own GPU worker code: after the weights load, it reads the
+card's free memory (<code>torch.accelerator.get_memory_info</code>) and gives the KV cache what is
+left of <code>--gpu-memory-utilization</code> (default 0.92) × total. The cache keeps every block
+that memory pays for, usually far more than <code>--max-num-seqs</code> requests at <code>--max-model-len</code>
+need; with prefix caching on, the spare blocks keep earlier prompts' KV for reuse.</p>
+<p>Spyre turns vLLM's hybrid KV cache manager off by default, so every layer allocates its own
+page per block and the budget is converted into blocks at the device cost of all layers' pages.
+<code>--no-disable-hybrid-kv-cache-manager</code> turns it on: a model that mixes
+sliding-window and full-attention layers (Gemma-3, Gemma-4) then gets one KV cache group per
+kind, sliding-window groups return blocks that fall out of the window, and the groups overlay
+one another as upstream lays them out, each layer reading the shared pages in its own shape, so
+a block costs what vLLM's pool counts. Either way the pages are
+laid out layer-outer, so <code>VLLM_KV_CACHE_LAYOUT</code> accepts only <code>LBNHC</code> (the default) or <code>LBHNC</code>,
+and a block-outer value fails at startup. Every K and V page allocation is one tensor, and the
+Spyre allocator never splits a tensor across its 16 GiB memory regions, so a model with few
+layers gets fewer blocks than its budget: they must still pack into the regions. When memory
+runs out before a full batch fits, a warning names the knobs, and requests wait for pages
+instead of all running at full length.</p>
+<p>The profile run is skipped, as the first forward on Spyre would trace the model before
+the KV cache exists: a forward's activations come out of the <code>1 - --gpu-memory-utilization</code>
+headroom. Lower it if a forward fails to allocate. <code>--kv-cache-memory-bytes</code> skips the
+measurement; <code>--num-gpu-blocks-override</code> replaces the block count it yields, so the
+warning above checks the override instead. <code>VLLM_CPU_KVCACHE_SPACE</code>, which sets the
+KV cache size on vLLM's CPU backend, is ignored, with a warning when it is set to a size;
+setting it to a size next to <code>--kv-cache-memory-bytes</code> is an error.</p>
+<h2 id="fp8-kv-cache">FP8 KV cache<a class="headerlink" href="#fp8-kv-cache" title="Permanent link">&para;</a></h2>
+<p>An FP8 model (FP8 linear weights: the <code>fp8</code> method, or a compressed-tensors checkpoint
+with 8-bit float weights) stores its KV cache in float8 (e4m3) by default, halving the
+bytes each cached token takes. Any other model opts in with <code>--kv-cache-dtype fp8</code>. An FP8
+model opts out with its checkpoint's 16-bit dtype, <code>float16</code> or <code>bfloat16</code>; either gives a
+float16 cache, the only 16-bit cache Spyre has:</p>
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-10-1"><a id="__codelineno-10-1" name="__codelineno-10-1" href="#__codelineno-10-1"></a>vllm<span class="w"> </span>serve<span class="w"> </span>ibm-granite/granite-4.1-8b-fp8<span class="w">                             </span><span class="c1"># FP8 KV cache</span>
+</span><span id="__span-10-2"><a id="__codelineno-10-2" name="__codelineno-10-2" href="#__codelineno-10-2"></a>vllm<span class="w"> </span>serve<span class="w"> </span>ibm-granite/granite-4.1-8b-fp8<span class="w"> </span>--kv-cache-dtype<span class="w"> </span>bfloat16<span class="w">   </span><span class="c1"># float16 cache</span>
+</span></code></pre></div>
+<p>It needs a head size that is a multiple of 128; with a smaller one an FP8 model keeps a
+model-dtype cache, and an explicit <code>--kv-cache-dtype fp8</code> is rejected. Other quantized cache dtypes (<code>fp8_e5m2</code>, <code>fp8_inc</code>, <code>nvfp4</code>,
+...) are rejected at startup. Since the KV cache is sized from free device memory (see
+<a href="#kv-cache-size">KV cache size</a>), an fp8 cache fits twice the tokens of an fp16 one.
+Attention still computes in the model dtype: pages are dequantized on read with the
+checkpoint's per-layer KV scales, or 1.0 when it has none. The speedup grows with the number of cached tokens each decode step
+reads, so it is small at short contexts; check accuracy against an fp16 cache before
+relying on it.</p>
+<p>The scales are compiled into the graphs as constants. A checkpoint whose layers carry
+different KV scales therefore compiles the transformer block and each recorded attention
+kernel once per distinct pair of scales, which lengthens warmup; one without scales
+compiles them once, as an fp16 cache does.</p>
+<h2 id="model-runner">Model runner<a class="headerlink" href="#model-runner" title="Permanent link">&para;</a></h2>
+<p>The plugin runs vLLM's Model Runner V2 (MRV2), its only model runner: the V1 runner was
+removed (#1245), and <code>SPYRE_MODEL_RUNNER=v1</code> is refused at startup. MRV2's Triton
+kernels are replaced by host kernels built into the plugin (<code>SPYRE_MRV2_KERNELS=host</code>), so
+no Triton install is needed on any architecture. That includes Power and Z, where vLLM's
+own CPU platform would pick its standalone CPU runner instead.</p>
+<p>Differences from the removed V1 runner:</p>
+<ul>
+<li>Seeded sampling draws a different token sequence for the same seed, because MRV2
+  seeds each position rather than one generator per request. Greedy output is unchanged.</li>
+<li>These are refused at startup: speculative decoding other than DFlash/XPress,
+  batch-sharded sampling, <code>cudagraph_mm_encoder</code>, prefill context parallelism, and,
+  untested on Spyre, HiSparse, watermarking and AuxOutput (e.g. returning routed experts).</li>
+</ul>
+<h2 id="multithreaded-weight-loading">Multithreaded weight loading<a class="headerlink" href="#multithreaded-weight-loading" title="Permanent link">&para;</a></h2>
+<p>The direct-to-device weight loader (<code>--load-format spyre</code>) is the default for the models
+it supports; <code>--load-format safetensors</code> goes back to vLLM's loader. It takes vLLM's two
+<code>--model-loader-extra-config</code> keys to read ahead on a thread pool. The pool is on by
+default; to go back to the serial loop:</p>
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-11-1"><a id="__codelineno-11-1" name="__codelineno-11-1" href="#__codelineno-11-1"></a>vllm<span class="w"> </span>serve<span class="w"> </span>&lt;model&gt;<span class="w"> </span>--model-loader-extra-config<span class="w"> </span><span class="s1">'{"enable_multithread_load": false}'</span>
+</span></code></pre></div>
+<table>
+<thead>
+<tr>
+<th>Key</th>
+<th>Default</th>
+<th>Effect</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>enable_multithread_load</code></td>
+<td><code>true</code></td>
+<td>Convert and transfer tensors on a thread pool. They are still loaded in checkpoint order.</td>
+</tr>
+<tr>
+<td><code>num_threads</code></td>
+<td><code>8</code></td>
+<td>Pool size, used only when the pool is enabled. It is capped at the process's torch thread count and at 32, the device's pool-stream count. Each pool thread's host conversion can itself use that many threads.</td>
+</tr>
+</tbody>
+</table>
+<p>Other keys are ignored with a warning. A checkpoint without safetensors files goes to vLLM's
+loader instead, which rejects keys it does not know and reads serially unless
+<code>enable_multithread_load</code> is set.</p>
+<p>The pool shortens the load most at <code>--tensor-parallel-size 1</code>. With tensor parallelism the
+ranks already read side by side, so the gain is smaller, and each rank uses more host
+memory: the pool threads' conversion buffers stay with the process's allocator after the
+load.</p>
+<h2 id="offline-engine-in-the-calling-process">Offline engine in the calling process<a class="headerlink" href="#offline-engine-in-the-calling-process" title="Permanent link">&para;</a></h2>
+<p>At <code>tensor_parallel_size=1</code>, set <code>VLLM_ENABLE_V1_MULTIPROCESSING=0</code> to run the offline
+<code>LLM</code> engine in the calling process instead of a spawned EngineCore, which skips the
+spawn and the second round of imports at startup. <code>vllm serve</code> always spawns EngineCore.</p>
+<p>The engine then changes the calling process: vLLM freezes the garbage collector's heap,
+caches its environment variables, seeds the global RNGs and leaves <code>RANK</code>/<code>WORLD_SIZE</code>
+set, the worker sets torch's thread count, and the card stays open until the process
+exits. Build an engine with <code>tensor_parallel_size &gt; 1</code> in a new process. Set
+<code>OMP_WAIT_POLICY=PASSIVE</code> before Python starts: OpenMP reads it when it loads, so the
+default the plugin sets only reaches spawned processes.</p>
+<h2 id="pyprojecttoml-reference">pyproject.toml Reference<a class="headerlink" href="#pyprojecttoml-reference" title="Permanent link">&para;</a></h2>
+<p>The <code>pyproject.toml</code> includes several key build configurations:</p>
+<h3 id="build-configuration">Build Configuration<a class="headerlink" href="#build-configuration" title="Permanent link">&para;</a></h3>
+<div class="language-toml highlight"><pre><span></span><code><span id="__span-12-1"><a id="__codelineno-12-1" name="__codelineno-12-1" href="#__codelineno-12-1"></a><span class="k">[tool.uv.extra-build-variables.vllm]</span>
+</span><span id="__span-12-2"><a id="__codelineno-12-2" name="__codelineno-12-2" href="#__codelineno-12-2"></a><span class="n">VLLM_TARGET_DEVICE</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"empty"</span>
+</span><span id="__span-12-3"><a id="__codelineno-12-3" name="__codelineno-12-3" href="#__codelineno-12-3"></a><span class="n">CMAKE_ARGS</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"--fresh"</span>
+</span><span id="__span-12-4"><a id="__codelineno-12-4" name="__codelineno-12-4" href="#__codelineno-12-4"></a>
+</span><span id="__span-12-5"><a id="__codelineno-12-5" name="__codelineno-12-5" href="#__codelineno-12-5"></a><span class="k">[tool.uv.extra-build-dependencies]</span>
+</span><span id="__span-12-6"><a id="__codelineno-12-6" name="__codelineno-12-6" href="#__codelineno-12-6"></a><span class="n">torch-spyre</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">[</span><span class="s2">"torch==2.14.1"</span><span class="p">]</span>
+</span></code></pre></div>
+<p>These settings ensure:</p>
+<ul>
+<li>torch-spyre is built against the same PyTorch version (2.14.1) the runtime pins, so its
+  C++ extension cannot drift in ABI</li>
+<li>vLLM is built with the <strong>empty</strong> backend — no device-specific C kernels. This avoids
+  the torch-version coupling of prebuilt CPU wheels and the dependency on <code>vllm._C</code>
+  (whose CPU-optimized ops we don't need; Spyre provides its own)</li>
+</ul>
+<h3 id="source-repositories">Source Repositories<a class="headerlink" href="#source-repositories" title="Permanent link">&para;</a></h3>
+<p>The plugin pulls dependencies from specific Git repositories:</p>
+<div class="language-toml highlight"><pre><span></span><code><span id="__span-13-1"><a id="__codelineno-13-1" name="__codelineno-13-1" href="#__codelineno-13-1"></a><span class="k">[tool.uv.sources]</span>
+</span><span id="__span-13-2"><a id="__codelineno-13-2" name="__codelineno-13-2" href="#__codelineno-13-2"></a><span class="n">vllm</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="n">git</span><span class="w"> </span><span class="p">=</span><span class="w"> </span><span class="s2">"https://github.com/vllm-project/vllm"</span><span class="p">,</span><span class="w"> </span><span class="n">rev</span><span class="w"> </span><span class="p">=</span><span class="w"> </span><span class="s2">"..."</span><span class="w"> </span><span class="p">}</span>
+</span><span id="__span-13-3"><a id="__codelineno-13-3" name="__codelineno-13-3" href="#__codelineno-13-3"></a><span class="n">torch-spyre</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="n">git</span><span class="w"> </span><span class="p">=</span><span class="w"> </span><span class="s2">"https://github.com/torch-spyre/torch-spyre"</span><span class="p">,</span><span class="w"> </span><span class="n">rev</span><span class="w"> </span><span class="p">=</span><span class="w"> </span><span class="s2">"..."</span><span class="w"> </span><span class="p">}</span>
+</span></code></pre></div>
+<p>This ensures that torch-spyre and vllm are compiled/installed from source, instead of pulling pre-compiled wheels from PyPI.</p>
+<h3 id="pytorch-cpu-index">PyTorch CPU Index<a class="headerlink" href="#pytorch-cpu-index" title="Permanent link">&para;</a></h3>
+<div class="language-toml highlight"><pre><span></span><code><span id="__span-14-1"><a id="__codelineno-14-1" name="__codelineno-14-1" href="#__codelineno-14-1"></a><span class="k">[[tool.uv.index]]</span>
+</span><span id="__span-14-2"><a id="__codelineno-14-2" name="__codelineno-14-2" href="#__codelineno-14-2"></a><span class="n">name</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"pytorch-cpu"</span>
+</span><span id="__span-14-3"><a id="__codelineno-14-3" name="__codelineno-14-3" href="#__codelineno-14-3"></a><span class="n">url</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"https://download.pytorch.org/whl/cpu"</span>
+</span><span id="__span-14-4"><a id="__codelineno-14-4" name="__codelineno-14-4" href="#__codelineno-14-4"></a><span class="n">explicit</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="kc">true</span>
+</span></code></pre></div>
+<p>This ensures the CPU flavor of PyTorch is installed, as CUDA support is not required.</p>
+
+
+
+
+
+
+
+
+
+
+
+
+                
+              </article>
+            </div>
+          
+          
+  <script>var tabs=__md_get("__tabs");if(Array.isArray(tabs))e:for(var set of document.querySelectorAll(".tabbed-set")){var labels=set.querySelector(".tabbed-labels");for(var tab of tabs)for(var label of labels.getElementsByTagName("label"))if(label.innerText.trim()===tab){var input=document.getElementById(label.htmlFor);input.checked=!0;continue e}}</script>
+
+<script>var target=document.getElementById(location.hash.slice(1));target&&target.name&&(target.checked=target.name.startsWith("__tabbed_"))</script>
+        </div>
+        
+          <button type="button" class="md-top md-icon" data-md-component="top" hidden>
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M13 20h-2V8l-5.5 5.5-1.42-1.42L12 4.16l7.92 7.92-1.42 1.42L13 8z"/></svg>
+  Back to top
+</button>
+        
+      </main>
+      
+        <footer class="md-footer">
+  
+  <div class="md-footer-meta md-typeset">
+    <div class="md-footer-meta__inner md-grid">
+      <div class="md-copyright">
+  
+  
+    Made with
+    <a href="https://squidfunk.github.io/mkdocs-material/" target="_blank" rel="noopener">
+      Material for MkDocs
+    </a>
+  
+</div>
+      
+    </div>
+  </div>
+</footer>
+      
+    </div>
+    <div class="md-dialog" data-md-component="dialog">
+      <div class="md-dialog__inner md-typeset"></div>
+    </div>
+    
+      <div class="md-progress" data-md-component="progress" role="progressbar"></div>
+    
+    
+    
+      
+      
+      <script id="__config" type="application/json">{"annotate": null, "base": "..", "features": ["content.code.copy", "content.tabs.link", "navigation.instant", "navigation.instant.progress", "navigation.tracking", "navigation.tabs", "navigation.tabs.sticky", "navigation.sections", "navigation.top", "search.highlight", "search.share", "toc.follow"], "search": "../assets/javascripts/workers/search.a7633da7.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": null}</script>
+    
+    
+      <script src="../assets/javascripts/bundle.a5f9d56c.min.js"></script>
+      
+    
+  </body>
+</html>

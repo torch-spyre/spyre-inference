@@ -2373,6 +2373,8 @@ def test_spyre_attn_ungrouped_prefill_walks_its_own_page_count(
     monkeypatch.setattr(SpyreAttentionImpl, "_run_page_attn", recording)
     query_len = 64
     kernel_code = spyre_attn.page_attn_prefill.__code__
+    # Restores the MIN_RESERVED_DIM_SIZE the bucketer sets. Not monkeypatch: its undo deletes a
+    # config-module entry, hiding it for later tests.
     with ts_config.patch(min_reserved_dim_size=8):
         for kv_len in (2048, query_len + 10, 300, 1000):
             _run_spyre_attn_test(

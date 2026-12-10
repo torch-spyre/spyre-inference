@@ -557,9 +557,9 @@ class SpyreAttnBucketer:
 
     @property
     def prefill_page_range(self) -> DynamicRange | None:
-        """``page_range`` for a prefill sequence (query width > 1): in multiples of
-        ``PREFILL_PAGE_GRANULARITY``, or under a sliding window up to the pages its widest
-        query's windows touch."""
+        """``page_range`` for a prefill sequence (query width > 1): in multiples of the prefill
+        granularity (1 for a query too wide to group pages), or under a sliding window up to the
+        pages its widest query's windows touch."""
         return self._prefill_page_range
 
     def find_declared_pages(self, num_blocks: int, prefill: bool = False) -> int:

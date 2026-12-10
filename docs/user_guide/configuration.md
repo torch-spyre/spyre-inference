@@ -311,6 +311,33 @@ Batches of more than 64 sequences keep their per-bucket kernels. On a sliding-wi
 sequence counts only the pages a one-token window touches, which shortens the range. These
 kernels need the same torch-spyre as the dynamic chunk count above.
 
+#### Reading a shared prefix once per batch (cascade decode)
+
+With prefix caching, requests sharing a prompt share *physical* KV pages. The walks above are
+unaware of that: during every chunk over the shared pages, each one is gathered once per
+sequence, into a different core's private LX. Spyre has no cross-core cache, so every
+duplicate is a full LPDDR read, and decode is the bandwidth-bound phase.
+
+`SPYRE_ATTN_CASCADE=1` turns on an extra decode path for this case. The shared prefix is read
+in its own call whose entries are *distinct* pages, one per core, with all the batch's query
+rows on the matmul's streaming axis, so the prefix is fetched once rather than once per
+sequence. The suffixes then run the ordinary batched walk over `block_table[:, P:]`, and a
+small merge op log-sum-exp-combines the two partial softmax states and normalizes once, so
+attention sinks and the fp8 `v_scale` join exactly where they do without cascade. Fetch
+volume over the prefix drops from `B x P` pages to `P`.
+
+Off by default, for three reasons: it pays off only with prefix caching and a batch that
+actually shares a prompt; it adds two more dispatches per layer, which the builder prices in
+page gathers before activating the path at all (a short shared prefix, or a batch whose
+suffix lengths differ wildly, keeps the default path); and it roughly doubles the decode
+kernels warmup records, so startup takes longer. Sliding-window layers are excluded, as
+vLLM's own cascade gate excluded them.
+
+The shared prefix is found on the host, by comparing the decode sequences' block tables each
+step — nothing upstream is involved (vLLM removed its own cascade attention in
+[#61126](https://github.com/vllm-project/vllm/pull/61126), and the pinned version always
+reports a common prefix of 0).
+
 ## KV cache size
 
 The KV cache is sized by vLLM's own GPU worker code: after the weights load, it reads the

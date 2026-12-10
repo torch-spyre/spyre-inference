@@ -83,6 +83,23 @@ _MAX_SLOTS_PER_CORE = 2
 # second page per core turns slower than one: the largest row measured faster at two.
 _CORE_ROW_BUDGET = 2 * 8 * 128
 
+# Distinct prefix pages one cascade prefix chunk gathers: one per core, the same rule
+# ``_chunk_width`` applies to the plain walk. The query rows ride the matmul's M axis rather
+# than a batch axis of their own, so a chunk's cost grows with the pages, not the batch.
+# Measured fastest at every batch size from 2 to 32; two pages per core spills.
+_CASCADE_CHUNK_ENTRIES = _SPYRE_CORE_COUNT
+
+
+def cascade_chunk_entries(num_pages: int | None = None) -> int:
+    """Distinct prefix pages one cascade chunk gathers.
+
+    With ``num_pages``, the KV cache's page count, fewer than the cache has pages: a gather
+    of the whole cache faults the device (torch-spyre#4033).
+    """
+    if num_pages is None:
+        return _CASCADE_CHUNK_ENTRIES
+    return min(_CASCADE_CHUNK_ENTRIES, max(1, num_pages - 1))
+
 
 def shared_block_slots(num_kv_heads: int, head_size: int, num_pages: int | None = None) -> int:
     """Block slots per shared-slot chunk for a layer group of this per-card KV shape: two
@@ -205,6 +222,25 @@ class SpyreAttnBatchedDecodeBucket:
     shared_slots: bool = False
 
 
+@dataclass(frozen=True)
+class SpyreAttnCascadeBucket:
+    """One recordable cascade decode variant: a prefix walk and the suffix walk it seeds.
+
+    The prefix kernel specializes on ``num_seqs`` (the query rows it widens its M axis to)
+    and ``entries`` (the distinct prefix pages one chunk gathers); the suffix kernel is the
+    batched decode kernel at ``num_seqs`` and ``blocks_per_chunk`` with a seeded carry. Both
+    chunk counts are dynamic, so they are the counts warmup records them at.
+    """
+
+    num_seqs: int
+    prefix_blocks: int
+    suffix_blocks: int
+    entries: int
+    blocks_per_chunk: int
+    prefix_chunks: int
+    suffix_chunks: int
+
+
 class BatchedDecodePlan(NamedTuple):
     """How ``build()`` splits one batched decode call into chunks.
 
@@ -227,6 +263,23 @@ class SharedSlotPlan(NamedTuple):
     num_chunks: int
     chunk_range: DynamicRange
     slots: list[int]
+
+
+class CascadePlan(NamedTuple):
+    """How ``build()`` runs the shared-prefix walk of a cascade decode call.
+
+    The walk covers ``num_blocks`` prefix pages in ``num_chunks`` chunks of ``entries``
+    distinct pages, with the query operand widened to ``num_seqs`` rows (the num_seqs
+    bucket). ``chunk_range`` is the dynamic kernel's chunk range, so one kernel per
+    num_seqs bucket serves every prefix length; None when every prefix fits one chunk,
+    which a static kernel then runs.
+    """
+
+    num_seqs: int
+    num_blocks: int
+    entries: int
+    num_chunks: int
+    chunk_range: DynamicRange | None
 
 
 def _parse_buckets(raw: str | None) -> list[int] | None:
@@ -372,6 +425,21 @@ def _shared_slot_chunk_range(
         )
         return None
     return {"min": min_chunks, "max": max_chunks, "granularity": 1}
+
+
+def _cascade_suffix_widths(num_seqs: int) -> tuple[int, ...]:
+    """The pages per sequence a cascade suffix chunk may hold, narrowest first.
+
+    Two: one page per core, as ``_chunk_width`` gives the plain per-bucket walk, and two per
+    core, as the shared-slot walk gathers. The wide one runs half the chunks over a long
+    suffix, which measured faster at every batch size and context length; the narrow one
+    wastes less on a short suffix, which is cascade's best case (a long shared prefix leaves
+    little behind). ``cascade_suffix_plan`` picks whichever pads least, and warmup records
+    both. Four pages per core spills.
+    """
+    narrow = _chunk_width(num_seqs)
+    wide = max(1, _MAX_SLOTS_PER_CORE * _SPYRE_CORE_COUNT // num_seqs)
+    return (narrow,) if narrow == wide else (narrow, wide)
 
 
 def _resolve_buckets(
@@ -549,6 +617,49 @@ class SpyreAttnBucketer:
             decode_pages,
             prefill_pages,
         )
+
+        # Cascade decode's prefix walk, per num_seqs bucket: one chunk gathers
+        # ``cascade_chunk_entries`` distinct prefix pages, each carrying all the bucket's
+        # query rows, and one dynamic kernel per bucket covers every prefix length.
+        self._cascade_entries: dict[int, int] = {}
+        self._cascade_chunk_ranges: dict[int, DynamicRange | None] = {}
+        self._cascade_suffix_ranges: dict[int, dict[int, DynamicRange]] = {}
+        if envs.SPYRE_ATTN_CASCADE and self._page_range is not None:
+            # The suffix runs the per-bucket batched kernel, which without cascade exists
+            # only above shared_slot_seqs: a cascade call cannot use the shared-slot kernels,
+            # whose carry the prefix state has no slot of its own in. It has its own chunk
+            # widths (see _cascade_suffix_widths), so one range per width per bucket.
+            pages = self._page_range["max"]
+            for num_seqs in self._num_seqs_buckets:
+                if num_seqs < 2:
+                    continue
+                by_width: dict[int, DynamicRange] = {}
+                for width in _cascade_suffix_widths(num_seqs):
+                    max_chunks = -(-pages // width)
+                    # A range needs at least two sizes, and without one every suffix call
+                    # would pad to the declared page count.
+                    if max_chunks > 1:
+                        by_width[width] = {"min": 1, "max": max_chunks, "granularity": 1}
+                if by_width:
+                    self._cascade_suffix_ranges[num_seqs] = by_width
+            entries = cascade_chunk_entries(num_pages=kv_pages)
+            max_chunks = -(-pages // entries)
+            # A range needs at least two sizes; a prefix that always fits one chunk runs a
+            # static kernel at that one count instead.
+            chunk_range: DynamicRange | None = None
+            if max_chunks > 1:
+                chunk_range = {"min": 1, "max": max_chunks, "granularity": 1}
+            for num_seqs in self._cascade_suffix_ranges:
+                self._cascade_entries[num_seqs] = entries
+                self._cascade_chunk_ranges[num_seqs] = chunk_range
+            if self._cascade_entries:
+                logger.info(
+                    "SpyreAttnBucketer: cascade decode reads a shared prefix of up to %d "
+                    "pages as %d distinct pages per chunk, over up to %d chunks.",
+                    pages,
+                    entries,
+                    max_chunks,
+                )
 
     @property
     def query_buckets(self) -> list[int]:
@@ -835,3 +946,101 @@ class SpyreAttnBucketer:
                 shared_slots=True,
             )
         ]
+
+    @property
+    def cascade_entries(self) -> dict[int, int]:
+        """Per num_seqs bucket, the distinct prefix pages one cascade chunk gathers. Empty
+        without cascade kernels (``SPYRE_ATTN_CASCADE`` off, or no page range)."""
+        return self._cascade_entries
+
+    def cascade_plan(self, num_seqs: int, prefix_blocks: int) -> CascadePlan | None:
+        """How to walk a shared prefix of ``prefix_blocks`` pages for ``num_seqs`` sequences.
+
+        The walk runs the num_seqs bucket's prefix kernel over just enough chunks, and at
+        least the chunk range's minimum. None without cascade kernels, below two sequences
+        (one has nothing to share a prefix with), when the batch has no num_seqs bucket, or
+        when the prefix outruns the declared page range.
+        """
+        if prefix_blocks < 1 or num_seqs < 2:
+            return None
+        b_seqs = self.find_sequence_bucket(num_seqs)
+        if b_seqs is None or b_seqs not in self._cascade_entries:
+            return None
+        entries = self._cascade_entries[b_seqs]
+        chunk_range = self._cascade_chunk_ranges[b_seqs]
+        num_chunks = -(-prefix_blocks // entries)
+        if chunk_range is None:
+            # One chunk covers every declared page count; a longer prefix cannot occur.
+            return None if num_chunks > 1 else CascadePlan(b_seqs, prefix_blocks, entries, 1, None)
+        num_chunks = max(num_chunks, chunk_range["min"])
+        if num_chunks > chunk_range["max"]:
+            return None
+        return CascadePlan(b_seqs, prefix_blocks, entries, num_chunks, chunk_range)
+
+    def cascade_suffix_plan(
+        self, num_seqs_bucket: int, num_blocks: int, width: int | None = None
+    ) -> BatchedDecodePlan:
+        """How the suffix of a cascade call runs: the num_seqs bucket's dynamic kernel, at
+        whichever ``_cascade_suffix_widths`` entry gathers the fewest pages for
+        ``num_blocks``, the widest on a tie (it runs fewer chunks for the same gathers).
+
+        ``width`` pins the chunk width instead, which the recorder uses to realize one
+        variant's own.
+
+        Unlike ``batched_decode_plan`` this never falls back to a fixed chunk count padded
+        to the num_blocks bucket, and it covers the small buckets the shared-slot kernels
+        serve without cascade: the prefix state seeds a block slot, which the shared-slot
+        carry has no room for.
+        """
+        ranges = self._cascade_suffix_ranges[num_seqs_bucket]
+        best: BatchedDecodePlan | None = None
+        for w, chunk_range in sorted(ranges.items()):
+            if width is not None and w != width:
+                continue
+            num_chunks = max(-(-num_blocks // w), chunk_range["min"])
+            if num_chunks > chunk_range["max"]:
+                continue
+            plan = BatchedDecodePlan(num_blocks, w, num_chunks, chunk_range)
+            if best is None or num_chunks * w <= best.num_chunks * best.blocks_per_chunk:
+                best = plan
+        assert best is not None, (num_seqs_bucket, num_blocks, width)
+        return best
+
+    def cascade_variants(self) -> list[SpyreAttnCascadeBucket]:
+        """Every cascade decode variant worth recording, largest first. Empty without
+        cascade kernels.
+
+        Both of a call's kernels are dynamic over their chunk range, and one forward records
+        the pair a batch's split asks for, so each num_seqs bucket needs a split per suffix
+        width that reaches the end of both ranges. The splits below are the extremes: the
+        whole context shared (the prefix at its most chunks, the suffix at its fewest) and
+        one page shared (the other way round). Every smaller count of either, and every split
+        in between, then runs on a kernel recorded here.
+        """
+        if not self._cascade_entries:
+            return []
+        assert self._page_range is not None
+        pages = self._page_range["max"]
+        out: list[SpyreAttnCascadeBucket] = []
+        for num_seqs in sorted(self._cascade_entries, reverse=True):
+            widths = self._cascade_suffix_ranges[num_seqs]
+            for prefix_blocks, suffix_blocks in ((pages, 0), (1, pages - 1)):
+                prefix = self.cascade_plan(num_seqs, prefix_blocks)
+                if prefix is None:
+                    continue
+                for width, chunk_range in sorted(widths.items()):
+                    suffix_chunks = max(-(-max(1, suffix_blocks) // width), chunk_range["min"])
+                    if suffix_chunks > chunk_range["max"]:
+                        continue
+                    bucket = SpyreAttnCascadeBucket(
+                        num_seqs=num_seqs,
+                        prefix_blocks=prefix_blocks,
+                        suffix_blocks=suffix_blocks,
+                        entries=prefix.entries,
+                        blocks_per_chunk=width,
+                        prefix_chunks=prefix.num_chunks,
+                        suffix_chunks=suffix_chunks,
+                    )
+                    if bucket not in out:
+                        out.append(bucket)
+        return out

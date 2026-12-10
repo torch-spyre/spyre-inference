@@ -166,11 +166,17 @@ def _run_spyre_attn_test(
     expect_query_widths: set[int] | None = None,
     num_blocks: int = 256,
     stale_cache: bool = False,
+    shared_prefix_blocks: int = 0,
 ) -> None:
     """Shared test body: validate SpyreAttentionImpl against a reference implementation.
 
     Seeds the cache entirely through the impl's store, history included: the device
     layout cannot be reproduced by a host-populated transfer.
+
+    ``shared_prefix_blocks`` makes every sequence's leading pages the same physical blocks,
+    as prefix caching does, which is what cascade decode detects. The history written below
+    then stores each sequence's own tokens into the shared pages in turn, so the reference
+    reads what the last writer left there, exactly as the kernels do.
     """
     from vllm.config import get_current_vllm_config
 
@@ -208,6 +214,11 @@ def _run_spyre_attn_test(
     if padded_width is not None:
         max_num_blocks_per_seq = max(max_num_blocks_per_seq, padded_width)
     block_tables = random_block_tables(kv_lens, max_num_blocks_per_seq, block_size, num_blocks)
+    if shared_prefix_blocks:
+        # The cascade path's input: every decode sequence's leading pages are the same
+        # physical blocks, as prefix caching makes them. Row 0 keeps its own pages, so the
+        # shared ones are still distinct from every suffix page.
+        block_tables[1:, :shared_prefix_blocks] = block_tables[0, :shared_prefix_blocks]
 
     k_expected = torch.zeros(num_blocks, num_kv_heads, block_size, head_size, dtype=dtype)
     v_expected = torch.zeros(num_blocks, num_kv_heads, block_size, head_size, dtype=dtype)
@@ -1072,6 +1083,7 @@ def test_an_unstaged_query_reaches_the_batched_kernel_through_the_staging_buffer
         bs,
         out,
         slot_onehot=None,
+        return_state=False,
     ):
         batched_calls.append((query_dev, out))
         # The rows the kernel writes: the seq bucket's, or the shared-slot kernel's.
@@ -2916,6 +2928,101 @@ def test_spyre_attn_narrow_kv_row_shares_64_slots_and_matches_reference(
         )
     assert batched_decode_calls, "the batch fell back to the per-seq loop"
     assert widths == {64}, widths
+
+
+@pytest.mark.parametrize(
+    ("seq_lens", "shared_prefix_blocks"),
+    [
+        pytest.param([(1, 8192)] * 4, 56, id="uniform_shared"),
+        pytest.param([(1, 8192), (1, 7900), (1, 8000), (1, 7400)], 56, id="jagged_suffixes"),
+        pytest.param([(1, 8192)] * 4, 64, id="whole_context_shared"),
+    ],
+)
+@pytest.mark.parametrize(
+    "configure_compilation",
+    [pytest.param("STOCK_TORCH_COMPILE", id="compiled")],
+    indirect=True,
+)
+@pytest.mark.parametrize(
+    "configure_device", [pytest.param("spyre", id="device_spyre")], indirect=True
+)
+def test_spyre_attn_cascade_decode_matches_reference(
+    default_vllm_config,
+    monkeypatch,
+    seq_lens,
+    shared_prefix_blocks,
+    configure_compilation,
+    configure_device,
+):
+    """A decode batch sharing physical KV pages reads them once for the whole batch, and
+    the merged prefix/suffix state still matches the per-sequence reference."""
+    from vllm.config import get_current_vllm_config
+
+    monkeypatch.setenv("SPYRE_ATTN_CASCADE", "1")
+    envs.clear_env_cache()
+    get_current_vllm_config().model_config.max_model_len = 16384
+    prefix_calls: list[int] = []
+    run = SpyreAttentionImpl._run_cascade_decode
+
+    def recording(self, *args, **kwargs):
+        prefix_calls.append(1)
+        return run(self, *args, **kwargs)
+
+    monkeypatch.setattr(SpyreAttentionImpl, "_run_cascade_decode", recording)
+    try:
+        _run_spyre_attn_test(
+            seq_lens=seq_lens,
+            block_size=128,
+            sliding_window=None,
+            configure_compilation=configure_compilation,
+            configure_device=configure_device,
+            num_query_heads=8,
+            num_kv_heads=2,
+            shared_prefix_blocks=shared_prefix_blocks,
+            num_blocks=512,
+        )
+    finally:
+        envs.clear_env_cache()
+    assert prefix_calls, "the batch did not take the cascade path"
+
+
+@pytest.mark.parametrize(
+    "configure_compilation",
+    [pytest.param("STOCK_TORCH_COMPILE", id="compiled")],
+    indirect=True,
+)
+@pytest.mark.parametrize(
+    "configure_device", [pytest.param("spyre", id="device_spyre")], indirect=True
+)
+def test_spyre_attn_cascade_off_by_default(
+    default_vllm_config, monkeypatch, configure_compilation, configure_device
+):
+    """Without the flag, a batch sharing a prefix takes exactly the path it takes today."""
+    from vllm.config import get_current_vllm_config
+
+    monkeypatch.delenv("SPYRE_ATTN_CASCADE", raising=False)
+    envs.clear_env_cache()
+    get_current_vllm_config().model_config.max_model_len = 8192
+    cascade_calls: list[int] = []
+    monkeypatch.setattr(
+        SpyreAttentionImpl,
+        "_run_cascade_decode",
+        lambda self, *a, **k: cascade_calls.append(1),
+    )
+    try:
+        _run_spyre_attn_test(
+            seq_lens=[(1, 4096)] * 4,
+            block_size=128,
+            sliding_window=None,
+            configure_compilation=configure_compilation,
+            configure_device=configure_device,
+            num_query_heads=8,
+            num_kv_heads=2,
+            shared_prefix_blocks=24,
+        )
+    finally:
+        envs.clear_env_cache()
+    assert not cascade_calls
 
 
 @pytest.mark.parametrize("block_size", [64, 128])

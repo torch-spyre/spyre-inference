@@ -55,6 +55,10 @@ from spyre_inference.v1.attention import attn_layer
 from spyre_inference.v1.attention.ops.batched_decode import (
     batched_decode_kernel,
 )
+from spyre_inference.v1.attention.ops.cascade_prefix import (
+    cascade_prefix_kernel,
+    merge_cascade_states,
+)
 from spyre_inference.v1.attention.ops.layout import (
     INT32_ELEMS_PER_STICK,
     head_major_kv_layout,
@@ -69,11 +73,13 @@ from spyre_inference.v1.attention.ops.reshape_and_cache import (
 from spyre_inference.v1.attention.spyre_attn_bucketer import (
     PREFILL_PAGE_GRANULARITY,
     BatchedDecodePlan,
+    CascadePlan,
     DynamicRange,
     SharedSlotPlan,
     SpyreAttnBatchedDecodeBucket,
     SpyreAttnBucket,
     SpyreAttnBucketer,
+    SpyreAttnCascadeBucket,
     calls_cost,
 )
 from spyre_inference.v1.worker import compile_guard
@@ -85,6 +91,8 @@ if TYPE_CHECKING:
     )
 
 logger = init_logger(__name__)
+
+_T = TypeVar("_T")
 
 # When set, wraps forward(), _online_softmax_attention() and the batched
 # decode K/V/mask gather blocks in torch.profiler.record_function spans for
@@ -125,6 +133,48 @@ def _record_block(name: str):
 # What one extra grouped dispatch costs, in kernel chunks. The groups chosen barely change
 # between 0 and 4, at either granite-8b TP1 or TP4 head counts, so it is not a knob.
 _GROUP_DISPATCH_CHUNKS: int = 2
+
+# The same for cascade's two extra dispatches (the prefix walk and the state merge). Its
+# gate counts page gathers rather than chunks, since its calls have different chunk widths
+# from the baseline's, so this converts at a chunk's nominal width of one page per core.
+_CASCADE_DISPATCH_CHUNKS: int = 4
+
+
+@dataclass
+class CascadeFields:
+    """The builder's cascade precomputes: the prefix walk's tables and the suffix plan.
+
+    ``suffix`` is a ``_batched_decode_tensors`` tuple over the prefix-subtracted context,
+    which the metadata's own batched-decode fields take.
+    """
+
+    prefix_blocks: int
+    entries: int
+    num_chunks: int
+    chunk_range: DynamicRange | None
+    rep_row_ids_cpu: torch.Tensor
+    page_ids_cpu: torch.Tensor
+    mask_cpu: torch.Tensor
+    suffix: tuple[int, int, int, torch.Tensor, torch.Tensor, torch.Tensor]
+    suffix_chunk_range: DynamicRange | None
+
+
+def _decode_baseline_pages(
+    fields: "tuple[int, int, int, torch.Tensor, torch.Tensor, torch.Tensor] | None",
+    groups: "list[BatchedDecodeGroup] | None",
+) -> int | None:
+    """The page gathers the decode batch issues without cascade, idle entries included.
+
+    A call fetches one page per entry per chunk, which is the bandwidth cascade competes
+    against; a chunk's entry count differs between the shared-slot and per-bucket kernels,
+    so chunk counts alone are not comparable. ``fields`` is the single call's
+    ``(padded_num_seqs, blocks_per_chunk, padded_batch_blocks, ...)``, whose first and third
+    entries multiply to its gathers; a shared-slot call carries them at B=1. None when the
+    batch has no batched plan at all, which cascade then cannot replace.
+    """
+    if groups is not None:
+        return sum(g.padded_num_seqs * g.padded_batch_blocks for g in groups)
+    return None if fields is None else fields[0] * fields[2]
 
 
 @dataclass
@@ -287,8 +337,9 @@ def batched_decode(
     mask_by_chunk: torch.Tensor,
     chunk_range: DynamicRange | None,
     slot_onehot: torch.Tensor | None = None,
+    return_state: bool = False,
     **kwargs: Any,
-) -> torch.Tensor:
+) -> Any:
     """Run ``batched_decode_kernel`` once per chunk in ``chunk_page_ids``."""
     # The kernel loops over chunks the way the per-sequence kernels loop over pages, so
     # the same checks bound a dynamic chunk count.
@@ -297,16 +348,34 @@ def batched_decode(
         chunk_page_ids=chunk_page_ids,
         mask_by_chunk=mask_by_chunk,
         entry_local=(
-            slot_onehot is not None or chunk_range is not None or chunk_page_ids.shape[0] > 1
+            slot_onehot is not None
+            or return_state
+            or chunk_range is not None
+            or chunk_page_ids.shape[0] > 1
         ),
         slot_onehot=slot_onehot,
+        return_state=return_state,
         **kwargs,
     )
 
 
-def _compile_with_dynamic_count(
-    fn: Callable[..., torch.Tensor], range_arg: str
-) -> Callable[..., torch.Tensor]:
+def cascade_prefix(
+    *,
+    chunk_page_ids: torch.Tensor,
+    mask_by_chunk: torch.Tensor,
+    chunk_range: DynamicRange | None,
+    **kwargs: Any,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Run ``cascade_prefix_kernel`` once per chunk in ``chunk_page_ids``."""
+    _walked_pages(chunk_page_ids, mask_by_chunk, chunk_range)
+    return cascade_prefix_kernel(
+        chunk_page_ids=chunk_page_ids,
+        mask_by_chunk=mask_by_chunk,
+        **kwargs,
+    )
+
+
+def _compile_with_dynamic_count(fn: Callable[..., _T], range_arg: str) -> Callable[..., _T]:
     """``torch.compile`` ``fn``, whose trip count may vary over its ``range_arg`` range.
 
     Dynamo traces a size of 1 as a constant, so a graph traced at another size guards the
@@ -318,7 +387,7 @@ def _compile_with_dynamic_count(
     compiled = torch.compile(fn, dynamic=False, fullgraph=True)
 
     @functools.wraps(fn)
-    def run(**kwargs: Any) -> torch.Tensor:
+    def run(**kwargs: Any) -> _T:
         if kwargs[range_arg] is None:
             return compiled(**kwargs)
         with fx_config.patch(backed_size_oblivious=True):
@@ -332,6 +401,8 @@ def _compile_with_dynamic_count(
 # Compiled even under --enforce-eager: the eager page gather fails (torch-spyre#4334).
 _page_attn_prefill_compiled = _compile_with_dynamic_count(page_attn_prefill, "page_range")
 _batched_decode_compiled = _compile_with_dynamic_count(batched_decode, "chunk_range")
+_cascade_prefix_compiled = _compile_with_dynamic_count(cascade_prefix, "chunk_range")
+_merge_cascade_compiled = torch.compile(merge_cascade_states, dynamic=False, fullgraph=True)
 
 
 # Compiled: eager index_copy_ rejects the int32 row index that convert() uploads.
@@ -345,6 +416,8 @@ _scatter_rows_compiled = torch.compile(_scatter_rows_kernel, dynamic=False)
 # Warmup's recorder covers these, so a compile afterwards is a coverage gap.
 compile_guard.watch(page_attn_prefill, "page attention prefill kernel")
 compile_guard.watch(batched_decode, "batched decode kernel")
+compile_guard.watch(cascade_prefix, "cascade decode prefix kernel")
+compile_guard.watch(merge_cascade_states, "cascade decode state merge")
 compile_guard.watch(_scatter_rows_kernel, "grouped decode store")
 compile_guard.watch(reshape_and_cache_kernel, "reshape_and_cache kernel")
 
@@ -355,7 +428,6 @@ _SPYRE_CORES = 32
 _LX_ATTN_CORES = 8
 _PAGE_GROUP = 8
 _PAGE_GROUP_MAX_QUERY_WIDTH = 1024
-_T = TypeVar("_T")
 
 
 def _groups_prefill_pages(num_heads: int, head_size: int) -> bool:
@@ -542,6 +614,29 @@ class SpyreAttentionMetadata(AttentionMetadata):
     slot_onehot_cpu: torch.Tensor | None = None
     slot_onehot_dev: torch.Tensor | None = None
     decode_groups: list[BatchedDecodeGroup] | None = None
+
+    # Cascade decode: the decode batch's sequences share this many leading KV pages, which
+    # the prefix walk reads once for the whole batch instead of once per sequence. 0 when
+    # the path is off or its gate declined, and a nonzero count *is* the path selector, so
+    # the batched-decode fields above then carry the suffix plan (prefix-subtracted lengths
+    # and page ids) rather than the whole context.
+    cascade_prefix_blocks: int = 0
+    # [num_chunks * entries, 1] int32: the distinct prefix page each entry gathers, in the
+    # same chunk-major split-index layout chunk_page_ids uses.
+    cascade_page_ids_cpu: torch.Tensor | None = None
+    cascade_page_ids_dev: torch.Tensor | None = None
+    # [num_chunks * entries, num_kv_heads, 1, block] model dtype. There is no sequence
+    # extent: every prefix position is valid for every decode query (a shared block is
+    # always full), so the mask only carries the padded entries of the last chunk, and a
+    # materialized batch axis would cost chunks * entries * num_seqs * num_kv_heads * block.
+    cascade_mask_cpu: torch.Tensor | None = None
+    cascade_mask_dev: torch.Tensor | None = None
+    cascade_entries: int | None = None
+    cascade_chunk_range: DynamicRange | None = None
+    # The decode rows the prefix walk widens its query axis to, padded to the num_seqs
+    # bucket, as the suffix call's padded_num_seqs.
+    cascade_rep_row_ids_cpu: torch.Tensor | None = None
+    cascade_rep_row_ids_dev: torch.Tensor | None = None
 
     # Which one it is *is* the path selection: one rectangle for the dense path, a list
     # of groups for the ragged one. Imported under TYPE_CHECKING only -- the encoder
@@ -939,11 +1034,17 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
         fast_build: bool = False,
         per_seq_only: bool = False,
         window_pages: int | None = None,
+        cascade: bool | None = None,
+        cascade_suffix_width: int | None = None,
     ) -> SpyreAttentionMetadata:
         """Build attention metadata from common metadata.
 
         ``window_pages`` pads a sliding window's sequences to that many pages instead of
-        their own count, as warmup records them.
+        their own count, as warmup records them. ``cascade`` overrides the cascade decision
+        for the recorder: False keeps the path off for a variant that is not a cascade one
+        (warmup's block tables all point at page 0, which detection would read as a perfect
+        shared prefix), True skips its savings check, and ``cascade_suffix_width`` pins its
+        suffix chunk width (see ``_cascade_fields``).
         """
 
         seq_lens = common_attn_metadata.seq_lens
@@ -1163,6 +1264,7 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
         slot_onehot_cpu = None
         decode_groups = None
         decode_uniformity = 0.0
+        cascade_fields = None
         if not per_seq_only and num_decode_seqs > 0:
             # Real counts for the decode prefix only — same reasoning as before.
             blocks_per_seq = real_num_blocks if active_block_indices is None else num_active
@@ -1179,6 +1281,7 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
             # Mean/max block count: how uniform the contexts are, independent of
             # bucket round-up.
             uniformity = (sum(decode_blocks) / num_decode_seqs) / max(1, max(decode_blocks))
+            fields = None
             if plan is None:
                 # Past SPYRE_ATTN_SHARED_SLOT_MAX_CHUNKS: the batch splits into calls that fit,
                 # whether or not jagged grouping is on.
@@ -1211,6 +1314,32 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
                 )
                 if envs.SPYRE_JAGGED_DECODE and decode_uniformity < 1.0 and may_split:
                     decode_groups = self._batched_decode_groups(decode_blocks, *rest)
+            # Cascade replaces whichever shape the batch would otherwise dispatch, when
+            # reading the shared prefix once saves more than the extra call costs.
+            if cascade is not False:
+                cascade_fields = self._cascade_fields(
+                    num_decode_seqs,
+                    decode_blocks,
+                    seq_lens,
+                    _decode_baseline_pages(fields, decode_groups),
+                    block_table,
+                    query_start_loc,
+                    force=cascade is True,
+                    suffix_width=cascade_suffix_width,
+                )
+            if cascade_fields is not None:
+                (
+                    padded_num_seqs,
+                    blocks_per_chunk,
+                    padded_batch_blocks,
+                    rep_row_ids_cpu,
+                    chunk_page_ids_cpu,
+                    mask_by_chunk_cpu,
+                ) = cascade_fields.suffix
+                chunk_range = cascade_fields.suffix_chunk_range
+                shared_slot_seqs = None
+                slot_onehot_cpu = None
+                decode_groups = None
 
         return SpyreAttentionMetadata(
             num_actual_tokens=common_attn_metadata.num_actual_tokens,
@@ -1246,6 +1375,14 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
             shared_slot_seqs=shared_slot_seqs,
             slot_onehot_cpu=slot_onehot_cpu,
             decode_groups=decode_groups,
+            cascade_prefix_blocks=0 if cascade_fields is None else cascade_fields.prefix_blocks,
+            cascade_page_ids_cpu=None if cascade_fields is None else cascade_fields.page_ids_cpu,
+            cascade_mask_cpu=None if cascade_fields is None else cascade_fields.mask_cpu,
+            cascade_entries=None if cascade_fields is None else cascade_fields.entries,
+            cascade_chunk_range=None if cascade_fields is None else cascade_fields.chunk_range,
+            cascade_rep_row_ids_cpu=(
+                None if cascade_fields is None else cascade_fields.rep_row_ids_cpu
+            ),
         )
 
     def _batched_decode_call_plan(
@@ -1407,6 +1544,190 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
             mask_by_chunk_cpu,
         )
 
+    def _common_prefix_blocks(self, num_decode_seqs: int, block_table: torch.Tensor) -> int:
+        """The leading block-table columns every decode sequence agrees on.
+
+        With prefix caching, sequences sharing a prompt share physical pages, so equal page
+        ids mean identical cached content: the allocator never aliases two live blocks, so
+        without prefix caching the opportunity simply does not arise and this returns 0.
+        ``num_blocks`` bounds the compare, since the columns past a sequence's own length
+        hold stale values; a partial tail block is never shared, so the result is
+        block-aligned by construction.
+        """
+        rows = block_table[:num_decode_seqs]
+        if rows.shape[1] == 0:
+            return 0
+        agree = (rows == rows[:1]).all(dim=0)
+        # The first disagreement ends the prefix; argmin on a bool gives it, or 0 when they
+        # agree throughout, which the all() distinguishes.
+        return int(agree.shape[0] if bool(agree.all()) else int(agree.to(torch.uint8).argmin()))
+
+    def _cascade_fields(
+        self,
+        num_decode_seqs: int,
+        decode_blocks: list[int],
+        seq_lens: torch.Tensor,
+        baseline_pages: int | None,
+        block_table: torch.Tensor,
+        query_start_loc: torch.Tensor,
+        force: bool = False,
+        suffix_width: int | None = None,
+    ) -> CascadeFields | None:
+        """The cascade precomputes for this decode batch, or None when the gate declines.
+
+        The gate: the flag on and the kernels available; no sliding window (a window layer
+        does not read a whole shared prefix, as vLLM's own gate excluded); at least two
+        decode sequences; a nonempty shared prefix; and fewer page gathers than whatever
+        the batch would otherwise dispatch (``baseline_pages``, one call's or the grouped
+        sum), with the extra dispatch priced in. Comparing against the grouped baseline
+        matters because cascade runs the suffix as one padded call: a modest prefix with
+        wildly different suffixes must not regress against grouped decode.
+
+        ``force`` skips the savings check alone, and ``suffix_width`` pins the suffix chunk
+        width, both for the recorder: which split and which width pay off is a property of
+        the batch, so warmup has to trace the kernels every one of them can reach.
+        """
+        bucketer = self._attn_bucketer
+        if (
+            not envs.SPYRE_ATTN_CASCADE
+            or not bucketer.cascade_entries
+            or self.sliding_window is not None
+            or num_decode_seqs < 2
+            or (baseline_pages is None and not force)
+        ):
+            return None
+        prefix_blocks = min(
+            self._common_prefix_blocks(num_decode_seqs, block_table), min(decode_blocks)
+        )
+        if prefix_blocks < 1:
+            return None
+        plan = bucketer.cascade_plan(num_decode_seqs, prefix_blocks)
+        if plan is None:
+            return None
+        suffix_blocks = [n - prefix_blocks for n in decode_blocks]
+        suffix_plan = bucketer.cascade_suffix_plan(
+            plan.num_seqs, max(1, max(suffix_blocks)), suffix_width
+        )
+        if not force:
+            assert baseline_pages is not None
+            pages = plan.num_chunks * plan.entries + (
+                plan.num_seqs * suffix_plan.num_chunks * suffix_plan.blocks_per_chunk
+            )
+            if pages + _CASCADE_DISPATCH_CHUNKS * _SPYRE_CORES >= baseline_pages:
+                return None
+        members = list(range(num_decode_seqs))
+        suffix = self._cascade_suffix_tensors(
+            members,
+            suffix_plan,
+            prefix_blocks,
+            suffix_blocks,
+            seq_lens,
+            block_table,
+            query_start_loc,
+        )
+        rep_row_ids = torch.zeros(plan.num_seqs, dtype=torch.int32)
+        rep_row_ids[:num_decode_seqs] = query_start_loc[members].to(torch.int32)
+        page_ids, mask = self._cascade_prefix_tensors(plan, prefix_blocks, block_table)
+        return CascadeFields(
+            prefix_blocks=prefix_blocks,
+            entries=plan.entries,
+            num_chunks=plan.num_chunks,
+            chunk_range=plan.chunk_range,
+            rep_row_ids_cpu=rep_row_ids,
+            page_ids_cpu=page_ids,
+            mask_cpu=mask,
+            suffix=suffix,
+            suffix_chunk_range=suffix_plan.chunk_range,
+        )
+
+    def _cascade_prefix_tensors(
+        self, plan: CascadePlan, prefix_blocks: int, block_table: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """The prefix walk's page ids and mask: one distinct page per entry, chunk-major.
+
+        Entry e of chunk c reads prefix page ``c * entries + e``. The last chunk's entries
+        past the prefix repeat its last page under an all--inf mask, as the batched walk's
+        padded blocks do, so the gather stays inside the block table.
+
+        A shared block is always full — a sequence's tail block holds its own tokens, so it
+        is never shared — hence every prefix position is valid for every decode query and
+        the mask carries nothing but the padded entries. It has no sequence extent at all;
+        the KV axis is materialized, as in ``_batched_decode_tensors``.
+        """
+        entries, num_chunks = plan.entries, plan.num_chunks
+        span = num_chunks * entries
+        assert span >= prefix_blocks
+        block_size = self.block_size
+        cols = list(range(prefix_blocks)) + [prefix_blocks - 1] * (span - prefix_blocks)
+        page_ids = block_table[0, cols].to(torch.int32).reshape(span, 1)
+        mask = torch.zeros(span, 1, 1, block_size, dtype=self.model_dtype)
+        mask[prefix_blocks:] = torch.finfo(self.model_dtype).min
+        mask = mask.expand(span, self.num_kv_heads, 1, block_size).contiguous()
+        return page_ids, mask
+
+    def _cascade_suffix_tensors(
+        self,
+        members: list[int],
+        plan: BatchedDecodePlan,
+        prefix_blocks: int,
+        suffix_blocks: list[int],
+        seq_lens: torch.Tensor,
+        block_table: torch.Tensor,
+        query_start_loc: torch.Tensor,
+    ) -> tuple[int, int, int, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """``_batched_decode_tensors`` over ``block_table[:, prefix_blocks:]``.
+
+        Lengths are prefix-subtracted, so the mask cuts each sequence at its own suffix end.
+        A sequence whose whole context is the prefix has an empty suffix and is masked
+        throughout; its seeded prefix state passes through the slot merge unchanged.
+        """
+        block_size = self.block_size
+        n = len(members)
+        b_seqs = self._attn_bucketer.find_sequence_bucket(n)
+        assert b_seqs is not None
+        blocks_per_chunk = plan.blocks_per_chunk
+        padded_batch_blocks = plan.num_chunks * blocks_per_chunk
+        query_row_ids = torch.zeros(b_seqs, dtype=torch.int32)
+        query_row_ids[:n] = query_start_loc[members].to(torch.int32)
+        rep_row_ids = query_row_ids.repeat(blocks_per_chunk)
+
+        page_ids = torch.zeros(padded_batch_blocks, b_seqs, dtype=torch.int32)
+        mask = torch.full(
+            (b_seqs, padded_batch_blocks, block_size),
+            float("-inf"),
+            dtype=self.model_dtype,
+        )
+        suffix_rows = block_table[members, prefix_blocks:].to(torch.int32)
+        for s, m in enumerate(members):
+            n_use = min(suffix_blocks[s], padded_batch_blocks)
+            if not n_use:
+                continue
+            page_ids[:n_use, s] = suffix_rows[s, :n_use]
+            suffix_len = int(seq_lens[m]) - prefix_blocks * block_size
+            kv_pos = torch.arange(n_use * block_size)
+            mask[s, :n_use] = torch.where(
+                (kv_pos < suffix_len).reshape(n_use, block_size),
+                torch.zeros((), dtype=self.model_dtype),
+                torch.full((), torch.finfo(self.model_dtype).min, dtype=self.model_dtype),
+            )
+        # Unlike the plain walk, an all--inf row is safe here: the prefix state the merge
+        # adds carries that row's finite maximum and denominator.
+        mask_by_chunk = (
+            mask.transpose(0, 1)
+            .unsqueeze(2)
+            .unsqueeze(3)
+            .expand(padded_batch_blocks, b_seqs, self.num_kv_heads, 1, block_size)
+            .contiguous()
+        )
+        return (
+            b_seqs,
+            blocks_per_chunk,
+            padded_batch_blocks,
+            rep_row_ids,
+            page_ids,
+            mask_by_chunk,
+        )
+
     def _bucket_groups(
         self,
         decode_blocks: list[int],
@@ -1566,6 +1887,7 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
             ),
             per_seq_only=True,
             window_pages=bucket.num_blocks,
+            cascade=False,
         )
 
     def build_for_batched_decode_variant(
@@ -1602,10 +1924,59 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
                 is_prefilling=torch.zeros(num_seqs, dtype=torch.bool),
             ),
             window_pages=bucket.num_blocks,
+            # Every block points at page 0 here, which cascade detection would read as a
+            # perfect shared prefix and hijack this recording with.
+            cascade=False,
         )
         assert metadata.padded_num_seqs is not None, (
             f"build() declined the batched path for {bucket}; the recorded variant would "
             "not be the one dispatch reaches"
+        )
+        return metadata
+
+    def build_for_cascade_variant(
+        self, bucket: "SpyreAttnCascadeBucket", num_pages: int
+    ) -> SpyreAttentionMetadata:
+        """Metadata for the cascade decode batch that dispatches to ``bucket``.
+
+        ``num_seqs`` decode sequences whose first ``prefix_blocks`` block-table columns
+        agree and whose remaining ``suffix_blocks`` are distinct per sequence, which is what
+        detection looks for. Prefix and padded columns point at page 0, vLLM's null block,
+        and each suffix column at a page in range, so nothing real is read; the suffix
+        values only have to differ across sequences for detection to end the prefix where
+        the bucket wants it.
+        """
+        num_seqs = bucket.num_seqs
+        assert num_pages >= 2, "a cascade variant needs a page per sequence to differ on"
+        total_blocks = bucket.prefix_blocks + bucket.suffix_blocks
+        kv_len = total_blocks * self.block_size
+        query_start_loc = torch.arange(num_seqs + 1, dtype=torch.int32)
+        width = self._pad_num_blocks(total_blocks)
+        block_table = torch.zeros(num_seqs, width, dtype=torch.int32)
+        if bucket.suffix_blocks:
+            own = (1 + torch.arange(num_seqs, dtype=torch.int32)) % num_pages
+            block_table[:, bucket.prefix_blocks : total_blocks] = own.unsqueeze(1)
+        metadata = self.build(
+            common_prefix_len=0,
+            common_attn_metadata=CommonAttentionMetadata(
+                query_start_loc=query_start_loc,
+                query_start_loc_cpu=query_start_loc,
+                seq_lens=torch.full((num_seqs,), kv_len, dtype=torch.int32),
+                num_reqs=num_seqs,
+                num_actual_tokens=num_seqs,
+                max_query_len=1,
+                max_seq_len=kv_len,
+                block_table_tensor=block_table,
+                slot_mapping=torch.zeros(num_seqs, dtype=torch.int64),
+                causal=True,
+                is_prefilling=torch.zeros(num_seqs, dtype=torch.bool),
+            ),
+            cascade=True,
+            cascade_suffix_width=bucket.blocks_per_chunk,
+        )
+        assert metadata.cascade_prefix_blocks, (
+            f"build() declined cascade for {bucket}; the recorded variant would not be the "
+            "one dispatch reaches"
         )
         return metadata
 
@@ -1873,6 +2244,17 @@ class SpyreAttentionImpl(AttentionImpl[SpyreAttentionMetadata]):
         # (torch-spyre#4033), so warmup skips these variants and the per-seq loop serves them.
         return attn_metadata.padded_num_seqs * attn_metadata.blocks_per_chunk < kv_pages.shape[0]
 
+    def _cascade_preconditions_met(
+        self, attn_metadata: "SpyreAttentionMetadata", kv_pages: torch.Tensor
+    ) -> bool:
+        """Whether this batch runs cascade decode. The builder's gate already decided; what
+        is left is the recorder's own gather bound on the prefix entries."""
+        if not attn_metadata.cascade_prefix_blocks:
+            return False
+        assert attn_metadata.cascade_entries is not None
+        # torch-spyre#4033, as _batched_decode_preconditions_met checks for the suffix call.
+        return attn_metadata.cascade_entries < kv_pages.shape[0]
+
     # `kv_cache` widens the base's `torch.Tensor` to `SpyrePagedKVCache`,
     # which the runner's KV cache init (`v1/worker/spyre/kv_cache.py`) allocates
     # and `bind_kv_cache` smuggles through a dict typed `dict[str, Tensor]`.
@@ -1912,6 +2294,11 @@ class SpyreAttentionImpl(AttentionImpl[SpyreAttentionMetadata]):
             and attn_metadata.rep_row_ids_dev is None
         ):
             self._mirror_batched_decode_indices(attn_metadata, _target_device)
+        if (
+            self._cascade_preconditions_met(attn_metadata, k_pages)
+            and attn_metadata.cascade_page_ids_dev is None
+        ):
+            self._mirror_cascade_indices(attn_metadata, _target_device)
 
         output = self._online_softmax_attention(
             query,
@@ -1953,24 +2340,30 @@ class SpyreAttentionImpl(AttentionImpl[SpyreAttentionMetadata]):
         bucketer = builder.attn_bucketer
         variants = bucketer.variants()
         decode_variants = bucketer.shared_slot_variants() + bucketer.batched_decode_variants()
+        cascade_variants = bucketer.cascade_variants()
         t_start = time.time()
 
         # Belt-and-suspenders: platform._raise_dynamo_recompile_limits already
         # raises this globally, but bump it here too in case that hasn't run.
         prev_limit = torch._dynamo.config.accumulated_recompile_limit
         torch._dynamo.config.accumulated_recompile_limit = max(  # ty: ignore[invalid-assignment]
-            prev_limit, 4 * (len(variants) + len(decode_variants)) + 64
+            prev_limit,
+            4 * (len(variants) + len(decode_variants) + 2 * len(cascade_variants)) + 64,
         )
 
         logger.info(
-            "Recording %d per-seq + %d batched-decode attention variants for layer...",
+            "Recording %d per-seq + %d batched-decode%s attention variants for layer...",
             len(variants),
             len(decode_variants),
+            f" + {len(cascade_variants)} cascade" if cascade_variants else "",
         )
         try:
             recorded = self._record_all(variants, layer, kv_cache, builder, num_pages, causal)
             recorded_decode = self._record_batched_all(
                 decode_variants, layer, kv_cache, builder, num_pages
+            )
+            recorded_cascade = self._record_cascade_all(
+                cascade_variants, layer, kv_cache, builder, num_pages
             )
         finally:
             torch._dynamo.config.accumulated_recompile_limit = prev_limit
@@ -1984,14 +2377,17 @@ class SpyreAttentionImpl(AttentionImpl[SpyreAttentionMetadata]):
                 len(variants),
             )
         logger.info(
-            "Recorded %d/%d per-seq and %d/%d batched-decode attention variants in %.2fs.",
+            "Recorded %d/%d per-seq, %d/%d batched-decode and %d/%d cascade attention "
+            "variants in %.2fs.",
             recorded,
             len(variants),
             recorded_decode,
             len(decode_variants),
+            recorded_cascade,
+            len(cascade_variants),
             time.time() - t_start,
         )
-        return recorded + recorded_decode
+        return recorded + recorded_decode + recorded_cascade
 
     def _record_all(
         self,
@@ -2186,6 +2582,92 @@ class SpyreAttentionImpl(AttentionImpl[SpyreAttentionMetadata]):
         self.forward(layer, q_staging, q_staging, q_staging, kv_cache, attn_metadata, out_staging)
         return realized
 
+    def _record_cascade_all(
+        self,
+        variants: "list[SpyreAttnCascadeBucket]",
+        layer: AttentionLayer,
+        kv_cache: SpyrePagedKVCache,
+        builder: "SpyreAttentionMetadataBuilder",
+        num_pages: int,
+    ) -> int:
+        recorded: set[tuple[int, int, int, int, int]] = set()
+        for i, bucket in enumerate(variants, start=1):
+            t0 = time.time()
+            try:
+                realized = self._record_cascade_one(
+                    bucket, layer, kv_cache, builder, recorded, num_pages
+                )
+            except Exception:
+                logger.warning(
+                    "Cascade decode variant %s failed to record; it will compile on first "
+                    "use instead.",
+                    bucket,
+                    exc_info=True,
+                )
+                continue
+            if realized is None:
+                continue
+            recorded.add(realized)
+            logger.debug(
+                "  [%d/%d] recorded %s in %.2fs", i, len(variants), realized, time.time() - t0
+            )
+        return len(recorded)
+
+    def _record_cascade_one(
+        self,
+        bucket: "SpyreAttnCascadeBucket",
+        layer: AttentionLayer,
+        kv_cache: SpyrePagedKVCache,
+        builder: "SpyreAttentionMetadataBuilder",
+        recorded: "set[tuple[int, int, int, int, int]]",
+        num_pages: int,
+    ) -> "tuple[int, int, int, int, int] | None":
+        """Trace the cascade pair ``bucket`` needs; None if already traced or unreachable.
+
+        Returns the ``(num_seqs, entries, prefix_chunks, blocks_per_chunk, suffix_chunks)``
+        key the metadata ``build()`` produced actually dispatches on, not ``bucket``'s own.
+        """
+        attn_metadata = builder.build_for_cascade_variant(bucket, num_pages)
+        entries = attn_metadata.cascade_entries
+        b_seqs = attn_metadata.padded_num_seqs
+        blocks_per_chunk = attn_metadata.blocks_per_chunk
+        assert entries is not None and b_seqs is not None and blocks_per_chunk is not None
+        assert attn_metadata.cascade_page_ids_cpu is not None
+        assert attn_metadata.chunk_page_ids_cpu is not None
+        realized = (
+            b_seqs,
+            entries,
+            attn_metadata.cascade_page_ids_cpu.shape[0] // entries,
+            blocks_per_chunk,
+            attn_metadata.chunk_page_ids_cpu.shape[0] // blocks_per_chunk,
+        )
+        # build() rounds onto the bucketer's own plans, so a mismatch means the two have
+        # drifted and dispatch can ask for a kernel warmup never recorded.
+        requested = (
+            bucket.num_seqs,
+            bucket.entries,
+            bucket.prefix_chunks,
+            bucket.blocks_per_chunk,
+            bucket.suffix_chunks,
+        )
+        if realized != requested:
+            logger.warning(
+                "Cascade decode variant %s realized as %s; the bucketer and build() have "
+                "diverged and some shapes will compile on first use.",
+                requested,
+                realized,
+            )
+        # Both calls gather within the cache, and selecting a whole source faults the device
+        # (torch-spyre#4033), so skip only what dispatch cannot reach either.
+        if entries >= num_pages or b_seqs * blocks_per_chunk >= num_pages:
+            return None
+        if realized in recorded:
+            return None
+
+        q_staging, out_staging = self._staging_buffers(kv_cache[0].device)
+        self.forward(layer, q_staging, q_staging, q_staging, kv_cache, attn_metadata, out_staging)
+        return realized
+
     @classmethod
     def allocate_pages(
         cls, num_blocks: int, spec: AttentionSpec, device: torch.device
@@ -2327,7 +2809,8 @@ class SpyreAttentionImpl(AttentionImpl[SpyreAttentionMetadata]):
         v_pages: torch.Tensor,
         attn_metadata: SpyreAttentionMetadata,
         output: torch.Tensor,
-    ) -> None:
+        return_state: bool = False,
+    ) -> Any:
         # Spyre-lowering shapes drive several structural choices here: K/V/q keep
         # (entries, KV) as the two batch axes lower_bmm allows; for_each_tile keeps
         # each chunk block-major to avoid an int32 index relayout; and the kernel writes
@@ -2348,7 +2831,7 @@ class SpyreAttentionImpl(AttentionImpl[SpyreAttentionMetadata]):
         assert query_dev is q_staging, "batched decode runs on the staging buffers only"
         assert output.shape == q_staging.shape and output.dtype == q_staging.dtype
 
-        self._run_batched_decode(
+        return self._run_batched_decode(
             query_dev,
             attn_metadata.rep_row_ids_dev,
             k_pages,
@@ -2361,6 +2844,7 @@ class SpyreAttentionImpl(AttentionImpl[SpyreAttentionMetadata]):
             block_size,
             output,
             attn_metadata.slot_onehot_dev,
+            return_state,
         )
 
     def _grouped_decode_preconditions_met(
@@ -2477,6 +2961,106 @@ class SpyreAttentionImpl(AttentionImpl[SpyreAttentionMetadata]):
         )
         attn_metadata.mask_by_chunk_dev = convert(mask, device=device)
 
+    def _mirror_cascade_indices(
+        self, attn_metadata: "SpyreAttentionMetadata", device: torch.device
+    ) -> None:
+        """Mirror the prefix walk's tables once per step, as the batched ones are."""
+        assert attn_metadata.cascade_page_ids_cpu is not None
+        assert attn_metadata.cascade_mask_cpu is not None
+        assert attn_metadata.cascade_rep_row_ids_cpu is not None
+        e = attn_metadata.cascade_entries
+        assert e is not None
+        attn_metadata.cascade_rep_row_ids_dev = convert(
+            attn_metadata.cascade_rep_row_ids_cpu, device=device
+        )
+        c = attn_metadata.cascade_page_ids_cpu.shape[0] // e
+        idx = attn_metadata.cascade_page_ids_cpu.reshape(c, e, 1).to(torch.int32).contiguous()
+        mask = attn_metadata.cascade_mask_cpu.reshape(
+            c, e, *attn_metadata.cascade_mask_cpu.shape[1:]
+        )
+        chunk_range = attn_metadata.cascade_chunk_range
+        # CPU unit tests run this path too, and only a copy to Spyre takes `dynamic=`.
+        if chunk_range is not None and device.type == "spyre":
+            # Chunk axis outermost, so only this batch's chunks are copied out of the
+            # range's reservation (torch-spyre#6026), exactly as the batched walk's are.
+            mask_layout = row_outermost_layout((chunk_range["max"], *mask.shape[1:]), mask.dtype)
+            assert mask_layout is not None
+            dynamic = {0: chunk_range}
+            attn_metadata.cascade_page_ids_dev = idx.to(  # ty: ignore[no-matching-overload]
+                device,
+                dynamic=dynamic,
+                device_layout=temporary_chunk_major_page_index_layout(chunk_range["max"], e),
+            )
+            attn_metadata.cascade_mask_dev = mask.to(  # ty: ignore[no-matching-overload]
+                device, dynamic=dynamic, device_layout=mask_layout
+            )
+            return
+        attn_metadata.cascade_page_ids_dev = convert(
+            idx, device=device, device_layout=temporary_chunk_major_page_index_layout(c, e)
+        )
+        attn_metadata.cascade_mask_dev = convert(mask, device=device)
+
+    def _run_cascade_decode(
+        self,
+        query_dev: torch.Tensor,
+        k_pages: torch.Tensor,
+        v_pages: torch.Tensor,
+        attn_metadata: SpyreAttentionMetadata,
+        output: torch.Tensor,
+    ) -> None:
+        """The shared prefix once for the whole batch, then the per-sequence suffixes.
+
+        Three dispatches: each walk returns its own unnormalized state and a small merge op
+        combines them and normalizes once, sinks and v_scale included. Seeding the suffix
+        walk's carry with the prefix state would save the third, but it costs a materialized
+        carry init on every trip, which measured about twice the suffix walk's own time.
+        """
+        entries = attn_metadata.cascade_entries
+        assert entries is not None
+        assert attn_metadata.cascade_page_ids_dev is not None
+        assert attn_metadata.cascade_mask_dev is not None
+        assert attn_metadata.cascade_rep_row_ids_dev is not None
+        b_seqs = attn_metadata.padded_num_seqs
+        assert b_seqs is not None
+        scale, _ = self._read_scales()
+        with _record_block("spyre_attn::cascade_prefix"):
+            prefix_state = _run_with_capped_cores(
+                entries * self.num_kv_heads,
+                _cascade_prefix_compiled,
+                query=query_dev,
+                rep_row_ids=attn_metadata.cascade_rep_row_ids_dev,
+                k_pages=k_pages,
+                v_pages=v_pages,
+                chunk_page_ids=attn_metadata.cascade_page_ids_dev,
+                mask_by_chunk=attn_metadata.cascade_mask_dev,
+                chunk_range=attn_metadata.cascade_chunk_range,
+                scale=scale,
+                num_seqs=b_seqs,
+                entries=entries,
+                num_kv_heads=self.num_kv_heads,
+                num_queries_per_kv=self.num_queries_per_kv,
+                block_size=attn_metadata.block_size,
+                head_size=self.head_size,
+                logits_soft_cap=self.logits_soft_cap,
+            )
+        with _record_block("spyre_attn::cascade_suffix"):
+            suffix_state = self._run_batched_decode_dispatch(
+                query_dev, k_pages, v_pages, attn_metadata, output, return_state=True
+            )
+        _, v_scale = self._read_scales()
+        with _record_block("spyre_attn::cascade_merge"):
+            _merge_cascade_compiled(
+                prefix_state=prefix_state,
+                suffix_state=suffix_state,
+                num_seqs=b_seqs,
+                num_kv_heads=self.num_kv_heads,
+                num_queries_per_kv=self.num_queries_per_kv,
+                head_size=self.head_size,
+                sinks=self._device_sinks(query_dev.device),
+                v_scale=v_scale,
+                out=output,
+            )
+
     def _run_batched_decode(
         self,
         query_dev: torch.Tensor,
@@ -2491,9 +3075,10 @@ class SpyreAttentionImpl(AttentionImpl[SpyreAttentionMetadata]):
         block_size: int,
         out: torch.Tensor,
         slot_onehot: torch.Tensor | None = None,
-    ) -> None:
+        return_state: bool = False,
+    ) -> Any:
         scale, v_scale = self._read_scales()
-        _run_with_capped_cores(
+        return _run_with_capped_cores(
             b_seqs * blocks_per_chunk * self.num_kv_heads,
             self._decode_fn,
             query=query_dev,
@@ -2511,10 +3096,11 @@ class SpyreAttentionImpl(AttentionImpl[SpyreAttentionMetadata]):
             block_size=block_size,
             head_size=self.head_size,
             logits_soft_cap=self.logits_soft_cap,
-            out=out,
-            v_scale=v_scale,
-            sinks=self._device_sinks(query_dev.device),
+            out=None if return_state else out,
+            v_scale=None if return_state else v_scale,
+            sinks=None if return_state else self._device_sinks(query_dev.device),
             slot_onehot=slot_onehot,
+            return_state=return_state,
         )
 
     def build_index_tables(
@@ -2636,7 +3222,10 @@ class SpyreAttentionImpl(AttentionImpl[SpyreAttentionMetadata]):
 
         num_decode_seqs = attn_metadata.num_decode_seqs
         batched_done = False
-        if self._grouped_decode_preconditions_met(attn_metadata, k_pages):
+        if self._cascade_preconditions_met(attn_metadata, k_pages):
+            self._run_cascade_decode(q_staging, k_pages, v_pages, attn_metadata, out_staging)
+            batched_done = True
+        elif self._grouped_decode_preconditions_met(attn_metadata, k_pages):
             self._run_grouped_decode(
                 q_staging, k_pages, v_pages, attn_metadata, out_staging, _target_device
             )

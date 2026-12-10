@@ -45,6 +45,9 @@ if TYPE_CHECKING:
     SPYRE_MOE_CHUNKS: int | None = None
     SPYRE_MOE_PREP_THREADS: int = 0
     SPYRE_NUM_CPUS: int = 0
+    SPYRE_SPEC_PROFILE: bool = False
+    SPYRE_SPEC_PROFILE_EVERY: int = 200
+    SPYRE_SPEC_PROFILE_SKIP: int = 50
     SPYRE_UPDATE_THREAD_CONFIG: bool = True
     SPYRE_VISION_BLOCKS_PER_STEP: int = 0
 
@@ -136,6 +139,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # CPU budget used to size thread pools. "0" (default) auto-detects the budget
     # (cgroup CPU quota, then physical core count).
     "SPYRE_NUM_CPUS": lambda: int(os.getenv("SPYRE_NUM_CPUS", "0")),
+    # When "1", log a host-side phase breakdown of each DFlash/XPress proposal round
+    # (LM head, gather/D2H, host cast, top-k, draft body, context pass, refinement, …)
+    # every SPYRE_SPEC_PROFILE_EVERY rounds from rank 0. Off by default.
+    "SPYRE_SPEC_PROFILE": lambda: os.getenv("SPYRE_SPEC_PROFILE", "0") == "1",
+    # Proposal rounds between [spec-profile] summaries.
+    "SPYRE_SPEC_PROFILE_EVERY": lambda: int(os.getenv("SPYRE_SPEC_PROFILE_EVERY", "200")),
+    # Proposal rounds skipped before profiling, to drop warmup/first-touch samples.
+    "SPYRE_SPEC_PROFILE_SKIP": lambda: int(os.getenv("SPYRE_SPEC_PROFILE_SKIP", "50")),
     # When "1" (default), clamp the CPU threading env vars (OMP_NUM_THREADS and
     # friends) to the detected budget to avoid thread oversubscription in
     # CPU-limited containers. Set to "0" to leave them untouched and only warn.

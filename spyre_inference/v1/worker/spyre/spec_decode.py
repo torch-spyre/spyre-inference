@@ -34,6 +34,7 @@ from spyre_inference.custom_ops.utils import convert
 from spyre_inference.v1.attention import attn_layer
 from spyre_inference.v1.attention.backends.spyre_attn import SpyreAttentionMetadataBuilder
 from spyre_inference.v1.worker.model_load import move_model_to_spyre
+from spyre_inference.v1.worker.spyre import spec_profile
 from spyre_inference.v1.worker.spyre.attn_groups import split_by_window
 
 if TYPE_CHECKING:
@@ -68,6 +69,7 @@ class SpyreDFlashSpeculator(DFlashSpeculator):
         super().__init__(vllm_config, device)
         self.spyre_device = spyre_device
         self._context: torch.Tensor | None = None
+        spec_profile.announce()
 
     def load_draft_model(self, target_model: nn.Module, target_attn_layer_names: set[str]):
         model = cast(
@@ -156,15 +158,18 @@ class SpyreDFlashSpeculator(DFlashSpeculator):
         **kwargs,
     ) -> torch.Tensor:
         if not dummy_run:
-            return super().propose(
-                input_batch,
-                attn_metadata,
-                slot_mappings,
-                last_hidden_states,
-                aux_hidden_states,
-                *args,
-                **kwargs,
-            )
+            with spec_profile.Phase("propose_total"):
+                proposals = super().propose(
+                    input_batch,
+                    attn_metadata,
+                    slot_mappings,
+                    last_hidden_states,
+                    aux_hidden_states,
+                    *args,
+                    **kwargs,
+                )
+            spec_profile.round_done()
+            return proposals
         # Warmup's decoder dummies skip attention, and upstream's skip_attn branch (GPU
         # memory profiling) reads host buffers with no hook; warm the context store at
         # this row count against the null page, and the draft batches in warm_draft_batches.
@@ -175,21 +180,27 @@ class SpyreDFlashSpeculator(DFlashSpeculator):
     def _store_hidden_states(self, num_tokens, last_hidden_states, aux_hidden_states, *args):
         # Stays on Spyre at the target's padded width; upstream copies into a host buffer.
         assert aux_hidden_states, "Spyre DFlash requires the target's auxiliary hidden states"
-        self._context = self.model.combine_hidden_states(torch.cat(aux_hidden_states, dim=-1))
+        with spec_profile.Phase("ctx_store"):
+            self._context = self.model.combine_hidden_states(torch.cat(aux_hidden_states, dim=-1))
 
     def _precompute_context_kv(self, start: int, end: int, dummy_run: bool = False) -> None:
         # Upstream passes start > 0 only from _prepare_graph_replay (FULL CUDA graphs).
         assert start == 0 and self._context is not None
-        rows = self._context.shape[0]
-        # Rows past the batch write the null page (upstream's PAD_SLOT_ID, clamped).
-        slots = F.pad(self._context_slot_mappings[0][:end], (0, rows - end), value=-1)
-        if dummy_run:
-            slots.fill_(-1)
-        self.model.precompute_and_store_context_kv(
-            self._context,
-            convert(F.pad(self.context_positions[:end], (0, rows - end)), self.spyre_device),
-            slots.clamp(min=0),
-        )
+        with spec_profile.Phase("ctx_kv"):
+            rows = self._context.shape[0]
+            # Rows past the batch write the null page (upstream's PAD_SLOT_ID, clamped).
+            slots = F.pad(self._context_slot_mappings[0][:end], (0, rows - end), value=-1)
+            if dummy_run:
+                slots.fill_(-1)
+            self.model.precompute_and_store_context_kv(
+                self._context,
+                convert(F.pad(self.context_positions[:end], (0, rows - end)), self.spyre_device),
+                slots.clamp(min=0),
+            )
+
+    def prepare_context_anchor(self, *args, **kwargs):
+        with spec_profile.Phase("ctx_anchor"):
+            return super().prepare_context_anchor(*args, **kwargs)
 
     def _run_model(
         self,
@@ -222,11 +233,15 @@ class SpyreDFlashSpeculator(DFlashSpeculator):
                 builder.publish_slot_mapping(
                     F.pad(slots[:num_tokens], (0, num_tokens_padded - num_tokens), value=0)
                 )
-        hidden = self._run_model(num_tokens_padded, *args, **kwargs)
+        with spec_profile.Phase("draft_body"):
+            hidden = self._run_model(num_tokens_padded, *args, **kwargs)
         block = self.num_query_per_req
         anchors = self.input_buffers.input_ids[:num_tokens_padded:block].to(torch.int64)
         sampler = self.make_draft_sampler() if sample else None
-        proposals = self.model.propose_block(hidden, anchors, num_reqs=num_reqs, sampler=sampler)
+        with spec_profile.Phase("propose_block"):
+            proposals = self.model.propose_block(
+                hidden, anchors, num_reqs=num_reqs, sampler=sampler
+            )
         self.draft_tokens[:num_reqs] = torch.tensor(proposals[:num_reqs])
 
     def warm_draft_batches(self) -> None:

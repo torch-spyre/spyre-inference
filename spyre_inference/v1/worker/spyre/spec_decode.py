@@ -18,6 +18,7 @@ Upstream's propose() and its input-prep kernel run as-is; the overrides keep the
 on Spyre and on shapes warmup compiled.
 """
 
+from functools import lru_cache
 from typing import TYPE_CHECKING, Any, cast
 
 import torch
@@ -30,6 +31,7 @@ from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
 
+from spyre_inference import envs
 from spyre_inference.custom_ops.utils import convert
 from spyre_inference.v1.attention import attn_layer
 from spyre_inference.v1.attention.backends.spyre_attn import SpyreAttentionMetadataBuilder
@@ -41,13 +43,40 @@ if TYPE_CHECKING:
     from spyre_inference.models.qwen3_dflash import SpyreDFlashQwen3ForCausalLM
 
 
+@lru_cache(maxsize=4)
+def _declared_draft_widths(spec: str) -> tuple[int, ...]:
+    widths = sorted({int(part) for part in spec.split(",") if part.strip()})
+    if not widths or widths[0] <= 0:
+        raise ValueError(f"SPYRE_DRAFT_REQUEST_WIDTHS must list positive widths; got {spec!r}")
+    return tuple(widths)
+
+
 def padded_draft_reqs(num_reqs: int, max_num_reqs: int) -> int:
     # Capped: max_num_batched_tokens need only cover max_num_reqs blocks.
+    override = envs.SPYRE_DRAFT_REQUEST_WIDTHS
+    if override:
+        for width in _declared_draft_widths(override):
+            if num_reqs <= width:
+                return min(width, max_num_reqs)
+        return max_num_reqs
     return min(1 << (num_reqs - 1).bit_length(), max_num_reqs)
 
 
+def verification_prefix(num_reqs: int, num_speculative_steps: int) -> int:
+    """Drafts to hand the scheduler: the largest prefix whose verify rows fit the cap.
+
+    The verify step is one anchor plus the prefix, per request. ``SPYRE_SPEC_VERIFY_ROWS``
+    is the row cap; unset or non-positive verifies the full proposed block.
+    """
+    cap = envs.SPYRE_SPEC_VERIFY_ROWS
+    if cap <= 0 or num_speculative_steps <= 0 or num_reqs <= 0:
+        return num_speculative_steps
+    return max(1, min(num_speculative_steps, cap // num_reqs - 1))
+
+
 class _DraftBatchPadding:
-    """Pads the draft step to a power-of-two request count, the batches warmup compiles."""
+    """Pads the draft step to a compiled request count: the power-of-two ladder by
+    default, or ``SPYRE_DRAFT_REQUEST_WIDTHS`` when set."""
 
     def __init__(self, block: int, max_num_reqs: int) -> None:
         self.block = block
@@ -169,7 +198,8 @@ class SpyreDFlashSpeculator(DFlashSpeculator):
                     **kwargs,
                 )
             spec_profile.round_done()
-            return proposals
+            prefix = verification_prefix(input_batch.num_reqs, self.num_speculative_steps)
+            return proposals[:, :prefix]
         # Warmup's decoder dummies skip attention, and upstream's skip_attn branch (GPU
         # memory profiling) reads host buffers with no hook; warm the context store at
         # this row count against the null page, and the draft batches in warm_draft_batches.

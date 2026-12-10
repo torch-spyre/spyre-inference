@@ -23,8 +23,14 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
 
+from spyre_inference import envs
 from spyre_inference.v1.worker.spyre import model_runner, spec_decode
-from spyre_inference.v1.worker.spyre.spec_decode import SpyreDFlashSpeculator, _DraftBatchPadding
+from spyre_inference.v1.worker.spyre.spec_decode import (
+    SpyreDFlashSpeculator,
+    _DraftBatchPadding,
+    padded_draft_reqs,
+    verification_prefix,
+)
 
 BLOCK = 4  # one anchor and three drafts
 MASK = 99
@@ -77,6 +83,7 @@ def speculator(monkeypatch):
     s.vllm_config = None
     s.model = _DraftModel()
     s.num_query_per_req = BLOCK
+    s.num_speculative_steps = BLOCK - 1
     s.max_num_reqs = 4
     s.parallel_drafting_token_id = MASK
     s.draft_tokens = torch.full((8, BLOCK - 1), -7, dtype=torch.int64)
@@ -123,6 +130,28 @@ def test_the_draft_step_pads_to_a_power_of_two_within_max_num_seqs(max_reqs, num
     assert (desc.num_reqs, desc.num_tokens) == (num_reqs, padded * BLOCK)
 
 
+def test_declared_draft_widths_replace_the_power_of_two_ladder(monkeypatch):
+    monkeypatch.setattr(envs, "SPYRE_DRAFT_REQUEST_WIDTHS", "1,2,4,5,8,16,32")
+    assert padded_draft_reqs(5, 32) == 5
+    assert padded_draft_reqs(3, 32) == 4
+    assert padded_draft_reqs(6, 32) == 8
+    assert padded_draft_reqs(32, 32) == 32
+
+
+def test_power_of_two_ladder_is_the_default(monkeypatch):
+    monkeypatch.setattr(envs, "SPYRE_DRAFT_REQUEST_WIDTHS", None)
+    assert padded_draft_reqs(5, 32) == 8
+
+
+def test_verification_prefix_fits_the_row_cap(monkeypatch):
+    monkeypatch.setattr(envs, "SPYRE_SPEC_VERIFY_ROWS", 64)
+    assert verification_prefix(5, 15) == 11
+    assert verification_prefix(4, 15) == 15
+    assert verification_prefix(1, 15) == 15
+    monkeypatch.setattr(envs, "SPYRE_SPEC_VERIFY_ROWS", 0)
+    assert verification_prefix(5, 15) == 15
+
+
 @pytest.mark.parametrize(
     "max_reqs,warmed",
     [(8, [8, 4, 2, 1]), (4, [4, 2, 1]), (3, [3, 2, 1]), (2, [2, 1]), (1, [1])],
@@ -135,6 +164,16 @@ def test_warmup_covers_exactly_the_widths_the_draft_step_dispatches(speculator, 
     widths = [len(ids) for ids, _ in speculator.model.forwards]
     assert widths == [r * BLOCK for r in warmed] and set(widths) == dispatched
     assert max(widths) <= max_reqs * BLOCK
+
+
+def test_warmup_covers_the_declared_draft_widths(speculator, monkeypatch):
+    monkeypatch.setattr(envs, "SPYRE_DRAFT_REQUEST_WIDTHS", "1,2,4,5")
+    speculator.max_num_reqs = 5
+    padding = _DraftBatchPadding(BLOCK, 5)
+    dispatched = {padding.dispatch(n, n * BLOCK).num_tokens for n in range(1, 6)}
+    speculator.warm_draft_batches()
+    widths = [len(ids) for ids, _ in speculator.model.forwards]
+    assert set(widths) == dispatched
 
 
 def test_context_stays_at_the_targets_padded_width_and_padding_writes_the_null_page(speculator):
@@ -182,11 +221,24 @@ def test_a_warmup_dummy_stores_context_against_the_null_page_and_skips_upstream(
 
 def test_a_real_step_runs_upstreams_propose(speculator, monkeypatch):
     seen = []
+    proposals = torch.arange(3).view(1, 3)
     monkeypatch.setattr(
-        spec_decode.DFlashSpeculator, "propose", lambda self, *a, **k: seen.append(k) or "up"
+        spec_decode.DFlashSpeculator,
+        "propose",
+        lambda self, *a, **k: seen.append(k) or proposals,
     )
-    assert speculator.propose("batch", None, None, None, None, num_speculative_tokens=3) == "up"
+    batch = SimpleNamespace(num_reqs=1)
+    out = speculator.propose(batch, None, None, None, None, num_speculative_tokens=3)
+    assert out.tolist() == proposals.tolist()
     assert seen == [{"num_speculative_tokens": 3}]
+
+
+def test_a_real_step_hands_the_scheduler_only_the_verify_prefix(speculator, monkeypatch):
+    monkeypatch.setattr(envs, "SPYRE_SPEC_VERIFY_ROWS", 3)
+    proposals = torch.arange(3).view(1, 3)
+    monkeypatch.setattr(spec_decode.DFlashSpeculator, "propose", lambda self, *a, **k: proposals)
+    out = speculator.propose(SimpleNamespace(num_reqs=1), None, None, None, None)
+    assert out.tolist() == [[0, 1]]
 
 
 def test_warmup_drafts_every_padded_batch_once(speculator):

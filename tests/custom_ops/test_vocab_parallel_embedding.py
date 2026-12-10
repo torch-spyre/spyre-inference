@@ -133,9 +133,10 @@ def test_fake_tp2_forward_matches_reference(
 # --- integer ops behind upstream `get_masked_input_and_mask` ----------------
 #
 # Upstream masks TP shards with `input_ >= org_vocab_start_index` and
-# `input_ - valid_offset` under @torch.compile. The comparison lowers since
-# torch-spyre#3802; the subtraction does not, so SpyreVocabParallelEmbedding
-# keeps its lookup tables until the int32 subtract test below passes.
+# `input_ - valid_offset` under @torch.compile. Both now lower on device: the
+# comparison since torch-spyre#3802, and int32 subtraction since torch-spyre
+# rewrote it as `x + (-alpha) * y`. SpyreVocabParallelEmbedding still uses its
+# lookup tables; the on-device arithmetic path can now be reconsidered.
 
 
 def test_int64_compiled_compare_against_python_int(tp_group) -> None:
@@ -151,17 +152,6 @@ def test_int64_compiled_compare_against_python_int(tp_group) -> None:
     torch.testing.assert_close(out.cpu(), expected)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "Spyre's inductor backend rejects int32 subtraction: `Spyre backend "
-        "does not support: sub on DataFormats.IEEE_INT32`. Upstream "
-        "`get_masked_input_and_mask` also runs `input_ - valid_offset` under "
-        "@torch.compile, so this is a second load-bearing limitation behind "
-        "SpyreVocabParallelEmbedding's lookup-table workaround. When this "
-        "flips to passing, the on-device arithmetic path can be reconsidered."
-    ),
-)
 def test_int32_compiled_subtract_against_python_int(tp_group) -> None:
     @torch.compile
     def sub(x, c):

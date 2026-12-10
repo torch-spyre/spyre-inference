@@ -5925,7 +5925,7 @@ triton-cpu = [
 requires-dist = [
     { name = "torch", marker = "platform_machine != 'ppc64le'", specifier = "==2.14.1", index = "https://download.pytorch.org/whl/cpu" },
     { name = "torch", marker = "platform_machine == 'ppc64le'", git = "https://github.com/pytorch/pytorch?tag=v2.14.1" },
-    { name = "torch-spyre", extras = ["cpsat"], git = "https://github.com/torch-spyre/torch-spyre?rev=v1.0.0-rc.1" },
+    { name = "torch-spyre", extras = ["cpsat"], git = "https://github.com/torch-spyre/torch-spyre?rev=v1.0.0-rc.2" },
     { name = "torchvision", marker = "platform_machine != 'ppc64le' and platform_machine != 's390x'", specifier = "==0.29.1", index = "https://download.pytorch.org/whl/cpu" },
     { name = "torchvision", marker = "platform_machine == 'ppc64le' or platform_machine == 's390x'", git = "https://github.com/pytorch/vision?tag=v0.29.1" },
     { name = "vllm", extras = ["grpc"], git = "https://github.com/vllm-project/vllm?rev=v0.34.0" },
@@ -6312,8 +6312,8 @@ wheels = [
 
 [[package]]
 name = "torch-spyre"
-version = "1.0.0rc1"
-source = { git = "https://github.com/torch-spyre/torch-spyre?rev=v1.0.0-rc.1#62890b3cea2853fa46e9e3630a353eb2c7f63d5c" }
+version = "1.0.0rc2"
+source = { git = "https://github.com/torch-spyre/torch-spyre?rev=v1.0.0-rc.2#c1fce616452f39466f265b6f4e28a5cf36e091e9" }
 dependencies = [
     { name = "numpy", version = "2.3.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.13'" },
     { name = "numpy", version = "2.5.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.13'" },

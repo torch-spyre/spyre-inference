@@ -35,7 +35,6 @@ if sys.platform.startswith("darwin"):
 from vllm.logger import init_logger
 from vllm.platforms import PlatformEnum
 from vllm.platforms.cpu import CpuPlatform
-from vllm.utils.mem_constants import GiB_bytes
 from vllm.v1.attention.backends.registry import AttentionBackendEnum, register_backend
 
 from spyre_inference import envs
@@ -279,13 +278,10 @@ class TorchSpyrePlatform(CpuPlatform):
     # `check_max_model_len` runs only in vLLM's model-derived branch.
     _DEFAULT_DERIVED_MAX_MODEL_LEN = 2048
 
-    # Cap on upstream's get_batch_defaults max_num_seqs, whose Spyre tier gives 1024. Past 32,
-    # a wide KV row's decode leaves the shared-slot kernels for far slower per-bucket ones.
-    _MAX_DEFAULT_MAX_NUM_SEQS = 32
-
-    # Floor of a pooling model's default max_num_seqs, so a long model keeps batching short
-    # documents.
-    _MIN_POOLING_MAX_NUM_SEQS = 4
+    # Applied only when the user didn't pass `--max-num-seqs`; vLLM's own
+    # LLM_CLASS default is 256, which is heavy for CI/fixtures. Enforced by
+    # `pre_register_and_update`.
+    _DEFAULT_MAX_NUM_SEQS = 4
 
     # A `--max-num-batched-tokens` the user passes (recorded by `pre_register_and_update`) wins.
     _DEFAULT_PREFILL_BUCKET = 512
@@ -322,21 +318,6 @@ class TorchSpyrePlatform(CpuPlatform):
         # to CpuPlatform.
         from vllm.engine.arg_utils import EngineArgs
 
-        get_batch_defaults = EngineArgs.__dict__["get_batch_defaults"].__func__
-        if not getattr(get_batch_defaults, "_spyre_patched", False):
-
-            @functools.wraps(get_batch_defaults)
-            def _spyre_get_batch_defaults(engine_args_cls, world_size):
-                max_num_batched_tokens, max_num_seqs = get_batch_defaults(
-                    engine_args_cls, world_size
-                )
-                return max_num_batched_tokens, {
-                    ctx: min(n, cls._MAX_DEFAULT_MAX_NUM_SEQS) for ctx, n in max_num_seqs.items()
-                }
-
-            _spyre_get_batch_defaults._spyre_patched = True
-            EngineArgs.get_batch_defaults = classmethod(_spyre_get_batch_defaults)  # ty: ignore[invalid-assignment]
-
         original = EngineArgs._set_default_max_num_seqs_and_batched_tokens_args
         if getattr(original, "_spyre_patched", False):
             return
@@ -346,20 +327,15 @@ class TorchSpyrePlatform(CpuPlatform):
             user_supplied = self.max_num_seqs is not None
             cls._user_max_num_batched_tokens = self.max_num_batched_tokens
             original(self, usage_context, model_config, parallel_config)
-            if (
-                not user_supplied
-                and self.max_num_seqs is not None
-                and getattr(model_config, "runner_type", None) == "pooling"
-            ):
-                from spyre_inference.v1.worker.spyre_shape_bucketer import (
-                    pooling_default_max_num_seqs,
-                )
+            if not user_supplied and self.max_num_seqs is not None:
+                default = cls._DEFAULT_MAX_NUM_SEQS
+                if getattr(model_config, "runner_type", None) == "pooling":
+                    from spyre_inference.v1.worker.spyre_shape_bucketer import (
+                        pooling_default_max_num_seqs,
+                    )
 
-                # Only widen: a long model keeps batching short documents.
-                default = max(
-                    cls._MIN_POOLING_MAX_NUM_SEQS,
-                    pooling_default_max_num_seqs(model_config.max_model_len),
-                )
+                    # Only widen: a long model keeps batching short documents.
+                    default = max(default, pooling_default_max_num_seqs(model_config.max_model_len))
                 self.max_num_seqs = min(self.max_num_seqs, default)
 
         _spyre_patched._spyre_patched = True
@@ -401,12 +377,6 @@ class TorchSpyrePlatform(CpuPlatform):
     @classmethod
     def get_device_name(cls, device_id: int = 0) -> str:
         return "torch-spyre"
-
-    @classmethod
-    def get_device_total_memory(cls, device_id: int = 0) -> int:
-        # One card's tensor memory, as torch.accelerator.get_memory_info reports it. A constant:
-        # that query opens the card, which the engine process must leave to the workers.
-        return 96 * GiB_bytes
 
     @classmethod
     def device_count(cls) -> int:

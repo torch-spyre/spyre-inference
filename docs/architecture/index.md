@@ -369,9 +369,10 @@ the pooler's `sqrt(hidden_size)` scale can leave the fp16 range, so the scale, s
 also overrides `get_encoder_cudagraph_budget_range` to compile one budget, the largest image's
 (320 at `max_soft_tokens=280`): its processor scales every image to fill `max_soft_tokens`
 (235–276 tokens at 280), so a smaller budget would only spare some images their padding, at
-the cost of another encoder compile at warmup. The eager (`enforce_eager`) path runs the same
-hooks uncompiled. Upstream's processor, weight mapper, placeholders and `embed_input_ids` are
-inherited unchanged.
+the cost of another encoder compile at warmup. Pixtral overrides it to start the doubling at
+2048 tokens (`[2048, 3040]` at 1540 px), so smaller images pad up to 2048. The eager
+(`enforce_eager`) path runs the same hooks uncompiled. Upstream's processor, weight mapper,
+placeholders and `embed_input_ids` are inherited unchanged.
 
 Constraints the layout follows:
 
@@ -460,7 +461,8 @@ the layer group's per-card KV heads times head size is too wide for two (`shared
 then 32; each layer group's builder has its own. The per-bucket kernels give every sequence
 `32 / bucket` block slots. The shared-slot kernels let the host share them out by length at
 every step instead: it picks the fewest chunks `C` that fit the batch and gives each sequence
-`ceil(blocks / C)` consecutive block slots. At chunk `c`, a sequence's block slot `k` reads
+at least `ceil(blocks / C)` consecutive block slots; the slots left over are dealt evenly to the
+sequences that take all `C` chunks, at most one per block. At chunk `c`, a sequence's block slot `k` reads
 its block `c * slots + k`. After the last chunk, an `[E, S]` one-hot sums each sequence's
 block slots into its output row, as the per-bucket kernel sums a sequence's block slots.
 Output rows past the batch copy row 0, so they stay finite.

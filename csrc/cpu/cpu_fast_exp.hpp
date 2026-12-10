@@ -25,6 +25,7 @@
 #include "cpu_types.hpp"
 
 #include <cstring>
+#include <limits>
 
 namespace spyre_cpu {
 
@@ -205,10 +206,18 @@ inline __attribute__((always_inline)) vec_op::FP32Vec16 fast_exp(
 #elif defined(__powerpc__)
 
 // FP32Vec16::exp() in cpu_types_vsx.hpp is already a vectorised minimax
-// polynomial.
+// polynomial, but it maps a NaN input to a finite value. Keep NaN lanes NaN,
+// as exp(NaN) is on x86 (a NaN logit, or +inf - max in a softmax).
 inline __attribute__((always_inline)) vec_op::FP32Vec16 fast_exp(
     const vec_op::FP32Vec16& vec) {
-  return vec.exp();
+  const vec_op::FP32Vec16 e = vec.exp();
+  const __vector float qnan =
+      vec_splats(std::numeric_limits<float>::quiet_NaN());
+  vec_op::f32x4x4_t out;
+  for (int r = 0; r < 4; ++r)
+    out.val[r] =
+        vec_sel(qnan, e.reg.val[r], vec_cmpeq(vec.reg.val[r], vec.reg.val[r]));
+  return vec_op::FP32Vec16(out);
 }
 
 #endif

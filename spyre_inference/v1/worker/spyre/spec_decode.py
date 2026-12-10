@@ -62,18 +62,6 @@ def padded_draft_reqs(num_reqs: int, max_num_reqs: int) -> int:
     return min(1 << (num_reqs - 1).bit_length(), max_num_reqs)
 
 
-def verification_prefix(num_reqs: int, num_speculative_steps: int) -> int:
-    """Drafts to hand the scheduler: the largest prefix whose verify rows fit the cap.
-
-    The verify step is one anchor plus the prefix, per request. ``SPYRE_SPEC_VERIFY_ROWS``
-    is the row cap; unset or non-positive verifies the full proposed block.
-    """
-    cap = envs.SPYRE_SPEC_VERIFY_ROWS
-    if cap <= 0 or num_speculative_steps <= 0 or num_reqs <= 0:
-        return num_speculative_steps
-    return max(1, min(num_speculative_steps, cap // num_reqs - 1))
-
-
 class _DraftBatchPadding:
     """Pads the draft step to a compiled request count: the power-of-two ladder by
     default, or ``SPYRE_DRAFT_REQUEST_WIDTHS`` when set."""
@@ -198,8 +186,7 @@ class SpyreDFlashSpeculator(DFlashSpeculator):
                     **kwargs,
                 )
             spec_profile.round_done()
-            prefix = verification_prefix(input_batch.num_reqs, self.num_speculative_steps)
-            return proposals[:, :prefix]
+            return proposals
         # Warmup's decoder dummies skip attention, and upstream's skip_attn branch (GPU
         # memory profiling) reads host buffers with no hook; warm the context store at
         # this row count against the null page, and the draft batches in warm_draft_batches.

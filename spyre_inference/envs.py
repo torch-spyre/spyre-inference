@@ -49,7 +49,6 @@ if TYPE_CHECKING:
     SPYRE_SPEC_PROFILE: bool = False
     SPYRE_SPEC_PROFILE_EVERY: int = 200
     SPYRE_SPEC_PROFILE_SKIP: int = 50
-    SPYRE_SPEC_VERIFY_ROWS: int = 0
     SPYRE_UPDATE_THREAD_CONFIG: bool = True
     SPYRE_VISION_BLOCKS_PER_STEP: int = 0
 
@@ -65,11 +64,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # keeps the power-of-two ladder (1, 2, 4, 8, 16, 32); "1,2,4,5,8,16,32" adds the
     # five-request serving width, so a c5 draft step runs 80 rows instead of 128.
     "SPYRE_DRAFT_REQUEST_WIDTHS": lambda: os.getenv("SPYRE_DRAFT_REQUEST_WIDTHS"),
-    # Cap the target verify rows per engine step: "0" (default) verifies the full
-    # proposed block. A positive cap hands the scheduler only the first k drafts whose
-    # anchor + k rows fit, e.g. 64 makes a c5 step verify 12 positions (60 rows) in the
-    # 64-row compile bucket instead of 16 positions (80 rows) in the 128-row bucket.
-    "SPYRE_SPEC_VERIFY_ROWS": lambda: int(os.getenv("SPYRE_SPEC_VERIFY_ROWS", "0")),
     # What runs Model Runner V2's (MRV2's) Triton kernels:
     #  - "host": the csrc/ host ops kernels.bind() puts in their place; vLLM never
     #    sees Triton (default, every arch)

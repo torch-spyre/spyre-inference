@@ -29,7 +29,6 @@ from spyre_inference.v1.worker.spyre.spec_decode import (
     SpyreDFlashSpeculator,
     _DraftBatchPadding,
     padded_draft_reqs,
-    verification_prefix,
 )
 
 BLOCK = 4  # one anchor and three drafts
@@ -143,15 +142,6 @@ def test_power_of_two_ladder_is_the_default(monkeypatch):
     assert padded_draft_reqs(5, 32) == 8
 
 
-def test_verification_prefix_fits_the_row_cap(monkeypatch):
-    monkeypatch.setattr(envs, "SPYRE_SPEC_VERIFY_ROWS", 64)
-    assert verification_prefix(5, 15) == 11
-    assert verification_prefix(4, 15) == 15
-    assert verification_prefix(1, 15) == 15
-    monkeypatch.setattr(envs, "SPYRE_SPEC_VERIFY_ROWS", 0)
-    assert verification_prefix(5, 15) == 15
-
-
 @pytest.mark.parametrize(
     "max_reqs,warmed",
     [(8, [8, 4, 2, 1]), (4, [4, 2, 1]), (3, [3, 2, 1]), (2, [2, 1]), (1, [1])],
@@ -231,14 +221,6 @@ def test_a_real_step_runs_upstreams_propose(speculator, monkeypatch):
     out = speculator.propose(batch, None, None, None, None, num_speculative_tokens=3)
     assert out.tolist() == proposals.tolist()
     assert seen == [{"num_speculative_tokens": 3}]
-
-
-def test_a_real_step_hands_the_scheduler_only_the_verify_prefix(speculator, monkeypatch):
-    monkeypatch.setattr(envs, "SPYRE_SPEC_VERIFY_ROWS", 3)
-    proposals = torch.arange(3).view(1, 3)
-    monkeypatch.setattr(spec_decode.DFlashSpeculator, "propose", lambda self, *a, **k: proposals)
-    out = speculator.propose(SimpleNamespace(num_reqs=1), None, None, None, None)
-    assert out.tolist() == [[0, 1]]
 
 
 def test_warmup_drafts_every_padded_batch_once(speculator):

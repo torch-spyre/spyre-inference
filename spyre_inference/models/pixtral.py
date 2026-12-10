@@ -268,7 +268,12 @@ class SpyrePixtralForConditionalGeneration(
         tower = self.vision_encoder
         # [patch width, D] since process_weights_after_loading.
         patch_weight_t = cast(torch.Tensor, tower.patch_conv.weight)
-        x = tower.ln_pre(torch.matmul(values["patches"], patch_weight_t).unsqueeze(0))
+        # Batched, not unsqueezed after: the unsqueeze re-lays x off the blocks' layout.
+        x = torch.matmul(values["patches"].unsqueeze(0), patch_weight_t)
+        # ln_pre by hand: its fp32 cast of all of x re-lays it too; only the variance needs fp32.
+        norm = tower.ln_pre
+        variance = x.float().pow(2).mean(dim=-1, keepdim=True)
+        x = x * torch.rsqrt(variance + norm.variance_epsilon).to(x.dtype) * norm.weight
         mask = values["key_pad"].to(x.dtype)[None, None, None, :]
         rope = self.spyre_rope_table.gather(values["positions"])
         freqs_cis = (rope[:, : self._head_dim], rope[:, self._head_dim :])

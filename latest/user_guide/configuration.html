@@ -2756,13 +2756,16 @@ num-sequences bucket.</p>
 does not take) do not bucket the KV length. Warmup compiles one kernel per query bucket, and that kernel runs any
 sequence length up to <code>--max-model-len</code>.</p>
 <p>Prefill sequences are padded to a multiple of 8 pages, so the prefill kernel can read 8 pages
-per loop step at every sequence length. When <code>--max-model-len</code> is too short for that, prefill
-keeps its own page count, but covers at least two pages. Decode sequences keep their own page
+per loop step at every sequence length. A query wider than 1024 elements (<code>num_heads *
+head_size</code>, after the tensor-parallel split) reads one page per loop step, so its prefill
+sequences keep their own page count, as they do when <code>--max-model-len</code> is too short for 8
+pages. Either way, prefill covers at least two pages. Decode sequences keep their own page
 count.</p>
 <p>The page tables and mask stacks are copied to the device with torch-spyre's
 <code>tensor.to("spyre", dynamic=...)</code>. For this, the plugin sets torch-spyre's
 <code>MIN_RESERVED_DIM_SIZE</code> to 1 and raises its <code>MAX_BUCKETS</code> cap to at least
-<code>--max-model-len / block_size</code> rounded up to a multiple of 8, whether or not you export them.</p>
+<code>--max-model-len / block_size</code>, rounded up to a multiple of 8 when prefill reads 8 pages per
+loop step, whether or not you export them.</p>
 <p>A <code>--max-model-len</code> of one page has no page range: every sequence runs that one page.</p>
 <p>A sliding-window layer reads only the pages its window touches, so its page range ends there
 instead of at <code>--max-model-len</code>: at <code>ceil(window / block_size) + 1</code> pages for decode, and at

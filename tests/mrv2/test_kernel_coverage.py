@@ -30,11 +30,20 @@ def test_every_launch_site_is_bound() -> None:
 
 
 _FAKE_WORKER = {
-    "gpu/ops.py": "import triton\n\n@triton.jit\ndef _k_op(x):\n    pass\n",
+    "gpu/ops.py": (
+        "import triton\n\n@triton.jit\ndef _k_op(x):\n    pass\n\n"
+        "@triton.jit\ndef _k_dup(x):\n    pass\n"
+    ),
+    # A second swept definer of _k_dup, so the launch below is a tie the import settles.
+    "gpu/other_ops.py": "import triton\n\n@triton.jit\ndef _k_dup(x):\n    pass\n",
+    "gpu/launcher.py": (
+        "import fakeworker.gpu.ops as kops\n\ndef run():\n    kops._k_dup[(1,)](0)\n"
+    ),
     # Launches a kernel it imports, with no "jit" in its text.
     "gpu/runner.py": "from fakeworker.gpu.ops import _k_op\n\ndef run():\n    _k_op[(1,)](0)\n",
     "gpu/spec_decode/ngram/speculator.py": (
         "import triton\n\n@triton.jit\ndef _k_ngram(x):\n    pass\n\n"
+        "@triton.jit\ndef _k_op(x):\n    pass\n\n"
         "def go():\n    _k_ngram[(1,)](0)\n"
     ),
     "gpu/spec_decode/eagle/eagle3_utils.py": (
@@ -66,6 +75,7 @@ def test_sweep_skips_only_what_refused_speculators_alone_reach(tmp_path, monkeyp
         kernels._sweep.cache_clear()
     assert sites == {
         "gpu.ops._k_op",
+        "gpu.ops._k_dup",
         "gpu.runner._k_op",
         "gpu.spec_decode.eagle.eagle3_utils._k_shared",
     }

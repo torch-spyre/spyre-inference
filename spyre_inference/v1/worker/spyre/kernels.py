@@ -386,15 +386,41 @@ def _imported(tree: ast.Module, modules: set[str]) -> set[str]:
     return out
 
 
-def _site(module: str, target: ast.expr, jitted: dict[str, set[str]]) -> str | None:
+def _aliases(tree: ast.Module) -> dict[str, str]:
+    """Local name (or dotted path) -> the worker module it is bound to."""
+    prefix = f"{_WORKER}."
+    out = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module and node.module.startswith(prefix):
+            base = node.module.removeprefix(prefix)
+            out |= {a.asname or a.name: f"{base}.{a.name}" for a in node.names}
+        elif isinstance(node, ast.Import):
+            out |= {
+                a.asname or a.name: a.name.removeprefix(prefix)
+                for a in node.names
+                if a.name.startswith(prefix)
+            }
+    return out
+
+
+def _site(
+    module: str, tree: ast.Module, target: ast.expr, jitted: dict[str, set[str]], skipped: set[str]
+) -> str | None:
     """``kernel[grid]`` names the launching module, which holds the kernel; ``mod.kernel[grid]``
-    names the module defining it, the one bind() can resolve."""
+    names the module defining it, the one bind() can resolve. A skipped definer is never the
+    target (importing it would have un-skipped it), so only a tie among swept ones needs ``mod``
+    resolved through the imports."""
     if isinstance(target, ast.Name) and target.id in jitted:
         return f"{module}.{target.id}"
     if isinstance(target, ast.Attribute) and target.attr in jitted:
-        definers = jitted[target.attr]
+        definers = jitted[target.attr] - skipped
         if len(definers) > 1:
-            raise RuntimeError(f"{module}: {target.attr} is defined in {sorted(definers)}")
+            definers &= {_aliases(tree).get(ast.unparse(target.value))}
+        if len(definers) != 1:
+            raise RuntimeError(
+                f"{module}: can't tell which of {sorted(jitted[target.attr])} "
+                f"defines {ast.unparse(target)}"
+            )
         return f"{next(iter(definers))}.{target.attr}"
     return None
 
@@ -435,7 +461,7 @@ def _sweep() -> tuple[frozenset[str], frozenset[str]]:
         for node in ast.walk(tree(module))
         if isinstance(node, ast.Call)
         and isinstance(node.func, ast.Subscript)
-        and (site := _site(module, node.func.value, jitted))
+        and (site := _site(module, tree(module), node.func.value, jitted, skipped))
     }
     return frozenset(skipped), frozenset(sites)
 

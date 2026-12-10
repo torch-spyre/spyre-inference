@@ -564,8 +564,16 @@ void mrv2_resample(
     std::vector<float> residual(vocab_size);
     int64_t v0 = 0;
 #if defined(__s390x__)
-    // The draft-ratio residual of fp32 rows, 4 tokens a step.
-    if (!bonus && rejected_token >= 0 && HAS_DRAFT_LOGITS && target.f32() && draft->f32()) {
+    if (target.f32() && (bonus || rejected_token < 0 || !HAS_DRAFT_LOGITS)) {
+      // The target row as is, 4 tokens a step: the bonus row, and MTP (no draft logits),
+      // where only the rejected token is masked out. The scalar loop below takes any tail.
+      const float* t = target.f32() + token_idx * target_logits_stride;
+      for (; v0 + 4 <= vocab_size; v0 += 4) vec_xst(vec_xl(0, t + v0), 0, residual.data() + v0);
+      if (!bonus && rejected_token >= 0 && rejected_token < v0)
+        residual[rejected_token] = kNegInf;
+    } else if (!bonus && rejected_token >= 0 && HAS_DRAFT_LOGITS && target.f32() &&
+               draft->f32()) {
+      // The draft-ratio residual of fp32 rows, 4 tokens a step.
       const float* t = target.f32() + token_idx * target_logits_stride;
       const float* d = draft->f32() + drow * draft_logits_stride_0 + step * draft_logits_stride_1;
       const vf32 vt = vec_splats(temp), vtl = vec_splats(t_lse[r]), vdl = vec_splats(d_lse[r]);
@@ -596,7 +604,14 @@ void mrv2_resample(
       if (SKIP_MASKED_BLOCKS) {
         // No target token survives in the block, so neither does the residual.
         bool masked = true;
-        for (int64_t v = begin; v < end && masked; ++v)
+        int64_t v = begin;
+#if defined(__s390x__)
+        if (target.f32()) {
+          v = end;
+          masked = all_neg_inf(target.f32() + token_idx * target_logits_stride, begin, end);
+        }
+#endif
+        for (; v < end && masked; ++v)
           masked = target[token_idx * target_logits_stride + v] == kNegInf;
         if (masked) {
           out_argmax.set(r * resampled_local_argmax_stride + blk, begin);

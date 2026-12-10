@@ -214,13 +214,12 @@ def batched_decode_kernel(
 
     Shared-slot mode: ``slot_onehot`` [E, R, 1, 1, 1] (see ``_merge_shared_slots``), with
     num_seqs=1, blocks_per_chunk=E and entry_local, since only the merge assigns the slots
-    to sequences. The output is [R, num_heads, head_size]. Verification does not take it.
+    to sequences. The output is [R * verify_len, num_heads, head_size].
     """
     from torch_spyre._inductor.wsr import for_each_tile
 
     shared = slot_onehot is not None
-    assert not shared or (num_seqs == 1 and entry_local and verify_len == 1)
-    num_heads = num_kv_heads * num_queries_per_kv
+    assert not shared or (num_seqs == 1 and entry_local)
     entries = num_seqs * blocks_per_chunk
     m = verify_len * num_queries_per_kv
     sinks = fold_sinks(sinks, verify_len)
@@ -323,7 +322,8 @@ def batched_decode_kernel(
         ),
     )
     tile_max, tile_sum, tile_output = carry
-    out_rows = slot_onehot.shape[1] if slot_onehot is not None else num_seqs * verify_len
+    out_seqs = slot_onehot.shape[1] if slot_onehot is not None else num_seqs
+    out_rows = out_seqs * verify_len
     if slot_onehot is not None:
         attn = _merge_shared_slots(
             tile_max=tile_max,
@@ -331,22 +331,21 @@ def batched_decode_kernel(
             tile_output=tile_output,
             slot_onehot=slot_onehot,
             sinks=sinks,
-        ).reshape(out_rows, num_heads, head_size)
+        )
+    elif entry_local:
+        attn = _merge_entry_local(
+            tile_max=tile_max,
+            tile_sum=tile_sum,
+            tile_output=tile_output,
+            num_seqs=num_seqs,
+            num_kv_heads=num_kv_heads,
+            num_queries_per_kv=m,
+            head_size=head_size,
+            sinks=sinks,
+        )
     else:
-        if entry_local:
-            attn = _merge_entry_local(
-                tile_max=tile_max,
-                tile_sum=tile_sum,
-                tile_output=tile_output,
-                num_seqs=num_seqs,
-                num_kv_heads=num_kv_heads,
-                num_queries_per_kv=m,
-                head_size=head_size,
-                sinks=sinks,
-            )
-        else:
-            attn = normalize(tile_max, tile_sum, tile_output, sinks)
-        attn = token_major_output(attn, num_seqs, num_kv_heads, num_queries_per_kv, verify_len)
+        attn = normalize(tile_max, tile_sum, tile_output, sinks)
+    attn = token_major_output(attn, out_seqs, num_kv_heads, num_queries_per_kv, verify_len)
     if v_scale is not None and v_scale != 1.0:
         attn = attn * v_scale
     if out is not None:

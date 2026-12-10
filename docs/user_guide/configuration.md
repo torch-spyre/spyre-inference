@@ -332,7 +332,9 @@ is. A batch that needs more chunks than the cap runs as several calls, whether o
 to that, since no call can split a sequence. `0` or below turns the cap off, so the range
 reaches what every sequence at `--max-model-len` needs and a batch never splits.
 
-Batches of more than 64 sequences keep their per-bucket kernels. On a sliding-window layer, each
+Batches of more than 64 sequences keep their per-bucket kernels. Under speculative decoding
+that limit is lower, 64 rows of `1 + num_speculative_tokens` per sequence (8 sequences at
+`num_speculative_tokens=5`), and the chunk cap does not apply. On a sliding-window layer, each
 sequence counts only the pages a one-token window touches, which shortens the range. These
 kernels need the same torch-spyre as the dynamic chunk count above.
 

@@ -243,14 +243,17 @@ does not take) do not bucket the KV length. Warmup compiles one kernel per query
 sequence length up to `--max-model-len`.
 
 Prefill sequences are padded to a multiple of 8 pages, so the prefill kernel can read 8 pages
-per loop step at every sequence length. When `--max-model-len` is too short for that, prefill
-keeps its own page count, but covers at least two pages. Decode sequences keep their own page
+per loop step at every sequence length. A query wider than 1024 elements (`num_heads *
+head_size`, after the tensor-parallel split) reads one page per loop step, so its prefill
+sequences keep their own page count, as they do when `--max-model-len` is too short for 8
+pages. Either way, prefill covers at least two pages. Decode sequences keep their own page
 count.
 
 The page tables and mask stacks are copied to the device with torch-spyre's
 `tensor.to("spyre", dynamic=...)`. For this, the plugin sets torch-spyre's
 `MIN_RESERVED_DIM_SIZE` to 1 and raises its `MAX_BUCKETS` cap to at least
-`--max-model-len / block_size` rounded up to a multiple of 8, whether or not you export them.
+`--max-model-len / block_size`, rounded up to a multiple of 8 when prefill reads 8 pages per
+loop step, whether or not you export them.
 
 A `--max-model-len` of one page has no page range: every sequence runs that one page.
 

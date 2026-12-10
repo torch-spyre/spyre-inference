@@ -675,6 +675,56 @@ class TestSharedSlotDecode:
         assert shape.chunk_range == b.shared_slot_chunk_range
         assert shape.num_chunks == chunks <= b.shared_slot_chunk_range["max"]
 
+    @pytest.mark.parametrize(
+        ("k", "kv_row", "seqs"),
+        [(5, NARROW_KV_ROW, 8), (3, NARROW_KV_ROW, 16), (5, WIDE_KV_ROW, 4), (15, WIDE_KV_ROW, 2)],
+    )
+    def test_verification_shares_slots_up_to_one_output_row_per_slot(self, k, kv_row, seqs):
+        b = SpyreAttnBucketer(
+            make_config(
+                max_model_len=8192,
+                max_num_seqs=32,
+                max_num_batched_tokens=2048,
+                num_speculative_tokens=k,
+            ),
+            declare_pages=True,
+            kv_row=kv_row,
+        )
+        assert b.shared_slot_seqs == seqs
+        (shared,) = b.shared_slot_variants()
+        assert (shared.num_seqs, shared.verify_len) == (seqs, 1 + k)
+        assert seqs * (1 + k) <= b.shared_slots
+        # Larger batches keep their own kernels, at the same width.
+        assert {v.num_seqs for v in b.batched_decode_variants()} == {
+            n for n in b.num_seqs_buckets if n > seqs
+        }
+        assert b.shared_slot_plan([1] * seqs) is not None
+        assert b.shared_slot_plan([1] * (seqs + 1)) is None
+
+    def test_a_chunk_cap_never_splits_a_verification(self, monkeypatch):
+        monkeypatch.setenv("SPYRE_ATTN_SHARED_SLOT_MAX_CHUNKS", "4")
+        envs.clear_env_cache()
+        b = SpyreAttnBucketer(
+            make_config(max_model_len=8192, num_speculative_tokens=5),
+            declare_pages=True,
+            kv_row=NARROW_KV_ROW,
+        )
+        assert b.shared_slot_chunk_range == {"min": 1, "max": 16, "granularity": 1}
+        assert not b.splits_shared_slot_calls
+        assert b.shared_slot_plan([128] * 8).num_chunks == 16
+
+    @pytest.mark.parametrize("why", ["gather_wider_than_a_step", "wider_than_the_slots"])
+    def test_a_verification_the_slots_cannot_hold_keeps_per_bucket_kernels(self, why):
+        step = {"gather_wider_than_a_step": 256, "wider_than_the_slots": 8192}[why]
+        k = {"gather_wider_than_a_step": 5, "wider_than_the_slots": 64}[why]
+        b = SpyreAttnBucketer(
+            make_config(max_model_len=8192, max_num_batched_tokens=step, num_speculative_tokens=k),
+            declare_pages=True,
+            kv_row=NARROW_KV_ROW,
+        )
+        assert b.shared_slot_seqs is None
+        assert {v.num_seqs for v in b.batched_decode_variants()} == set(b.num_seqs_buckets)
+
     @pytest.mark.parametrize("why", ["no_pages", "one_chunk_count"])
     def test_without_shared_slots_every_bucket_keeps_its_kernels(self, why):
         max_model_len = 8192

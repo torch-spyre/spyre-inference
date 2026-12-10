@@ -3561,6 +3561,7 @@ def test_spyre_attn_warmup_records_a_batched_decode_variant(
 )
 @pytest.mark.parametrize("use_sinks", [False, True], ids=["no_sinks", "sinks"])
 @pytest.mark.parametrize("sliding_window", [None, 100], ids=["full", "window100"])
+@pytest.mark.parametrize("kernels", ["per_bucket", "shared_slots"])
 def test_batched_verify_matches_fp32_reference(
     default_vllm_config,
     speculative_decoding,
@@ -3572,6 +3573,7 @@ def test_batched_verify_matches_fp32_reference(
     qpk,
     use_sinks,
     sliding_window,
+    kernels,
 ) -> None:
     """Builder metadata for speculative verification through the batched kernel, card-free
     in fp32 against ``ref_attn``; several KV heads, so a head/token mix-up cannot hide. A
@@ -3579,6 +3581,15 @@ def test_batched_verify_matches_fp32_reference(
     from spyre_testing_plugin.attn_helpers import _build_metadata, ref_attn
 
     use_python_for_each_tile(monkeypatch)
+    if kernels == "per_bucket":
+        use_per_bucket_decode(monkeypatch)
+    else:
+        # The windowed batches always fit one chunk, for which no kernel is declared.
+        monkeypatch.setattr(
+            spyre_attn_bucketer,
+            "_shared_slot_chunk_range",
+            lambda *a, **kw: {"min": 1, "max": 16, "granularity": 1},
+        )
     speculative_decoding(k)
     torch.set_default_device("cpu")
     set_random_seed(0)
@@ -3620,6 +3631,9 @@ def test_batched_verify_matches_fp32_reference(
     assert md.padded_num_seqs is not None, "the builder declined the batched path"
     assert md.decode_query_len == k + 1
     assert md.num_decode_seqs == num_batched
+    shared = kernels == "shared_slots"
+    assert (md.slot_onehot_cpu is not None) == shared
+    out_seqs = md.shared_slot_seqs if shared else md.padded_num_seqs
     assert md.mask_by_chunk_cpu.shape[2:4] == (1, k + 1)
     # The gather index fills whole int32 sticks; the kernel drops the padding rows.
     gathered = md.padded_num_seqs * md.blocks_per_chunk * (k + 1)
@@ -3652,6 +3666,7 @@ def test_batched_verify_matches_fp32_reference(
         entry_local=True,
         verify_len=md.decode_query_len,
         sinks=None if sinks is None else sinks.reshape(num_kv_heads, qpk, 1),
+        slot_onehot=md.slot_onehot_cpu.float() if shared else None,
     )
 
     expected = ref_attn(
@@ -3667,7 +3682,8 @@ def test_batched_verify_matches_fp32_reference(
         sinks=sinks,
     )
     n = md.num_decode_tokens
-    assert actual.shape == (md.padded_num_seqs * (k + 1), num_heads, head_size)
+    assert actual.shape == (out_seqs * (k + 1), num_heads, head_size)
+    assert md.batched_out_rows == out_seqs * (k + 1)
     assert torch.isfinite(actual).all(), "a padded row would publish NaN through the store"
     rows = md.decode_out_rows_cpu
     assert (rows is None) == all(q == k + 1 for q in query_lens[:num_batched])
@@ -3682,13 +3698,14 @@ def test_batched_verify_matches_fp32_reference(
 
 
 def test_plain_decode_prefix_under_speculative_decoding_pads_slots(
-    default_vllm_config, speculative_decoding
+    default_vllm_config, speculative_decoding, monkeypatch
 ) -> None:
     """Warmup records only the verification width, so a width-1 prefix runs at that width,
     each sequence's spare rows repeating its token and storing to the scratch row."""
     from spyre_testing_plugin.attn_helpers import _padded_mask_metadata
     from vllm.config import get_current_vllm_config
 
+    use_per_bucket_decode(monkeypatch)
     speculative_decoding(3)
     md = _padded_mask_metadata([(1, 100), (1, 200)], num_kv_heads=2, num_query_heads=8)
     assert md.decode_query_len == 4
@@ -3700,6 +3717,40 @@ def test_plain_decode_prefix_under_speculative_decoding_pads_slots(
     # Every entry of a sequence gathers its one query row.
     gathered = md.rep_row_ids_cpu.reshape(-1, md.padded_num_seqs, 4)
     assert (gathered[:, 0] == 0).all() and (gathered[:, 1] == 1).all()
+
+
+def test_jagged_verification_shares_block_slots_by_length(
+    default_vllm_config, speculative_decoding
+) -> None:
+    """One long verification does not make the short ones walk its chunks, and a plain-decode
+    row among them pads its slot."""
+    from spyre_testing_plugin.attn_helpers import _padded_mask_metadata
+    from vllm.config import get_current_vllm_config
+
+    cfg = get_current_vllm_config()
+    cfg.model_config.max_model_len = 16384
+    speculative_decoding(3)
+    blocks = [200, 5, 5, 5, 5]
+    seqs = [(4, 64 * b) for b in blocks]
+    seqs[2] = (1, 64 * blocks[2])
+    md = _padded_mask_metadata(seqs, num_kv_heads=2, num_query_heads=8, block_size=64)
+    assert md.decode_groups is None
+    slots, rows = md.blocks_per_chunk, md.shared_slot_seqs
+    assert (md.padded_num_seqs, slots, rows) == (1, 64, 16)
+    # The per-bucket kernel of 8 sequences would run 200 / 4 = 50.
+    assert md.padded_batch_blocks // slots == 4
+    onehot = md.slot_onehot_cpu.reshape(slots, rows)
+    gathered = md.rep_row_ids_cpu.reshape(slots, 4)
+    starts = md.query_start_loc.tolist()
+    for s, (query_len, _) in enumerate(seqs):
+        own = gathered[onehot[:, s] > 0]
+        assert len(own) >= -(-blocks[s] // 4)
+        assert (own == starts[s] + torch.arange(4).clamp(max=query_len - 1)).all()
+    # Every output row stores once: real tokens to their query rows, the rest to scratch.
+    out = md.decode_out_rows_cpu
+    assert out.shape[0] == md.batched_out_rows == rows * 4
+    scratch = cfg.scheduler_config.max_num_batched_tokens
+    assert out[out != scratch].tolist() == list(range(starts[-1]))
 
 
 @pytest.mark.parametrize(

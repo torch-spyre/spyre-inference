@@ -102,6 +102,18 @@ def shared_block_slots(num_kv_heads: int, head_size: int, num_pages: int | None 
     return per_core * _SPYRE_CORE_COUNT
 
 
+def _shared_slot_seq_limit(slots: int, num_seqs_buckets: list[int], verify_len: int) -> int | None:
+    """The most sequences one shared-slot call serves.
+
+    Verification stops at the largest bucket with no more output rows than block slots, plain
+    decode's own bound: the merge holds every block slot's state once per sequence, and that
+    state is ``verify_len`` times as large. None when no bucket is that small.
+    """
+    if verify_len == 1:
+        return min(slots, num_seqs_buckets[-1])
+    return max((n for n in num_seqs_buckets if n * verify_len <= slots), default=None)
+
+
 class DynamicRange(TypedDict):
     """The sizes one dynamic kernel is compiled for: ``min`` to ``max`` in steps of
     ``granularity``. A dict, since it is passed as is to torch-spyre's
@@ -210,8 +222,8 @@ class SpyreAttnBatchedDecodeBucket:
     blocks_per_chunk: int
     num_chunks: int
     dynamic_chunks: bool = False
-    # A shared-slot kernel: num_seqs is its output row count, blocks_per_chunk its block slots,
-    # and it serves every batch of up to num_seqs sequences.
+    # A shared-slot kernel: blocks_per_chunk is its block slots, and it serves every batch of
+    # up to num_seqs sequences.
     shared_slots: bool = False
     # Query rows per sequence: 1, or 1 + k under speculative decoding.
     verify_len: int = 1
@@ -511,13 +523,15 @@ class SpyreAttnBucketer:
         # Up to this many decode sequences share a chunk's block slots by length, so the one
         # kernel that runs them does not depend on the batch size. Per layer group, so the
         # builder that dispatches and the recorder that walks this instance agree on every
-        # group's chunks. Off under speculative decoding: the merge takes one row per sequence.
+        # group's chunks. Verification takes fewer sequences; see _shared_slot_seq_limit.
+        verify_rows = self._batched_decode_query_len
         self._shared_slots: int | None = None
         self._shared_slot_seqs = 0
         self._shared_slot_chunk_range: DynamicRange | None = None
-        if self._page_range is not None and self._batched_decode_query_len == 1:
+        if self._page_range is not None:
             assert kv_row is not None
             slots = shared_block_slots(*kv_row, num_pages=kv_pages)
+            seq_limit = _shared_slot_seq_limit(slots, self._num_seqs_buckets, verify_rows)
             if kv_pages is not None and slots >= kv_pages:
                 logger.info_once(
                     "No shared-slot batched decode: one chunk's %d block slots would gather "
@@ -525,14 +539,24 @@ class SpyreAttnBucketer:
                     slots,
                     kv_pages,
                 )
+            elif verify_rows > 1 and (seq_limit is None or slots * verify_rows > max_batched):
+                logger.info_once(
+                    "No shared-slot batched decode: %d block slots cannot verify %d tokens per "
+                    "sequence in a step of %d.",
+                    slots,
+                    verify_rows,
+                    max_batched,
+                )
             else:
+                assert seq_limit is not None
                 self._shared_slots = slots
-                self._shared_slot_seqs = min(slots, self._num_seqs_buckets[-1])
+                self._shared_slot_seqs = seq_limit
                 self._shared_slot_chunk_range = _shared_slot_chunk_range(
                     self._page_range,
                     self._shared_slot_seqs,
                     slots,
-                    envs.SPYRE_ATTN_SHARED_SLOT_MAX_CHUNKS,
+                    # A verification runs as one call: a split scatters one row per sequence.
+                    envs.SPYRE_ATTN_SHARED_SLOT_MAX_CHUNKS if verify_rows == 1 else 0,
                 )
         if self._shared_slot_chunk_range is not None:
             logger.info(
@@ -854,5 +878,6 @@ class SpyreAttnBucketer:
                 num_chunks=plan.num_chunks,
                 dynamic_chunks=True,
                 shared_slots=True,
+                verify_len=self._batched_decode_query_len,
             )
         ]

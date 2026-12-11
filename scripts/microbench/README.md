@@ -105,8 +105,10 @@ kernel. Treat it as a bound, not as production's KV-write cost.
 
 A config declares `(query_lens, seq_lens)` and the kernel runs those lengths. The
 bucket lattice is not a second knob: `derive_lattice` builds it from the shape list
-so that every declared query length and batch size is its own bucket and the real
-`SpyreAttentionMetadataBuilder`'s round-up is the identity. Page counts have no
+so that every declared query length is its own bucket and the real
+`SpyreAttentionMetadataBuilder`'s query round-up is the identity. A batch size rounds
+up onto production's num_seqs ladder, powers of two up to the largest declared one,
+which pads only batches the shared-slot kernels do not run. Page counts have no
 buckets: each sequence walks its own, rounded only onto the page range (up to two
 pages, and for a prefill to a multiple of 8). `max_model_len` and
 `max_num_seqs` are the tops of those ladders, so they are derived too.

@@ -184,8 +184,8 @@ vllm serve ibm-granite/granite-embedding-125m-english \
 Bucketing trades warmup time for per-request padding. A request is padded up to the next
 bucket on each axis and the padding is masked out, so buckets far above your real shapes
 waste compute, while buckets that hug your workload cut that waste but add graphs to
-compile at warmup. Full-attention layers have no KV-length buckets (see below); their query and
-num-sequences buckets each add recorded variants, so keep those lists short.
+compile at warmup. Full-attention layers have no KV-length buckets (see below); their query
+buckets each add recorded variants, so keep that list short.
 
 **Decoder body (packed token count).** Override the defaults with `compile_sizes`; the
 platform clamps `--max-num-batched-tokens` to the largest entry. A decode-heavy run at
@@ -223,18 +223,17 @@ can get slightly slower. At a long `--max-model-len`, a 2048-token bucket can pu
 largest attention variants past torch-spyre's 60 s backend compile limit at warmup, so
 they are left to compile on first use (torch-spyre#5250 makes that limit configurable).
 
-**Attention (query length and batch size).** Set the buckets as comma-separated lists.
-Each is clamped to its limit: entries above `--max-num-batched-tokens` (query) or
-`--max-num-seqs` (num-sequences) are dropped, and the limit is appended if missing, so every
+**Attention (query length).** Set the query buckets as a comma-separated list. Entries
+above `--max-num-batched-tokens` are dropped, and that limit is appended if missing, so every
 schedulable length keeps a bucket.
 
 ```bash
 export SPYRE_ATTN_QUERY_BUCKETS=1,512         # 1 = decode; 512 = prefill chunk
-export SPYRE_ATTN_NUM_SEQS_BUCKETS=1,4,8      # default: powers of two up to --max-num-seqs
 ```
 
-Warmup records one per-sequence kernel per query bucket and one batched-decode kernel per
-num-sequences bucket.
+Warmup records one per-sequence kernel per query bucket. Batched decode's num-sequences
+buckets are not configurable: they are powers of two up to `--max-num-seqs`, and only the
+batches the shared-slot kernels below do not run get a kernel per bucket.
 
 ### One per-sequence kernel for every page count
 

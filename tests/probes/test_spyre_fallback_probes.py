@@ -1359,3 +1359,18 @@ def test_spyre_module_to_keeps_parameter_objects(spyre_device):
     new = torch.full((8,), 3.0, dtype=torch.float16)
     model.sinks.data.copy_(new.to(spyre_device))
     torch.testing.assert_close(held.cpu(), new)
+
+
+# ---------------------------------------------------------------------------
+# 15. int32 subtraction under torch.compile (upstream get_masked_input_and_mask)
+# ---------------------------------------------------------------------------
+
+
+def test_spyre_int32_compiled_subtract_python_int(spyre_device):
+    @torch.compile
+    def sub(x, c):
+        return x - c
+
+    cpu = torch.arange(16, dtype=torch.int32)
+    out = sub(cpu.to(spyre_device), 8)
+    torch.testing.assert_close(out.cpu(), cpu - 8)

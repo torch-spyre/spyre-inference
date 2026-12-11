@@ -20,10 +20,9 @@ Coverage:
   3. "Fake TP=2" forward (patched rank/world, all_reduce stubbed) sums
      to the full-vocab `F.embedding` reference — i.e. masking +
      per-rank re-indexing compute the right thing.
-  4. Strict-xfail tripwire on the int64 `tensor >= int_const` Spyre
-     compile failure that motivates the CPU-bounce in
-     SpyreVocabParallelEmbedding.forward. When the tripwire flips to
-     passing, this custom op can likely be deleted.
+  4. The int64 `tensor >= int_const` compare compiles on Spyre. The int32
+     subtraction that still keeps this custom op is probed in
+     tests/probes/test_spyre_fallback_probes.py.
 
 Real TP=2 collective correctness on hardware lives in
 `tests/e2e/test_distributed_tp2.py`.
@@ -149,19 +148,6 @@ def test_int64_compiled_compare_against_python_int(tp_group) -> None:
 
     out = cmp_ge(on_spyre, 8)
     expected = cpu >= 8
-    torch.testing.assert_close(out.cpu(), expected)
-
-
-def test_int32_compiled_subtract_against_python_int(tp_group) -> None:
-    @torch.compile
-    def sub(x, c):
-        return x - c
-
-    cpu = torch.arange(16, dtype=torch.int32)
-    on_spyre = cpu.to(torch.device("spyre:0"))
-
-    out = sub(on_spyre, 8)
-    expected = cpu - 8
     torch.testing.assert_close(out.cpu(), expected)
 
 

@@ -96,6 +96,11 @@ def test_qwen3_mixed_draft_groups_preserve_target_full_attention():
             assert group.kv_cache_group_id == 0
             assert group.kv_cache_spec is merged
             assert len({layers[name].sliding_window for name in group.layer_names}) == 1
+            for name in group.layer_names:
+                assert (merged.num_kv_heads, merged.head_size) == (
+                    specs[name].num_kv_heads,
+                    specs[name].head_size,
+                )
 
 
 @pytest.mark.parametrize("rows", [1, 16, 64])

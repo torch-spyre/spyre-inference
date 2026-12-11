@@ -16,12 +16,15 @@
 
 MRV2 builds torch.cuda streams and events unconditionally, which raise on
 CPU-only torch; install() swaps in placeholders, plus set_stream, which
-async_utils calls. The runner's tensors live on the host, so the only ordering
-needed is a Spyre-to-host copy finishing, which every placeholder
-synchronize() waits for through spyre_fence().
+async_utils calls, and the same behind the device-generic torch.Event and
+torch.Stream that some MRV2 modules use instead. The runner's tensors live on
+the host, so the only ordering needed is a Spyre-to-host copy finishing, which
+every placeholder synchronize() waits for through spyre_fence().
 """
 
 import contextlib
+import importlib
+import types
 from typing import Any
 
 import torch
@@ -77,23 +80,60 @@ _PLACEHOLDERS = {
     "set_stream": lambda stream: None,
 }
 
-_originals: dict[str, Any] = {}
+_originals: dict[tuple[Any, str], Any] = {}
+
+# MRV2 modules that build device-generic streams and events; torch.Event() defaults to
+# the Spyre accelerator, which then refuses the host streams it is recorded on.
+_GENERIC_STREAM_MODULES = (
+    "vllm.v1.worker.gpu.async_utils",
+    "vllm.v1.worker.gpu.spec_decode.utils",
+    "vllm.v1.worker.gpu.spec_decode.adaptive_verification",
+)
+
+
+class _Accelerator:
+    def current_stream(self, device: Any = None) -> _Stream:
+        return _current
+
+    def set_stream(self, stream: Any) -> None:
+        pass
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(torch.accelerator, name)
+
+
+class _Torch(types.ModuleType):
+    """``torch`` for _GENERIC_STREAM_MODULES, with host stream and event placeholders."""
+
+    Event = _Event
+    Stream = _Stream
+    accelerator = _Accelerator()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(torch, name)
 
 
 def install() -> None:
-    """Install the torch.cuda placeholders (Stream, Event, stream,
-    current_stream, set_stream). Idempotent."""
+    """Install the torch.cuda placeholders (Stream, Event, stream, current_stream,
+    set_stream), and the same behind torch.Event/torch.Stream/torch.accelerator in
+    the MRV2 modules that use those instead. Idempotent."""
     if _originals:
         return
-    for name, placeholder in _PLACEHOLDERS.items():
-        _originals[name] = getattr(torch.cuda, name)
-        setattr(torch.cuda, name, placeholder)
+    targets: dict[tuple[Any, str], Any] = {
+        (torch.cuda, name): placeholder for name, placeholder in _PLACEHOLDERS.items()
+    }
+    proxy = _Torch("torch")
+    for module_name in _GENERIC_STREAM_MODULES:
+        targets[importlib.import_module(module_name), "torch"] = proxy
+    for (owner, name), placeholder in targets.items():
+        _originals[owner, name] = getattr(owner, name)
+        setattr(owner, name, placeholder)
 
 
 def uninstall() -> None:
-    """Undo install(), restoring the original torch.cuda attributes."""
-    for name, original in _originals.items():
-        setattr(torch.cuda, name, original)
+    """Undo install(), restoring the original attributes."""
+    for (owner, name), original in _originals.items():
+        setattr(owner, name, original)
     _originals.clear()
 
 

@@ -97,6 +97,16 @@ HOST_KERNELS: dict[str, str] = {
     "gpu.spec_decode.dflash.speculator._prepare_dflash_inputs_kernel": (
         "mrv2_prepare_dflash_inputs"
     ),
+    # Gemma-4 MTP's draft steps.
+    "gpu.spec_decode.target_dependent_ar.speculator._prepare_prefill_inputs_kernel": (
+        "mrv2_draft_prepare_prefill_inputs"
+    ),
+    "gpu.spec_decode.target_dependent_ar.speculator._prepare_decode_inputs_kernel": (
+        "mrv2_draft_prepare_decode_inputs"
+    ),
+    "gpu.spec_decode.target_dependent_ar.speculator._update_draft_inputs_kernel": (
+        "mrv2_update_draft_inputs"
+    ),
 }
 
 # Launch sites behind a feature the platform rejects -> that feature.
@@ -346,11 +356,12 @@ def use_triton() -> bool:
     return envs.SPYRE_MRV2_KERNELS == "triton"
 
 
-# Speculators the platform refuses (only DFlash/XPress run on Spyre): their kernels are
-# never reached, so the sweep leaves them out. The verifier's modules stay in.
+# Speculators the platform refuses (only DFlash/XPress and Gemma-4 MTP run on Spyre): their
+# kernels are never reached, so the sweep leaves them out. The verifier's modules stay in.
 _REFUSED_SPECULATORS = re.compile(
     r"gpu\.spec_decode\.(?!(rejection_sampler|rejection_sampler_utils|acceptance_estimator"
-    r"|adaptive_verification|draft_logits|dflash\.speculator|xpress\.kernels)$)"
+    r"|adaptive_verification|draft_logits|dflash\.speculator|target_dependent_ar\.speculator"
+    r"|xpress\.kernels)$)"
 )
 
 

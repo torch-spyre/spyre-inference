@@ -480,3 +480,46 @@ def test_resample(vocab: int) -> None:
             at = _nan_first_max(x[lo : lo + block])
             assert int(out_arg[r, b]) == lo + at
             torch.testing.assert_close(out_max[r, b], x[lo + at], rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.parametrize("skip_masked", [False, True])
+@pytest.mark.parametrize("vocab", VOCABS)
+def test_resample_no_draft_logits(vocab: int, skip_masked: bool) -> None:
+    # MTP has no draft logits: request 0 rejected draft 1, so the residual is the target
+    # row with the rejected token at -inf; request 1 took every draft and samples its
+    # bonus token from the target row as is. With skip_masked, block 0 of request 1's
+    # target row is all -inf, so that block must report its first token with a -inf max.
+    g = torch.Generator().manual_seed(14)
+    target = torch.randint(-160, 160, (6, vocab), generator=g).float() / 8
+    if skip_masked:
+        target[5, : min(vocab, 1024)] = NEG_INF
+    req = torch.tensor([0, 0, 0, 1, 1, 1], dtype=torch.int32)
+    cu = torch.tensor([0, 3, 6], dtype=torch.int32)
+    rejected = torch.tensor([1, 2], dtype=torch.int32)
+    draft_sampled = torch.randint(0, vocab, (6,), generator=g, dtype=torch.int32)
+    draft_sampled[2] = vocab - 1  # request 0 rejected this token (token_idx + 1)
+    temps, seeds, pos = torch.tensor([0.8, 1.2]), torch.tensor([21, 22]), torch.arange(6)
+    t_lse = torch.stack([target[1].logsumexp(-1), target[5].logsumexp(-1)])
+    d_lse = torch.zeros(2)
+    block = 1024
+    nb = math.ceil(vocab / block)
+    out_arg = torch.full((2, nb), -1, dtype=torch.int64)
+    out_max = torch.zeros(2, nb)
+    torch.ops._spyre_C.mrv2_resample(
+        [2, nb], out_arg, nb, out_max, nb, target, vocab, t_lse, None, 0, 0,
+        None, d_lse, rejected, cu, req, draft_sampled, temps, seeds, pos, None, None, 0, None,
+        None, 0, 0, vocab, block, False, False, False, 0, False, False, skip_masked,
+    )  # fmt: skip
+    residual = [target[1].clone(), target[5].clone()]
+    residual[0][int(draft_sampled[2])] = NEG_INF
+    for r, token_idx in ((0, 1), (1, 5)):
+        x = residual[r] + torch.from_numpy(_gumbel_noise(int(seeds[r]), token_idx, vocab))
+        for b in range(nb):
+            lo = b * block
+            if skip_masked and bool((target[token_idx, lo : lo + block] == NEG_INF).all()):
+                assert int(out_arg[r, b]) == lo
+                assert out_max[r, b] == NEG_INF
+                continue
+            at = _nan_first_max(x[lo : lo + block])
+            assert int(out_arg[r, b]) == lo + at
+            torch.testing.assert_close(out_max[r, b], x[lo + at], rtol=1e-4, atol=1e-4)

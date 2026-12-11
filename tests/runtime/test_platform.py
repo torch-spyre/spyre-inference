@@ -617,7 +617,9 @@ def test_fly_rejection_sampling_is_rejected(monkeypatch):
     # Reset load_format to "auto" because speculative decoding configs stay on the stock loader
     vllm_config.load_config.load_format = "auto"
     monkeypatch.setattr(
-        vllm_config, "speculative_config", SimpleNamespace(rejection_sample_method="fly")
+        vllm_config,
+        "speculative_config",
+        SimpleNamespace(rejection_sample_method="fly", use_gemma4_mtp=lambda: False),
     )
 
     with pytest.raises(ValueError, match="rejection_sample_method='fly'"):

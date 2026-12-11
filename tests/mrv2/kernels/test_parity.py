@@ -61,6 +61,9 @@ def parity_report(request: pytest.FixtureRequest) -> dict[str, list[str]]:
             current = name
         elif line.startswith("    "):
             report[current].append(line.strip())
+    assert result.returncode == 0, (
+        f"Parity runner failed (exit code {result.returncode}):\n{result.stderr}\n{result.stdout}"
+    )
     assert report, result.stderr[-4000:]
     return report
 

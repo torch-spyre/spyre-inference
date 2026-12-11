@@ -71,6 +71,7 @@ def _vllm_config(runner_type: str = "generate", max_logprobs: int = 20) -> Simpl
             runner_type=runner_type,
             dtype=torch.float16,
             max_logprobs=max_logprobs,
+            model_class_overrides={},
         ),
     )
 

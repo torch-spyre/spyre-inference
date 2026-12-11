@@ -21,6 +21,8 @@
 
 ## Development Commands
 
+**Before running any code, tests, benchmarks, `uv sync` or `uv run` in a checkout, worktree or sandbox, set up the environment with the `setup-development-environment` skill** (`.claude/skills/setup-development-environment/SKILL.md`; follow it by hand if your tool has no skills). A plain `uv sync` exits 0 but builds torch-spyre against the image's Spyre RPMs instead of `spyre-rpms.lock`, and `import torch` then fails with `undefined symbol`. Every later shell command must start with `source ~/spyre-libs/env.sh &&`.
+
 ```bash
 uv sync --group dev            # dev install with test deps
 uv run pytest                  # local tests only
@@ -34,11 +36,6 @@ uv run ty                      # type check
 ```
 
 triton is test-only and x86-only: only the `triton-cpu` group installs it, and only the CI parity job asks for it, so every other job runs triton-free like Power and Z. A later plain `uv sync` removes it again (a plain `uv run` doesn't), and `test_triton_is_not_installed` fails while it's installed.
-
-`uv sync` does not install the RPMs in `spyre-rpms.lock`. On a pod whose image runtime
-differs from the lock, use `scripts/install-pinned-rpms.sh --rebuild` and source the
-generated `env.sh` first; the rebuild avoids reusing a torch-spyre wheel compiled
-against the old RPM set. See [Installation](docs/getting_started/installation.md).
 
 Runs are slow (~3 min) due to vLLM startup — prefer single-test invocations while iterating. Parametrize IDs contain `()`, `=`, `,`, which break `pytest -k`; list node IDs first, then quote the full ID:
 

@@ -18,10 +18,12 @@
 ragged one.
 """
 
+import dataclasses
+
 import torch
 import torch.nn as nn
 from vllm.model_executor.layers.pooler.seqwise.poolers import SequencePooler
-from vllm.v1.pool.metadata import PoolingMetadata
+from vllm.v1.pool.metadata import PoolingCursor, PoolingMetadata
 
 from spyre_inference.v1.pool.spyre_pooler import (
     SpyreCLSPool,
@@ -112,7 +114,8 @@ def pool_rows_for(
     if grid is not None and isinstance(rect_pooling, SpyreMeanPool):
         cursor = pooling_metadata.get_pooling_cursor()
         pooling_metadata.pooling_cursor = SpyrePoolingCursor(
-            **vars(cursor), spyre_grid_extent=grid[0]
+            **{f.name: getattr(cursor, f.name) for f in dataclasses.fields(PoolingCursor)},
+            spyre_grid_extent=grid[0],
         )
         return hidden_states
     # Not a crop: the row count stays the buffer's. On the rectangular path this

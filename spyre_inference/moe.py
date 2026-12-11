@@ -32,6 +32,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 
 import torch
 import torch.nn.functional as F
+from torch.fx.experimental import _config as fx_config
 from vllm.logger import init_logger
 from vllm.model_executor.custom_op import CustomOp
 from vllm.model_executor.layers.fused_moe.runner.moe_runner import (
@@ -619,21 +620,101 @@ def _gathered(layer: RoutedExperts, x: torch.Tensor, router_logits: torch.Tensor
     )
 
 
-def _gathered_tokens(
+def _gathered_token_loop(
     layer: RoutedExperts, x: torch.Tensor, router_logits: torch.Tensor
 ) -> torch.Tensor:
-    # The gathered kernel only lowers at one token. ``dynamic=False`` specializes this loop to
-    # the packed bucket, so slicing, expert calls, and assembly stay in one compiled region.
-    rows = [
-        _gathered(layer, x[token : token + 1], router_logits[token : token + 1])
-        for token in range(x.shape[0])
-    ]
-    return torch.cat(rows)
+    """The one-token gathered form for every token of a batch, as one loop over the tokens.
+
+    ``x`` and ``router_logits`` arrive staged in buffers (``_token_stage``) whose token axis is
+    declared up to ``SPYRE_MOE_GATHERED_MAX_TOKENS``, so the token count is a symbolic dimension
+    and every batch size runs the same graph. The checks restate the declared range in the trace.
+    """
+    from torch_spyre._inductor.wsr import for_each_tile
+
+    tokens = x.shape[0]
+    torch._check(router_logits.shape[0] == tokens)
+    torch._check(tokens >= 1)
+    torch._check(tokens <= envs.SPYRE_MOE_GATHERED_MAX_TOKENS)
+    recipe = layer.spyre_moe_recipe
+    biases = layer.spyre_moe_biases
+    bias_stacks = (
+        () if biases is None else (biases.gate, biases.up, biases.down, biases.down_chunks)
+    )
+    operands = (
+        x,
+        router_logits,
+        layer.spyre_moe_gate_alias,
+        layer.spyre_moe_up_alias,
+        layer.spyre_moe_down_alias,
+        layer.spyre_moe_chunk_scale,
+        layer.spyre_moe_chunk_offsets,
+        *bias_stacks,
+    )
+
+    def one_token(carry, tiles):
+        x_row, logits_row, gate, up, down, chunk_scale, chunk_offsets, *bias = tiles
+        out = _moe_gathered(
+            x_row,
+            logits_row,
+            gate,
+            up,
+            down,
+            layer.top_k,
+            layer.spyre_moe_chunks,
+            layer.spyre_moe_stick,
+            layer.spyre_moe_route_dtype,
+            recipe.routing,
+            recipe.activation,
+            chunk_scale=chunk_scale,
+            chunk_offsets=chunk_offsets,
+            biases=_ExpertBiases(*bias) if bias else None,
+        )
+        return carry, out
+
+    dims = (0, 0) + (None,) * (len(operands) - 2)
+    _, out = for_each_tile(one_token, operands, dims=dims, tile_size=1, out_dim=0)
+    return out
+
+
+@cache
+def _token_stage(
+    role: str, device: torch.device, dtype: torch.dtype, row: tuple[int, ...], max_tokens: int
+) -> torch.Tensor:
+    """A buffer whose token axis is declared up to ``max_tokens`` rows, shared by every layer.
+
+    ``role`` keeps ``x`` and the logits apart when their row and dtype coincide. A buffer
+    created under ``torch.inference_mode()`` cannot be resized outside it.
+    """
+    from torch_spyre._inductor import config as spyre_config
+
+    # The floor on a declared minimum guards the linear wrapper's row-count branch, absent here.
+    with spyre_config.patch(min_reserved_dim_size=1):
+        return torch.zeros((max_tokens, *row), dtype=dtype).to(  # ty: ignore[no-matching-overload]
+            device, dynamic={0: {"min": 1, "max": max_tokens, "granularity": 1}}
+        )
+
+
+def _gathered_token_batch(
+    layer: RoutedExperts, x: torch.Tensor, router_logits: torch.Tensor
+) -> torch.Tensor:
+    """A batch of two to ``SPYRE_MOE_GATHERED_MAX_TOKENS`` tokens through the token-loop graph."""
+    # Only a declared buffer keeps one layout for every batch size, so the block's rows go there.
+    staged = []
+    for role, t in (("x", x), ("logits", router_logits)):
+        stage = _token_stage(
+            role, t.device, t.dtype, tuple(t.shape[1:]), envs.SPYRE_MOE_GATHERED_MAX_TOKENS
+        )
+        staged.append(stage.resize_(t.shape).copy_(t))
+    # Size-oblivious tracing keeps a single token from specializing the graph.
+    with fx_config.patch(backed_size_oblivious=True):
+        out = _region(layer, "gathered_tokens", _gathered_token_loop)(layer, *staged)
+    # The loop's result keeps the reservation's layout; the block reads the canonical one.
+    return torch.empty(x.shape, dtype=out.dtype, device=x.device).copy_(out)
 
 
 def _rows_are_stick_addressable(x: torch.Tensor, router_logits: torch.Tensor, stick: int) -> bool:
-    # Cloning row ``t`` bakes its flat storage offset, ``storage_offset() + t * stride(0)``, into
-    # the kernel coordinate, and the backend can only bake whole sticks: hence both terms.
+    # Staging copies the batch, and a device copy of a view needs a whole-stick offset. A batch
+    # whose rows fail this (e.g. fewer experts than a stick holds) takes the all-expert form.
     return all(
         t.storage_offset() % stick == 0 and t.stride(0) % stick == 0 for t in (x, router_logits)
     )
@@ -1151,15 +1232,18 @@ class SpyreUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
                 group=recipe.experts_per_trip(tokens),
             )
         moe_scope, persistent_scope = _compiler_scopes()
-        # A single row is handed to the region whole, so no row slice needs an addressable offset.
-        if tokens == 1 or (
-            tokens <= envs.SPYRE_MOE_GATHERED_MAX_TOKENS
-            and _rows_are_stick_addressable(x, router_logits, layer.spyre_moe_stick)
+        if tokens == 0:
+            return x
+        # One token skips the staging copies, and a whole row needs no addressable offset.
+        if tokens == 1:
+            with moe_scope:
+                return _region(layer, "gathered", _gathered)(layer, x, router_logits)
+        # Every batch size from two up to the bound shares one token-loop graph.
+        if tokens <= envs.SPYRE_MOE_GATHERED_MAX_TOKENS and _rows_are_stick_addressable(
+            x, router_logits, layer.spyre_moe_stick
         ):
             with moe_scope:
-                if tokens == 1:
-                    return _region(layer, "gathered", _gathered)(layer, x, router_logits)
-                return _region(layer, "gathered_batch", _gathered_tokens)(layer, x, router_logits)
+                return _gathered_token_batch(layer, x, router_logits)
         with moe_scope:
             recipe = layer.spyre_moe_recipe
             if recipe.routing == "full_softmax":

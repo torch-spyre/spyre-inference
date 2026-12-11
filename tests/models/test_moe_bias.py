@@ -275,11 +275,11 @@ def test_gathered_matches_the_biased_reference(inter, monkeypatch):
 @pytest.mark.parametrize("inter", _INTERS)
 @pytest.mark.parametrize("tokens", [2, 8])
 def test_gathered_batch_matches_the_biased_reference(inter, tokens, monkeypatch):
-    """A stick-addressable batch of 2-8 tokens through the gathered_batch region.
+    """A stick-addressable batch of 2-8 tokens through the token-loop region, biases included.
 
     Row ``t`` of the router logits starts at ``t * experts``. That stride has to be a whole
-    number of sticks or the dispatcher refuses the gathered batch and takes the all-expert
-    path. Sixteen experts do not fill an fp16 stick, so this case uses one stick of experts.
+    number of sticks or the dispatcher refuses the token loop and takes the all-expert path.
+    Sixteen experts do not fill an fp16 stick, so this case uses one stick of experts.
     """
     from contextlib import nullcontext
 
@@ -299,7 +299,7 @@ def test_gathered_batch_matches_the_biased_reference(inter, tokens, monkeypatch)
     )
     method = object.__new__(moe_module.SpyreUnquantizedFusedMoEMethod)
     actual = method.apply_monolithic(layer, x_dev, logits_dev)
-    assert set(layer.spyre_moe_regions) == {"gathered_batch"}
+    assert set(layer.spyre_moe_regions) == {"gathered_tokens"}
     expected = _reference(x, logits, p["w13"], p["w13_bias"], p["w2"], p["w2_bias"], TOP_K)
     torch.testing.assert_close(actual.cpu().float(), expected, atol=3e-2, rtol=3e-2)
 

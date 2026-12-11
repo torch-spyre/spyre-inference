@@ -403,19 +403,44 @@ class TestSpeculativeVerifyWidth:
         assert {v.verify_len for v in spec.batched_decode_variants()} == {4}
         assert len(spec.batched_decode_variants()) == len(plain.batched_decode_variants())
 
-    def test_verification_keeps_plain_decode_chunking(self):
-        # The verify gather pads its index to whole sticks instead of widening chunks.
-        plain = SpyreAttnBucketer(make_config(max_num_seqs=48))
-        spec = SpyreAttnBucketer(make_config(max_num_seqs=48, num_speculative_tokens=2))
-        plain_keys, spec_keys = (
-            [
-                (v.num_seqs, v.num_blocks, v.blocks_per_chunk, v.num_chunks)
-                for v in b.batched_decode_variants()
-                if not v.shared_slots
-            ]
-            for b in (plain, spec)
-        )
-        assert spec_keys == plain_keys
+    @pytest.mark.parametrize("k", [1, 2, 3, 5, 7])
+    @pytest.mark.parametrize("num_seqs", [1, 2, 4, 5, 8, 32, 48])
+    @pytest.mark.parametrize("blocks", [1, 2, 3, 32, 100])
+    def test_verification_chunks_gather_whole_sticks(self, k, num_seqs, blocks):
+        # Spyre gathers wrong rows for an int32 index that ends mid-stick, and dropping
+        # padding rows after the gather is wrong at k = 2 and 5 too.
+        verify_len = 1 + k
+        width, chunks = batched_decode_chunking(num_seqs, blocks, verify_len)
+        assert num_seqs * width * verify_len % 32 == 0
+        assert width * chunks >= blocks
+
+    @pytest.mark.parametrize("declare_pages", [False, True])
+    def test_every_verification_variant_gathers_whole_sticks(self, declare_pages):
+        from torch_spyre._inductor import config as ts_config
+
+        # Restores the limits the bucketer sets.
+        with ts_config.patch(min_reserved_dim_size=8, max_buckets=32):
+            # gpt-oss: 3 pages of a 128-token window at k = 5, in one chunk.
+            b = SpyreAttnBucketer(
+                make_config(
+                    max_model_len=8192, block_size=128, max_num_seqs=32, num_speculative_tokens=5
+                ),
+                declare_pages=declare_pages,
+                sliding_window=128,
+                kv_row=(8, 64),
+            )
+        variants = b.batched_decode_variants()
+        assert {v.num_seqs for v in variants} >= {1, 2, 4, 8}
+        for v in variants:
+            assert v.num_seqs * v.blocks_per_chunk * v.verify_len % 32 == 0
+        plan = b.batched_decode_plan(8, 3)
+        assert plan is not None and (plan.blocks_per_chunk, plan.num_chunks) == (4, 1)
+
+    def test_a_verification_already_on_whole_sticks_keeps_plain_decode_chunking(self):
+        for num_seqs, blocks in [(8, 3), (8, 100), (16, 2), (1, 32)]:
+            assert batched_decode_chunking(num_seqs, blocks, 4) == batched_decode_chunking(
+                num_seqs, blocks
+            )
 
 
 class TestDeclaredPages:

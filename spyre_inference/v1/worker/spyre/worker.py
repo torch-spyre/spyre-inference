@@ -310,6 +310,26 @@ class SpyreWorkerV2(Worker):
         # Upstream replaces the measured count with the override in get_kv_cache_configs.
         override = self.cache_config.num_gpu_blocks_override
         num_blocks = blocks if override is None else override
+        if 0 < num_blocks < per_request + 1:
+            # vLLM reserves one block and then needs a full request's blocks to
+            # admit anything; below that its admission check rejects the model
+            # with "0.0 GiB KV cache is needed, which is larger than the
+            # available KV cache memory (0.0 GiB)" on a model small enough to
+            # round to zero. Fail here instead, naming the short side
+            # (spyre-inference#598).
+            if override is not None:
+                remedy = f"Raise --num-gpu-blocks-override to at least {per_request + 1}."
+            else:
+                remedy = (
+                    "Free device memory or raise --gpu-memory-utilization so the "
+                    f"cache holds at least {per_request + 1} blocks."
+                )
+            raise ValueError(
+                f"The KV cache holds {num_blocks} block(s), but one request at "
+                f"max_model_len={self.model_config.max_model_len} needs "
+                f"{per_request} block(s) plus the block vLLM reserves, so the "
+                f"engine cannot admit a single request. {remedy}"
+            )
         if 0 < num_blocks < batch_blocks:
             logger.warning(
                 "The KV cache holds %d of the %d blocks that %d sequences at "

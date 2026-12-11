@@ -10,7 +10,8 @@ export VLLM_PLUGINS=spyre_inference
 
 `spyre_inference` names both the platform plugin and the general plugin: the first
 activates the platform, and the second registers the OOT custom ops and the Spyre
-model adaptations, including the Spyre Transformers backend (used for
+model adaptations, including the Spyre Transformers backend (used for Llama, Qwen2 and
+the other architectures vLLM runs on its Transformers backend by default, and for
 `model_impl="transformers"`).
 
 ## Usage

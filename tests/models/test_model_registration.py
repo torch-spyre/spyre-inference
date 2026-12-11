@@ -119,8 +119,8 @@ def test_check_rejects_the_unadapted_vllm_class(arch):
 
 
 def test_check_ignores_an_architecture_without_an_adaptation():
-    assert "LlamaForCausalLM" not in SPYRE_MODELS
-    check_spyre_model(_unbuilt(_upstream_class("LlamaForCausalLM")), "LlamaForCausalLM")
+    assert "Qwen3ForCausalLM" not in SPYRE_MODELS
+    check_spyre_model(_unbuilt(_upstream_class("Qwen3ForCausalLM")), "Qwen3ForCausalLM")
 
 
 def test_platform_plugin_name_also_loads_the_model_registration():

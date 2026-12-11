@@ -513,7 +513,6 @@ def test_kernel_blocks_are_cache_block_size(monkeypatch):
     into it, without padding either one's page."""
     from vllm.config import VllmConfig, set_current_vllm_config
     from vllm.v1.attention.backend import MultipleOf
-    from vllm.v1.kv_cache_interface import FullAttentionSpec
     from vllm.v1.worker.utils import customize_attention_spec, select_common_block_size
 
     from spyre_inference.v1.attention.backends import spyre_attn
@@ -526,7 +525,7 @@ def test_kernel_blocks_are_cache_block_size(monkeypatch):
         for block_size in (128, 256):
             spec = customize_attention_spec(
                 backend,
-                FullAttentionSpec(
+                AttentionSpec(
                     block_size=block_size, num_kv_heads=2, head_size=512, dtype=torch.float16
                 ),
             )

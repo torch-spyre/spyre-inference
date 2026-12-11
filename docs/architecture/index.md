@@ -431,12 +431,10 @@ disagree.
 ### Cross-layer KV sharing
 
 A layer with a `kv_sharing_target_layer_name` (gemma-4 E2B / E4B) allocates no cache: the
-runner aliases its target's pages in `initialize_kv_cache_tensors`. vLLM adds such a layer to
-its target's KV cache group but not to that group's `UniformTypeKVCacheSpecs`, so the
-per-layer spec lookup in `initialize_attn_backend` would `KeyError`; the runner hands the
-attention backend a copy (`with_kv_sharing_layer_specs`) that maps it to the target's spec,
-leaving the retained config's specs, and so its `page_size_bytes`, physical. YOCO fast prefill
-(`kv_sharing_fast_prefill`) swaps in an attention backend Spyre does not provide and is rejected.
+runner aliases its target's pages in `initialize_kv_cache_tensors`. vLLM adds such a layer,
+under its target's spec, to its target's KV cache group before it builds the attention groups.
+YOCO fast prefill (`kv_sharing_fast_prefill`) swaps in an attention backend Spyre does not
+provide and is rejected.
 
 Because attention kernels are `dynamic=False` too, they are pre-compiled during warmup
 rather than lazily on first use: warmup records per-sequence variants from
@@ -755,8 +753,11 @@ ops have no Python fallback.
 
 ## Transformers backend
 
-When `model_impl="transformers"`, `register_ops` swaps vLLM's `TransformersForCausalLM`
-for `SpyreTransformersForCausalLM` (`spyre_inference/transformers_backend.py`). vLLM's
+Every architecture vLLM resolves to its Transformers backend, by default (Llama, Qwen2,
+Phi-3 and the others vLLM lists so) or with `model_impl="transformers"`, is registered to
+`SpyreTransformersForCausalLM`, or `SpyreTransformersEmbeddingModel` for the embedding
+architectures (`spyre_inference/transformers_backend.py`); the MoE variants are unsupported.
+Partial rotary embeddings (`partial_rotary_factor < 1`) are refused at load. vLLM's
 stock Transformers backend still handles model creation, weight loading, attention
 routing, the KV cache, and scheduling, and its fusers replace HF's linear/norm/GLU
 modules with vLLM layers — which the OOT registrations above then pick up automatically.

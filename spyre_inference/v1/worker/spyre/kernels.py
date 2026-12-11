@@ -97,6 +97,12 @@ HOST_KERNELS: dict[str, str] = {
     "gpu.spec_decode.dflash.speculator._prepare_dflash_inputs_kernel": (
         "mrv2_prepare_dflash_inputs"
     ),
+    # LiLiCorr's candidate walk and realized-proposal cache. The Spyre speculator
+    # runs upstream's CandidateSampler, so these bind like any other MRV2 kernel.
+    "gpu.spec_decode.dflash2.speculator._selector_walk_kernel": ("mrv2_lilicorr_selector_walk"),
+    "gpu.spec_decode.dflash2.speculator._cache_draft_logits_kernel": (
+        "mrv2_lilicorr_cache_draft_logits"
+    ),
 }
 
 # Launch sites behind a feature the platform rejects -> that feature.
@@ -346,11 +352,13 @@ def use_triton() -> bool:
     return envs.SPYRE_MRV2_KERNELS == "triton"
 
 
-# Speculators the platform refuses (only DFlash/XPress run on Spyre): their kernels are
-# never reached, so the sweep leaves them out. The verifier's modules stay in.
+# Speculators the platform does not run on Spyre (plus the accepted DFlash/DFlash2/
+# LiLiCorr/XPress ones, whose kernels are bound below): only refused modules are
+# filtered out. The verifier's modules stay in.
 _REFUSED_SPECULATORS = re.compile(
     r"gpu\.spec_decode\.(?!(rejection_sampler|rejection_sampler_utils|acceptance_estimator"
-    r"|adaptive_verification|draft_logits|dflash\.speculator|xpress\.kernels)$)"
+    r"|adaptive_verification|draft_logits|dflash\.speculator|dflash2\.speculator"
+    r"|lilicorr\.speculator|xpress\.kernels)$)"
 )
 
 

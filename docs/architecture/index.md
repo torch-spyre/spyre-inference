@@ -56,7 +56,8 @@ sub-stick half) run directly in the compiled graph (see below).
 
 | vLLM Layer | Spyre Replacement | Device | Notes |
 |---|---|---|---|
-| `GemmaRMSNorm` | `SpyreGemmaRMSNorm` | Spyre | A `maybe_compile(force=True)` `forward_native`, so the fp32 promotion is kept. Plain `RMSNorm` needs no replacement — upstream's fp32 `forward_native` lowers eagerly — but Gemma's trailing fp32 `weight` multiply does not: a STANDARD `[hidden]` operand that torch-spyre can neither broadcast against a staggered-EA activation nor de-stagger, so the kernel has to be compiled even under `enforce_eager`. |
+| `RMSNorm` | `SpyreRMSNorm` | Spyre | Upstream's fp32 `forward_native`, unless the model file builds its norms inside `rms_norms_in_activation_dtype()` (Gemma-4's does). Those run `F.rms_norm`, which torch-spyre decomposes in the activation dtype: six ops (five without a weight) where `forward_native` takes eight. DLFloat16's range (~8.6e9) keeps `x * x` finite, but the reduction accumulates in 16 bits, which costs some models accuracy (Gemma-3-1b), so a model opts in once it has been measured against an fp32 reference. A variance over a channel prefix (`var_hidden_size`) keeps upstream's op. |
+| `GemmaRMSNorm` | `SpyreGemmaRMSNorm` | Spyre | A `maybe_compile(force=True)` `forward_native`, so the fp32 promotion is kept. Plain `RMSNorm`'s `forward_native` lowers eagerly, but Gemma's trailing fp32 `weight` multiply does not: a STANDARD `[hidden]` operand that torch-spyre can neither broadcast against a staggered-EA activation nor de-stagger, so the kernel has to be compiled even under `enforce_eager`. Built inside `rms_norms_in_activation_dtype()`, it runs the same `F.rms_norm` as `SpyreRMSNorm` instead, with Gemma's `1 + w` folded into an fp16 buffer in `process_weights_after_loading` (vLLM runs it after every load and reload). If the fold never ran, the norm raises an error instead of silently normalizing without its weight. That happens when forward runs before the loader, or when the norm sits under a quantized module, whose children `finalize_model_weights` skips. No in-tree model opts a GemmaRMSNorm in yet. |
 | `RotaryEmbedding`, `Llama3RotaryEmbedding`, `YaRNScalingRotaryEmbedding`, `Gemma4RotaryEmbedding` | `SpyreRotaryEmbedding`, `SpyreLlama3RotaryEmbedding`, `SpyreYaRNScalingRotaryEmbedding`, `SpyreGemma4RotaryEmbedding` | Spyre | Fully on-device, no opaque op. A `[max_pos, 2, 2, rotary_dim//2]` rotation cache is built from `cos_sin_cache`, flattened to 2-D with the position axis outermost, and **primed on-device in `_apply` before `torch.compile`**; `forward_oot` then gathers this pass's per-token slice with `index_select` and applies the 2×2 rotation-matrix formulation (`_rotate_neox_2x2`) — both traced directly into the enclosing block graph. Priming before compile is the requirement: building the cache lazily inside the traced forward segfaults libsenlib during warmup, whereas a cache already materialized on-device indexes cleanly. Only neox-style full rotary is supported — other configs raise `NotImplementedError` at construction. The 2×2 form views a head as two halves, so it needs a stick-aligned `rotary_dim//2`. A head whose half is sub-stick (`head_size=64`) takes `_rotate_neox_split_free` instead: `x * cos + rotate_half(x) * sin`, with `rotate_half` as a matmul by a fixed signed permutation, so every view is a whole head. Its cache is `[max_pos, 2 * head_size]`, laid out `[cos \| cos \| sin \| sin]`. Head-dim padding then only has to make a head stick-aligned, so the native path pads to the next 64-multiple |
 | `VocabParallelEmbedding` | `SpyreVocabParallelEmbedding` | Spyre (TP tables built on CPU at load) | The weight moves to Spyre with the model and the embedding gather runs on-device (`aten.embedding` now has a Spyre kernel, torch-spyre#420). TP=1 gathers directly. When TP>1, the per-vocab reindex/keep tables are built once on CPU at load and registered as device buffers; `forward` derives `masked_input`/`keep` from them on-device (`index_select`/`F.embedding`), applies the keep mask, and `all_reduce`s — no per-step CPU round-trip |
 | `ColumnParallelLinear`, `MergedColumnParallelLinear`, `QKVParallelLinear`, `RowParallelLinear`, `ReplicatedLinear` | `SpyreColumnParallelLinear`, `SpyreMergedColumnParallelLinear`, `SpyreQKVParallelLinear`, `SpyreRowParallelLinear`, `SpyreReplicatedLinear` | Spyre | All five swap in `SpyreUnquantizedLinearMethod` (the transposed-weight fast path below). `SpyreQKVParallelLinear` additionally asserts `gather_output=False`; `SpyreRowParallelLinear` (`o_proj`, `down_proj`) inherits upstream's `all_reduce` when `reduce_results=True` under TP>1 |
@@ -772,13 +773,14 @@ platform widens `head_dim` to the next 128-multiple, not the native path's 64-mu
 weight passes in `head_pad.py` are shared with the native path and pad Q/K interleaved, so
 this backend only has to rebuild the rotation cache at the pre-pad frequencies.
 
-`RMSNorm` and `GemmaRMSNorm` both run upstream `forward_native`, compiled as their own
-graph wherever no block graph encloses them, which is the final norm after the last
-block; eagerly that norm launches one Spyre program per op. `GemmaRMSNorm` also compiles
-under `--enforce-eager`, because its trailing fp32 `weight` multiply hits a torch-spyre
-gap eagerly: a STANDARD `[hidden]` operand that can neither broadcast against nor
-de-stagger the staggered-EA activation. Because the fusers key on class names, the OOT
-registry covers the fused norms (`SpyreTPAwareRMSNorm`, `SpyreTPAwareGemmaRMSNorm`) too.
+`RMSNorm` and `GemmaRMSNorm` run upstream `forward_native`, or `F.rms_norm` in the
+activation dtype where the model file opts in, compiled as their own graph wherever no
+block graph encloses them, which is the final norm after the last block; eagerly that norm
+launches one Spyre program per op. `GemmaRMSNorm` also compiles under `--enforce-eager`,
+because its trailing fp32 `weight` multiply hits a torch-spyre gap eagerly: a STANDARD
+`[hidden]` operand that can neither broadcast against nor de-stagger the staggered-EA
+activation. Because the fusers key on class names, the OOT registry covers the fused norms
+(`SpyreTPAwareRMSNorm`, `SpyreTPAwareGemmaRMSNorm`) too.
 
 ## Distributed (TP)
 

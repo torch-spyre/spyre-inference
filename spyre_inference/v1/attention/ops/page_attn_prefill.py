@@ -85,6 +85,10 @@ def page_attn_prefill_kernel(
     operands = (page_index_table[:num_blocks], k_pages, v_pages, mask_stack[:num_blocks], q)
     dims: tuple[int | None, ...] = (0, None, None, 0, None)
 
+    # spyre.batched_matmul broadcasts K's size-1 query-group axis in the lowering, where
+    # torch.matmul copies the expanded K every page. Not for V: that matmul loses its core split.
+    qk_matmul = torch.ops.spyre.batched_matmul if query.device.type == "spyre" else torch.matmul
+
     def fold_group(tile, reduce):
         return reduce(tile, dim=0, keepdim=True) if grouped else tile
 
@@ -110,7 +114,7 @@ def page_attn_prefill_kernel(
             k_page = k_page.to(q.dtype)
             v_page = v_page.to(q.dtype)
 
-        scores = torch.matmul(q, k_page.transpose(-2, -1)) * scale
+        scores = qk_matmul(q, k_page.transpose(-2, -1)) * scale
         if logits_soft_cap > 0.0:
             # Before the mask add: tanh(-inf/cap)*cap is -cap, not -inf, so capping after it
             # would un-mask the padded lanes.

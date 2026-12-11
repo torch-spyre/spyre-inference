@@ -23,16 +23,7 @@ import pytest
 import torch
 from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p_pytorch
 
-from spyre_inference.v1.sample.sampling_kernels import has_sampling_kernels
 from spyre_inference.v1.worker.spyre.kernels import apply_top_k_top_p_kernels
-
-# Skip, like vLLM's optional extensions, where the kernels are absent (a prebaked image
-# without them, a dev checkout that never built them). CI's non-prebaked runs still fail
-# on a missing extension: the build_kernels job and the post-build check in
-# run-matrix-config enforce it, independent of these tests.
-pytestmark = pytest.mark.skipif(
-    not has_sampling_kernels(), reason="csrc/ sampling kernels are not built"
-)
 
 
 def _tied_logits(rows: int, vocab: int, ties: str) -> torch.Tensor:
@@ -283,8 +274,7 @@ def test_avx2_build_filters_match_pytorch() -> None:
     if platform.machine() != "x86_64":
         pytest.skip("the AVX2 extension is built on x86_64 only")
     root = Path(spyre_inference.__file__).resolve().parent
-    if not any(root.glob("_C_AVX2*")):
-        pytest.skip("the AVX2 extension is not installed")
+    assert any(root.glob("_C_AVX2*")), "setup.py builds _C_AVX2 on every x86_64 install"
     script = (
         "import sys\n"
         "import torch\n"

@@ -73,6 +73,8 @@ def _run(disable_hybrid_kv_cache_manager: bool) -> tuple[int, Trace]:
         # Off: a prefix-cache hit in the second run would skip the prefill under test.
         enable_prefix_caching=False,
         disable_hybrid_kv_cache_manager=disable_hybrid_kv_cache_manager,
+        # The short prefill buckets only add warmup, which this test pays twice.
+        compilation_config={"compile_sizes": [1, 2, _CHUNK]},
         num_gpu_blocks_override=None if disable_hybrid_kv_cache_manager else _HYBRID_NUM_GPU_BLOCKS,
     )
     try:
@@ -104,6 +106,7 @@ def test_hybrid_kv_cache_manager_matches_it_off(monkeypatch: pytest.MonkeyPatch)
     monkeypatch.setenv("VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS", "36000")
     # collective_rpc ships _num_kv_cache_groups to the engine process with cloudpickle.
     monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+    monkeypatch.setenv("SPYRE_ATTN_QUERY_BUCKETS", f"1,{_CHUNK}")
 
     off_groups, off = _run(disable_hybrid_kv_cache_manager=True)
     on_groups, on = _run(disable_hybrid_kv_cache_manager=False)

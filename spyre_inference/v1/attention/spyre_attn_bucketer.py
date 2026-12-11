@@ -63,7 +63,7 @@ from vllm.config import VllmConfig
 from vllm.logger import init_logger
 
 from spyre_inference import envs
-from spyre_inference.v1.worker.spyre_shape_bucketer import _align_up_pow2
+from spyre_inference.v1.worker.spyre_shape_bucketer import SHORT_PREFILL_BUCKETS, _align_up_pow2
 
 logger = init_logger(__name__)
 
@@ -458,14 +458,23 @@ class SpyreAttnBucketer:
         )
 
         # Default: [1] (the decode-only batch, exempt from query padding by
-        # build()) then multiples of a step up to max_num_batched_tokens, the
-        # query lengths a prefill pads up to.
+        # build()), the short prefill buckets below the step for a decoder, then
+        # multiples of a step up to max_num_batched_tokens, the query lengths a
+        # prefill pads up to.
         step = min(_DEFAULT_QUERY_BUCKET_STEP, max_batched)
+        short = () if vllm_config.model_config.runner_type == "pooling" else SHORT_PREFILL_BUCKETS
         self._query_buckets: list[int] = _resolve_buckets(
             envs.SPYRE_ATTN_QUERY_BUCKETS,
             max_batched,
             "SPYRE_ATTN_QUERY_BUCKETS",
-            lambda: sorted({1, *range(step, max_batched + 1, step), max_batched}),
+            lambda: sorted(
+                {
+                    1,
+                    *(b for b in short if b < step),
+                    *range(step, max_batched + 1, step),
+                    max_batched,
+                }
+            ),
         )
 
         # num_blocks is what the kernel specializes on: the most pages a sequence walks,

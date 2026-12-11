@@ -1211,6 +1211,11 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
                 )
                 if envs.SPYRE_JAGGED_DECODE and decode_uniformity < 1.0 and may_split:
                     decode_groups = self._batched_decode_groups(decode_blocks, *rest)
+                split = envs.SPYRE_DECODE_SPLIT
+                if envs.SPYRE_JAGGED_DECODE and split and num_decode_seqs > split:
+                    decode_groups = self._split_decode_groups(
+                        split, decode_groups, decode_blocks, *rest
+                    )
 
         return SpyreAttentionMetadata(
             num_actual_tokens=common_attn_metadata.num_actual_tokens,
@@ -1529,6 +1534,75 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
                     slot_onehot_cpu=slot_onehot,
                 )
             )
+        return out
+
+    def _split_decode_groups(
+        self,
+        split: int,
+        groups: "list[BatchedDecodeGroup] | None",
+        decode_blocks: list[int],
+        blocks_per_seq: list[int],
+        block_table: torch.Tensor,
+        query_start_loc: torch.Tensor,
+        active_block_indices: list | None,
+        attention_mask_stacks: list[torch.Tensor],
+    ) -> "list[BatchedDecodeGroup] | None":
+        """Cut every decode group of more than ``split`` sequences into consecutive groups
+        of at most ``split``. Above 32 sequences the batched kernel puts two entries on a
+        core, which costs far more than one more grouped call. A part runs on the kernels
+        ``_batched_decode_call_plan`` picks for it, split again into shared-slot calls
+        that fit when it needs more chunks than one call runs."""
+        if groups is None:
+            member_lists = [list(range(len(decode_blocks)))]
+        else:
+            member_lists = [g.rows_cpu.tolist() for g in groups]
+        if all(len(m) <= split for m in member_lists):
+            return groups
+        bucketer = self._attn_bucketer
+        rest = (
+            blocks_per_seq,
+            block_table,
+            query_start_loc,
+            active_block_indices,
+            attention_mask_stacks,
+        )
+        out = []
+        for group, members in zip(groups or [None], member_lists):
+            if group is not None and len(members) <= split:
+                out.append(group)
+                continue
+            for start in range(0, len(members), split):
+                part = members[start : start + split]
+                calls = [part]
+                if self._batched_decode_call_plan([decode_blocks[m] for m in part]) is None:
+                    idx = bucketer.shared_slot_call_groups(
+                        [decode_blocks[m] for m in part],
+                        _GROUP_DISPATCH_CHUNKS,
+                        first_fit_only=True,
+                    )
+                    if idx is None:
+                        return groups
+                    calls = [sorted(part[j] for j in call) for call in idx]
+                for call in calls:
+                    plan = self._batched_decode_call_plan([decode_blocks[m] for m in call])
+                    if plan is None:
+                        return groups
+                    shared_slot_seqs = slot_onehot = None
+                    if isinstance(plan, SharedSlotPlan):
+                        shared_slot_seqs = bucketer.shared_slot_seqs
+                        fields, slot_onehot = self._shared_slot_tensors(call, plan, *rest)
+                    else:
+                        fields = self._batched_decode_tensors(call, plan, *rest)
+                    out.append(
+                        BatchedDecodeGroup(
+                            len(call),
+                            torch.tensor(call, dtype=torch.int32),
+                            *fields,
+                            chunk_range=plan.chunk_range,
+                            shared_slot_seqs=shared_slot_seqs,
+                            slot_onehot_cpu=slot_onehot,
+                        )
+                    )
         return out
 
     def publish_slot_mapping(self, slot_mapping: torch.Tensor) -> None:

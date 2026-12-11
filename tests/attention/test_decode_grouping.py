@@ -181,6 +181,44 @@ def test_group_padding_never_overwrites_a_live_row(decode_config, monkeypatch, k
     assert store[: len(kv_lens), 0].tolist() == [r + 1.0 for r in range(len(kv_lens))]
 
 
+def test_split_is_off_by_default(decode_config, monkeypatch):
+    monkeypatch.setenv("SPYRE_JAGGED_DECODE", "1")
+    monkeypatch.delenv("SPYRE_DECODE_SPLIT", raising=False)
+    assert _build([30000] * 8).decode_groups is None
+
+
+def test_split_runs_a_large_batch_as_groups_of_n(decode_config, monkeypatch):
+    monkeypatch.setenv("SPYRE_JAGGED_DECODE", "1")
+    monkeypatch.setenv("SPYRE_DECODE_SPLIT", "4")
+    kv_lens = [30000, 29000, 30500, 28000, 30000, 31000, 29500, 30000]
+    width = 256
+    block_table = torch.randperm(len(kv_lens) * width, dtype=torch.int32).reshape(-1, width)
+    md = _build(kv_lens, block_table=block_table)
+    assert _members(md) == [[0, 1, 2, 3], [4, 5, 6, 7]]
+    for g in md.decode_groups:
+        rows = g.rows_cpu.tolist()
+        alone = _build([kv_lens[r] for r in rows], block_table=block_table[rows])
+        assert g.padded_num_seqs == alone.padded_num_seqs == 4
+        assert torch.equal(g.chunk_page_ids_cpu, alone.chunk_page_ids_cpu)
+        assert torch.equal(g.mask_by_chunk_cpu, alone.mask_by_chunk_cpu)
+
+
+def test_split_cuts_only_the_length_groups_above_n(decode_config, monkeypatch):
+    monkeypatch.setenv("SPYRE_JAGGED_DECODE", "1")
+    monkeypatch.setenv("SPYRE_DECODE_SPLIT", "4")
+    md = _build([32000] + [2000] * 7)
+    assert _members(md) == [[0], [1, 2, 3, 4], [5, 6, 7]]
+
+
+@pytest.mark.parametrize(("jagged", "kv_lens"), [("0", [30000] * 8), ("1", [30000] * 4)])
+def test_split_keeps_one_batch_without_grouping_or_at_n(
+    decode_config, monkeypatch, jagged, kv_lens
+):
+    monkeypatch.setenv("SPYRE_JAGGED_DECODE", jagged)
+    monkeypatch.setenv("SPYRE_DECODE_SPLIT", "4")
+    assert _build(kv_lens).decode_groups is None
+
+
 @pytest.fixture()
 def shared_slot_config(default_vllm_config, monkeypatch):
     """32 block slots per chunk, as for a wide KV row; ``test_a_narrow_kv_row_shares_64_slots``
@@ -371,3 +409,45 @@ def test_shared_slot_call_covers_only_the_decode_prefix(shared_slot_config):
     onehot = md.slot_onehot_cpu.flatten(1)
     assert onehot.shape == (32, 32)
     assert torch.equal(onehot[:, 2:], onehot[:, :1].expand(-1, 30))
+
+
+def test_split_puts_each_part_of_a_large_batch_on_the_shared_slot_kernels(
+    shared_slot_config, monkeypatch
+):
+    """48 sequences are past the shared-slot kernels' 32, so the batch runs on its num_seqs
+    bucket's kernel; split at 32, both parts run as shared-slot calls."""
+    from spyre_inference import envs
+
+    shared_slot_config.scheduler_config.max_num_seqs = 64
+    monkeypatch.setenv("SPYRE_DECODE_SPLIT", "32")
+    envs.clear_env_cache()
+    md = _build([8 * BLOCK] * 48)
+    assert _members(md) == [list(range(32)), list(range(32, 48))]
+    assert [g.shared_slot_seqs for g in md.decode_groups] == [32, 32]
+
+
+def test_split_runs_a_part_past_one_shared_slot_call_as_several_calls(
+    shared_slot_config, monkeypatch
+):
+    """Split at 32, a part of 32 long sequences needs more slots than one shared-slot call
+    has, so the bucketer splits that part again. Every sequence still runs exactly once."""
+    from spyre_inference import envs
+    from spyre_inference.v1.attention import spyre_attn_bucketer
+
+    parts = []
+    split = spyre_attn_bucketer.SpyreAttnBucketer.shared_slot_call_groups
+
+    def record(self, blocks, *args, **kwargs):
+        parts.append(len(blocks))
+        return split(self, blocks, *args, **kwargs)
+
+    monkeypatch.setattr(spyre_attn_bucketer.SpyreAttnBucketer, "shared_slot_call_groups", record)
+    shared_slot_config.scheduler_config.max_num_seqs = 64
+    monkeypatch.setenv("SPYRE_DECODE_SPLIT", "32")
+    envs.clear_env_cache()
+    kv_lens = [256 * BLOCK - 7] * 40 + [8 * BLOCK] * 8
+    md = _build(kv_lens)
+    assert 32 in parts
+    members = _members(md)
+    assert len(members) > 2
+    assert sorted(r for g in members for r in g) == list(range(len(kv_lens)))

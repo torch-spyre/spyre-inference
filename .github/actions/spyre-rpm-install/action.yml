@@ -13,8 +13,18 @@ runs:
         path: /tmp/spyre-rpms
         key: spyre-rpms-x86_64-${{ hashFiles('spyre-rpms.lock') }}
 
-    - name: Fail on RPM cache miss
+    # actions/cache/restore can report a miss when the entry exists but the
+    # download aborts or times out on the runner; retry once before failing.
+    - name: Retry RPM cache restore on miss
+      id: rpm-cache-retry
       if: steps.rpm-cache.outputs.cache-hit != 'true'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: /tmp/spyre-rpms
+        key: spyre-rpms-x86_64-${{ hashFiles('spyre-rpms.lock') }}
+
+    - name: Fail on RPM cache miss
+      if: steps.rpm-cache.outputs.cache-hit != 'true' && steps.rpm-cache-retry.outputs.cache-hit != 'true'
       shell: bash
       run: |
         echo "::error::RPM cache miss for spyre-rpms-x86_64-${{ hashFiles('spyre-rpms.lock') }}. Trigger the populate-rpm-cache workflow to populate it."

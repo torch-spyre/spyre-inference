@@ -120,6 +120,13 @@ def test_heuristics_in_a_form_the_source_read_misses_fail_at_bind_time() -> None
         kernels.kernel_heuristics(_placeholder_kernel_unreadable_heuristics)
 
 
+_lambda_kernel = lambda n: None  # noqa: E731
+
+
+def test_a_lambda_kernel_has_no_heuristics() -> None:
+    assert kernels.kernel_heuristics(_lambda_kernel) == {}
+
+
 def test_an_empty_real_heuristics_decorator_skips_the_source_read() -> None:
     real = types.SimpleNamespace(values={}, fn=_placeholder_kernel_unreadable_heuristics)
     assert kernels.kernel_heuristics(real) == {}

@@ -354,7 +354,8 @@ def kernel_heuristics(kernel: object) -> dict[str, Callable[[dict[str, Any]], An
     if found or not inspect.isfunction(fn):
         return heuristics
     tree = ast.parse(textwrap.dedent(inspect.getsource(fn)))
-    for decorator in tree.body[0].decorator_list:  # ty: ignore[possibly-missing-attribute]
+    # A lambda's source is its assignment, which has no decorators.
+    for decorator in getattr(tree.body[0], "decorator_list", []):
         target = decorator.func if isinstance(decorator, ast.Call) else decorator
         name = target.attr if isinstance(target, ast.Attribute) else getattr(target, "id", None)
         if name != "heuristics":

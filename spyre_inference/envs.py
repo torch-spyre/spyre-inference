@@ -35,6 +35,7 @@ if TYPE_CHECKING:
     SPYRE_ATTN_QUERY_BUCKETS: str | None = None
     SPYRE_ATTN_NUM_SEQS_BUCKETS: str | None = None
     SPYRE_ATTN_MAX_CORES: int = 0
+    SPYRE_ATTN_CASCADE: bool = False
     SPYRE_JAGGED_DECODE: bool = True
     SPYRE_ATTN_SHARED_SLOT_MAX_CHUNKS: int = 32
     SPYRE_BLOCKED_TRANSPOSE: bool = True
@@ -90,6 +91,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Core cap for the attention compile only, leaving the rest of the model on all 32.
     # "0" (default) lets the LX path pick its own cap and leaves the others uncapped.
     "SPYRE_ATTN_MAX_CORES": lambda: int(os.getenv("SPYRE_ATTN_MAX_CORES", "0")),
+    # When "1", a decode batch whose sequences all share a cached KV prefix attends the
+    # shared pages once for the whole batch instead of once per sequence. Off by default: it
+    # needs prefix caching and a batch sharing one prompt, and it about doubles the decode
+    # kernels warmup records.
+    "SPYRE_ATTN_CASCADE": lambda: os.getenv("SPYRE_ATTN_CASCADE", "0") == "1",
     # When "1" (default), a decode batch spanning several KV buckets runs one batched
     # dispatch per bucket group instead of padding every sequence to the longest.
     "SPYRE_JAGGED_DECODE": lambda: bool(int(os.getenv("SPYRE_JAGGED_DECODE", "1"))),

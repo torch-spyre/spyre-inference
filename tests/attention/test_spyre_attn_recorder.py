@@ -1008,3 +1008,133 @@ def test_dynamic_chunk_dispatch_lands_on_a_recorded_kernel(builder, monkeypatch,
             # Only the chunks the longest sequence needs, past the range minimum.
             needed = -(-int(seq_lens.max()) // (BLOCK_SIZE * md.blocks_per_chunk))
             assert num_chunks == max(needed, md.chunk_range["min"]), f"{kv_len=}"
+
+
+class TestRecordCascadeDecode:
+    """Recording the cascade decode kernels' variants (SPYRE_ATTN_CASCADE)."""
+
+    # As in TestRecordBatchedDecode: wide enough that the gather bound skips nothing.
+    PAGES = 256
+
+    @pytest.fixture()
+    def cascade_cache(self, spyre_device):
+        return SpyreAttentionImpl.allocate_pages(self.PAGES, SPEC, spyre_device)
+
+    @pytest.fixture()
+    def cascade_bucketer(self, builder, monkeypatch):
+        monkeypatch.setenv("SPYRE_ATTN_CASCADE", "1")
+        envs.clear_env_cache()
+        from torch_spyre._inductor import config as ts_config
+
+        with ts_config.patch(min_reserved_dim_size=1, max_buckets=256):
+            bucketer = builder._attn_bucketer = make_bucketer(
+                max_model_len=self.PAGES * BLOCK_SIZE, declare_pages=True
+            )
+            yield bucketer
+        envs.clear_env_cache()
+
+    @pytest.fixture()
+    def cascade_only(self, cascade_bucketer, monkeypatch):
+        """``cascade_bucketer`` with the other enumerations silenced, so a recorded count is
+        the cascade variants alone."""
+        monkeypatch.setattr(cascade_bucketer, "variants", lambda: [])
+        monkeypatch.setattr(cascade_bucketer, "batched_decode_variants", lambda: [])
+        monkeypatch.setattr(cascade_bucketer, "shared_slot_variants", lambda: [])
+        return cascade_bucketer
+
+    def test_the_flag_off_enumerates_no_cascade_variants(self, builder, monkeypatch):
+        monkeypatch.delenv("SPYRE_ATTN_CASCADE", raising=False)
+        envs.clear_env_cache()
+        assert make_bucketer(declare_pages=True).cascade_variants() == []
+        envs.clear_env_cache()
+
+    def test_the_other_recorders_keep_their_own_path(self, builder, cascade_bucketer):
+        """Warmup's batched and per-seq variants point every block at page 0, which
+        detection would read as a perfect shared prefix: those recordings must stay on the
+        path dispatch reaches for them, or the kernel they trace is the wrong one."""
+        for v in cascade_bucketer.batched_decode_variants() + cascade_bucketer.variants():
+            if hasattr(v, "blocks_per_chunk"):
+                md = builder.build_for_batched_decode_variant(v)
+            else:
+                md = builder.build_for_variant(v)
+            assert md.cascade_prefix_blocks == 0, v
+
+    @pytest.mark.usefixtures("stub_forward")
+    def test_records_every_enumerated_cascade_variant(
+        self, impl, cascade_cache, builder, cascade_only
+    ):
+        variants = cascade_only.cascade_variants()
+        assert variants, "the bucketer enumerated no cascade variants to record"
+        assert _record(impl, cascade_cache, builder) == len(variants)
+
+    def test_each_variant_realizes_the_key_it_asked_for(self, builder, cascade_bucketer, caplog):
+        """The anti-drift check: build() must land on the plan the bucketer enumerated."""
+        for v in cascade_bucketer.cascade_variants():
+            md = builder.build_for_cascade_variant(v, self.PAGES)
+            realized = (
+                md.padded_num_seqs,
+                md.cascade_entries,
+                md.cascade_page_ids_cpu.shape[0] // md.cascade_entries,
+                md.blocks_per_chunk,
+                md.chunk_page_ids_cpu.shape[0] // md.blocks_per_chunk,
+            )
+            assert realized == (
+                v.num_seqs,
+                v.entries,
+                v.prefix_chunks,
+                v.blocks_per_chunk,
+                v.suffix_chunks,
+            ), v
+
+    def test_cascade_dispatch_after_recording_compiles_nothing(
+        self, impl, cascade_cache, builder, cascade_only
+    ):
+        """The acceptance criterion: no cascade batch compiles a new variant."""
+        _record(impl, cascade_cache, builder)
+
+        snapshot = compiles()
+        for bucket in cascade_only.cascade_variants():
+            impl._record_cascade_one(bucket, MagicMock(), cascade_cache, builder, set(), self.PAGES)
+        assert compiles() == snapshot
+
+    def test_real_cascade_batches_land_on_a_recorded_kernel(self, builder, cascade_bucketer):
+        """Every prefix/suffix split a step can produce must realize an enumerated key."""
+        from vllm.v1.attention.backend import CommonAttentionMetadata
+
+        keys = {
+            (v.num_seqs, v.entries, v.blocks_per_chunk) for v in cascade_bucketer.cascade_variants()
+        }
+        assert keys
+        num_seqs = 8
+        for prefix_blocks in (1, 17, 64, 65, 200, self.PAGES - 1):
+            block_table = torch.arange(num_seqs * self.PAGES, dtype=torch.int32).reshape(
+                num_seqs, self.PAGES
+            )
+            block_table[1:, :prefix_blocks] = block_table[0, :prefix_blocks]
+            qsl = torch.arange(num_seqs + 1, dtype=torch.int32)
+            md = builder.build(
+                common_prefix_len=0,
+                common_attn_metadata=CommonAttentionMetadata(
+                    query_start_loc=qsl,
+                    query_start_loc_cpu=qsl,
+                    seq_lens=torch.full((num_seqs,), self.PAGES * BLOCK_SIZE, dtype=torch.int32),
+                    num_reqs=num_seqs,
+                    num_actual_tokens=num_seqs,
+                    max_query_len=1,
+                    max_seq_len=self.PAGES * BLOCK_SIZE,
+                    block_table_tensor=block_table,
+                    slot_mapping=torch.zeros(num_seqs, dtype=torch.int64),
+                    causal=True,
+                    is_prefilling=torch.zeros(num_seqs, dtype=torch.bool),
+                ),
+            )
+            if not md.cascade_prefix_blocks:
+                # The gate declined this split; the plain batched path serves it.
+                continue
+            key = (md.padded_num_seqs, md.cascade_entries, md.blocks_per_chunk)
+            assert key in keys, f"{prefix_blocks=} realized {key}"
+            prefix_chunks = md.cascade_page_ids_cpu.shape[0] // md.cascade_entries
+            suffix_chunks = md.chunk_page_ids_cpu.shape[0] // md.blocks_per_chunk
+            recorded = [v for v in cascade_bucketer.cascade_variants() if key[:1] == (v.num_seqs,)]
+            assert prefix_chunks <= max(v.prefix_chunks for v in recorded), prefix_blocks
+            assert suffix_chunks <= max(v.suffix_chunks for v in recorded), prefix_blocks

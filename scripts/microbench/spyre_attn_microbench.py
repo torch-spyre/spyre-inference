@@ -294,6 +294,7 @@ def build_inputs_from_requests(
     device,
     seed=0,
     sliding_window=None,
+    shared_prefix_blocks=0,
 ):
     """Varlen multi-sequence inputs from explicit per-request lengths."""
     from vllm.utils.torch_utils import set_random_seed
@@ -332,6 +333,14 @@ def build_inputs_from_requests(
     block_tables = torch.randperm(num_blocks, dtype=torch.int32)[: num_seqs * blocks_per_seq].view(
         num_seqs, blocks_per_seq
     )
+    if shared_prefix_blocks:
+        # Each sequence then writes its own tokens into the shared pages in turn, so every
+        # sequence reads what the last writer left there — as the reference does too.
+        assert shared_prefix_blocks <= blocks_per_seq, (
+            f"shared_prefix_blocks={shared_prefix_blocks} exceeds the {blocks_per_seq} "
+            "pages a sequence has"
+        )
+        block_tables[1:, :shared_prefix_blocks] = block_tables[0, :shared_prefix_blocks]
 
     slot_mapping = []
     hist_k, hist_v, hist_slots = [], [], []
@@ -718,6 +727,11 @@ def record_attn_path(row, impl, attn_metadata, batched_variant, k_pages):
     row["blocks_per_chunk"] = (
         -1 if attn_metadata.blocks_per_chunk is None else attn_metadata.blocks_per_chunk
     )
+    row["cascade_prefix_blocks"] = attn_metadata.cascade_prefix_blocks
+    if impl._cascade_preconditions_met(attn_metadata, k_pages):
+        all_decode = attn_metadata.num_decode_seqs == attn_metadata.num_seqs
+        row["attn_path"] = "cascade" if all_decode else "cascade+per_seq"
+        return
     batched = impl._batched_decode_preconditions_met(attn_metadata, k_pages)
     if not batched:
         row["attn_path"] = "per_seq"
@@ -733,10 +747,13 @@ def expected_kernels(row, span):
     """Compute kernels the span should contain, to catch a short attribution.
 
     The loop runs one kernel per sequence; the batched path collapses the decode
-    prefix's into one. Staging copies count as memory ops, so they are excluded.
+    prefix's into one, and cascade splits that one into a prefix and a suffix call.
+    Staging copies count as memory ops, so they are excluded.
     """
     num_seqs, num_decode = row["num_reqs"], row["num_decode_seqs"]
-    if row["attn_path"].startswith("batched"):
+    if row["attn_path"].startswith("cascade"):
+        attn = 2 + (num_seqs - num_decode)
+    elif row["attn_path"].startswith("batched"):
         attn = 1 + (num_seqs - num_decode)
     else:
         attn = num_seqs
@@ -805,6 +822,7 @@ def run_config(entry, variant, cfg, records, csv_path, block_size=None):
         "padded_num_seqs": -1,
         "decode_uniformity": float("nan"),
         "blocks_per_chunk": -1,
+        "cascade_prefix_blocks": 0,
         "kv_write": bool(cfg.get("kv_write", False)),
         "late_compile": False,
         "kernels_attributed": -1,
@@ -833,6 +851,7 @@ def run_config(entry, variant, cfg, records, csv_path, block_size=None):
             cfg.get("device", "spyre"),
             seed=cfg.get("seed", 0),
             sliding_window=cfg.get("sliding_window"),
+            shared_prefix_blocks=entry.get("shared_prefix_blocks", 0),
         )
         if inputs is None:
             from vllm.config import get_current_vllm_config
@@ -1005,6 +1024,9 @@ def entries_from_config(cfg):
                 "capture_type": e.get("capture_type") or _infer_type(query_lens),
                 "query_lens": query_lens,
                 "seq_lens": seq_lens,
+                # Pages every sequence shares, for the cascade decode scenario
+                # (SPYRE_ATTN_CASCADE); 0 gives each sequence its own pages.
+                "shared_prefix_blocks": int(e.get("shared_prefix_blocks", 0)),
                 "extra_cols": e.get("extra_cols", {}),
             }
         )

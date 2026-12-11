@@ -72,6 +72,21 @@ def _entry_local_update(
     )
 
 
+def sum_slot_states(tile_max, tile_sum, tile_output):
+    """Rescale the slots to a common maximum and sum them, leaving the state unnormalized.
+
+    Shared with the cascade prefix walk, whose entries merge the same way and whose state
+    must stay unnormalized until the suffix joins it.
+    """
+    merged_max = torch.amax(tile_max, dim=0, keepdim=True)
+    weight = torch.exp(tile_max - merged_max)
+    return (
+        merged_max[0],
+        torch.sum(weight * tile_sum, dim=0),
+        torch.sum(weight * tile_output, dim=0),
+    )
+
+
 def _merge_entry_local(
     *,
     tile_max,
@@ -87,20 +102,17 @@ def _merge_entry_local(
 
     The sink joins after the merge, so a sequence counts it once rather than once per slot.
     """
-    merged_max = torch.amax(tile_max, dim=0, keepdim=True)
-    weight = torch.exp(tile_max - merged_max)
-    merged_sum = torch.sum(weight * tile_sum, dim=0)
-    merged_out = torch.sum(weight * tile_output, dim=0)
-    return normalize(merged_max[0], merged_sum, merged_out, sinks).reshape(
+    merged_max, merged_sum, merged_out = sum_slot_states(tile_max, tile_sum, tile_output)
+    return normalize(merged_max, merged_sum, merged_out, sinks).reshape(
         num_seqs, num_kv_heads * num_queries_per_kv, head_size
     )
 
 
-def _merge_shared_slots(*, tile_max, tile_sum, tile_output, slot_onehot, sinks=None):
-    """Rescale each row's block slots to the row's maximum, sum them, then normalize once.
+def _shared_slot_states(*, tile_max, tile_sum, tile_output, slot_onehot):
+    """Each row's block slots rescaled to the row's maximum and summed, unnormalized.
 
     ``slot_onehot`` [E, R, 1, 1, 1] marks the rows each block slot counts towards, so it is
-    ``_merge_entry_local`` with the ``(J, B)`` split replaced by a one-hot: every input
+    ``sum_slot_states`` with the ``(J, B)`` split replaced by a one-hot: every input
     keeps the carry's rank and the sums run over dim 0. A row past the batch repeats row
     0's slots, so all of a slot's rows share one maximum. An idle slot is in no row.
     """
@@ -113,9 +125,22 @@ def _merge_shared_slots(*, tile_max, tile_sum, tile_output, slot_onehot, sinks=N
     # Selected, not multiplied out: an idle slot reads a fully masked page, so its sums grow
     # with every chunk and can overflow, and 0 * inf would carry NaN into every row.
     in_row = a > 0
-    row_sum = torch.sum(torch.where(in_row, weight * tile_sum, 0.0), dim=0)
-    row_out = torch.sum(torch.where(in_row, weight * tile_output, 0.0), dim=0)
-    return normalize(row_max[0], row_sum, row_out, sinks)
+    return (
+        row_max[0],
+        torch.sum(torch.where(in_row, weight * tile_sum, 0.0), dim=0),
+        torch.sum(torch.where(in_row, weight * tile_output, 0.0), dim=0),
+    )
+
+
+def _merge_shared_slots(*, tile_max, tile_sum, tile_output, slot_onehot, sinks=None):
+    """``_shared_slot_states`` normalized once per row."""
+    row_max, row_sum, row_out = _shared_slot_states(
+        tile_max=tile_max,
+        tile_sum=tile_sum,
+        tile_output=tile_output,
+        slot_onehot=slot_onehot,
+    )
+    return normalize(row_max, row_sum, row_out, sinks)
 
 
 def batched_decode_kernel(
@@ -139,6 +164,7 @@ def batched_decode_kernel(
     sinks=None,
     entry_local,
     slot_onehot=None,
+    return_state=False,
 ):
     """Read head-major pages and compute one decode output per sequence/query head.
 
@@ -161,11 +187,18 @@ def batched_decode_kernel(
     Shared-slot mode: ``slot_onehot`` [E, R, 1, 1, 1] (see ``_merge_shared_slots``), with
     num_seqs=1, blocks_per_chunk=E and entry_local, since only the merge assigns the slots
     to sequences. The output is [R, num_heads, head_size].
+
+    Cascade mode: ``return_state`` returns the merged but unnormalized
+    ``(m, l, acc)`` instead of output rows, so this walk can cover the suffix of a batch
+    whose shared prefix ``cascade_prefix`` read separately and the two states merge there.
+    Seeding the carry with the prefix state instead would be one call fewer, but it costs a
+    materialized carry init on every trip, which measured about twice this walk's time.
     """
     from torch_spyre._inductor.wsr import for_each_tile
 
     shared = slot_onehot is not None
     assert not shared or (num_seqs == 1 and entry_local)
+    assert not return_state or (entry_local and not shared)
     num_heads = num_kv_heads * num_queries_per_kv
     entries = num_seqs * blocks_per_chunk
     q = query.index_select(0, rep_row_ids).reshape(
@@ -261,6 +294,8 @@ def batched_decode_kernel(
         ),
     )
     tile_max, tile_sum, tile_output = carry
+    if return_state:
+        return sum_slot_states(tile_max, tile_sum, tile_output)
     out_rows = num_seqs
     if slot_onehot is not None:
         out_rows = slot_onehot.shape[1]

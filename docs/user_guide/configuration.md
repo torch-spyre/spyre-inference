@@ -223,6 +223,12 @@ can get slightly slower. At a long `--max-model-len`, a 2048-token bucket can pu
 largest attention variants past torch-spyre's 60 s backend compile limit at warmup, so
 they are left to compile on first use (torch-spyre#5250 makes that limit configurable).
 
+**Speculative decoding.** A verification step is up to `1 + num_speculative_tokens`
+tokens per sequence, so the default query buckets also get that width (e.g. `[1, 4, 512]`
+at `num_speculative_tokens=3`), and the default `compile_sizes` get each sequence-count
+bucket times that width. An explicit `SPYRE_ATTN_QUERY_BUCKETS` or `compile_sizes` wins
+and must include those widths itself.
+
 **Attention (query length and batch size).** Set the buckets as comma-separated lists.
 Each is clamped to its limit: entries above `--max-num-batched-tokens` (query) or
 `--max-num-seqs` (num-sequences) are dropped, and the limit is appended if missing, so every
@@ -380,9 +386,14 @@ Differences from the removed V1 runner:
 
 - Seeded sampling draws a different token sequence for the same seed, because MRV2
   seeds each position rather than one generator per request. Greedy output is unchanged.
-- These are refused at startup: speculative decoding other than DFlash/XPress,
-  batch-sharded sampling, `cudagraph_mm_encoder`, prefill context parallelism, and,
-  untested on Spyre, HiSparse, watermarking and AuxOutput (e.g. returning routed experts).
+- These are refused at startup: speculative decoding other than DFlash/XPress and suffix,
+  adaptive draft verification, batch-sharded sampling, `cudagraph_mm_encoder`, prefill
+  context parallelism, and, untested on Spyre, HiSparse, watermarking and AuxOutput (e.g.
+  returning routed experts).
+
+Suffix decoding (`"method": "suffix"`) runs upstream's V2 suffix speculator on host
+kernels. Like upstream, it always verifies all `num_speculative_tokens` drafts: when it
+finds fewer, the rest repeat the last sampled token.
 
 ## Multithreaded weight loading
 

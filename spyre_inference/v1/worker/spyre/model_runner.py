@@ -29,6 +29,7 @@ from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
 
 from spyre_inference.v1.attention.backends.spyre_attn import (
     SpyrePagedKVCache,
@@ -50,7 +51,7 @@ class SpyreModelRunnerV2(GPUModelRunner):
         validate_dflash_config(vllm_config)
         super().__init__(vllm_config, torch.device("cpu"))
         self.spyre_device = device
-        if self.speculator is not None:
+        if isinstance(self.speculator, DFlashSpeculator):
             self.speculator = SpyreDFlashSpeculator(vllm_config, self.device, device)
         # Filled by initialize_kv_cache; warmup records the attention kernels against them.
         self.spyre_kv_caches: dict[str, SpyrePagedKVCache] = {}

@@ -97,6 +97,9 @@ HOST_KERNELS: dict[str, str] = {
     "gpu.spec_decode.dflash.speculator._prepare_dflash_inputs_kernel": (
         "mrv2_prepare_dflash_inputs"
     ),
+    "gpu.spec_decode.suffix.speculator._suffix_local_scan_kernel": "mrv2_suffix_local_scan",
+    "gpu.spec_decode.suffix.speculator._suffix_finalize_kernel": "mrv2_suffix_finalize",
+    "gpu.spec_decode.suffix.speculator._suffix_ingest_kernel": "mrv2_suffix_ingest",
 }
 
 # Launch sites behind a feature the platform rejects -> that feature.
@@ -157,6 +160,7 @@ UNSUPPORTED_KERNELS: dict[str, str] = {
     "gpu.spec_decode.xpress.kernels._xpress_topc_argmax_to_blk_kernel": (
         "upstream's XPress Jacobi loop"
     ),
+    "gpu.spec_decode.suffix.speculator._suffix_observe_kernel": "adaptive draft verification",
 }
 
 
@@ -346,11 +350,12 @@ def use_triton() -> bool:
     return envs.SPYRE_MRV2_KERNELS == "triton"
 
 
-# Speculators the platform refuses (only DFlash/XPress run on Spyre): their kernels are
-# never reached, so the sweep leaves them out. The verifier's modules stay in.
+# Speculators the platform refuses (only DFlash/XPress and suffix run on Spyre): their
+# kernels are never reached, so the sweep leaves them out. The verifier's modules stay in.
 _REFUSED_SPECULATORS = re.compile(
     r"gpu\.spec_decode\.(?!(rejection_sampler|rejection_sampler_utils|acceptance_estimator"
-    r"|adaptive_verification|draft_logits|dflash\.speculator|xpress\.kernels)$)"
+    r"|adaptive_verification|draft_logits|dflash\.speculator|xpress\.kernels"
+    r"|suffix\.speculator)$)"
 )
 
 
@@ -396,6 +401,8 @@ def launch_sites() -> frozenset[str]:
 # name -> (the module holding it, the upstream kernel, the stand-in registered over it).
 _bound: dict[str, tuple[Any, Any, Any]] = {}
 _top_k_top_p_originals: dict[str, Callable[..., Any]] = {}
+# The suffix speculator's own HAS_TRITON before bind() set it, for unbind().
+_suffix_has_triton: list[bool] = []
 
 
 def original(name: str) -> Any:
@@ -443,6 +450,12 @@ def bind(force_host: bool = False) -> set[str]:
 
     if not hasattr(triton, "next_power_of_2"):
         triton.next_power_of_2 = _next_power_of_2
+    # The suffix speculator refuses to build without Triton; its kernels are bound above.
+    import vllm.v1.worker.gpu.spec_decode.suffix.speculator as suffix_speculator
+
+    if not _suffix_has_triton:
+        _suffix_has_triton.append(suffix_speculator.HAS_TRITON)
+    suffix_speculator.HAS_TRITON = True
     return bound
 
 
@@ -475,6 +488,10 @@ def unbind() -> None:
 
     if getattr(triton, "next_power_of_2", None) is _next_power_of_2:
         del triton.next_power_of_2
+    if _suffix_has_triton:
+        import vllm.v1.worker.gpu.spec_decode.suffix.speculator as suffix_speculator
+
+        suffix_speculator.HAS_TRITON = _suffix_has_triton.pop()
 
 
 def check_launch_sites() -> None:

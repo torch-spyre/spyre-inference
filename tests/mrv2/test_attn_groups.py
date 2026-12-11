@@ -99,6 +99,7 @@ def test_each_window_gets_a_group_with_its_own_builders(windows, monkeypatch) ->
         assert group.metadata_builders, "a split group has no metadata builder"
         (builder,) = group.metadata_builders
         assert builder.layer_names == group.layer_names
+        # The split must reuse the merged spec, not rebuild one per window.
         assert builder.spec is merged.kv_cache_spec
 
 

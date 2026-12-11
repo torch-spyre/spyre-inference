@@ -522,7 +522,12 @@ def test_cache_config_pins_are_read():
     pins = runner._pinned_revisions()
 
     assert pins["google/gemma-4-26b-a4b"] == "24548b62aa021d562695c04aaf7758a1ea47990b"
-    assert "ibm-ai-platform/micro-g3.3-8b-instruct-1b" not in pins
+    assert (
+        pins["ibm-ai-platform/micro-g3.3-8b-instruct-1b"]
+        == "6e9c6465a9d7e5e9fa35004a29f0c90befa7d23f"
+    )
+    # Every repo in the cache config carries a revision now, so nothing is unpinned.
+    assert "qwrt/swedish0.1m" in pins
 
 
 def test_pinned_serve_model_runs_at_its_cached_revision(monkeypatch):

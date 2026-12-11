@@ -368,6 +368,9 @@ def test_fuse_gemma4_ffn_allreduce_turns_off_both_branch_reductions():
     assert not down_proj.reduce_results
     assert moe_config.skip_final_all_reduce
     assert moe.forward.__func__ is gemma4._fused_ffn_forward
+    # The compile guard and direct dispatch read the forward off the class.
+    assert type(moe) is gemma4.SpyreGemma4FusedFFNDecoderLayer
+    assert "forward" not in moe.__dict__
 
 
 @pytest.mark.parametrize(("tp", "fused"), [(1, 0), (4, 1)])

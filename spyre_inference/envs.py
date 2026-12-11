@@ -31,6 +31,7 @@ if TYPE_CHECKING:
     SPYRE_MRV2_KERNELS: str = "host"
     SPYRE_COMPILE_GRANULARITY: str = "block"
     SPYRE_COMPILE_GUARD: str = "warn"
+    SPYRE_DIRECT_DISPATCH: bool = True
     SPYRE_ATTN_PROFILING: bool = False
     SPYRE_ATTN_QUERY_BUCKETS: str | None = None
     SPYRE_ATTN_NUM_SEQS_BUCKETS: str | None = None
@@ -77,6 +78,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # torch-spyre compiles every eager aten op, so those compiles continue for the
     # whole run; they are never reported.
     "SPYRE_COMPILE_GUARD": lambda: os.getenv("SPYRE_COMPILE_GUARD") or "warn",
+    # When "1" (default), after warmup the transformer blocks, attention kernels, MoE regions
+    # and outer-layer kernels run their compiled graph without evaluating Dynamo's guards on
+    # every call. The first call of each call signature (tensor sizes, strides, dtypes and
+    # offsets, scalar values, module identity and training flag) goes through the guards and may
+    # compile, which SPYRE_COMPILE_GUARD reports; later calls with that signature reuse its graph
+    # while their Spyre tensors keep its layout. "0" checks every call's guards.
+    "SPYRE_DIRECT_DISPATCH": lambda: bool(int(os.getenv("SPYRE_DIRECT_DISPATCH", "1"))),
     # When "1", wrap attention forward/softmax in torch.profiler.record_function
     # spans for kineto trace capture. Off by default: profiled runs are not
     # wall-clock comparable.

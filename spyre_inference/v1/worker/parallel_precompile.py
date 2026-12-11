@@ -113,7 +113,9 @@ def precompile_in_workers(
         # The ranks must see the same cache when their pools open, and each rank's second
         # pass needs the graphs the other ranks compiled.
         get_tp_group().barrier()
-    with fork_inner_compiles(workers, timeout_s=1800.0, placeholders=True, ranks=ranks) as pool:
+    with fork_inner_compiles(
+        workers, timeout_s=1800.0, placeholders=True, ranks=ranks, opened=t0
+    ) as pool:
         warm = trace(pool)
         if not warm:
             warm_regions()

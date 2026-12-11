@@ -1464,11 +1464,9 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
         query_rows[:n] = _decode_query_rows(query_start_loc, members, decode_query_len)
         rep_row_ids_cpu = query_rows.reshape(-1).repeat(blocks_per_chunk)
         if decode_query_len > 1:
-            # Spyre gathers wrong rows for an index that ends mid-stick; the kernel drops
-            # the padding rows (row 0) after the gather.
-            rows = rep_row_ids_cpu.shape[0]
-            pad = -rows % INT32_ELEMS_PER_STICK
-            rep_row_ids_cpu = torch.cat([rep_row_ids_cpu, torch.zeros(pad, dtype=torch.int32)])
+            # Spyre gathers wrong rows for an index that ends mid-stick; the bucketer sizes
+            # blocks_per_chunk so that this one never does.
+            assert rep_row_ids_cpu.shape[0] % INT32_ELEMS_PER_STICK == 0
 
         block_ids_padded = torch.zeros(padded_batch_blocks, b_seqs, dtype=torch.int32)
         bt = block_table[members].to(torch.int32)

@@ -43,15 +43,15 @@ def gather_query(
     """Each entry's query rows as [entries, KV, verify_len * qpk, D].
 
     The verify tokens fold into the matmul's row axis: lower_bmm takes only the
-    (entries, KV) batch axes. Merging the permuted pair needs the copy. A verification's
-    ``rep_row_ids`` is padded to whole int32 sticks; the padding rows are dropped here.
+    (entries, KV) batch axes. Merging the permuted pair needs the copy. ``rep_row_ids``
+    must need no padding rows: slicing the gathered rows goes wrong on the device (see the
+    bucketer's ``_whole_stick_width``).
     """
     q = query.index_select(0, rep_row_ids)
     if verify_len == 1:
         return q.reshape(entries, num_kv_heads, num_queries_per_kv, head_size)
     return (
-        q[: entries * verify_len]
-        .reshape(entries, verify_len, num_kv_heads, num_queries_per_kv, head_size)
+        q.reshape(entries, verify_len, num_kv_heads, num_queries_per_kv, head_size)
         .permute(0, 2, 1, 3, 4)
         .contiguous()
         .reshape(entries, num_kv_heads, verify_len * num_queries_per_kv, head_size)

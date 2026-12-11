@@ -3432,6 +3432,50 @@ def test_spyre_attn_batched_verify_correctness(
         configure_compilation=configure_compilation,
         configure_device=configure_device,
         soft_cap=soft_cap,
+        # As for plain decode: the default bound would absorb a dropped window.
+        tolerance=(0.05, 0.05) if sliding_window is not None else None,
+    )
+    assert batched_decode_calls, "the batch fell back to the per-seq loop"
+
+
+@pytest.mark.parametrize("k", [2, 5])
+@pytest.mark.parametrize("num_seqs", [1, 2, 4, 5, 8])
+@pytest.mark.parametrize(
+    "configure_compilation",
+    [pytest.param("STOCK_TORCH_COMPILE", id="compiled")],
+    indirect=True,
+)
+@pytest.mark.parametrize(
+    "configure_device", [pytest.param("spyre", id="device_spyre")], indirect=True
+)
+def test_spyre_attn_one_chunk_batched_verify_off_stick_widths(
+    default_vllm_config,
+    speculative_decoding,
+    batched_decode_calls,
+    k,
+    num_seqs,
+    configure_compilation,
+    configure_device,
+):
+    """gpt-oss's windowed layers at verification widths that do not divide an int32 stick.
+
+    At k = 2 and 5 a row index padded to whole sticks and sliced after the gather gave outputs off
+    by as much as their own size.
+    """
+    speculative_decoding(k)
+    _run_spyre_attn_test(
+        # The verification rows' windows touch 3 pages.
+        seq_lens=[(1 + k, 388)] * num_seqs,
+        block_size=128,
+        sliding_window=128,
+        configure_compilation=configure_compilation,
+        configure_device=configure_device,
+        use_sinks=True,
+        num_query_heads=64,
+        num_kv_heads=8,
+        head_size=64,
+        # Measured within 0.008 of the reference.
+        tolerance=(0.05, 0.05),
     )
     assert batched_decode_calls, "the batch fell back to the per-seq loop"
 
@@ -3635,10 +3679,10 @@ def test_batched_verify_matches_fp32_reference(
     assert (md.slot_onehot_cpu is not None) == shared
     out_seqs = md.shared_slot_seqs if shared else md.padded_num_seqs
     assert md.mask_by_chunk_cpu.shape[2:4] == (1, k + 1)
-    # The gather index fills whole int32 sticks; the kernel drops the padding rows.
+    # The gather index fills whole int32 sticks, with no padding rows to drop.
     gathered = md.padded_num_seqs * md.blocks_per_chunk * (k + 1)
     assert md.rep_row_ids_cpu.shape[0] % 32 == 0
-    assert 0 <= md.rep_row_ids_cpu.shape[0] - gathered < 32
+    assert md.rep_row_ids_cpu.shape[0] == gathered
 
     # Staging-shaped: wider than every gathered row, as the impl's buffer is.
     staging = torch.zeros(512, num_heads, head_size)

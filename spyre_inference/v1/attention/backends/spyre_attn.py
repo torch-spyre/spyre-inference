@@ -84,6 +84,9 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
+# Attention types with no KV cache, served by the encoder path.
+ENCODER_ATTN_TYPES = (AttentionType.ENCODER, AttentionType.ENCODER_ONLY)
+
 # When set, wraps forward(), _online_softmax_attention() and the batched
 # decode K/V/mask gather blocks in torch.profiler.record_function spans for
 # kineto trace capture. Off by default: the spans are not free, so a profiled
@@ -593,8 +596,7 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
         self._mixed_windows = windows if len(windows) > 1 else None
         # No KV cache, so build() skips every block-, page- and tile-shaped field.
         self._encoder_only = bool(own_layers) and all(
-            layer.attn_type in (AttentionType.ENCODER_ONLY, AttentionType.ENCODER)
-            for layer in own_layers
+            layer.attn_type in ENCODER_ATTN_TYPES for layer in own_layers
         )
         # Real requests satisfy query_len == seq_len <= max_model_len; build()
         # clamps to this when a pooling model's dummy warmup batch does not.

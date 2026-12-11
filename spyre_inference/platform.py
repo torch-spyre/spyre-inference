@@ -621,11 +621,11 @@ class TorchSpyrePlatform(CpuPlatform):
         # Encoder (pooling) layers have no KV cache and run bidirectional SDPA;
         # decoders use the paged backend. vLLM passes attn_type via the selector
         # config, so the choice lives here rather than as a branch in the impl.
-        from vllm.v1.attention.backend import AttentionType
+        from spyre_inference.v1.attention.backends.spyre_attn import ENCODER_ATTN_TYPES
 
         attn_selector_config = kwargs.get("attn_selector_config") or (args[0] if args else None)
         attn_type = getattr(attn_selector_config, "attn_type", None)
-        if attn_type in (AttentionType.ENCODER, AttentionType.ENCODER_ONLY):
+        if attn_type in ENCODER_ATTN_TYPES:
             # Specific Spyre attention for encoder models.
             backend_path = (
                 "spyre_inference.v1.attention.backends.spyre_encoder_attn."

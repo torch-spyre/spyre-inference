@@ -39,7 +39,7 @@ if TYPE_CHECKING:
     SPYRE_ATTN_SHARED_SLOT_MAX_CHUNKS: int = 32
     SPYRE_BLOCKED_TRANSPOSE: bool = True
     SPYRE_KERNEL_CACHE: bool = False
-    SPYRE_LOGITS_CPU_GATHER: bool = False
+    SPYRE_LOGITS_CPU_GATHER_MIN_ROWS: int = 8
     SPYRE_MAX_NUM_PARTIAL_PREFILLS: int = 1
     SPYRE_MOE_GATHERED_MAX_TOKENS: int = 8
     SPYRE_MOE_CHUNKS: int | None = None
@@ -111,10 +111,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # disk. Off by default. TORCHINDUCTOR_FORCE_DISABLE_CACHES=1 disables the cache
     # even when this flag is enabled.
     "SPYRE_KERNEL_CACHE": lambda: os.getenv("SPYRE_KERNEL_CACHE", "0") == "1",
-    # When "1", each TP rank copies only its vocab shard of the logits to the host and the
-    # shards are gathered on the CPU. Needs OMP_WAIT_POLICY=PASSIVE (spinning OpenMP
-    # threads otherwise slow the next step).
-    "SPYRE_LOGITS_CPU_GATHER": lambda: os.getenv("SPYRE_LOGITS_CPU_GATHER", "0") == "1",
+    # From this many padded logits rows on, gather the TP vocab shards on the CPU ("1" always,
+    # "0" never). Needs OMP_WAIT_POLICY=PASSIVE, the default with SPYRE_UPDATE_THREAD_CONFIG=1.
+    "SPYRE_LOGITS_CPU_GATHER_MIN_ROWS": lambda: int(
+        os.getenv("SPYRE_LOGITS_CPU_GATHER_MIN_ROWS", "8")
+    ),
     # Maximum number of sequences allowed to prefill in the same batch. "1" (default)
     # serialises prefills, so a batch spends the whole token budget on one prompt
     # instead of topping itself up with a short chunk of the next. Any non-positive

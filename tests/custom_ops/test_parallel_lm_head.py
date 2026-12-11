@@ -624,6 +624,26 @@ def test_cpu_all_gather_logits_concatenates_the_vocab_shards_in_rank_order():
     mp.spawn(_cpu_gather_worker, args=(world_size, port, shards), nprocs=world_size)
 
 
+@pytest.mark.parallel_lm_head
+@pytest.mark.parametrize(
+    "min_rows, rows, path",
+    [("8", 4, "device"), ("8", 8, "cpu"), ("8", 32, "cpu"), ("1", 1, "cpu"), ("0", 32, "device")],
+)
+def test_gather_logits_picks_the_cpu_gather_from_min_rows(monkeypatch, min_rows, rows, path):
+    from spyre_inference.custom_ops import logits_processor
+    from spyre_inference.custom_ops.logits_processor import SpyreLogitsProcessor
+
+    monkeypatch.setenv("SPYRE_LOGITS_CPU_GATHER_MIN_ROWS", min_rows)
+    monkeypatch.setattr(logits_processor, "convert", lambda t, device: t)
+    monkeypatch.setattr(
+        SpyreLogitsProcessor, "_cpu_all_gather_logits", staticmethod(lambda t: "cpu")
+    )
+    monkeypatch.setattr(SpyreLogitsProcessor, "_all_gather_logits", lambda self, t: "device")
+
+    proc = SpyreLogitsProcessor.__new__(SpyreLogitsProcessor)
+    assert proc._gather_logits(torch.zeros(rows, 4)) == path
+
+
 @pytest.fixture
 def spyre_or_cpu_device():
     """Use Spyre if available, otherwise CPU."""

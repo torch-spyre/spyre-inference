@@ -83,6 +83,7 @@ def _device_layer(seed: int) -> tuple[SimpleNamespace, dict[str, torch.Tensor]]:
         spyre_moe_regions={},
         top_k=TOP_K,
         spyre_moe_chunks=chunks,
+        spyre_moe_biases=None,
     )
     layer.spyre_moe_chunk_scale, layer.spyre_moe_chunk_offsets = _chunk_entry_constants(chunks)
     return layer, {"gate": gate, "up": up, "down": down}

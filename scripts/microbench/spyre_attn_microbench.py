@@ -52,10 +52,6 @@ for _i, _a in enumerate(sys.argv[1:]):
 
 os.environ["SPYRE_ATTN_PROFILING"] = "1" if TIMING == "profiler" else "0"
 os.environ.setdefault("VLLM_PLUGINS", "spyre_inference")
-# Assigned, not setdefault: an inherited SPYRE_NUM_CPUS or OMP_NUM_THREADS from the shell
-# would otherwise decide the thread count and the report would record a value that did
-# not apply.
-os.environ["SPYRE_NUM_CPUS"] = _THREADS
 for _k, _v in (
     ("RANK", "0"),
     ("LOCAL_RANK", "0"),
@@ -65,6 +61,8 @@ for _k, _v in (
     ("MASTER_PORT", "29500"),
 ):
     os.environ.setdefault(_k, _v)
+# Assigned, not setdefault, so the report records the count that applied. SPYRE_NUM_CPUS
+# stays inherited: it sizes torch-spyre's CP-SAT worker pool, and 1 worker plans slower kernels.
 for _k in (
     "OMP_NUM_THREADS",
     "OPENBLAS_NUM_THREADS",
@@ -750,6 +748,8 @@ def expected_kernels(row, span):
 
 def run_config(entry, variant, cfg, records, csv_path, block_size=None):
     """Build, gate for correctness, and measure one (shape, variant) pair."""
+    from torch_spyre._inductor.config import get_cpu_count
+
     meta = VARIANT_REGISTRY[variant]
     num_q, num_kv = cfg["num_query_heads"], cfg["num_kv_heads"]
     head_size = cfg["head_size"]
@@ -787,6 +787,7 @@ def run_config(entry, variant, cfg, records, csv_path, block_size=None):
         "variant": variant,
         "benchmark_mode": TIMING,
         "threads": _THREADS,
+        "compile_cpus": get_cpu_count(),
         "span": span,
         "model": cfg.get("model", ""),
         "ms": float("nan"),
@@ -1134,9 +1135,10 @@ def main():
     ap.add_argument(
         "--threads",
         default=None,
-        help="CPU thread count. Defaults to 1 under --timing profiler (device time is "
+        help="Host thread count. Defaults to 1 under --timing profiler (device time is "
         "thread-insensitive, so fewer threads means less host jitter) and 8 under wall, "
-        "where host work is inside the measured interval.",
+        "where host work is inside the measured interval. The compile's CP-SAT solver "
+        "keeps the process CPU budget, as in serving.",
     )
     ap.add_argument("--output-dir", default="./microbench_results")
     ap.add_argument("--variants", nargs="+", default=None)

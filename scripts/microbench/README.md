@@ -32,6 +32,8 @@ profiler-only columns (`device_time_memory_us`, `memory_share_pct`,
 `--threads` defaults to 1 under profiler (device time is thread-insensitive, so
 fewer threads means less host jitter) and 8 under wall, where host work is inside
 the measured interval; the applied value is recorded in the `threads` column.
+`SPYRE_NUM_CPUS` stays inherited, so the CP-SAT layout solver plans with the same
+CPU budget as serving; its worker count is recorded in `compile_cpus`.
 
 `granite33_8b_e2e_ref.json` reproduces the shapes of one specific end-to-end run,
 as a reference point for checking the harness against it. It declares the shapes

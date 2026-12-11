@@ -177,7 +177,7 @@ def test_wall_timing_disables_spans_and_overrides_inherited_threads(probe):
         "timing": "wall",
         "threads": "4",
         "profiling": "0",
-        "spyre_num_cpus": "4",
+        "spyre_num_cpus": "32",
         "omp": "4",
         "numexpr": "4",
     }

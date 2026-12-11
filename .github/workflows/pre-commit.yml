@@ -76,5 +76,5 @@ jobs:
       run: |
         uv run --no-project \
           --with pytest --with lxml --with clickhouse-connect --with requests --with pyyaml \
-          --with "git+https://github.com/torch-spyre/torch-spyre@main#subdirectory=extensions/clickhouse-ingest" \
+          --with "git+https://github.com/torch-spyre/torch-spyre@910f2c028ed5fce9a0b0f3f45469524dc3c7b0cf#subdirectory=extensions/clickhouse-ingest" \
           pytest .github/scripts -q -p no:cacheprovider -o addopts=""

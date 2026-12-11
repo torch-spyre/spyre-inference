@@ -478,6 +478,8 @@ class TorchSpyrePlatform(CpuPlatform):
             elif vllm_config.compilation_config.compile_sizes is not None:
                 compile_sizes = vllm_config.compilation_config.compile_sizes
             else:
+                from vllm.v1.attention.backend import max_decode_query_len
+
                 # Decode packs one token per running sequence; prefill lands on
                 # the largest bucket. Denser sizes only cost warmup time. The budget
                 # is the user's only if it still equals what they passed: a config
@@ -498,14 +500,19 @@ class TorchSpyrePlatform(CpuPlatform):
                         max_capture_size,
                     )
                 num_seqs = min(vllm_config.scheduler_config.max_num_seqs, max_capture_size)
-                sizes = {max_capture_size, num_seqs}
+                seq_ladder = {num_seqs}
+                size = 1
+                while size < num_seqs:
+                    seq_ladder.add(size)
+                    size *= 2
+                sizes = {max_capture_size, *seq_ladder}
                 # Short prefills keep a default-size bucket instead of padding up.
                 if max_capture_size > prefill:
                     sizes.add(prefill)
-                size = 1
-                while size < num_seqs:
-                    sizes.add(size)
-                    size *= 2
+                # A verification step packs up to 1 + k tokens per sequence; without these
+                # it pads up to the prefill bucket. A no-op without speculative decoding.
+                verify_len = max_decode_query_len(vllm_config)
+                sizes |= {min(n * verify_len, max_capture_size) for n in seq_ladder}
                 compile_sizes = sorted(sizes)
                 vllm_config.compilation_config.compile_sizes = compile_sizes
 
@@ -845,9 +852,14 @@ class TorchSpyrePlatform(CpuPlatform):
         than at their first, silently wrong, use."""
         parallel_config = vllm_config.parallel_config
         unsupported = {
-            "speculative decoding other than DFlash/XPress": (
+            "speculative decoding other than DFlash/XPress and suffix": (
                 vllm_config.speculative_config is not None
                 and not vllm_config.speculative_config.use_dflash()
+                and vllm_config.speculative_config.method != "suffix"
+            ),
+            # The suffix speculator's acceptance-statistics kernel has no host implementation.
+            "adaptive draft verification": bool(
+                getattr(vllm_config.speculative_config, "enable_adaptive_verification", False)
             ),
             # compute_logits_local bypasses the wrapper's H2D copy of the sampled rows.
             "batch-sharded sampling": bool(parallel_config.enable_batch_sharded_sampling),

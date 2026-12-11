@@ -343,13 +343,15 @@ def kernel_heuristics(kernel: object) -> dict[str, Callable[[dict[str, Any]], An
     """``@triton.heuristics`` values; vLLM's placeholder decorator drops them, so they come
     from the source."""
     heuristics: dict[str, Callable[[dict[str, Any]], Any]] = {}
+    found = False
     fn = kernel
     while hasattr(fn, "fn"):
         values = getattr(fn, "values", None)
         if isinstance(values, dict):
+            found = True
             heuristics.update(values)
         fn = fn.fn  # ty: ignore[possibly-missing-attribute]
-    if heuristics or not inspect.isfunction(fn):
+    if found or not inspect.isfunction(fn):
         return heuristics
     tree = ast.parse(textwrap.dedent(inspect.getsource(fn)))
     for decorator in tree.body[0].decorator_list:  # ty: ignore[possibly-missing-attribute]

@@ -16,6 +16,7 @@
 enforces the full list, and unsupported features fail loudly."""
 
 import re
+import types
 
 import pytest
 import torch
@@ -117,6 +118,11 @@ def test_heuristics_in_a_form_the_source_read_misses_fail_at_bind_time() -> None
     assert kernels.kernel_heuristics(_placeholder_kernel_keyword_heuristics)["BLOCK_SIZE"]({}) == 64
     with pytest.raises(RuntimeError, match="can't read its @heuristics values"):
         kernels.kernel_heuristics(_placeholder_kernel_unreadable_heuristics)
+
+
+def test_an_empty_real_heuristics_decorator_skips_the_source_read() -> None:
+    real = types.SimpleNamespace(values={}, fn=_placeholder_kernel_unreadable_heuristics)
+    assert kernels.kernel_heuristics(real) == {}
 
 
 def test_heuristics_are_recovered_under_the_triton_placeholder() -> None:

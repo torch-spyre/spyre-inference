@@ -24,7 +24,7 @@ Usage: $0 [options]
   -h, --help          show this message
 
 Environment:
-  ARTIFACTORY_TOKEN                            required
+  ARTIFACTORY_TOKEN                            required to download (not when --prefix already matches)
   ARTIFACTORY_BASE_URL | ARTIFACTORY_URL       required
   ARTIFACTORY_RPM_PATH | ARTIFACTORY_RPM_REPO  required
   SPYRE_LIBS                                   default for --prefix

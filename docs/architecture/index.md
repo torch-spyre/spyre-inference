@@ -52,12 +52,13 @@ run upstream in the compiled graph). Most replacements are pure class swaps that
 when the ops package is imported. `register_all()` additionally registers the `spyre_convert`
 custom op — the `convert` helper keeps device transfers invisible to `torch.compile`.
 RoPE registers no op — its rotation-cache gather and rotation (2×2, or split-free for a
-sub-stick half) run directly in the compiled graph (see below).
+sub-stick half or a partial rotary) run directly in the compiled graph (see below).
 
 | vLLM Layer | Spyre Replacement | Device | Notes |
 |---|---|---|---|
-| `GemmaRMSNorm` | `SpyreGemmaRMSNorm` | Spyre | A `maybe_compile(force=True)` `forward_native`, so the fp32 promotion is kept. Plain `RMSNorm` needs no replacement — upstream's fp32 `forward_native` lowers eagerly — but Gemma's trailing fp32 `weight` multiply does not: a STANDARD `[hidden]` operand that torch-spyre can neither broadcast against a staggered-EA activation nor de-stagger, so the kernel has to be compiled even under `enforce_eager`. |
-| `RotaryEmbedding`, `Llama3RotaryEmbedding`, `YaRNScalingRotaryEmbedding`, `Gemma4RotaryEmbedding` | `SpyreRotaryEmbedding`, `SpyreLlama3RotaryEmbedding`, `SpyreYaRNScalingRotaryEmbedding`, `SpyreGemma4RotaryEmbedding` | Spyre | Fully on-device, no opaque op. A `[max_pos, 2, 2, rotary_dim//2]` rotation cache is built from `cos_sin_cache`, flattened to 2-D with the position axis outermost, and **primed on-device in `_apply` before `torch.compile`**; `forward_oot` then gathers this pass's per-token slice with `index_select` and applies the 2×2 rotation-matrix formulation (`_rotate_neox_2x2`) — both traced directly into the enclosing block graph. Priming before compile is the requirement: building the cache lazily inside the traced forward segfaults libsenlib during warmup, whereas a cache already materialized on-device indexes cleanly. Only neox-style full rotary is supported — other configs raise `NotImplementedError` at construction. The 2×2 form views a head as two halves, so it needs a stick-aligned `rotary_dim//2`. A head whose half is sub-stick (`head_size=64`) takes `_rotate_neox_split_free` instead: `x * cos + rotate_half(x) * sin`, with `rotate_half` as a matmul by a fixed signed permutation, so every view is a whole head. Its cache is `[max_pos, 2 * head_size]`, laid out `[cos \| cos \| sin \| sin]`. Head-dim padding then only has to make a head stick-aligned, so the native path pads to the next 64-multiple |
+| `RMSNorm` | `SpyreRMSNorm` | Spyre | Upstream's fp32 `forward_native`, unless the model file builds its norms inside `rms_norms_in_activation_dtype()` (Gemma-4's does). Those run `F.rms_norm`, which torch-spyre decomposes in the activation dtype: six ops (five without a weight) where `forward_native` takes eight. DLFloat16's range (~8.6e9) keeps `x * x` finite, but the reduction accumulates in 16 bits, which costs some models accuracy (Gemma-3-1b), so a model opts in once it has been measured against an fp32 reference. A variance over a channel prefix (`var_hidden_size`) keeps upstream's op. |
+| `GemmaRMSNorm` | `SpyreGemmaRMSNorm` | Spyre | A `maybe_compile(force=True)` `forward_native`, so the fp32 promotion is kept. Plain `RMSNorm`'s `forward_native` lowers eagerly, but Gemma's trailing fp32 `weight` multiply does not: a STANDARD `[hidden]` operand that torch-spyre can neither broadcast against a staggered-EA activation nor de-stagger, so the kernel has to be compiled even under `enforce_eager`. Built inside `rms_norms_in_activation_dtype()`, it runs the same `F.rms_norm` as `SpyreRMSNorm` instead, with Gemma's `1 + w` folded into an fp16 buffer in `process_weights_after_loading` (vLLM runs it after every load and reload); no in-tree model opts a GemmaRMSNorm in yet. |
+| `RotaryEmbedding`, `Llama3RotaryEmbedding`, `YaRNScalingRotaryEmbedding`, `Gemma4RotaryEmbedding`, `MRotaryEmbedding` | `SpyreRotaryEmbedding`, `SpyreLlama3RotaryEmbedding`, `SpyreYaRNScalingRotaryEmbedding`, `SpyreGemma4RotaryEmbedding`, `SpyreMRotaryEmbedding` | Spyre | Fully on-device, no opaque op. A `[max_pos, 2, 2, rotary_dim//2]` rotation cache is built from `cos_sin_cache`, flattened to 2-D with the position axis outermost, and **primed on-device in `_apply` before `torch.compile`**; `forward_oot` then gathers this pass's per-token slice with `index_select` and applies the 2×2 rotation-matrix formulation (`_rotate_neox_2x2`) — both traced directly into the enclosing block graph. Priming before compile is the requirement: building the cache lazily inside the traced forward segfaults libsenlib during warmup, whereas a cache already materialized on-device indexes cleanly. Only neox-style rotary is supported — interleaved (GPT-J style) configs raise `NotImplementedError` at construction. The 2×2 form views a head as two halves, so it needs a stick-aligned `rotary_dim//2`. A head whose half is sub-stick (`head_size=64`) takes `_rotate_neox_split_free` instead: `x * cos + rotate_half(x) * sin`, with `rotate_half` as a matmul by a fixed signed permutation, so every view is a whole head. Its cache is `[max_pos, 2 * head_size]`, laid out `[cos \| cos \| sin \| sin]`. A partial rotary (`rotary_dim < head_size`: GLM-4.x, MiniMax-M3, Qwen3-Next) takes the same split-free form over whole heads: `rotate_half` acts on the first `rotary_dim` dims only, and the cache holds cos 1 and sin 0 past them, so the remaining dims pass through unchanged. M-RoPE (`SpyreMRotaryEmbedding`, Qwen2-VL to Qwen4) gathers the same cache once per row of its `[3, T]` T/H/W positions and keeps, per frequency, the axis its `mrope_section` assigns (chunked or interleaved), through constant 0/1 column masks; 1-D (text-only) positions take the plain path. The model wrapper uploads `[3, T]` positions rows-outermost (`mrope_positions_to_spyre`): under the default tiling a compiled gather by one row reads wrong indices once `T` fills whole sticks. The Spyre model state hands upstream's `get_rope_state` the bare model, whose `SupportsMRoPE` check the wrapper cannot satisfy. Head-dim padding then only has to make a head stick-aligned, so the native path pads to the next 64-multiple |
 | `VocabParallelEmbedding` | `SpyreVocabParallelEmbedding` | Spyre (TP tables built on CPU at load) | The weight moves to Spyre with the model and the embedding gather runs on-device (`aten.embedding` now has a Spyre kernel, torch-spyre#420). TP=1 gathers directly. When TP>1, the per-vocab reindex/keep tables are built once on CPU at load and registered as device buffers; `forward` derives `masked_input`/`keep` from them on-device (`index_select`/`F.embedding`), applies the keep mask, and `all_reduce`s — no per-step CPU round-trip |
 | `ColumnParallelLinear`, `MergedColumnParallelLinear`, `QKVParallelLinear`, `RowParallelLinear`, `ReplicatedLinear` | `SpyreColumnParallelLinear`, `SpyreMergedColumnParallelLinear`, `SpyreQKVParallelLinear`, `SpyreRowParallelLinear`, `SpyreReplicatedLinear` | Spyre | All five swap in `SpyreUnquantizedLinearMethod` (the transposed-weight fast path below). `SpyreQKVParallelLinear` additionally asserts `gather_output=False`; `SpyreRowParallelLinear` (`o_proj`, `down_proj`) inherits upstream's `all_reduce` when `reduce_results=True` under TP>1 |
 | `SiluAndMul` | — (not replaced) | Spyre | No OOT class: vLLM's own `SiluAndMul` is traced into the compiled graph, so `silu(gate)·up` runs on Spyre and slices the fused `[..., 2*d]` on-device. The Spyre-specific piece is `mlp_pad.py`, which zero-pads `intermediate_size` to the 64-element stick at load time so that slice lands at a lowerable offset (inert since `silu(0) = 0`) |
@@ -124,7 +125,7 @@ state. Prefer a documented upstream extension point where one exists: `CustomOp.
 `PluggableLayer.register_oot` for a layer, and — for a MoE — the quant-method seam the
 unquantized oracle leaves open for an out-of-tree platform.
 
-Three adaptations worth knowing:
+Adaptations worth knowing:
 
 - **BERT / RoBERTa** (`models/_token_type.py`) carry `token_type_ids` in a side buffer
   owned by the embedding instead of vLLM's bit-pack into the high bits of `input_ids`,
@@ -183,6 +184,12 @@ Three adaptations worth knowing:
   attribute, so `models/gemma4_mm.py` re-registers it as a buffer that follows the model
   to the device; that runs even text-only, since the default load keeps the wrapper with
   every modality at 0.
+- **Qwen4** (`models/qwen4.py`, `Qwen4ExpForCausalLM` / `Qwen4ExpForConditionalGeneration`)
+  builds every QSA layer as `SpyreQsaAttention` (see
+  [Indexed attention](#indexed-attention)). Upstream constructs `Qwen4ExpQSAAttention`
+  inline, and its BF16 check fails on Spyre before there is an instance to retype, so the
+  model's constructor swaps that name in upstream's module for the duration of its own
+  `__init__` (`spyre_qsa_layers`).
 
 ### MoE expert weights
 
@@ -641,6 +648,41 @@ a mask per ragged group); and SDPA's
 decomposition does `amax` then `exp(scores - max)`, which NaNs a fully masked row — hence
 the `finfo.min / 2` mask fill and the single attendable key a batch-pad lane gets.
 
+### Indexed attention
+
+A sparse attention whose indexer keeps a top-k of the cached tokens per query runs as the
+dense paged walk under an additive mask ("masked MHA"): no page is skipped, but the
+head-major kernels, buckets and recorder serve it unchanged
+(`v1/attention/indexed.py`).
+
+- The block graph writes the indexer's per-token inputs to constant-shaped
+  `IndexStaging` buffers; `attn_layer` hands them to the opaque attention as
+  `extra_inputs` (op `spyre_attention_with_extra_inputs`), which orders those writes
+  before the read. A per-token row to store beside the KV pages goes in as `extra_kv`,
+  written at the slot itself (`SlotMapping.rows`, published for an impl that sets
+  `uses_slot_rows`).
+- `SpyreIndexedAttentionImpl` builds each sequence's mask stack (`index_mask`) in
+  `_run_page_attn`. A walk no longer than `dense_up_to` tokens keeps every token and skips
+  it; batched decode, which builds its mask on the host, runs only while every decode is
+  that short. Warmup traces the mask kernel too.
+- `ops/topk_threshold.py` finds the k-th score per query row by bisection: `torch.topk`
+  takes k <= 128 on Spyre (torch-spyre#5854). Every reduction over the walk is a
+  `for_each_tile` loop, so a declared page count serves every walk length. The count is
+  carried in fp16 as a multiple of 512 plus a remainder: the device's DLFloat16 holds
+  integers exactly only up to 1024, and an fp32 carry sums wrongly.
+
+Qwen4's QSA (`v1/attention/qsa.py`, `ops/qsa_mask.py`) is Qwen3-Next's gated GQA plus an
+indexer that keeps the 512 best groups of 4 tokens and the open group's visible tokens.
+`SpyreQsaAttention` keeps upstream's weight names. Each token's raw 128-wide index key goes
+to a per-layer sidecar `[num_pages, block_size, 128]` addressed by the main attention's
+block table; the impl allocates it beside its pages (`allocate_extra_pages`) and the
+worker budgets it (`extra_page_bytes`). The mask kernel pools a page's keys with a matmul,
+RMS-norms them, ropes them at each group's first position and scores them against the
+staged index queries. Up to 2051 tokens QSA is exactly dense attention. Its q/k and
+indexer norms run in the activation dtype (`rms_norms_in_activation_dtype`): through the
+fp32 IR op, a per-head norm's output reaches the RoPE after it wrong. Text only: a group
+is roped at its first token's index, which M-RoPE positions equal without images.
+
 ## Encoder / embedding models: compile shape axes
 
 The body always runs at `R` rows. Attention adds one rectangle per declared length on the
@@ -772,13 +814,14 @@ platform widens `head_dim` to the next 128-multiple, not the native path's 64-mu
 weight passes in `head_pad.py` are shared with the native path and pad Q/K interleaved, so
 this backend only has to rebuild the rotation cache at the pre-pad frequencies.
 
-`RMSNorm` and `GemmaRMSNorm` both run upstream `forward_native`, compiled as their own
-graph wherever no block graph encloses them, which is the final norm after the last
-block; eagerly that norm launches one Spyre program per op. `GemmaRMSNorm` also compiles
-under `--enforce-eager`, because its trailing fp32 `weight` multiply hits a torch-spyre
-gap eagerly: a STANDARD `[hidden]` operand that can neither broadcast against nor
-de-stagger the staggered-EA activation. Because the fusers key on class names, the OOT
-registry covers the fused norms (`SpyreTPAwareRMSNorm`, `SpyreTPAwareGemmaRMSNorm`) too.
+`RMSNorm` and `GemmaRMSNorm` run upstream `forward_native`, or `F.rms_norm` in the
+activation dtype where the model file opts in, compiled as their own graph wherever no
+block graph encloses them, which is the final norm after the last block; eagerly that norm
+launches one Spyre program per op. `GemmaRMSNorm` also compiles under `--enforce-eager`,
+because its trailing fp32 `weight` multiply hits a torch-spyre gap eagerly: a STANDARD
+`[hidden]` operand that can neither broadcast against nor de-stagger the staggered-EA
+activation. Because the fusers key on class names, the OOT registry covers the fused norms
+(`SpyreTPAwareRMSNorm`, `SpyreTPAwareGemmaRMSNorm`) too.
 
 ## Distributed (TP)
 

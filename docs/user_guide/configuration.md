@@ -205,12 +205,16 @@ llm = LLM(
 `1` and `8` cover decode steps (one token per running sequence, up to 8); `512` is the
 prefill bucket.
 
-The default prefill bucket is 512 tokens, but larger ones compile. For prompts of many
-thousands of tokens, a 1024-token prefill chunk shortens time to first token, on dense
-models such as granite-3.3-8b as well as on MoE models such as gemma-4, where each
-prefill step reads every expert's weights however many tokens it carries. Pass a larger
-`--max-num-batched-tokens` to get one; the default buckets then keep `512` too, so short
-prefills don't pad up to the larger one:
+A text-only decoder chunks prefills at 1024 tokens by default when its `--max-model-len` is
+above 512 and its widest attention layer is at most 4096 elements per card (`num_heads *
+head_size` after the tensor-parallel split, the range this was measured on); other models,
+multimodal ones included, keep 512. The larger chunk halves the prefill steps of a long
+prompt, and 1024 query rows is where prefill attention costs least per row: past it the
+cost per row rises several times. The default body buckets step by 512 up to the budget, so
+a shorter prefill pads to the next multiple of 512 rather than to the budget. Pass
+`--max-num-batched-tokens 512` for the shorter warmup. On MoE models such as gemma-4, where
+each prefill step reads every expert's weights however many tokens it carries, pass 1024
+explicitly:
 
 ```bash
 vllm serve google/gemma-4-26B-A4B -tp 4 --max-model-len 32768 \
@@ -218,8 +222,8 @@ vllm serve google/gemma-4-26B-A4B -tp 4 --max-model-len 32768 \
     --limit-mm-per-prompt '{"image": 0, "video": 0, "audio": 0}'
 ```
 
-Warmup takes longer, and for prompts under a few thousand tokens it gains little; decode
-can get slightly slower. At a long `--max-model-len`, a 2048-token bucket can push the
+Warmup takes longer, and with many concurrent short prompts decode can get slightly slower,
+since a step then carries more prefill tokens. At a long `--max-model-len`, a 2048-token bucket can push the
 largest attention variants past torch-spyre's 60 s backend compile limit at warmup, so
 they are left to compile on first use (torch-spyre#5250 makes that limit configurable).
 

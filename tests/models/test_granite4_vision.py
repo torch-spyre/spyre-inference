@@ -139,6 +139,76 @@ def test_every_projector_shares_one_compiled_graph():
     assert len(graphs) == 1
 
 
+def _chunking_model(chunk_tiles: int) -> SimpleNamespace:
+    """A stand-in for the model with just what ``vision_project`` reads: one deepstack projector
+    and the four spatial ones, over taps of ``[tiles, SIDE * SIDE, HIDDEN]``."""
+    from functools import partial
+
+    from spyre_inference.models.granite4_vision import (
+        SpyreGranite4VisionForConditionalGeneration as Spyre,
+    )
+
+    model = SimpleNamespace(
+        patches_per_token=4,
+        _query=QUERY,
+        _window=WINDOW,
+        _tile_patches=SIDE * SIDE,
+        _PROJECT_CHUNK_TILES=chunk_tiles,
+        _chunk_indices={},
+        layerwise_projectors=[_projector(None)],
+        spatial_projectors=[_projector(k) for k in range(4)],
+        _down_mean=_down_weights(None),
+        **{f"_down_offset{k}": _down_weights(k) for k in range(4)},
+    )
+    model._project = partial(Spyre._project, model)
+    model._take_tiles = Spyre._take_tiles
+    model._tile_index = partial(Spyre._tile_index, model)
+    return model
+
+
+def _taps(tiles: int) -> list[torch.Tensor]:
+    torch.manual_seed(2)
+    return [torch.randn(tiles, SIDE * SIDE, HIDDEN) for _ in range(2)]
+
+
+@pytest.mark.parametrize("tiles", [1, 2, 4, 8])
+def test_vision_project_chunks_match_one_call(tiles):
+    """Tiles are independent, so projecting them in chunks equals projecting them at once."""
+    from spyre_inference.models.granite4_vision import (
+        SpyreGranite4VisionForConditionalGeneration as Spyre,
+    )
+
+    taps = _taps(tiles)
+    with torch.no_grad():
+        whole = Spyre.vision_project(_chunking_model(tiles), None, taps)
+        chunked = Spyre.vision_project(_chunking_model(2), None, taps)
+    assert chunked.shape[0] == tiles * N * N * QUERY * QUERY
+    torch.testing.assert_close(chunked, whole, atol=1e-5, rtol=1e-5)
+
+
+def test_vision_project_compiles_projector_at_chunk_sizes_only():
+    """Across 1, 2, 4 and 8 tiles the compiled ``_project`` sees two shapes, one and
+    ``_PROJECT_CHUNK_TILES`` tiles, not one per bucket."""
+    from spyre_inference.models.granite4_vision import (
+        SpyreGranite4VisionForConditionalGeneration as Spyre,
+    )
+
+    graphs = []
+
+    def backend(gm, example_inputs):
+        graphs.append(gm)
+        return gm.forward
+
+    model = _chunking_model(2)
+    model._spyre_project = torch.compile(
+        model._project, backend=backend, fullgraph=True, dynamic=False
+    )
+    with torch.no_grad():
+        for tiles in (1, 2, 4, 8):
+            Spyre.vision_project(model, None, _taps(tiles))
+    assert len(graphs) == 2
+
+
 def test_init_fails_clearly_without_spatial_sampling():
     """Upstream leaves ``spatial_projectors`` None when spatial sampling is off; the encoder
     iterates it, so construction refuses instead of failing later with a TypeError."""
@@ -168,6 +238,7 @@ def test_compile_vision_graphs_leaves_vision_project_uncompiled(monkeypatch):
         vision_merge=lambda text, image, mask: text,
         vision_project=lambda x, taps: x,
         _project=lambda proj, tap, down: tap,
+        _take_tiles=lambda taps, index: taps,
         vision_blocks=lambda: nn.ModuleList([nn.Linear(1, 1)]),
     )
 
@@ -177,6 +248,7 @@ def test_compile_vision_graphs_leaves_vision_project_uncompiled(monkeypatch):
     assert sorted(labels) == [
         "Linear (vision block)",
         "SimpleNamespace._project",
+        "SimpleNamespace._take_tiles",
         "SimpleNamespace.vision_embed",
         "SimpleNamespace.vision_merge",
     ]

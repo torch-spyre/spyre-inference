@@ -67,7 +67,6 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-: "${ARTIFACTORY_TOKEN:?set ARTIFACTORY_TOKEN (the same secret populate-rpm-cache.yaml uses)}"
 BASE_URL="${ARTIFACTORY_BASE_URL:-${ARTIFACTORY_URL:-}}"
 RPM_PATH="${ARTIFACTORY_RPM_PATH:-${ARTIFACTORY_RPM_REPO:-}}"
 : "${BASE_URL:?set ARTIFACTORY_BASE_URL or ARTIFACTORY_URL}"
@@ -97,6 +96,8 @@ else
         echo "remove it yourself, or pass --prefix pointing somewhere else" >&2
         exit 1
     fi
+
+: "${ARTIFACTORY_TOKEN:?set ARTIFACTORY_TOKEN (the same secret populate-rpm-cache.yaml uses)}"
 
     # The lock names commits, not filenames: [overrides.<arch>] wildcards the
     # build number, so resolving needs the same Artifactory query CI uses.

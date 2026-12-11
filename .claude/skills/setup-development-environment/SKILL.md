@@ -15,12 +15,12 @@ Run everything from the repository root.
 bash scripts/install-pinned-rpms.sh
 ```
 
-It unpacks the locked set into `${SPYRE_LIBS:-~/spyre-libs}` without root and is a no-op when that tree already matches the lock. It needs `ARTIFACTORY_TOKEN`, `ARTIFACTORY_BASE_URL` (or `ARTIFACTORY_URL`) and `ARTIFACTORY_RPM_PATH` (or `ARTIFACTORY_RPM_REPO`). If they are unset, **stop and report that** to the user: do not fall back to a plain `uv sync`, it produces the broken build above.
+It unpacks the locked set into `${SPYRE_LIBS:-~/spyre-libs}` without root and is a no-op when that tree already matches the lock. It needs `ARTIFACTORY_BASE_URL` (or `ARTIFACTORY_URL`) and `ARTIFACTORY_RPM_PATH` (or `ARTIFACTORY_RPM_REPO`), plus `ARTIFACTORY_TOKEN` when it has to download. If it fails for want of one of them: when `env.sh` already exists, go on to step 2 and say in your report that the RPM set was not checked against the lock; otherwise **stop and report it** to the user. Never fall back to a plain `uv sync`: it produces the broken build above.
 
 ## 2. Check the environment
 
 ```bash
-source ~/spyre-libs/env.sh && uv run --no-sync python -c 'import torch, torch_spyre, spyre_inference; print(spyre_inference.__version__)'
+source "${SPYRE_LIBS:-$HOME/spyre-libs}/env.sh" && uv run --no-sync python -c 'import torch, torch_spyre, spyre_inference; print(spyre_inference.__version__)'
 ```
 
 If it prints a version, you are done. If it fails (no `.venv`, `No module named 'torch_spyre'`, `ImportError`, `undefined symbol`, `Failed to load the backend extension`), go to step 3.
@@ -35,18 +35,17 @@ bash scripts/install-pinned-rpms.sh --rebuild
 
 ## Every later command
 
-Each new shell must load the pinned libraries first, and that includes every separate tool call or sandbox command, since `source` does not carry over between them:
+Each new shell must load the pinned libraries before any `uv`, `python`, `pytest` or `vllm` command, and that includes every separate tool call or sandbox command, since `source` does not carry over between them. Use `--no-sync` so `uv run` keeps the build from step 3:
 
 ```bash
-source ~/spyre-libs/env.sh && uv run pytest ...
-source ~/spyre-libs/env.sh && uv run --no-sync vllm serve ...
+source "${SPYRE_LIBS:-$HOME/spyre-libs}/env.sh" && uv run --no-sync pytest ...
+source "${SPYRE_LIBS:-$HOME/spyre-libs}/env.sh" && uv run --no-sync vllm serve ...
 ```
 
 Never run `uv sync` or `uv run` without `env.sh` sourced: if uv rebuilds torch-spyre, it builds against the image's libraries again.
 
 ## Notes
 
-- `$SPYRE_LIBS` moves the install directory; use the same path in every `source`.
 - A checkout whose `spyre-rpms.lock` changed (after a pull, a rebase, or on another branch) needs steps 1–3 again.
 - A shared or cached `.venv` (`UV_PROJECT_ENVIRONMENT`) may have been built against another RPM set: step 2 catches it.
 - On a host with no Spyre runtime at all, report it rather than working around it; tests that need the card skip themselves there.

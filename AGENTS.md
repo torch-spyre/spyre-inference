@@ -21,16 +21,17 @@
 
 ## Development Commands
 
-**Before running any code, tests, benchmarks, `uv sync` or `uv run` in a checkout, worktree or sandbox, set up the environment with the `setup-development-environment` skill** (`.claude/skills/setup-development-environment/SKILL.md`; follow it by hand if your tool has no skills). A plain `uv sync` exits 0 but builds torch-spyre against the image's Spyre RPMs instead of `spyre-rpms.lock`, and `import torch` then fails with `undefined symbol`. Every later shell command must start with `source ~/spyre-libs/env.sh &&`.
+**Before running any code, tests, benchmarks, `uv sync` or `uv run` in a checkout, worktree or sandbox, set up the environment with the `setup-development-environment` skill** (`.claude/skills/setup-development-environment/SKILL.md`; follow it by hand if your tool has no skills). A plain `uv sync` builds torch-spyre against the image's Spyre RPMs instead of `spyre-rpms.lock`: it fails to build, or `import torch` fails with `undefined symbol`. Every later `uv`, `python` or `pytest` command must start with `source "${SPYRE_LIBS:-$HOME/spyre-libs}/env.sh" &&`, as below.
 
 ```bash
-uv sync --group dev            # dev install with test deps
+source "${SPYRE_LIBS:-$HOME/spyre-libs}/env.sh"   # first, in every shell
+uv sync --frozen --group dev   # dev install with test deps
 uv run pytest                  # local tests only
 uv run pytest -m upstream      # upstream vLLM compat tests (cached in ~/.cache/vllm-upstream-tests)
 uv run pytest --upstream       # local + upstream
-uv sync --group dev --group triton-cpu        # x86 only: add triton-cpu, the MRV2 parity reference
+uv sync --frozen --group dev --group triton-cpu  # x86 only: add triton-cpu, the MRV2 parity reference
 uv run --group triton-cpu pytest -m triton_cpu  # MRV2 host kernels vs triton-cpu (opt-in, like upstream)
-uv sync --group dev                             # drop triton again before the rest of the suite
+uv sync --frozen --group dev                     # drop triton again before the rest of the suite
 bash format.sh                 # format (prek via uvx)
 uv run ty                      # type check
 ```

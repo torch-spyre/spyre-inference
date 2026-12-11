@@ -36,7 +36,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from vllm.model_executor.models import pixtral
-from vllm.model_executor.models.utils import maybe_prefix
+from vllm.model_executor.models.utils import WeightsMapper, maybe_prefix
 from vllm.model_executor.models.vision import is_vit_use_data_parallel
 
 from spyre_inference.custom_ops.utils import convert
@@ -146,6 +146,20 @@ def offset_major_merge_weight(weight: torch.Tensor, merge: int) -> torch.Tensor:
     return weight.reshape(out_dim, in_dim // merge**2, merge**2).permute(2, 1, 0).contiguous()
 
 
+def unpermute_hf_vision_rope(weights, args: pixtral.VisionEncoderArgs):
+    """Undo HF's rotate-half q/k row permute: this tower rotates interleaved pairs, like wq/wk.
+    Goes with ``load_weights`` once vllm#71488 is pinned (see its TODO)."""
+    head_dim = args.hidden_size // args.num_attention_heads
+    for name, w in weights:
+        hf_tower = name.removeprefix("model.").startswith("vision_tower.")
+        if hf_tower and name.endswith((".q_proj.weight", ".k_proj.weight")):
+            rows, cols = w.shape
+            if rows % head_dim:
+                raise ValueError(f"{name}: {rows} rows is not a multiple of head_dim {head_dim}")
+            w = w.view(rows // head_dim, 2, head_dim // 2, cols).transpose(1, 2).reshape(rows, cols)
+        yield name, w
+
+
 def _images(mm_kwargs: dict[str, Any]) -> list[torch.Tensor]:
     """The ``[C, H, W]`` images in ``mm_kwargs``, whether batched in one tensor or a list."""
     images = mm_kwargs.get("images")
@@ -197,6 +211,52 @@ class SpyrePixtralForConditionalGeneration(
                 prefix=maybe_prefix(prefix, f"vision_encoder.transformer.layers.{i}"),
                 disable_tp=is_vit_use_data_parallel(),
             )
+
+    # Upstream's mapper misses HF keys without a `model.` root, as Ministral-3 ships them, and
+    # sends the projector's norm and patch merger to the adapter. Ours run first.
+    hf_to_vllm_mapper = (
+        WeightsMapper(
+            orig_to_new_prefix={
+                root + hf: new
+                for root in ("model.", "")
+                for hf, new in {
+                    "vision_tower.": "vision_encoder.",
+                    "multi_modal_projector.patch_merger.": "patch_merger.",
+                    "multi_modal_projector.norm.": "pre_mm_projector_norm.",
+                    "multi_modal_projector.": "vision_language_adapter.",
+                }.items()
+            }
+        )
+        | pixtral.PixtralForConditionalGeneration.hf_to_vllm_mapper
+    )
+
+    def load_weights(self, weights) -> set[str]:
+        # TODO(vllm#71488): once pinned, return super().load_weights(weights) unmapped and drop
+        # the rest: it un-permutes q_proj/k_proj, which our mapper also names consolidated wq/wk.
+        # Upstream skips vision keys it can't place and returns no loaded set, so the text keys
+        # go to the language model here for its set, and a NaN fill shows which vision/projector
+        # parameters no key reached.
+        towers = tuple(f"{n}." for n, _ in self.named_children() if n != "language_model")
+        vision = {name: p for name, p in self.named_parameters() if name.startswith(towers)}
+        for p in vision.values():
+            p.data.fill_(float("nan"))
+        vision_weights = []
+        # A placeholder tower's keys are read onto the card, where the un-permute can't compile.
+        has_tower = isinstance(self.vision_encoder, pixtral.VisionTransformer)
+        if has_tower:
+            weights = unpermute_hf_vision_rope(weights, self.vision_args)
+
+        def text_weights():
+            for name, w in self.hf_to_vllm_mapper.apply(weights):
+                if not name.startswith(towers):
+                    yield name.removeprefix("language_model."), w
+                elif has_tower:
+                    vision_weights.append((name, w))
+
+        names = self.language_model.load_weights(text_weights())  # ty: ignore[call-non-callable]
+        loaded = {f"language_model.{n}" for n in names}
+        super().load_weights(vision_weights)
+        return loaded | {name for name, p in vision.items() if not p.isnan().any()}
 
     def process_weights_after_loading(self) -> None:
         """Reshape the patch-conv and merging weights for the vision graphs, in place, as the

@@ -266,7 +266,7 @@ def _dflash_batch(g, num_reqs: int, chunked: bool):
     return batch, draft_buffers, state, args
 
 
-def _prepare_dflash(g, num_reqs: int, chunked: bool):
+def _prepare_dflash(g, num_reqs: int, chunked: bool, stride_blocks: int = 1):
     ds = _m("spec_decode.dflash.speculator")
     batch, buffers, state, a = _dflash_batch(g, num_reqs, chunked)
 
@@ -290,6 +290,7 @@ def _prepare_dflash(g, num_reqs: int, chunked: bool):
             a["input_seeds"],
             a["block_table"],
             a["block_size"],
+            stride_blocks * a["block_size"],
             0,
             1,
             1,
@@ -312,3 +313,9 @@ def prepare_dflash_inputs(g):
 @case("gpu.spec_decode.dflash.speculator._prepare_dflash_inputs_kernel")
 def prepare_dflash_inputs_chunked_prefill(g):
     return _prepare_dflash(g, 3, chunked=True)
+
+
+@case("gpu.spec_decode.dflash.speculator._prepare_dflash_inputs_kernel")
+def prepare_dflash_inputs_kernel_block_stride(g):
+    """A packed KV cache strides blocks past their own tokens."""
+    return _prepare_dflash(g, 4, chunked=False, stride_blocks=2)

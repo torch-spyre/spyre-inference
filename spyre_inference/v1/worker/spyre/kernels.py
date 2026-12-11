@@ -129,6 +129,8 @@ UNSUPPORTED_KERNELS: dict[str, str] = {
     # A sharded draft logits cache (row_mapping set) only exists with batch sharding.
     "gpu.spec_decode.draft_logits._assign_rows_kernel": "batch-sharded sampling",
     "gpu.spec_decode.draft_logits._stale_drafts_kernel": "batch-sharded sampling",
+    # Launched only on CUDA; update_requests refuses CoW block copies anyway.
+    "utils._copy_runs_kernel": "prefix-cache copy-on-write block copies (#1240)",
     "gpu.sample.watermark._repeated_context_mask_kernel": (
         "watermarking on a device tensor (upstream runs host tensors in torch)"
     ),

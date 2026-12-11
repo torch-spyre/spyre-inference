@@ -75,6 +75,19 @@ RPM_PATH="${ARTIFACTORY_RPM_PATH:-${ARTIFACTORY_RPM_REPO:-}}"
 LOCATION="${BASE_URL%/}/artifactory/${RPM_PATH}"
 RESOLVER="${REPO_ROOT}/.github/scripts/resolve_rpms.py"
 
+# Refuse to attach the bearer token to anything but https: a fat-fingered http://
+# base URL would otherwise send the token in the clear. The --proto/--proto-redir
+# below is the second layer, covering a redirect the server returns at request time
+# rather than the base URL set here. Same guard as .github/scripts/download_rpms.sh
+# (#1663) and .github/scripts/fetch_bench_datasets.py (#1667).
+case "${LOCATION}" in
+    https:*) ;;
+    *)
+        echo "refusing to send ARTIFACTORY_TOKEN to a non-https ARTIFACTORY_BASE_URL: ${LOCATION}" >&2
+        exit 1
+        ;;
+esac
+
 ARCH="$(arch)"
 [[ "$ARCH" == "arm64" ]] && ARCH="x86_64"
 
@@ -113,8 +126,19 @@ else
             continue
         fi
         echo "download ${filename}"
-        curl -fsSL -H "Authorization: Bearer ${ARTIFACTORY_TOKEN}" \
-            -o "${CACHE}/${filename}.part" "${LOCATION}/${relpath}"
+        # The token goes to curl on stdin as a config file (-K -), never in argv:
+        # argv is world-readable through /proc/<pid>/cmdline on a shared runner.
+        # --proto and --proto-redir pin the initial request and every redirect hop
+        # to https, so a redirect to http:// can never carry the Authorization
+        # header in cleartext. This matches .github/scripts/download_rpms.sh.
+        curl -fSL \
+            --proto '=https' \
+            --proto-redir '=https' \
+            -o "${CACHE}/${filename}.part" \
+            -K - \
+            "${LOCATION}/${relpath}" <<CURL_CONFIG || exit 1
+header = "Authorization: Bearer ${ARTIFACTORY_TOKEN}"
+CURL_CONFIG
         mv "${CACHE}/${filename}.part" "${CACHE}/${filename}"
     done
 

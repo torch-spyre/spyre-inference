@@ -27,6 +27,7 @@ import torch
 import torch.nn.functional as F
 from torch.nn.parameter import Parameter
 from vllm.logger import init_logger
+from vllm.model_executor.layers import linear as vllm_linear
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     MergedColumnParallelLinear,
@@ -190,6 +191,24 @@ class SpyrePaddedRowsLinearMethod(SpyreUnquantizedLinearMethod):
                 layer.__class__.__name__,
                 _PAD_ROWS,
             )
+
+
+_upstream_apply_flattened = vllm_linear.apply_flattened
+
+
+def _apply_flattened(fn, x):
+    """Upstream's, but restoring the batch dims with the output width, not ``-1``.
+
+    torch-spyre's ``_unflatten_mm_to_bmm`` pass builds its bmm from the view's literal
+    shape, so a ``-1`` there fails to compile (vision towers, the Transformers backend).
+    """
+    if not isinstance(x, torch.Tensor) or x.ndim <= 2 or not x.is_contiguous():
+        return _upstream_apply_flattened(fn, x)
+    out = fn(x.view(-1, x.shape[-1]))
+    return out.view(*x.shape[:-1], out.shape[-1])
+
+
+vllm_linear.apply_flattened = _apply_flattened  # ty: ignore[invalid-assignment]
 
 
 class _SpyreTransposedLinearMixin:

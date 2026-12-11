@@ -363,10 +363,10 @@ class SpyreVisionEncoderMixin:
         return EncoderCudaGraphReplayBuffers(values=dict(self._checked_inputs(mm_kwargs)))
 
     def encoder_cudagraph_forward(
-        self, inputs: dict[str, torch.Tensor], path: str = "default"
+        self, values: dict[str, torch.Tensor], path: str = "default"
     ) -> torch.Tensor:
         """Run the three graphs on padded device buffers and return the output on the host."""
-        return self.vision_finish(self.vision_start(inputs))
+        return self.vision_finish(self.vision_start(values))
 
     # --- 5. The encoder in resumable pieces, for spreading one item over engine steps ---
 

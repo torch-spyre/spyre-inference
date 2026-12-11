@@ -85,7 +85,8 @@ def split_attn_groups_by_window(
                 len(windows),
                 {w: len(n) for w, n in windows.items()},
             )
-            # The window travels in layer_names; spec keeps the merged window (0.34) or none (0.35).
+            # A group's window is its layers'; spec keeps the merged window (0.34) or none
+            # (0.35), so don't read the group's window from it.
             new_groups = [
                 AttentionGroup(group.backend, layer_names, spec, kv_cache_group_id)
                 for layer_names in windows.values()

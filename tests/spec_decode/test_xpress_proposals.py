@@ -23,12 +23,41 @@ from spyre_inference.models.qwen3_dflash import SpyreDFlashQwen3ForCausalLM
 from spyre_inference.v1.spec_decode.xpress_head import XPressRefinerHead, select_feedback
 
 
+@pytest.mark.parametrize("tp_size,gathered", [(1, False), (4, True)])
+def test_device_logits_gather_the_sharded_vocabulary(tp_size, gathered):
+    shard = torch.arange(12, dtype=torch.float16).view(2, 6)
+    full = torch.arange(48, dtype=torch.float16).view(2, 24)
+    applied, calls = [], []
+
+    def apply(head, hidden_states):
+        applied.append((head, hidden_states))
+        return shard
+
+    def gather(logits):
+        calls.append(logits)
+        return full
+
+    lm_head = SimpleNamespace(tp_size=tp_size, quant_method=SimpleNamespace(apply=apply))
+    model = SimpleNamespace(
+        lm_head=lm_head,
+        logits_processor=SimpleNamespace(_gather_logits=gather),
+    )
+    hidden_states = torch.zeros(2, 8)
+    logits = SpyreDFlashQwen3ForCausalLM.compute_device_logits(model, hidden_states)
+    assert len(applied) == 1
+    assert applied[0][0] is lm_head and applied[0][1] is hidden_states
+    assert len(calls) == (1 if gathered else 0)
+    if gathered:
+        assert calls[0] is shard
+    assert logits is (full if gathered else shard)
+
+
 @pytest.mark.parametrize(
     "topc,vocab,padded_vocab",
     [(1, 73, 128), (7, 73, 128), (73, 73, 128), (128, 1031, 2048), (512, 1031, 2048)],
 )
 @pytest.mark.parametrize("passes", [0, 2, 6])
-@pytest.mark.parametrize("batch", [1, 2, 3, 4])
+@pytest.mark.parametrize("batch", [1, 2, 3, 4, 8])
 def test_serving_selection_ignores_padded_vocabulary_and_copies_only_initial_logits(
     topc, vocab, padded_vocab, passes, batch
 ):
@@ -71,6 +100,98 @@ def test_serving_selection_ignores_padded_vocabulary_and_copies_only_initial_log
         actual = SpyreDFlashQwen3ForCausalLM.propose_block(model, hidden, anchor)
     assert actual == expected
     assert transferred_bytes == [batch * 16 * padded_vocab * 4]
+
+
+def test_probabilistic_xpress_scatters_final_candidate_scores_and_samples_real_rows():
+    torch.manual_seed(17)
+    vocab, block, topc, passes, batch, num_reqs = 73, 16, 7, 2, 3, 2
+    head = XPressRefinerHead(vocab, 128, block, rank=64, mlp_hidden=128, topc=topc).eval()
+    hidden, base = torch.randn(batch * block, 128), torch.randn(batch * block, vocab)
+    anchor = torch.arange(batch) + 3
+    model = SimpleNamespace(
+        config=SimpleNamespace(vocab_size=vocab),
+        xpress_head=head,
+        xpress_num_passes=passes,
+        xpress_topc=topc,
+        compute_device_logits=lambda _: base,
+        _hidden_cache=head.project_hidden_cache,
+        _prepare_feedback=head.prepare_feedback,
+        _refine_feedback=head.refine_feedback,
+        _select_feedback=select_feedback,
+        _feedback_order=F.pad(torch.arange(topc).half(), (0, -topc % 64), value=-1),
+    )
+    for name in ("_copy_logits_to_cpu", "_argmax_on_cpu"):
+        setattr(model, name, MethodType(getattr(SpyreDFlashQwen3ForCausalLM, name), model))
+    greedy = SpyreDFlashQwen3ForCausalLM.propose_block(model, hidden, anchor)
+
+    def candidates_of(row):
+        return torch.nonzero(row > -torch.inf).squeeze(1)
+
+    seen = []
+
+    def sampler(full, step, num_reqs):
+        seen.append((full.clone(), step, num_reqs))
+        return torch.stack(
+            [
+                candidates_of(full[row])[full[row, candidates_of(full[row])].topk(2).indices[1]]
+                for row in range(num_reqs)
+            ]
+        )
+
+    with torch.inference_mode():
+        sampled = SpyreDFlashQwen3ForCausalLM.propose_block(
+            model, hidden, anchor, num_reqs=num_reqs, sampler=sampler
+        )
+    assert len(seen) == block - 1
+    for step, (full, recorded_step, recorded_reqs) in enumerate(seen):
+        assert recorded_step == step and recorded_reqs == num_reqs
+        assert (full.shape, full.dtype) == ((num_reqs, vocab), torch.float32)
+        for row in range(num_reqs):
+            ids = candidates_of(full[row])
+            assert len(ids) == topc
+            assert ids[full[row, ids].argmax()] == greedy[row][step]
+    assert sampled[batch - 1] == greedy[batch - 1]
+    for row in range(num_reqs):
+        for step, (full, _, _) in enumerate(seen):
+            ids = candidates_of(full[row])
+            assert sampled[row][step] == ids[full[row, ids].topk(2).indices[1]]
+
+
+def test_probabilistic_xpress_temperature_zero_ties_resolve_by_token_id():
+    """Temperature 0 samples the plain argmax of the scattered shortlist scores, so an
+    exact score tie goes to the lowest token id; the greedy chain goes to the lowest
+    shortlist position."""
+    vocab, block, topc = 73, 8, 7
+    # The shortlist is ordered by base score, so slot 0 is the greedy pick, while the
+    # lowest token id among the equally scored candidates is 5.
+    shortlist = [30, 5, 40, 8, 60, 12, 70]
+    base = torch.full((block, vocab), -torch.inf)
+    base[:, shortlist] = torch.tensor([10.0, 9.0, 8.0, 7.0, 6.0, 5.0, 4.0])
+    head = XPressRefinerHead(vocab, 128, block, rank=64, mlp_hidden=128, topc=topc).eval()
+    hidden = torch.randn(block, 128)
+    model = SimpleNamespace(
+        config=SimpleNamespace(vocab_size=vocab),
+        xpress_head=head,
+        xpress_num_passes=1,
+        xpress_topc=topc,
+        compute_device_logits=lambda _: base,
+        _hidden_cache=head.project_hidden_cache,
+        _prepare_feedback=head.prepare_feedback,
+        # Every refined score ties, which is where the two tie-breaks diverge.
+        _refine_feedback=lambda refined, *args: torch.zeros_like(refined),
+        _select_feedback=select_feedback,
+        _feedback_order=F.pad(torch.arange(topc).half(), (0, -topc % 64), value=-1),
+    )
+    for name in ("_copy_logits_to_cpu", "_argmax_on_cpu"):
+        setattr(model, name, MethodType(getattr(SpyreDFlashQwen3ForCausalLM, name), model))
+    anchor = torch.tensor([3])
+    with torch.inference_mode():
+        greedy = SpyreDFlashQwen3ForCausalLM.propose_block(model, hidden, anchor)
+        sampled = SpyreDFlashQwen3ForCausalLM.propose_block(
+            model, hidden, anchor, sampler=lambda full, step, num_reqs: full.argmax(-1)
+        )
+    assert greedy == [[shortlist[0]] * (block - 1)]
+    assert sampled == [[min(shortlist)] * (block - 1)]
 
 
 @pytest.fixture

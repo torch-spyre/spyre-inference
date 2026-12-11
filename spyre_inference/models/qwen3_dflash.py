@@ -34,6 +34,7 @@ from spyre_inference.v1.attention.backends.spyre_attn import SpyreAttentionImpl,
 from spyre_inference.v1.spec_decode.checkpoint import validate_dflash_weights
 from spyre_inference.v1.spec_decode.xpress_head import XPressRefinerHead, select_feedback
 from spyre_inference.v1.worker import compile_guard
+from spyre_inference.v1.worker.spyre import spec_profile
 
 
 def _project_context(attention, context, positions):
@@ -157,9 +158,16 @@ class SpyreDFlashQwen3ForCausalLM(DFlashQwen3ForCausalLM):
         return self._combine(hidden_states)
 
     def compute_device_logits(self, hidden_states):
-        # TP=1 and the shared full vocabulary are checked before model loading.
+        # The shared full vocabulary is checked before model loading; at TP>1 the
+        # head holds one vocabulary shard, so gather every shard before the host
+        # argmax/top-k.
         method = cast(SpyreUnquantizedLMHeadMethod, self.lm_head.quant_method)
-        return method.apply(self.lm_head, hidden_states)
+        with spec_profile.Phase("lm_head"):
+            logits = method.apply(self.lm_head, hidden_states)
+        if self.lm_head.tp_size > 1:
+            with spec_profile.Phase("gather_d2h"):
+                logits = self.logits_processor._gather_logits(logits)
+        return logits
 
     def _copy_logits_to_cpu(self, logits):
         # Cast during D2H: device widening produces a nonstandard lane arrangement.
@@ -168,34 +176,65 @@ class SpyreDFlashQwen3ForCausalLM(DFlashQwen3ForCausalLM):
     def _argmax_on_cpu(self, host_logits):
         return host_logits.argmax(-1)
 
-    def propose_block(self, hidden_states, anchor_ids):
+    def propose_block(self, hidden_states, anchor_ids, num_reqs=None, sampler=None):
         batch = anchor_ids.numel()
+        num_reqs = batch if num_reqs is None else num_reqs
         hidden_blocks = hidden_states.view(batch, -1, hidden_states.shape[-1])
         base = self.compute_device_logits(hidden_states).view(batch, hidden_blocks.shape[1], -1)
-        host_base = self._copy_logits_to_cpu(base)[:, 1:, : self.config.vocab_size]
-        draft = self._argmax_on_cpu(host_base)
+        with spec_profile.Phase("host_cast"):
+            host_base = self._copy_logits_to_cpu(base)[:, 1:, : self.config.vocab_size]
+        with spec_profile.Phase("argmax"):
+            draft = self._argmax_on_cpu(host_base)
         if self.xpress_head is None or not self.xpress_num_passes:
+            if sampler is not None:
+                for step in range(draft.shape[1]):
+                    draft[:num_reqs, step] = torch.as_tensor(
+                        sampler(host_base[:num_reqs, step], step, num_reqs), dtype=draft.dtype
+                    )
             return draft.tolist()
-        cache = self._hidden_cache(hidden_blocks)
-        base_c, candidates = host_base.topk(self.xpress_topc, dim=-1)
+        with spec_profile.Phase("hidden_cache"):
+            cache = self._hidden_cache(hidden_blocks)
+        with spec_profile.Phase("topk"):
+            base_c, candidates = host_base.topk(self.xpress_topc, dim=-1)
         # BMM padding cannot split flattened candidate embedding rows.
         padding = -self.xpress_topc % 64
         candidate_ids = F.pad(candidates, (0, padding))
         base_c = F.pad(base_c, (0, padding), value=-torch.inf)
-        # Flat indices avoid gather page splits across request axes.
-        candidate_ids = convert(candidate_ids.flatten(), device=hidden_states.device)
-        base = convert(base_c, device=hidden_states.device, dtype=hidden_states.dtype)
-        # The anchor is its own predecessor, as in upstream's XPressSpeculator.
-        previous = torch.cat((anchor_ids[:, None], anchor_ids[:, None], draft[:, :-1]), dim=1)
-        embeddings, feedback, readout = self._prepare_feedback(
-            candidate_ids, convert(previous, device=hidden_states.device)
-        )
-        for _ in range(self.xpress_num_passes):
-            logits = self._refine_feedback(base, feedback, cache, readout)
-            indices, feedback = self._select_feedback(
-                logits, embeddings, self._feedback_order, feedback
+        with spec_profile.Phase("prepare_feedback"):
+            # Flat indices avoid gather page splits across request axes.
+            candidate_ids = convert(candidate_ids.flatten(), device=hidden_states.device)
+            base = convert(base_c, device=hidden_states.device, dtype=hidden_states.dtype)
+            # The anchor is its own predecessor, as in upstream's XPressSpeculator.
+            previous = torch.cat((anchor_ids[:, None], anchor_ids[:, None], draft[:, :-1]), dim=1)
+            embeddings, feedback, readout = self._prepare_feedback(
+                candidate_ids, convert(previous, device=hidden_states.device)
             )
-        return candidates.gather(-1, indices.cpu().long().unsqueeze(-1)).squeeze(-1).tolist()
+        for _ in range(self.xpress_num_passes):
+            with spec_profile.Phase("refine"):
+                logits = self._refine_feedback(base, feedback, cache, readout)
+            with spec_profile.Phase("select"):
+                indices, feedback = self._select_feedback(
+                    logits, embeddings, self._feedback_order, feedback
+                )
+        with spec_profile.Phase("assemble"):
+            proposals = candidates.gather(-1, indices.cpu().long().unsqueeze(-1)).squeeze(-1)
+        if sampler is None:
+            return proposals.tolist()
+        with spec_profile.Phase("draft_sampling"):
+            # Jacobi feedback stays greedy, so each slot's proposal is the final pass's
+            # shortlist scores at the candidate token ids, with zero mass elsewhere.
+            scores = self._copy_logits_to_cpu(logits)[..., : self.xpress_topc]
+            for step in range(proposals.shape[1]):
+                full = torch.full(
+                    (num_reqs, self.config.vocab_size), -torch.inf, dtype=torch.float32
+                )
+                full.scatter_reduce_(
+                    1, candidates[:num_reqs, step], scores[:num_reqs, step], reduce="amax"
+                )
+                proposals[:num_reqs, step] = torch.as_tensor(
+                    sampler(full, step, num_reqs), dtype=proposals.dtype
+                )
+        return proposals.tolist()
 
 
 class SpyreQwen3XPressModel(SpyreDFlashQwen3Model, Qwen3XPressModel):

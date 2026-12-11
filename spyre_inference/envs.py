@@ -28,6 +28,7 @@ if TYPE_CHECKING:
     # Declarations so type checkers and IDEs resolve the lazily-provided
     # module attributes. Keep in sync with ``environment_variables``.
     SPYRE_DEVICES: str | None = None
+    SPYRE_DRAFT_REQUEST_WIDTHS: str | None = None
     SPYRE_MRV2_KERNELS: str = "host"
     SPYRE_COMPILE_GRANULARITY: str = "block"
     SPYRE_COMPILE_GUARD: str = "warn"
@@ -45,6 +46,9 @@ if TYPE_CHECKING:
     SPYRE_MOE_CHUNKS: int | None = None
     SPYRE_MOE_PREP_THREADS: int = 0
     SPYRE_NUM_CPUS: int = 0
+    SPYRE_SPEC_PROFILE: bool = False
+    SPYRE_SPEC_PROFILE_EVERY: int = 200
+    SPYRE_SPEC_PROFILE_SKIP: int = 50
     SPYRE_UPDATE_THREAD_CONFIG: bool = True
     SPYRE_VISION_BLOCKS_PER_STEP: int = 0
 
@@ -56,6 +60,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Comma-separated Spyre device indices to run on, mapping each tensor-parallel
     # local rank to a physical card. Unset lets the runtime pick the default device(s).
     "SPYRE_DEVICES": lambda: os.getenv("SPYRE_DEVICES"),
+    # DFlash/XPress draft request widths to compile and serve, comma-separated. Unset
+    # keeps the power-of-two ladder (1, 2, 4, 8, 16, 32); "1,2,4,5,8,16,32" adds the
+    # five-request serving width, so a c5 draft step runs 80 rows instead of 128.
+    "SPYRE_DRAFT_REQUEST_WIDTHS": lambda: os.getenv("SPYRE_DRAFT_REQUEST_WIDTHS"),
     # What runs Model Runner V2's (MRV2's) Triton kernels:
     #  - "host": the csrc/ host ops kernels.bind() puts in their place; vLLM never
     #    sees Triton (default, every arch)
@@ -136,6 +144,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # CPU budget used to size thread pools. "0" (default) auto-detects the budget
     # (cgroup CPU quota, then physical core count).
     "SPYRE_NUM_CPUS": lambda: int(os.getenv("SPYRE_NUM_CPUS", "0")),
+    # When "1", log a host-side phase breakdown of each DFlash/XPress proposal round
+    # (LM head, gather/D2H, host cast, top-k, draft body, context pass, refinement, …)
+    # every SPYRE_SPEC_PROFILE_EVERY rounds from rank 0. Off by default.
+    "SPYRE_SPEC_PROFILE": lambda: os.getenv("SPYRE_SPEC_PROFILE", "0") == "1",
+    # Proposal rounds between [spec-profile] summaries.
+    "SPYRE_SPEC_PROFILE_EVERY": lambda: int(os.getenv("SPYRE_SPEC_PROFILE_EVERY", "200")),
+    # Proposal rounds skipped before profiling, to drop warmup/first-touch samples.
+    "SPYRE_SPEC_PROFILE_SKIP": lambda: int(os.getenv("SPYRE_SPEC_PROFILE_SKIP", "50")),
     # When "1" (default), clamp the CPU threading env vars (OMP_NUM_THREADS and
     # friends) to the detected budget to avoid thread oversubscription in
     # CPU-limited containers. Set to "0" to leave them untouched and only warn.

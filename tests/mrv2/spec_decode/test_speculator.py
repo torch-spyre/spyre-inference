@@ -21,9 +21,15 @@ import pytest
 import torch
 from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
 
+from spyre_inference import envs
 from spyre_inference.v1.worker.spyre import model_runner, spec_decode
-from spyre_inference.v1.worker.spyre.spec_decode import SpyreDFlashSpeculator, _DraftBatchPadding
+from spyre_inference.v1.worker.spyre.spec_decode import (
+    SpyreDFlashSpeculator,
+    _DraftBatchPadding,
+    padded_draft_reqs,
+)
 
 BLOCK = 4  # one anchor and three drafts
 MASK = 99
@@ -44,7 +50,7 @@ class _DraftModel:
         self.forwards.append((input_ids.tolist(), positions.tolist()))
         return torch.zeros(input_ids.shape[0], 8)
 
-    def propose_block(self, hidden, anchor_ids):
+    def propose_block(self, hidden, anchor_ids, num_reqs=None, sampler=None):
         return [[a + 1 + k for k in range(BLOCK - 1)] for a in anchor_ids.tolist()]
 
 
@@ -76,15 +82,17 @@ def speculator(monkeypatch):
     s.vllm_config = None
     s.model = _DraftModel()
     s.num_query_per_req = BLOCK
+    s.num_speculative_steps = BLOCK - 1
     s.max_num_reqs = 4
     s.parallel_drafting_token_id = MASK
-    s.draft_tokens = torch.full((4, BLOCK - 1), -7, dtype=torch.int64)
+    s.draft_tokens = torch.full((8, BLOCK - 1), -7, dtype=torch.int64)
     s.input_buffers = SimpleNamespace(
         input_ids=torch.zeros(64, dtype=torch.int32), positions=torch.zeros(64, dtype=torch.int64)
     )
     s.context_positions = torch.arange(100, 164)
     s._context_slot_mappings = torch.arange(1000, 1064).view(1, -1)
     s._context = None
+    s.draft_logits = None
     s.holder = _Holder()
     group = SimpleNamespace(
         kv_cache_group_id=0,
@@ -99,7 +107,20 @@ def speculator(monkeypatch):
 
 @pytest.mark.parametrize(
     "max_reqs,num_reqs,padded",
-    [(4, 1, 1), (4, 2, 2), (4, 3, 4), (4, 4, 4), (3, 3, 3), (3, 2, 2), (1, 1, 1)],
+    [
+        (8, 1, 1),
+        (8, 2, 2),
+        (8, 3, 4),
+        (8, 5, 8),
+        (8, 8, 8),
+        (4, 1, 1),
+        (4, 2, 2),
+        (4, 3, 4),
+        (4, 4, 4),
+        (3, 3, 3),
+        (3, 2, 2),
+        (1, 1, 1),
+    ],
 )
 def test_the_draft_step_pads_to_a_power_of_two_within_max_num_seqs(max_reqs, num_reqs, padded):
     """The token buffers need only cover max_num_seqs blocks, so padding stops there."""
@@ -108,7 +129,23 @@ def test_the_draft_step_pads_to_a_power_of_two_within_max_num_seqs(max_reqs, num
     assert (desc.num_reqs, desc.num_tokens) == (num_reqs, padded * BLOCK)
 
 
-@pytest.mark.parametrize("max_reqs,warmed", [(4, [4, 2, 1]), (3, [3, 2, 1]), (2, [2, 1]), (1, [1])])
+def test_declared_draft_widths_replace_the_power_of_two_ladder(monkeypatch):
+    monkeypatch.setattr(envs, "SPYRE_DRAFT_REQUEST_WIDTHS", "1,2,4,5,8,16,32")
+    assert padded_draft_reqs(5, 32) == 5
+    assert padded_draft_reqs(3, 32) == 4
+    assert padded_draft_reqs(6, 32) == 8
+    assert padded_draft_reqs(32, 32) == 32
+
+
+def test_power_of_two_ladder_is_the_default(monkeypatch):
+    monkeypatch.setattr(envs, "SPYRE_DRAFT_REQUEST_WIDTHS", None)
+    assert padded_draft_reqs(5, 32) == 8
+
+
+@pytest.mark.parametrize(
+    "max_reqs,warmed",
+    [(8, [8, 4, 2, 1]), (4, [4, 2, 1]), (3, [3, 2, 1]), (2, [2, 1]), (1, [1])],
+)
 def test_warmup_covers_exactly_the_widths_the_draft_step_dispatches(speculator, max_reqs, warmed):
     speculator.max_num_reqs = max_reqs
     padding = _DraftBatchPadding(BLOCK, max_reqs)
@@ -117,6 +154,16 @@ def test_warmup_covers_exactly_the_widths_the_draft_step_dispatches(speculator, 
     widths = [len(ids) for ids, _ in speculator.model.forwards]
     assert widths == [r * BLOCK for r in warmed] and set(widths) == dispatched
     assert max(widths) <= max_reqs * BLOCK
+
+
+def test_warmup_covers_the_declared_draft_widths(speculator, monkeypatch):
+    monkeypatch.setattr(envs, "SPYRE_DRAFT_REQUEST_WIDTHS", "1,2,4,5")
+    speculator.max_num_reqs = 5
+    padding = _DraftBatchPadding(BLOCK, 5)
+    dispatched = {padding.dispatch(n, n * BLOCK).num_tokens for n in range(1, 6)}
+    speculator.warm_draft_batches()
+    widths = [len(ids) for ids, _ in speculator.model.forwards]
+    assert set(widths) == dispatched
 
 
 def test_context_stays_at_the_targets_padded_width_and_padding_writes_the_null_page(speculator):
@@ -164,10 +211,15 @@ def test_a_warmup_dummy_stores_context_against_the_null_page_and_skips_upstream(
 
 def test_a_real_step_runs_upstreams_propose(speculator, monkeypatch):
     seen = []
+    proposals = torch.arange(3).view(1, 3)
     monkeypatch.setattr(
-        spec_decode.DFlashSpeculator, "propose", lambda self, *a, **k: seen.append(k) or "up"
+        spec_decode.DFlashSpeculator,
+        "propose",
+        lambda self, *a, **k: seen.append(k) or proposals,
     )
-    assert speculator.propose("batch", None, None, None, None, num_speculative_tokens=3) == "up"
+    batch = SimpleNamespace(num_reqs=1)
+    out = speculator.propose(batch, None, None, None, None, num_speculative_tokens=3)
+    assert out.tolist() == proposals.tolist()
     assert seen == [{"num_speculative_tokens": 3}]
 
 
@@ -178,6 +230,73 @@ def test_warmup_drafts_every_padded_batch_once(speculator):
     ids, positions = speculator.model.forwards[-1]
     assert ids == [0, MASK, MASK, MASK] and positions == list(range(BLOCK))
     assert speculator.draft_tokens.eq(0).all()
+
+
+def test_draft_logits_spec_is_fp32_and_replicated(speculator):
+    assert speculator.draft_logits_spec(None) == (torch.float32, -float("inf"))
+    assert speculator.supports_batch_sharded_draft_logits() is False
+
+
+def test_make_draft_sampler_pins_the_cache_contract(speculator, monkeypatch):
+    cache = DraftLogitsCache(4, 3, 16, dtype=torch.float32, fill=-float("inf"), device="cpu")
+    speculator.draft_logits = cache
+    speculator.num_speculative_steps = 3
+    speculator.sample_idx_mapping = torch.tensor([0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2])
+    speculator.sample_pos = torch.arange(100, 112)
+    speculator.sample_col = torch.arange(3).repeat(4)
+    speculator.temperature = torch.tensor([0.5, 0.7, 1.0, 0.1])
+    speculator.seeds = torch.tensor([11, 22, 33, 44])
+    speculator.use_fp64_gumbel = False
+
+    calls = []
+
+    def fake_gumbel_sample(*args, **kwargs):
+        calls.append((args, kwargs))
+        return torch.tensor([7, 8])
+
+    monkeypatch.setattr(spec_decode, "gumbel_sample", fake_gumbel_sample)
+    sampler = speculator.make_draft_sampler()
+    logits = torch.randn(2, 16, dtype=torch.float16)
+    sampled = sampler(logits, step=1, num_reqs=2)
+
+    (((passed_logits, idx_map, temperature, seeds, pos), kwargs),) = calls
+    assert passed_logits.dtype is torch.float32
+    assert torch.equal(passed_logits, logits.float())
+    assert torch.equal(idx_map, torch.tensor([1, 1]))
+    assert temperature is speculator.temperature
+    assert seeds is speculator.seeds
+    assert torch.equal(pos, torch.tensor([100, 103]))
+    assert kwargs["logits_cache"] is cache.values
+    assert kwargs["logits_cache_col"].dim() == 0
+    assert kwargs["logits_cache_col"].item() == 1
+    assert kwargs["apply_temperature"] is True
+    assert kwargs["is_drafting"] is True
+    assert kwargs["use_fp64"] is False
+    assert "logits_cache_row_mapping" not in kwargs
+    assert torch.equal(sampled, torch.tensor([7, 8]))
+
+    speculator.draft_logits = None
+    assert speculator.make_draft_sampler() is None
+
+
+def test_generate_draft_passes_the_sampler_only_on_real_steps(speculator, monkeypatch):
+    calls = []
+
+    def propose_block(hidden, anchor_ids, num_reqs=None, sampler=None):
+        calls.append((num_reqs, sampler))
+        return [[a + 1 + k for k in range(BLOCK - 1)] for a in anchor_ids.tolist()]
+
+    monkeypatch.setattr(speculator.model, "propose_block", propose_block)
+    sentinel = object()
+    monkeypatch.setattr(speculator, "make_draft_sampler", lambda: sentinel)
+
+    speculator._generate_draft(3, 4 * BLOCK, None, {}, None)
+    assert calls == [(3, sentinel)]
+
+    calls.clear()
+    speculator.warm_draft_batches()
+    assert all(sampler is None for _, sampler in calls)
+    assert [num_reqs for num_reqs, _ in calls] == [4, 2, 1]
 
 
 def _attn_group(*names):

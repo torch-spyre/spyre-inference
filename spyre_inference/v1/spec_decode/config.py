@@ -14,7 +14,8 @@
 
 import torch
 
-MAX_DFLASH_BATCH_SIZE = 4
+MAX_DFLASH_BATCH_SIZE_PER_RANK = 8
+SUPPORTED_DFLASH_TP = (1, 4)
 
 
 def normalize_speculative_config(engine_args) -> None:
@@ -62,14 +63,28 @@ def validate_dflash_config(config) -> None:
         raise ValueError(
             "Spyre DFlash/XPress currently requires unquantized target and draft weights"
         )
-    if (
-        parallel.tensor_parallel_size != 1
-        or parallel.pipeline_parallel_size != 1
-        or not 1 <= config.scheduler_config.max_num_seqs <= MAX_DFLASH_BATCH_SIZE
-    ):
+    tp = parallel.tensor_parallel_size
+    if tp not in SUPPORTED_DFLASH_TP:
         raise ValueError(
-            "Spyre DFlash/XPress currently requires TP=1, PP=1 and "
-            f"max_num_seqs<={MAX_DFLASH_BATCH_SIZE}"
+            "Spyre DFlash/XPress requires --tensor-parallel-size in "
+            f"{list(SUPPORTED_DFLASH_TP)}; got {tp}"
+        )
+    if spec.draft_tensor_parallel_size != tp:
+        raise ValueError(
+            "Spyre DFlash/XPress runs the draft at the target tensor parallel size "
+            f"({tp}); leave draft_tensor_parallel_size unset in --speculative-config "
+            f"(got {spec.draft_tensor_parallel_size})"
+        )
+    if parallel.pipeline_parallel_size != 1:
+        raise ValueError(
+            "Spyre DFlash/XPress requires --pipeline-parallel-size 1; "
+            f"got {parallel.pipeline_parallel_size}"
+        )
+    batch_cap = MAX_DFLASH_BATCH_SIZE_PER_RANK * tp
+    if not 1 <= config.scheduler_config.max_num_seqs <= batch_cap:
+        raise ValueError(
+            f"Spyre DFlash/XPress supports --max-num-seqs in [1, {batch_cap}] at "
+            f"--tensor-parallel-size {tp}; got {config.scheduler_config.max_num_seqs}"
         )
     if config.cache_config.enable_prefix_caching:
         raise ValueError(
@@ -79,16 +94,37 @@ def validate_dflash_config(config) -> None:
         config.model_config.is_multimodal_model
     ):
         raise ValueError("Spyre DFlash/XPress supports Qwen3 and Gemma 4 text targets")
-    if spec.draft_sample_method != "greedy":
-        raise ValueError("Spyre DFlash/XPress currently uses greedy proposals")
+    sample_method = spec.draft_sample_method
+    if sample_method not in ("greedy", "probabilistic"):
+        raise ValueError(
+            "Spyre DFlash/XPress supports draft_sample_method 'greedy' or "
+            f"'probabilistic'; got {sample_method!r}"
+        )
+    if sample_method == "probabilistic":
+        if spec.rejection_sample_method != "standard":
+            raise ValueError(
+                "Probabilistic Spyre DFlash/XPress proposals need the ratio test of "
+                f"rejection_sample_method='standard'; got "
+                f"{spec.rejection_sample_method!r}"
+            )
+        if spec.use_local_argmax_reduction:
+            raise ValueError(
+                "Probabilistic Spyre DFlash/XPress proposals need the full draft "
+                "logits; disable use_local_argmax_reduction"
+            )
     max_batch = config.scheduler_config.max_num_seqs
     block = spec.num_speculative_tokens + 1
-    minimum_budget = max_batch * (block + spec.max_num_new_slots_for_drafting)
+    verification_tokens = max_batch * (block + spec.max_num_new_slots_for_drafting)
+    minimum_budget = max(verification_tokens, block + 1)
     if config.scheduler_config.max_num_batched_tokens < minimum_budget:
         raise ValueError(
-            "max_num_batched_tokens must cover target verification "
-            "and vLLM's per-request drafting reservation "
-            f"(at least {minimum_budget} tokens)"
+            "max_num_batched_tokens must cover one anchor plus "
+            f"{spec.num_speculative_tokens} draft proposals per request "
+            f"({max_batch} x ({block} + {spec.max_num_new_slots_for_drafting}) = "
+            f"{verification_tokens} tokens) and exceed vLLM's {block} lookahead "
+            "slots. Raise --max-num-batched-tokens and the largest compile size in "
+            f"--compilation-config to at least {minimum_budget}; the platform "
+            "caps the budget at that largest compile size"
         )
     if draft.hidden_size != target.hidden_size or draft.vocab_size != target.vocab_size:
         raise ValueError("The draft must share the target hidden size and full vocabulary")

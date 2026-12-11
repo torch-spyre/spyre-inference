@@ -521,6 +521,83 @@ Folding the cache on `(page, kv_head)` would buy batched decode nothing: it divi
 `blocks_per_chunk` by `num_kv_heads` and multiplies the chunk trips, which measured roughly
 1.5–2x more kernel time across the decode batches and contexts tried.
 
+### Packed ("jagged") prefill
+
+`SPYRE_JAGGED_PREFILL=1` runs a step's multi-token requests as **packed query-width
+groups** instead of one padded `page_attn_prefill` call per sequence. It is
+experimental and off by default; the single-token prefix keeps the batched decode
+path above, so the two share a step without a join — both scatter into disjoint
+`out_staging` rows in `query_start_loc` order.
+
+The builder groups the prefill remainder by `find_query_bucket`, so the packed
+widths and the per-sequence kernel widths share one ladder and one
+`SPYRE_ATTN_QUERY_BUCKETS` override. Width 1 runs a page-parallel short-query
+kernel, which keeps a softmax state per page slot and merges them per query;
+`SPYRE_JAGGED_PARALLEL_ENTRIES` (64, rounded down to a power of two and bounded by
+the resident pages) sets those slots. Wider widths run a query-tile kernel: an
+outer `for_each_tile` over tiles, an inner one over that tile's pages, each query
+gathered once and stored once after the page loop. A group's tables are built on
+the host once per attention group per step and uploaded once, so every layer
+shares them, the same lifetime as the per-sequence mask stacks.
+
+Each group carries capacity-padded runtime tables, so one compiled kernel per
+width serves every page count:
+
+| Table | Shape |
+| --- | --- |
+| Query and output indices | `[groups, width]` int32 |
+| Page indices | `[groups, pages, 32]` int32, one page id per stick |
+| Mask tiles | `[groups, pages, width, block_size]` additive, `0` visible |
+| Key validity | `[groups, pages, block_size]`, negative at an unwritten slot |
+| Active counts | `[groups, 1, 32]` fp32 trip count |
+
+Three device constraints shape those tables. The index rows are uploaded
+**group-major** (`group_major_index_layout`): a counted loop's indirect index must
+advance through adjacent physical sticks, and the default tiled layout puts the
+group axis between a row's stick axes, which then fails to lower. Visibility is a
+**materialized** mask tile rather than the compact per-axis bounds the host could
+build far more cheaply, because two vectors on different stick axes do not resolve
+into one compare. The key-validity row is separate because an additive mask cannot
+suppress a NaN in a slot the sequence never wrote — `NaN` times a zero weight is
+still `NaN` — whereas a key-axis-only `where` on K and V does lower.
+
+The inner walk's trip count is a device-read `active_count`, not a declared dynamic
+dimension: a declared dimension may not be consumed by a *nested* `for_each_tile`.
+Every row of the count must hold the same value, so one call carries the most pages
+any of its groups needs and a shorter group walks the rest as masked pages. Keeping
+the capacity per width rather than on a ladder holds the recorded variant count at
+one per width.
+
+Positions stay integer on the host and only the page-relative mask is fp16, so a
+128K context never asks a 16-bit float to carry an absolute position. The running
+maximum, denominator and numerator stay model-dtype, with the denominator and
+numerator accumulated by a compensated (Kahan-style) add, since a packed group
+walks many more pages per output row than a per-sequence call:
+
+```text
+scaled = total * rescale
+delta = page_contribution - rounding_error * rescale
+updated = scaled + delta
+rounding_error = (updated - scaled) - delta
+```
+
+Both sums carry a common `1 / block_size` scale, which leaves their ratio unchanged
+and keeps a 128K-token denominator inside fp16's range. The correction does not
+recover rounding inside the QK/PV matmuls or the exponentials.
+
+Not supported with the flag on: ALiBi (rejected for every path) and an FP8 KV
+cache, which the impl rejects at construction. Packed multi-token queries do not by
+themselves enable speculative decoding in the worker or scheduler.
+
+**Current limit:** a packed call runs correctly at a single query-tile trip and
+faults the device once the outer loop takes a second, so the groups cannot yet
+share one launch (`tests/attention/test_jagged_page_attn.py` carries the
+strict-xfail). The flag stays off until that lifts and the end-to-end effect is
+measured: the reference experiment this derives from halved the attention span on
+ragged batches but measured a slight whole-step loss at the concurrency the
+platform currently schedules, and attention is only a small share of a decoder
+step.
+
 ### FP8 KV cache
 
 `--kv-cache-dtype fp8` (or `fp8_e4m3`) stores the pages as `float8_e4m3fn`, halving KV

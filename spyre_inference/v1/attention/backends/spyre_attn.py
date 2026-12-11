@@ -29,6 +29,7 @@ from contextvars import copy_context
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, ClassVar, NamedTuple, TypeVar
 
+import numpy as np
 import torch
 from torch.fx.experimental import _config as fx_config
 from vllm.config import VllmConfig, get_current_vllm_config, get_current_vllm_config_or_none
@@ -55,11 +56,19 @@ from spyre_inference.v1.attention import attn_layer
 from spyre_inference.v1.attention.ops.batched_decode import (
     batched_decode_kernel,
 )
+from spyre_inference.v1.attention.ops.jagged_decode_attn import (
+    jagged_decode_attn_kernel,
+)
+from spyre_inference.v1.attention.ops.jagged_tile_attn import (
+    jagged_tile_attn_kernel,
+)
 from spyre_inference.v1.attention.ops.layout import (
     INT32_ELEMS_PER_STICK,
+    group_major_index_layout,
     head_major_kv_layout,
     temporary_chunk_major_page_index_layout,
 )
+from spyre_inference.v1.attention.ops.packed_softmax import active_count_table
 from spyre_inference.v1.attention.ops.page_attn_prefill import (
     page_attn_prefill_kernel,
 )
@@ -142,6 +151,37 @@ class BatchedDecodeGroup:
     slot_onehot_cpu: torch.Tensor | None = None
     rows_dev: torch.Tensor | None = None
     metadata: "SpyreAttentionMetadata | None" = None
+
+
+@dataclass
+class PrefillGroup:
+    """One packed query-width group: the rows it reads and writes, and the page
+    visits it walks, as capacity-padded runtime tables.
+
+    The sibling of ``BatchedDecodeGroup`` for the multi-token remainder of a step.
+    The kernels take the tables as arguments, so a group needs no per-group
+    metadata: the ``*_dev`` mirrors are the only lazy state, filled once per step
+    and shared by every layer.
+    """
+
+    width: int
+    num_seqs: int
+    rows_cpu: torch.Tensor
+    page_capacity: int
+    # Width 1 runs the page-parallel short-query kernel, wider widths the tile kernel.
+    short_query: bool
+    query_indices_cpu: torch.Tensor
+    output_indices_cpu: torch.Tensor
+    page_indices_cpu: torch.Tensor
+    mask_tiles_cpu: torch.Tensor
+    key_valid_cpu: torch.Tensor
+    active_counts_cpu: torch.Tensor
+    query_indices_dev: torch.Tensor | None = None
+    output_indices_dev: torch.Tensor | None = None
+    page_indices_dev: torch.Tensor | None = None
+    mask_tiles_dev: torch.Tensor | None = None
+    key_valid_dev: torch.Tensor | None = None
+    active_counts_dev: torch.Tensor | None = None
 
 
 class SpyrePagedKVCache(NamedTuple):
@@ -333,6 +373,44 @@ def _compile_with_dynamic_count(
 _page_attn_prefill_compiled = _compile_with_dynamic_count(page_attn_prefill, "page_range")
 _batched_decode_compiled = _compile_with_dynamic_count(batched_decode, "chunk_range")
 
+# The packed kernels need no dynamic declaration: their page walk runs to a static
+# capacity and `active_count` stops it on the device. A declared dimension may not be
+# consumed by a nested for_each_tile, which is what their inner walk is.
+_jagged_tile_attn_compiled = torch.compile(jagged_tile_attn_kernel, dynamic=False, fullgraph=True)
+_jagged_decode_attn_compiled = torch.compile(
+    jagged_decode_attn_kernel, dynamic=False, fullgraph=True
+)
+
+
+def _upload_index_rows(table: torch.Tensor, device: torch.device) -> torch.Tensor:
+    """Upload a ``[groups, width]`` int32 index table with the group axis outermost.
+
+    Viewed as whole int32 sticks for the upload and back to its logical shape after,
+    so the device layout has no axis between the row's outer- and inner-stick axes.
+    """
+    groups, width = table.shape
+    if width % INT32_ELEMS_PER_STICK:
+        return convert(table, device=device)
+    sticks = width // INT32_ELEMS_PER_STICK
+    shape = (groups, sticks, INT32_ELEMS_PER_STICK)
+    return convert(
+        table.reshape(shape), device=device, device_layout=group_major_index_layout(shape)
+    ).reshape(groups, width)
+
+
+def _prefill_page_capacity(
+    max_seq_len: int, block_size: int, sliding_window: int | None, max_query_len: int
+) -> int:
+    """The pages one packed group's kernel is compiled to walk.
+
+    A power of two, so every group of a width lands on the same recorded shape. A
+    sliding-window layer only ever reaches the pages its window touches.
+    """
+    pages = -(-int(max_seq_len) // block_size)
+    if sliding_window is not None:
+        pages = min(pages, -(-(sliding_window + max_query_len - 1) // block_size) + 1)
+    return 1 << max(0, int(max(1, pages) - 1).bit_length())
+
 
 # Compiled: eager index_copy_ rejects the int32 row index that convert() uploads.
 def _scatter_rows_kernel(dst: torch.Tensor, rows: torch.Tensor, src: torch.Tensor) -> torch.Tensor:
@@ -347,6 +425,8 @@ compile_guard.watch(page_attn_prefill, "page attention prefill kernel")
 compile_guard.watch(batched_decode, "batched decode kernel")
 compile_guard.watch(_scatter_rows_kernel, "grouped decode store")
 compile_guard.watch(reshape_and_cache_kernel, "reshape_and_cache kernel")
+compile_guard.watch(jagged_tile_attn_kernel, "packed prefill tile kernel")
+compile_guard.watch(jagged_decode_attn_kernel, "packed short-query kernel")
 
 # Stored as float8_e4m3fn with one per-tensor (k_scale, v_scale) pair per layer.
 FP8_KV_CACHE_DTYPES = ("fp8", "fp8_e4m3")
@@ -542,6 +622,9 @@ class SpyreAttentionMetadata(AttentionMetadata):
     slot_onehot_cpu: torch.Tensor | None = None
     slot_onehot_dev: torch.Tensor | None = None
     decode_groups: list[BatchedDecodeGroup] | None = None
+    # The step's multi-token requests as packed query-width groups, when
+    # SPYRE_JAGGED_PREFILL is on. The single-token prefix keeps decode_groups.
+    prefill_groups: list[PrefillGroup] | None = None
 
     # Which one it is *is* the path selection: one rectangle for the dense path, a list
     # of groups for the ragged one. Imported under TYPE_CHECKING only -- the encoder
@@ -595,6 +678,9 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
         # clamps to this when a pooling model's dummy warmup batch does not.
         self._is_pooling = vllm_config.model_config.runner_type == "pooling"
         self._max_model_len = vllm_config.model_config.max_model_len
+        # The impl's staging scratch row, which a packed group's padded output lanes
+        # write instead of a real one. Same source, so the two cannot drift.
+        self._scratch_row = vllm_config.scheduler_config.max_num_batched_tokens
         self.sliding_window = getattr(kv_cache_spec, "sliding_window", None)
         # Set for a draft's groups: one KV group can hold both causal and non-causal
         # draft layers, so upstream's per-KV-group causality can't reach them.
@@ -1212,6 +1298,26 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
                 if envs.SPYRE_JAGGED_DECODE and decode_uniformity < 1.0 and may_split:
                     decode_groups = self._batched_decode_groups(decode_blocks, *rest)
 
+        prefill_groups = None
+        if (
+            envs.SPYRE_JAGGED_PREFILL
+            and not per_seq_only
+            and not self._is_pooling
+            and max_query_len > 1
+            and num_seqs > num_decode_seqs
+        ):
+            # The multi-token remainder only: the single-token prefix keeps the batched
+            # decode path, which the per-seq loop already skips over.
+            prefill_groups = self._prefill_groups(
+                list(range(num_decode_seqs, num_seqs)),
+                query_start_loc.cpu().numpy().astype(np.int64, copy=False),
+                seq_lens.cpu().numpy().astype(np.int64, copy=False),
+                block_table.cpu().numpy().astype(np.int64, copy=False),
+                query_lens.cpu().numpy().astype(np.int64, copy=False),
+                block_size,
+                apply_causal_mask,
+            )
+
         return SpyreAttentionMetadata(
             num_actual_tokens=common_attn_metadata.num_actual_tokens,
             num_seqs=common_attn_metadata.num_reqs,
@@ -1246,6 +1352,7 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
             shared_slot_seqs=shared_slot_seqs,
             slot_onehot_cpu=slot_onehot_cpu,
             decode_groups=decode_groups,
+            prefill_groups=prefill_groups,
         )
 
     def _batched_decode_call_plan(
@@ -1531,6 +1638,233 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
             )
         return out
 
+    def _prefill_group_tensors(
+        self,
+        members: list[int],
+        width: int,
+        page_capacity: int,
+        starts: np.ndarray,
+        lengths: np.ndarray,
+        pages: np.ndarray,
+        query_lens: np.ndarray,
+        block_size: int,
+        causal: bool,
+        parallel_entries: int | None,
+    ) -> tuple[torch.Tensor, ...]:
+        """Fill one group's runtime tables: packed rows in, page visits walked, rows out.
+
+        Positions stay int64 until the page-relative clip, so a 128K context never asks
+        fp16 to carry an absolute position. A lane with no live query, and a key slot the
+        sequence never wrote, both get bound -1, which the kernel reads as masked.
+        """
+        seqs = np.asarray(members, dtype=np.int64)
+        counts = (query_lens[seqs] + width - 1) // width
+        tile_seqs = np.repeat(seqs, counts)
+        tile_starts = np.repeat(np.cumsum(counts) - counts, counts)
+        local = (np.arange(len(tile_seqs)) - tile_starts) * width
+        q_start = starts[tile_seqs] + local
+        q_count = np.minimum(width, query_lens[tile_seqs] - local)
+        q_pos = lengths[tile_seqs] - query_lens[tile_seqs] + local
+        window = self.sliding_window
+        first_key = (
+            np.maximum(0, q_pos - window + 1) if window is not None else np.zeros_like(q_pos)
+        )
+        first_block = first_key // block_size
+        end_key = q_pos + q_count if causal else lengths[tile_seqs]
+        page_counts = (end_key + block_size - 1) // block_size - first_block
+        real_tiles = len(tile_seqs)
+
+        if parallel_entries is None:
+            tile_capacity = real_tiles
+            table_shape = (tile_capacity, page_capacity)
+            query_shape = output_shape = (tile_capacity, width)
+            tile_ids = np.arange(tile_capacity)[:, None]
+            page_slots = np.arange(page_capacity)[None, :]
+            mask_shape = (*table_shape, width, block_size)
+            valid_shape = (*table_shape, block_size)
+        else:
+            # Short queries: `entries` slots hold queries x parallel page walks, so one
+            # query's pages split across cores and merge once at the end.
+            slots = max(1, parallel_entries // max(1, real_tiles))
+            queries_per_group = max(1, parallel_entries // slots)
+            entries = slots * queries_per_group
+            groups = -(-real_tiles // queries_per_group)
+            chunks = -(-page_capacity // slots)
+            tile_capacity = groups * queries_per_group
+            table_shape = (groups, chunks, entries)
+            query_shape = (groups, max(INT32_ELEMS_PER_STICK, entries))
+            output_shape = (groups, queries_per_group)
+            lane = np.arange(entries)
+            tile_ids = (
+                np.arange(groups)[:, None, None] * queries_per_group
+                + lane[None, None, :] % queries_per_group
+            )
+            page_slots = (
+                np.arange(chunks)[None, :, None] * slots + lane[None, None, :] // queries_per_group
+            )
+            mask_shape = (*table_shape, block_size)
+            valid_shape = mask_shape
+
+        q_ids = np.zeros(query_shape, dtype=np.int32)
+        out_ids = np.zeros(output_shape, dtype=np.int32)
+        page_ids = np.zeros((*table_shape, INT32_ELEMS_PER_STICK), dtype=np.int32)
+        masks = np.zeros(mask_shape, dtype=np.float16)
+        keys_ok = np.full(valid_shape, -1, dtype=np.float16)
+
+        # A lane with no live query reads the group's first row and writes the scratch
+        # row the staging buffer reserves, so no real row is written twice.
+        fallback_row = int(q_start[0]) if real_tiles else 0
+        scratch_row = self._scratch_row
+        assert int(starts[-1]) <= scratch_row, (
+            f"packed batch of {int(starts[-1])} rows reaches the staging scratch row "
+            f"{scratch_row}; above max_num_batched_tokens"
+        )
+        q_ids.fill(fallback_row)
+        q_lanes = np.arange(width)
+        query_rows = np.full((tile_capacity, width), fallback_row, dtype=np.int32)
+        output_rows = np.full((tile_capacity, width), scratch_row, dtype=np.int32)
+        valid_q = q_lanes[None, :] < q_count[:, None]
+        query_rows[:real_tiles] = np.where(valid_q, q_start[:, None] + q_lanes, fallback_row)
+        output_rows[:real_tiles] = np.where(valid_q, query_rows[:real_tiles], scratch_row)
+        if parallel_entries is None:
+            q_ids[:] = query_rows
+            out_ids[:] = output_rows
+        else:
+            rows = query_rows[:, 0].reshape(groups, queries_per_group)
+            q_ids[:, :entries] = rows[:, lane % queries_per_group]
+            out_ids[:] = output_rows[:, 0].reshape(groups, queries_per_group)
+
+        pad = tile_capacity - real_tiles
+        tile_seqs = np.pad(tile_seqs, (0, pad))
+        q_count = np.pad(q_count, (0, pad))
+        q_pos = np.pad(q_pos, (0, pad))
+        first_block = np.pad(first_block, (0, pad))
+        page_counts_padded = np.pad(page_counts, (0, pad))
+        active = (tile_ids < real_tiles) & (page_slots < page_counts_padded[tile_ids])
+        logical = first_block[tile_ids] + page_slots
+        physical = pages[tile_seqs[tile_ids], np.where(active, logical, 0)]
+        if np.any(active & (physical < 0)):
+            raise ValueError("active block_table entries must be nonnegative")
+        page_ids[:] = np.where(active, physical, 0)[..., None]
+
+        # The visibility grid, materialized: an additive 0 where a key is visible and
+        # the dtype's min where it is not. A compact per-axis bound compare would be
+        # far cheaper to build, but two vectors on different stick axes no longer lower
+        # into one compare, so the grid is built here as main's per-seq kernel does.
+        k_lanes = np.arange(block_size)
+        written = lengths[tile_seqs[tile_ids]] - logical * block_size
+        hidden = np.float16(np.finfo(np.float16).min)
+        key_pos = logical[..., None] * block_size + k_lanes
+        # A slot the sequence never wrote can hold anything, NaN included, so it is
+        # masked rather than merely zero-weighted.
+        visible = active[..., None] & (k_lanes < written[..., None])
+        if parallel_entries is None:
+            q_abs = q_pos[tile_ids][..., None] + q_lanes
+            live = active[..., None] & (q_lanes < q_count[tile_ids][..., None])
+            # [tiles, pages, width, block]
+            vis = visible[..., None, :] & live[..., :, None]
+            if causal:
+                vis &= key_pos[..., None, :] <= q_abs[..., :, None]
+            if window is not None:
+                vis &= key_pos[..., None, :] > q_abs[..., :, None] - window
+        else:
+            q_abs = q_pos[tile_ids]
+            vis = visible
+            if causal:
+                vis = vis & (key_pos <= q_abs[..., None])
+            if window is not None:
+                vis = vis & (key_pos > q_abs[..., None] - window)
+        masks[:] = np.where(vis, np.float16(0.0), hidden)
+        keys_ok[:] = np.where(visible, np.float16(0.0), np.float16(-1))
+        # One trip count for the whole call (see active_count_table): the most pages
+        # any of its tiles walks. A shorter tile walks the rest as masked pages.
+        walked = int(page_counts_padded.max(initial=1))
+        if parallel_entries is not None:
+            walked = -(-walked // max(1, page_capacity // page_ids.shape[1]))
+        return (
+            torch.from_numpy(q_ids),
+            torch.from_numpy(out_ids),
+            torch.from_numpy(page_ids),
+            torch.from_numpy(masks),
+            torch.from_numpy(keys_ok),
+            active_count_table(page_ids.shape[0], walked),
+        )
+
+    def _prefill_groups(
+        self,
+        prefill_seqs: list[int],
+        starts: np.ndarray,
+        lengths: np.ndarray,
+        pages: np.ndarray,
+        query_lens: np.ndarray,
+        block_size: int,
+        causal: bool,
+    ) -> "list[PrefillGroup] | None":
+        """Group the step's multi-token requests by query width.
+
+        The widths come from the existing query buckets, so the packed widths and the
+        per-sequence kernel widths share one ladder (and one ``SPYRE_ATTN_QUERY_BUCKETS``
+        override) instead of a second hardcoded set.
+        """
+        bucketer = self._attn_bucketer
+        by_width: dict[int, list[int]] = {}
+        for seq in prefill_seqs:
+            count = int(query_lens[seq])
+            if count <= 0:
+                continue
+            width = bucketer.find_query_bucket(count)
+            if width is None:
+                return None
+            by_width.setdefault(width, []).append(seq)
+        if not by_width:
+            return None
+
+        parallel = envs.SPYRE_JAGGED_PARALLEL_ENTRIES
+        parallel = 1 << max(0, (parallel.bit_length() - 1)) if parallel > 1 else 1
+        max_pages = pages.shape[1]
+        out: list[PrefillGroup] = []
+        for width in sorted(by_width):
+            members = sorted(by_width[width])
+            short = width == 1
+            entries = min(parallel, max_pages) if short else None
+            # One capacity per width keeps the recorded variants O(widths): the runtime
+            # count, not the shape, is what varies between steps.
+            capacity = _prefill_page_capacity(
+                lengths[np.asarray(members, dtype=np.int64)].max(),
+                block_size,
+                self.sliding_window,
+                int(query_lens[np.asarray(members, dtype=np.int64)].max()),
+            )
+            capacity = min(capacity, max_pages)
+            fields = self._prefill_group_tensors(
+                members,
+                width,
+                capacity,
+                starts,
+                lengths,
+                pages,
+                query_lens,
+                block_size,
+                causal,
+                entries,
+            )
+            out.append(
+                PrefillGroup(
+                    width=width,
+                    num_seqs=len(members),
+                    rows_cpu=torch.tensor(members, dtype=torch.int32),
+                    page_capacity=capacity,
+                    short_query=short,
+                    query_indices_cpu=fields[0],
+                    output_indices_cpu=fields[1],
+                    page_indices_cpu=fields[2],
+                    mask_tiles_cpu=fields[3],
+                    key_valid_cpu=fields[4],
+                    active_counts_cpu=fields[5],
+                )
+            )
+        return out
+
     def publish_slot_mapping(self, slot_mapping: torch.Tensor) -> None:
         """Set the KV-write slots this builder's layers read on their next forward."""
         self._slot_mapping.publish(slot_mapping)
@@ -1756,6 +2090,11 @@ class SpyreAttentionImpl(AttentionImpl[SpyreAttentionMetadata]):
             if head_size % 128:
                 raise ValueError(
                     f"kv_cache_dtype={kv_cache_dtype} needs head_size % 128 == 0, got {head_size}."
+                )
+            if envs.SPYRE_JAGGED_PREFILL:
+                raise ValueError(
+                    "SPYRE_JAGGED_PREFILL does not support an fp8 KV cache: the packed "
+                    "kernels read a page at model dtype and apply no V scale."
                 )
         # The kernels read a page at model dtype and Spyre has no cast on the way in, so
         # the two 2-byte dtypes are not interchangeable per-cache. A layer without a cache
@@ -2419,6 +2758,78 @@ class SpyreAttentionImpl(AttentionImpl[SpyreAttentionMetadata]):
             assert group.rows_dev is not None
             _scatter_rows_compiled(output, group.rows_dev, group_out)
 
+    def _packed_prefill_preconditions_met(
+        self, attn_metadata: "SpyreAttentionMetadata", kv_pages: torch.Tensor
+    ) -> bool:
+        groups = attn_metadata.prefill_groups
+        if groups is None:
+            return False
+        # The recorder's bound (torch-spyre#4033): a gather must be a strict subset.
+        return all(g.page_capacity < kv_pages.shape[0] for g in groups)
+
+    def _mirror_prefill_group(self, group: PrefillGroup, device: torch.device) -> None:
+        """Upload one group's tables, once per step, shared by every layer.
+
+        The query and output index rows carry a group-major layout: a counted loop's
+        indirect index must advance through adjacent sticks, and the default tiled
+        layout puts the group axis between the row's stick axes, which then fails to
+        lower inside ``for_each_tile``.
+        """
+        if group.query_indices_dev is not None:
+            return
+        group.query_indices_dev = _upload_index_rows(group.query_indices_cpu, device)
+        group.output_indices_dev = _upload_index_rows(group.output_indices_cpu, device)
+        group.page_indices_dev = convert(group.page_indices_cpu, device=device)
+        group.mask_tiles_dev = convert(group.mask_tiles_cpu, device=device)
+        group.key_valid_dev = convert(group.key_valid_cpu, device=device)
+        group.active_counts_dev = convert(group.active_counts_cpu, device=device)
+
+    def _run_grouped_prefill(
+        self,
+        query_dev: torch.Tensor,
+        k_pages: torch.Tensor,
+        v_pages: torch.Tensor,
+        attn_metadata: SpyreAttentionMetadata,
+        output: torch.Tensor,
+        device: torch.device,
+    ) -> None:
+        """Run the step's packed query-width groups, each writing its own output rows.
+
+        The kernels take their tables as arguments, so a group needs no per-group
+        metadata, and ``out=Gather`` makes the scatter the loop's own store: no group
+        staging buffer and no second pass.
+        """
+        groups = attn_metadata.prefill_groups
+        assert groups is not None
+        _, out_staging = self._staging_buffers(device)
+        assert output is out_staging, "packed prefill runs on the staging buffers only"
+        scale, v_scale = self._read_scales()
+        for group in groups:
+            self._mirror_prefill_group(group, device)
+            kernel = (
+                _jagged_decode_attn_compiled if group.short_query else _jagged_tile_attn_compiled
+            )
+            _run_with_capped_cores(
+                self.num_kv_heads * group.width,
+                kernel,
+                query_dev,
+                k_pages,
+                v_pages,
+                group.query_indices_dev,
+                group.output_indices_dev,
+                group.page_indices_dev,
+                group.mask_tiles_dev,
+                group.key_valid_dev,
+                group.active_counts_dev,
+                scale,
+                logits_soft_cap=self.logits_soft_cap,
+                out=output,
+            )
+            if v_scale is not None and v_scale != 1.0:
+                raise NotImplementedError(
+                    "packed prefill does not support an fp8 KV cache's V scale"
+                )
+
     def _group_store_rows(self, rows: list[int], padded_num_seqs: int) -> torch.Tensor:
         # Padded to the seq bucket so the store compiles once per bucket. Padding writes the
         # spare last row: any row below it may hold another group's output.
@@ -2647,6 +3058,16 @@ class SpyreAttentionImpl(AttentionImpl[SpyreAttentionMetadata]):
             )
             batched_done = True
         if batched_done and num_decode_seqs == num_seqs:
+            if not pre_staged:
+                output.copy_(out_staging[:batch_rows])
+            return output
+
+        # The multi-token remainder, packed: the groups cover every sequence the
+        # per-sequence loop would have run one call each for, and write disjoint rows.
+        if self._packed_prefill_preconditions_met(attn_metadata, k_pages):
+            self._run_grouped_prefill(
+                q_staging, k_pages, v_pages, attn_metadata, out_staging, _target_device
+            )
             if not pre_staged:
                 output.copy_(out_staging[:batch_rows])
             return output

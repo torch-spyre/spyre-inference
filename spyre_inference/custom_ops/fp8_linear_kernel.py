@@ -57,6 +57,7 @@ except ImportError:
     FP8_E4M3FN_MAX = float(torch.finfo(torch.float8_e4m3fn).max)
 
 _REGISTERED = False
+_BLOCK = 128  # block edge of the checkpoint scales, and the K-loop's tile size
 
 
 def _per_tensor_activation_scale(x: torch.Tensor) -> torch.Tensor:
@@ -246,10 +247,115 @@ class SpyreFp8LinearKernel(CompileOutermost, FP8ScaledMMLinearKernel):
         )
 
 
+class SpyreFp8BlockLinearKernel(SpyreFp8LinearKernel):
+    """Block-wise (128x128) FP8: one ``[K, N]`` QFP8WT weight, looped down K.
+
+    ``out = sum_kb ((quant(x_kb) @ w_kb) * sx_kb) * sw_kb``, one 128-row block per
+    ``for_each_tile`` step. ``sw`` is the block scale expanded over N, stored once as
+    ``[K/128, N]`` in fp16; ``Slice(0, 1)`` hands each step its own ``[1, N]`` row.
+
+    Needs torch-spyre#6836: without it the K advance of a QFP8WT weight is wrong and
+    the output is silently garbage.
+    """
+
+    @classmethod
+    def can_implement(cls, c: FP8ScaledMMLinearLayerConfig) -> tuple[bool, str | None]:
+        gs = c.weight_quant_key.scale.group_shape
+        if (gs.row, gs.col) != (_BLOCK, _BLOCK):
+            return False, "requires 128x128 block weight scales"
+        n, k = c.weight_shape
+        if n % _BLOCK or k % _BLOCK:
+            return False, "requires N and K to be multiples of 128"
+        return True, None
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        weight = cast(torch.Tensor, layer.weight)
+        if weight.dtype != torch.float8_e4m3fn:
+            raise TypeError(
+                f"SpyreFp8BlockLinearKernel expects a float8_e4m3fn weight, got {weight.dtype}."
+            )
+        if weight.device.type == "spyre":
+            # The re-DMA below needs the host [N, K] checkpoint layout; the .cpu() of a
+            # QFP8WT weight is not that, so fail instead of misreading it.
+            raise NotImplementedError(
+                "SpyreFp8BlockLinearKernel expects a host [N, K] checkpoint weight; "
+                "re-processing a layer whose weight is already on Spyre is not supported."
+            )
+        # Fp8LinearMethod registers the block scale as weight_scale_inv,
+        # compressed-tensors as weight_scale.
+        scale_name = (
+            "weight_scale_inv"
+            if getattr(layer, "weight_scale_inv", None) is not None
+            else "weight_scale"
+        )
+        scale = cast(torch.Tensor, getattr(layer, scale_name)).detach().cpu().float()
+        n, k = weight.shape
+        num_k_blocks = k // _BLOCK
+        if scale.shape != (n // _BLOCK, num_k_blocks):
+            raise ValueError(
+                f"block scale shape {tuple(scale.shape)} does not match "
+                f"({n // _BLOCK}, {num_k_blocks}) for a [{n}, {k}] weight"
+            )
+        # vLLM hands over [N, K]; qfp8wt wants [K, N].
+        qweight = _dma_checkpoint_qfp8wt(weight.detach().cpu().t())
+        layer.weight = Parameter(qweight, requires_grad=False)
+        # [N/128, K/128] -> [K/128, N]: column n of row kb holds block (n // 128, kb).
+        sw = scale.t().repeat_interleave(_BLOCK, 1).to(torch.float16).contiguous()
+        setattr(layer, scale_name, Parameter(sw, requires_grad=False))
+        layer.fp8_scale_name = scale_name
+
+    @maybe_compile(force=True)
+    def apply_weights(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor | QuantizedActivation,
+        bias: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if not isinstance(x, torch.Tensor):
+            raise TypeError(
+                f"SpyreFp8BlockLinearKernel quantizes in-graph and cannot consume "
+                f"{type(x).__name__}."
+            )
+        from torch_spyre._inductor.wsr import Slice, for_each_tile
+
+        orig_shape = x.shape
+        x2d = x.reshape(-1, x.shape[-1]) if x.dim() > 2 else x
+        weight = cast(torch.Tensor, layer.weight)
+        scale = cast(torch.Tensor, getattr(layer, cast(str, layer.fp8_scale_name)))
+
+        def body(acc, tiles):
+            x_t, w_t, sw_k = tiles  # sw_k: [1, N], this step's block row
+            scale_a = torch.ops.spyre.quantscalepertokenfp8(
+                x_t,
+                FP8_E4M3FN_MAX,  # ty: ignore[invalid-argument-type]
+            )
+            x_fp8 = torch.ops.spyre.quantize_fp8_with_scale(
+                x_t,
+                scale_a,
+            )
+            y = torch.ops.spyre.scaled_mm(
+                x_fp8,
+                w_t,
+                out_dtype=torch.float16,  # ty: ignore[invalid-argument-type]
+            )
+            return acc + (y * scale_a) * sw_k, None
+
+        init = torch.zeros(x2d.shape[0], weight.shape[1], dtype=torch.float16, device=x2d.device)
+        out, _ = for_each_tile(
+            body, (x2d, weight, scale), dims=(1, 0, Slice(0, 1)), tile_size=_BLOCK, init=init
+        )
+        if bias is not None:
+            out = out + bias
+        if x.dim() > 2:
+            out = out.reshape(*orig_shape[:-1], out.shape[-1])
+        return out
+
+
 def register_spyre_fp8_linear_kernel() -> None:
     global _REGISTERED
     if _REGISTERED:
         return
     register_linear_kernel(SpyreFp8LinearKernel, PlatformEnum.OOT, kernel_type="fp8")
+    register_linear_kernel(SpyreFp8BlockLinearKernel, PlatformEnum.OOT, kernel_type="fp8_block")
     _REGISTERED = True
     logger.info("Registered SpyreFp8LinearKernel for PlatformEnum.OOT (spyre.scaled_mm)")

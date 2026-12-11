@@ -1,11 +1,11 @@
 ---
 name: setup-development-environment
-description: Build or check the spyre-inference Python environment so torch-spyre links against the Spyre RPMs pinned in spyre-rpms.lock. Invoke it BEFORE running any spyre-inference code, tests, benchmarks, `uv sync`, `uv run` or `pytest` in a checkout, worktree or sandbox you have not already set up in this session, and again whenever `import torch` or `import torch_spyre` fails with `undefined symbol` (`flex::`, `senlib::`) or "Failed to load the backend extension: torch_spyre". A plain `uv sync` exits 0 yet builds torch-spyre against the image's RPMs, which fail at import.
+description: Build or check the spyre-inference Python environment so torch-spyre links against the Spyre RPMs pinned in spyre-rpms.lock. Invoke it BEFORE running any spyre-inference code, tests, benchmarks, `uv sync`, `uv run` or `pytest` in a checkout, worktree or sandbox you have not already set up in this session, and again whenever `import torch` or `import torch_spyre` fails with `undefined symbol` (`flex::`, `senlib::`) or "Failed to load the backend extension: torch_spyre". A plain `uv sync` builds torch-spyre against the image's RPMs instead: it either fails to build or exits 0 and fails at import.
 ---
 
 # Set up the development environment
 
-`uv sync` builds torch-spyre's `_C.so` against whatever Spyre libraries the shell sees. Pods and sandboxes ship an image-baked `/opt/ibm/spyre` that usually differs from `spyre-rpms.lock`, so a plain `uv sync` succeeds and `import torch` then fails with `undefined symbol: _ZN4flex...`. The fix is always the same order: install the locked RPMs, build against them, and load them in every shell.
+`uv sync` builds torch-spyre's `_C.so` against whatever Spyre libraries the shell sees. Pods and sandboxes ship an image-baked `/opt/ibm/spyre` that usually differs from `spyre-rpms.lock`, so a plain `uv sync` either fails to build torch-spyre or succeeds and `import torch` then fails with `undefined symbol: _ZN4flex...`. The fix is always the same order: install the locked RPMs, build against them, and load them in every shell.
 
 Run everything from the repository root.
 
@@ -20,10 +20,10 @@ It unpacks the locked set into `${SPYRE_LIBS:-~/spyre-libs}` without root and is
 ## 2. Check the environment
 
 ```bash
-source ~/spyre-libs/env.sh && uv run --no-sync python -c 'import torch_spyre, spyre_inference; print(torch_spyre.__version__)'
+source ~/spyre-libs/env.sh && uv run --no-sync python -c 'import torch, torch_spyre, spyre_inference; print(spyre_inference.__version__)'
 ```
 
-If it prints a version, you are done. If it fails (no `.venv`, `ImportError`, `undefined symbol`, `Failed to load the backend extension`), go to step 3.
+If it prints a version, you are done. If it fails (no `.venv`, `No module named 'torch_spyre'`, `ImportError`, `undefined symbol`, `Failed to load the backend extension`), go to step 3.
 
 ## 3. Build against the pinned RPMs
 

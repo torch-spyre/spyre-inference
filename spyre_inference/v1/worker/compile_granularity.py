@@ -12,9 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Per-block vs whole-model compile (SPYRE_COMPILE_GRANULARITY), shared by both model runners."""
+"""Per-block, grouped or whole-model compile (SPYRE_COMPILE_GRANULARITY), shared by both
+model runners."""
 
-from typing import cast
+from collections.abc import Iterator, Sequence
+from typing import Any, cast
 
 import torch
 import torch.nn as nn
@@ -29,16 +31,27 @@ from spyre_inference.v1.worker import compile_guard
 logger = init_logger(__name__)
 
 SPYRE_COMPILE_GRANULARITIES = ("block", "model")
+_NAMED_GROUP_SIZES = {"block": 1, "model": -1}
+
+
+def block_group_size() -> int:
+    """Blocks per compiled graph: 1 per block, -1 the whole model, N >= 2 runs of N."""
+    value = envs.SPYRE_COMPILE_GRANULARITY
+    try:
+        size = _NAMED_GROUP_SIZES[value] if value in _NAMED_GROUP_SIZES else int(value)
+    except ValueError:
+        size = 0
+    if size == 0 or size < -1:
+        raise ValueError(
+            f"Unsupported SPYRE_COMPILE_GRANULARITY={value!r}. Expected 'block' (or 1), "
+            "'model' (or -1), or a number of blocks per graph >= 2."
+        )
+    return size
 
 
 def compile_granularity() -> str:
-    granularity = envs.SPYRE_COMPILE_GRANULARITY
-    if granularity not in SPYRE_COMPILE_GRANULARITIES:
-        raise ValueError(
-            f"Unsupported SPYRE_COMPILE_GRANULARITY={granularity!r}. "
-            f"Expected one of {SPYRE_COMPILE_GRANULARITIES}."
-        )
-    return granularity
+    """``block``, ``model`` or ``group`` (runs of ``block_group_size()`` blocks)."""
+    return {1: "block", -1: "model"}.get(block_group_size(), "group")
 
 
 def block_sharing_defeated_by() -> str | None:
@@ -110,17 +123,28 @@ def repeated_block_lists(model: nn.Module) -> list[nn.ModuleList]:
     return block_lists
 
 
-def compile_blocks(block_lists: list[nn.ModuleList]) -> int:
-    """Compile every block in place; returns how many."""
-    num_blocks = 0
-    # Models that re-register a slice of `layers` (e.g. gemma-4's self-/cross-decoder)
-    # alias blocks across lists; recompiling one is harmless but would double the count.
+def _unique_live_blocks(block_lists: list[nn.ModuleList]) -> Iterator[list[nn.Module]]:
+    """Each list's blocks without ``PPMissingLayer`` entries or blocks already yielded.
+
+    Models that re-register a slice of `layers` (e.g. gemma-4's self-/cross-decoder) alias
+    blocks across lists; compiling one twice is harmless but would double the count.
+    """
     seen: set[int] = set()
     for blocks in block_lists:
+        live = []
         for block in blocks:
             if isinstance(block, PPMissingLayer) or id(block) in seen:
                 continue
             seen.add(id(block))
+            live.append(block)
+        yield live
+
+
+def compile_blocks(block_lists: list[nn.ModuleList]) -> int:
+    """Compile every block in place; returns how many."""
+    num_blocks = 0
+    for blocks in _unique_live_blocks(block_lists):
+        for block in blocks:
             # In place: rebinding blocks[i] to the returned OptimizedModule reparents
             # the block under `_orig_mod`, renaming every parameter and breaking
             # reload_weights and save_sharded_state.
@@ -132,6 +156,100 @@ def compile_blocks(block_lists: list[nn.ModuleList]) -> int:
             compile_guard.watch(block, f"{type(block).__name__} (transformer block)")
             num_blocks += 1
     return num_blocks
+
+
+class _BlockRun(nn.Module):
+    """Consecutive blocks traced as one graph.
+
+    A block that returns m values hands them to the next block as its last m arguments;
+    the leading arguments (``positions``) are shared by the whole run. The blocks stay
+    outside this module's tree, so parameter names do not change, and every run shares
+    this ``forward`` code object, so runs of equal blocks share one compiled artifact.
+    """
+
+    _blocks: tuple[nn.Module, ...]
+
+    def __init__(self, blocks: Sequence[nn.Module]):
+        super().__init__()
+        object.__setattr__(self, "_blocks", tuple(blocks))
+
+    def forward(self, *args: Any) -> Any:
+        out: Any = None
+        for block in self._blocks:
+            out = type(block).forward(block, *args)
+            state = out if isinstance(out, tuple) else (out,)
+            if len(state) > len(args):
+                raise TypeError(
+                    f"{type(block).__name__} returns more values than it takes, so its "
+                    "outputs cannot feed the next block."
+                )
+            args = args[: len(args) - len(state)] + state
+        return out
+
+
+def _loop_contract_error(problem: str) -> RuntimeError:
+    return RuntimeError(
+        f"SPYRE_COMPILE_GRANULARITY={envs.SPYRE_COMPILE_GRANULARITY} compiles runs of "
+        "blocks as one graph, which needs the model loop to call each layer as "
+        f"layer(*shared, *state) and pass its outputs on unchanged; this model's loop "
+        f"{problem}. Use SPYRE_COMPILE_GRANULARITY=block."
+    )
+
+
+class _RunCall:
+    """Forwards of a run's blocks: the first block's runs the run, the others return its result.
+
+    The others check that the model loop called them with the run's shared arguments and
+    outputs, as the same objects, so a loop that changes values between layers or passes
+    per-layer inputs fails at warmup instead of computing with stale inputs.
+    """
+
+    def __init__(self, run: _BlockRun):
+        self._run = run
+        self._expected: tuple | None = None
+        self._result: Any = None
+
+    def lead(self, *args: Any, **kwargs: Any) -> Any:
+        if kwargs:
+            raise _loop_contract_error("passes keyword arguments to its layers")
+        self._result = self._run(*args)
+        state = self._result if isinstance(self._result, tuple) else (self._result,)
+        self._expected = args[: len(args) - len(state)] + state
+        return self._result
+
+    def follow(self, *args: Any, **kwargs: Any) -> Any:
+        expected = self._expected
+        if (
+            kwargs
+            or expected is None
+            or len(args) != len(expected)
+            or any(a is not b for a, b in zip(args, expected))
+        ):
+            raise _loop_contract_error("changes or adds layer inputs between layers")
+        return self._result
+
+
+def compile_block_runs(block_lists: list[nn.ModuleList], size: int) -> int:
+    """Compile runs of ``size`` consecutive blocks in place; returns how many runs.
+
+    A list whose length is not a multiple of ``size`` ends in a shorter run, which
+    compiles to its own graph.
+    """
+    num_runs = 0
+    for blocks in _unique_live_blocks(block_lists):
+        for start in range(0, len(blocks), size):
+            members = blocks[start : start + size]
+            run = _BlockRun(members)
+            run.compile(backend="inductor", fullgraph=True, dynamic=False)
+            compile_guard.watch(run, "run of transformer blocks")
+            call = _RunCall(run)
+            # Instance attributes, not submodules: the module tree and the parameter
+            # names stay as they were.
+            object.__setattr__(members[0], "forward", call.lead)
+            for follower in members[1:]:
+                object.__setattr__(follower, "forward", call.follow)
+            num_runs += 1
+    return num_runs
 
 
 def compile_for_spyre(model: nn.Module, vllm_config: VllmConfig) -> nn.Module:
@@ -158,23 +276,48 @@ def compile_for_spyre(model: nn.Module, vllm_config: VllmConfig) -> nn.Module:
 
     model_name = type(model).__name__
 
-    if granularity == "block":
+    if granularity == "group" and getattr(vllm_config, "speculative_config", None) is not None:
+        # EAGLE-3 reads hidden states of chosen layers in the model loop; inside a run
+        # the loop only sees the run's output.
+        logger.warning(
+            "SPYRE_COMPILE_GRANULARITY=%s is not used with speculative decoding, which "
+            "reads per-layer hidden states; compiling per block instead.",
+            envs.SPYRE_COMPILE_GRANULARITY,
+        )
+        granularity = "block"
+
+    if granularity in ("block", "group"):
         defeated_by = block_sharing_defeated_by()
         if defeated_by:
             logger.warning(
-                "SPYRE_COMPILE_GRANULARITY=block will not share one artifact across "
+                "SPYRE_COMPILE_GRANULARITY=%s will not share one artifact across "
                 "blocks: %s. Expect compile time to grow with layer count; "
                 "SPYRE_COMPILE_GRANULARITY=model may warm up faster.",
+                envs.SPYRE_COMPILE_GRANULARITY,
                 defeated_by,
             )
-        num_blocks = compile_blocks(repeated_block_lists(model))
-        if num_blocks:
-            logger.info(
-                "Wrapped %d transformer blocks of %s for per-block compile on Spyre.",
-                num_blocks,
-                model_name,
-            )
-            return model
+        block_lists = repeated_block_lists(model)
+        if granularity == "group":
+            size = block_group_size()
+            num_runs = compile_block_runs(block_lists, size)
+            if num_runs:
+                logger.info(
+                    "Wrapped the transformer blocks of %s as %d runs of up to %d blocks, "
+                    "each run compiled as one graph on Spyre.",
+                    model_name,
+                    num_runs,
+                    size,
+                )
+                return model
+        else:
+            num_blocks = compile_blocks(block_lists)
+            if num_blocks:
+                logger.info(
+                    "Wrapped %d transformer blocks of %s for per-block compile on Spyre.",
+                    num_blocks,
+                    model_name,
+                )
+                return model
         logger.warning(
             "Found no attention-bearing block ModuleList in %s; falling back to a "
             "whole-model graph. Models whose attention is not a vLLM Attention "

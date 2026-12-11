@@ -33,8 +33,11 @@ from vllm.model_executor.models.utils import PPMissingLayer
 from spyre_inference.v1.worker import compile_guard
 from spyre_inference.v1.worker.compile_granularity import (
     _is_decoder_attention_like,
+    block_group_size,
+    compile_block_runs,
     compile_blocks,
     compile_for_spyre,
+    compile_granularity,
     repeated_block_lists,
 )
 
@@ -174,10 +177,13 @@ class _Model(nn.Module):
         return self.model(input_ids)
 
 
-def _compile(model: nn.Module, enforce_eager: bool = False) -> nn.Module:
+def _compile(
+    model: nn.Module, enforce_eager: bool = False, speculative_config: object | None = None
+) -> nn.Module:
     vllm_config = types.SimpleNamespace(
         compilation_config=types.SimpleNamespace(mode=CompilationMode.STOCK_TORCH_COMPILE),
         model_config=types.SimpleNamespace(enforce_eager=enforce_eager),
+        speculative_config=speculative_config,
     )
     return compile_for_spyre(model, vllm_config)  # ty: ignore[invalid-argument-type]
 
@@ -512,3 +518,159 @@ def test_identical_blocks_share_compiled_artifacts_regardless_of_depth(
     assert deep_backend == shallow_backend
     assert deep_graphs == shallow_graphs
     assert deep_backend < 8
+
+
+@pytest.fixture
+def uncompiled_runs(monkeypatch):
+    """Runs execute their blocks eagerly: tests the threading, not Dynamo."""
+    monkeypatch.setattr(nn.Module, "compile", lambda self, **kw: None)
+
+
+def _run_model(model: nn.Module) -> torch.Tensor:
+    with torch.inference_mode():
+        return model(torch.arange(8).reshape(2, 4))
+
+
+@pytest.mark.parametrize(
+    ("value", "size", "granularity"),
+    [
+        ("block", 1, "block"),
+        ("1", 1, "block"),
+        ("model", -1, "model"),
+        ("-1", -1, "model"),
+        ("4", 4, "group"),
+    ],
+)
+def test_granularity_accepts_names_and_block_counts(monkeypatch, value, size, granularity) -> None:
+    monkeypatch.setenv("SPYRE_COMPILE_GRANULARITY", value)
+    assert block_group_size() == size
+    assert compile_granularity() == granularity
+
+
+@pytest.mark.parametrize("value", ["0", "-2", "4.5", "two"])
+def test_rejects_an_invalid_block_count(monkeypatch, value) -> None:
+    monkeypatch.setenv("SPYRE_COMPILE_GRANULARITY", value)
+    with pytest.raises(ValueError, match="SPYRE_COMPILE_GRANULARITY"):
+        block_group_size()
+
+
+@pytest.mark.parametrize("hybrid", [False, True])
+def test_block_runs_compute_what_the_blocks_compute(uncompiled_runs, hybrid) -> None:
+    """Six blocks in runs of four and two: outputs thread through each run, and the
+    short last run is a run of its own."""
+    torch.manual_seed(0)
+    model = _Model(num_layers=6, hybrid=hybrid)
+    expected = _run_model(model)
+
+    assert compile_block_runs(repeated_block_lists(model), 4) == 2
+
+    torch.testing.assert_close(_run_model(model), expected)
+    torch.testing.assert_close(_run_model(model), expected)
+
+
+def test_block_runs_keep_the_blocks_and_their_parameter_names(uncompiled_runs) -> None:
+    model = _Model(num_layers=4)
+    originals = list(model.model.layers)
+    before = [name for name, _ in model.named_parameters()]
+
+    compile_block_runs(repeated_block_lists(model), 2)
+
+    assert list(model.model.layers) == originals
+    assert [name for name, _ in model.named_parameters()] == before
+
+
+def test_block_runs_skip_pp_missing_layers(uncompiled_runs) -> None:
+    torch.manual_seed(0)
+    model = _Model(num_layers=4, num_missing=2)
+    expected = _run_model(model)
+
+    assert compile_block_runs(repeated_block_lists(model), 4) == 1
+    torch.testing.assert_close(_run_model(model), expected)
+
+
+def test_block_runs_reject_a_loop_that_changes_values_between_layers(uncompiled_runs) -> None:
+    """Inside a run the loop's change would be lost; it must fail, not compute stale."""
+
+    class ScalingBackbone(_Backbone):
+        def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+            x, residual = self.embed_tokens(input_ids), None
+            for layer in self.layers:
+                x, residual = layer(x, residual)
+                x = x * 0.5
+            return self.norm(x + residual)
+
+    model = _Model(num_layers=4)
+    model.model.__class__ = ScalingBackbone
+    compile_block_runs(repeated_block_lists(model), 2)
+    with pytest.raises(RuntimeError, match="SPYRE_COMPILE_GRANULARITY=block"):
+        _run_model(model)
+
+
+def test_block_runs_reject_keyword_calls(uncompiled_runs) -> None:
+    class KeywordBackbone(_Backbone):
+        def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+            x, residual = self.embed_tokens(input_ids), None
+            for layer in self.layers:
+                x, residual = layer(x=x, residual=residual)
+            return self.norm(x + residual)
+
+    model = _Model(num_layers=4)
+    model.model.__class__ = KeywordBackbone
+    compile_block_runs(repeated_block_lists(model), 2)
+    with pytest.raises(RuntimeError, match="keyword arguments"):
+        _run_model(model)
+
+
+def test_block_runs_register_with_the_compile_guard(uncompiled_runs) -> None:
+    compile_guard.reset()
+    compile_block_runs(repeated_block_lists(_Model(num_layers=4)), 2)
+    assert "run of transformer blocks" in compile_guard._guard.watched_labels().values()
+
+
+def test_group_granularity_compiles_runs_not_blocks(monkeypatch, uncompiled_runs) -> None:
+    monkeypatch.setenv("SPYRE_COMPILE_GRANULARITY", "2")
+    torch.manual_seed(0)
+    model = _Model(num_layers=4)
+    expected = _run_model(model)
+
+    assert _compile(model) is model
+
+    assert all(block._compiled_call_impl is None for block in model.model.layers)
+    torch.testing.assert_close(_run_model(model), expected)
+
+
+def test_group_granularity_compiles_per_block_with_speculative_decoding(monkeypatch) -> None:
+    """EAGLE-3 reads hidden states of chosen layers in the loop; a run hides them."""
+    monkeypatch.setenv("SPYRE_COMPILE_GRANULARITY", "4")
+    model = _Model(num_layers=4)
+    _compile(model, speculative_config=types.SimpleNamespace(method="eagle3"))
+    assert all(block._compiled_call_impl is not None for block in model.model.layers)
+
+
+def test_equal_block_runs_share_compiled_artifacts_regardless_of_depth(
+    isolated_dynamo_state,
+) -> None:
+    """Runs of one size share a graph, so the compile count does not grow with depth;
+    the first run specializes on ``residual is None``, like layer 0 per block."""
+    import torch._dynamo as dynamo
+    from torch._dynamo.utils import counters
+    from torch._inductor.utils import fresh_cache
+
+    def compile_counts(num_layers: int) -> tuple[int, int]:
+        dynamo.reset()
+        counters.clear()
+        with fresh_cache():
+            model = _Model(hidden=32, num_layers=num_layers)
+            compile_block_runs(repeated_block_lists(model), 4)
+            _run_model(model)
+            return (
+                counters["stats"]["unique_graphs"],
+                counters["inductor"]["fxgraph_cache_miss"],
+            )
+
+    shallow_graphs, shallow_backend = compile_counts(8)
+    deep_graphs, deep_backend = compile_counts(16)
+
+    assert deep_graphs == shallow_graphs
+    assert deep_backend == shallow_backend
+    assert deep_backend < 4

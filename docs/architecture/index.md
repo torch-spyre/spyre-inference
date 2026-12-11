@@ -309,8 +309,24 @@ in every mode, including `enforce_eager`, because its fp32 weight multiply has n
 eager form. `lm_head` is never in a block graph either — `compute_logits` is a separate call
 on the wrapper — so its projection compiles its own graph, over row widths warmup pads onto (see [Decoder compile buckets](../user_guide/configuration.md#decoder-compile-buckets)).
 
-`SPYRE_COMPILE_GRANULARITY=model` restores the whole-model fullgraph, whose compile cost
-grows with layer count.
+`SPYRE_COMPILE_GRANULARITY=model` (or `-1`) restores the whole-model fullgraph, whose compile
+cost grows with layer count.
+
+`SPYRE_COMPILE_GRANULARITY=N` (N >= 2) sits in between: `compile_block_runs` cuts each block
+list into runs of N consecutive blocks and compiles each run as one graph (`_BlockRun`). Every
+run shares one `forward` code object, so equal runs share one artifact, and a list whose length
+is not a multiple of N ends in a shorter run with its own graph. Each graph boundary costs host
+time per step (a Dynamo guard check, the layer loop's Python, the compiled region's entry and
+exit), so fewer boundaries lower decode latency; the gain levels off within a few blocks per run.
+Compile time grows about N-fold, because identical blocks inside one graph get their own
+kernels: LX planning runs per graph and gives each layer its own scratchpad plan. Runs leave the
+module tree alone: the first block's `forward` runs the whole run and the others return its
+result, so parameter names do not change. That needs the model loop to call every layer as
+`layer(*shared, *state)` and pass its outputs on unchanged (Llama- and Granite-style loops do);
+a block returning m values hands them to the next block as its last m arguments. The other
+blocks check that the loop called them with exactly those values, so a loop that passes
+per-layer inputs or changes values between layers fails at warmup. Speculative decoding reads
+per-layer hidden states in the loop, so with a speculative config the runner compiles per block.
 
 ## Vision encoders
 

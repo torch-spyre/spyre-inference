@@ -19,7 +19,8 @@ What the benchmarks depend on and a typo would silently break: tests merge over
 SPYRE_DEVICES/AIU_WORLD_SIZE and server_health_timeout drives
 VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS, the bench side inherits the server's model,
 `dataset-path` expands from the environment, and a selected test whose dataset is
-absent aborts the run instead of being skipped.
+absent aborts the run instead of being skipped. A run whose log shows a CPU
+fallback carries that beside its result, and fails only when asked to.
 
 All checked-in configs are loaded as-is at the end, so a config edit that
 breaks these invariants fails here.
@@ -27,6 +28,8 @@ breaks these invariants fails here.
 
 import importlib.util
 import json
+import os
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -309,6 +312,43 @@ def test_missing_dataset_of_a_deselected_test_is_not_fatal(monkeypatch, tmp_path
     assert runner._select_configs([config], set(), {4}) == []
 
 
+# ── --tests: selecting one case by name, for a caller that runs them one at a time ──
+
+
+def _named(test_name: str) -> dict:
+    config = {
+        "test_name": test_name,
+        "parameters": {"model": "ibm-granite/x", "tensor_parallel_size": 1},
+    }
+    runner._derive_config(config)
+    return config
+
+
+def test_tests_filter_selects_only_the_named_case():
+    configs = [_named("latency_a_tp1_in64_out64"), _named("latency_b_tp1_in64_out64")]
+
+    selected = runner._select_configs(configs, set(), set(), {"latency_b_tp1_in64_out64"})
+
+    assert [c["test_name"] for c in selected] == ["latency_b_tp1_in64_out64"]
+
+
+def test_tests_filter_matches_case_insensitively():
+    """A stored benchmark name hashes case-insensitively, so a caller may spell a case in lower
+    case while the config spells the model `granite8B`."""
+    configs = [_named("latency_granite8B_tp1_in64_out64")]
+
+    selected = runner._select_configs(configs, set(), set(), {"latency_granite8b_tp1_in64_out64"})
+
+    assert [c["test_name"] for c in selected] == ["latency_granite8B_tp1_in64_out64"]
+
+
+@pytest.mark.parametrize("tests", [None, set()])
+def test_no_tests_filter_keeps_every_config(tests):
+    configs = [_named("latency_a_tp1_in64_out64"), _named("latency_b_tp1_in64_out64")]
+
+    assert len(runner._select_configs(configs, set(), set(), tests)) == 2
+
+
 # ── vision dataset: server_parameters expansion and archive defaults ──
 
 
@@ -415,6 +455,123 @@ def test_suite_selects_config_file(tmp_path, suite, expected):
     files = runner._suite_config_files(tmp_path, suite, {"latency"})
 
     assert files == {"latency": tmp_path / expected}
+
+
+def test_config_tree_types_a_file_by_its_name_or_its_directory(tmp_path):
+    (tmp_path / "serve-tests.yaml").write_text("[]")
+    (tmp_path / "serve_tests" / "decoder").mkdir(parents=True)
+    (tmp_path / "serve_tests" / "decoder" / "granite.yaml").write_text("[]")
+    (tmp_path / "latency-tests-dev.yaml").write_text("[]")
+
+    tree = runner.config_tree(tmp_path, {"serve"})
+
+    assert sorted(p.name for _, p in tree) == ["granite.yaml", "serve-tests.yaml"]
+    assert {b for b, _ in tree} == {"serve"}
+
+
+def test_named_test_in_a_nested_config_is_found(tmp_path):
+    """A catalog case's config may live in a subdirectory: bench-case passes only --tests."""
+    nested = tmp_path / "serve_tests" / "decoder"
+    nested.mkdir(parents=True)
+    (nested / "serve-tests-rag.yaml").write_text(
+        yaml.safe_dump({"tests": [{"test_name": "serve_x_tp4_c5_rag"}]})
+    )
+
+    extra, found = runner._named_test_files(tmp_path, {"serve"}, {"serve_x_tp4_c5_rag"})
+
+    assert [p.name for _, p in extra] == ["serve-tests-rag.yaml"]
+    assert found == {"serve_x_tp4_c5_rag"}
+
+
+def test_named_test_is_taken_from_one_file_only(tmp_path):
+    """serve-tests-dev.yaml repeats serve-tests.yaml, so both would run the case twice."""
+    entry = yaml.safe_dump({"tests": [{"test_name": "serve_x_tp1_cics"}]})
+    (tmp_path / "serve-tests.yaml").write_text(entry)
+    (tmp_path / "serve-tests-dev.yaml").write_text(entry)
+
+    extra, found = runner._named_test_files(tmp_path, {"serve"}, {"serve_x_tp1_cics"})
+
+    assert len(extra) == 1
+    assert found == {"serve_x_tp1_cics"}
+
+
+def test_unnamed_run_reads_the_suite_files_alone(tmp_path, monkeypatch):
+    """Widening the lookup must not widen what a scheduled run selects."""
+    (tmp_path / "serve-tests.yaml").write_text("[]")
+    (tmp_path / "ppc64le_tests").mkdir()
+    (tmp_path / "ppc64le_tests" / "serve-tests-rag.yaml").write_text(
+        yaml.safe_dump({"tests": [{"test_name": "serve_x_tp4_c5_rag"}]})
+    )
+    seen = []
+    monkeypatch.setattr(runner, "run_benchmarks_from_file", lambda **kw: seen.append(kw) or [])
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "run_vllm_benchmarks.py",
+            "--configs-dir",
+            str(tmp_path),
+            "--results-dir",
+            str(tmp_path / "results"),
+            "--bench-types",
+            "serve",
+        ],
+    )
+
+    runner.main()
+
+    assert [kw["config_file"].name for kw in seen] == [
+        "serve-tests.yaml",
+        "multimodal-serve-tests.yaml",
+    ]
+
+
+def _make_dry_run(*goals: str) -> str:
+    done = subprocess.run(["make", "-n", *goals], cwd=_REPO, capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
+    return done.stdout
+
+
+def test_catalog_case_resolves_its_dataset_like_perf_tests():
+    """bench-case is what a catalog case runs, so it has to provision its own trace.
+    FETCH_BENCH_DATA=0 still skips it, for a host whose traces are pre-mounted."""
+    assert "fetch_bench_datasets.py" in _make_dry_run("bench-case", "CASE=x")
+    assert "fetch_bench_datasets.py" not in _make_dry_run(
+        "bench-case", "CASE=x", "FETCH_BENCH_DATA=0"
+    )
+
+
+def test_catalog_case_runs_the_same_device_setup_as_perf_tests():
+    """A case that skipped it would keep a stale topo.json and could run against the
+    image's baked venv rather than the project one."""
+    recipe = _make_dry_run("bench-case", "CASE=x")
+    assert "ibm-aiu-setup.sh" in recipe
+    assert "topo.json" in recipe
+    assert 'export VIRTUAL_ENV="' in recipe
+
+
+def test_every_registered_dataset_resolves_to_a_cache_path(tmp_path):
+    """The registry is the only source of these variables, so one it names and the
+    resolver skips would leave a config pointing at an unexpanded `${...}`."""
+    env = {k: v for k, v in os.environ.items() if not k.endswith("_DATASET")}
+    env["SPYRE_BENCH_DATA_DIR"] = str(tmp_path)
+    done = subprocess.run(
+        [sys.executable, str(_REPO / ".github/scripts/fetch_bench_datasets.py"), "env"],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert done.returncode == 0, done.stderr
+
+    resolved = {
+        line.removeprefix("export ").split("=", 1)[0]
+        for line in done.stdout.splitlines()
+        if line.startswith("export ")
+    }
+    registry = yaml.safe_load(
+        (_REPO / ".github/cache_config/artifactory_datasets.yaml").read_text()
+    )
+    named = {f["env"] for g in registry["artifactory_datasets"] for f in g["files"]}
+    assert named and named <= resolved, sorted(named - resolved)
 
 
 def test_unknown_suite_aborts_the_run(monkeypatch, tmp_path):
@@ -906,13 +1063,7 @@ def test_remote_code_models_are_pinned():
     pins = runner._pinned_revisions()
     offenders = []
     for config_file in _CONFIGS.rglob("*.yaml"):
-        try:
-            configs = runner._load_configs(config_file)
-        except AttributeError:
-            # The pooling suites carry a null `environment_variables` default that
-            # _derive_config trips over; they never enable trust-remote-code, and
-            # their load failure is tracked separately.
-            continue
+        configs = runner._load_configs(config_file)
         if not configs:
             continue
         for merged in configs:
@@ -1043,3 +1194,48 @@ def test_cache_counts_are_the_max_across_workers():
         "Compile cache: fxgraph 0 hit 0 miss, aotautograd 0 hit 0 miss, spyre kernel 0 hit 0 miss"
     )
     assert runner.cache_state(runner.parse_cache_counts(no_lookup)) == "unknown"
+
+
+def test_fallbacks_are_recorded_beside_the_result(tmp_path):
+    (tmp_path / "t.json").write_text(json.dumps({"output_throughput": 1.5}))
+    (tmp_path / "t.log").write_text(
+        "FallbackWarning: aten.cos.default is falling back to cpu\n"
+        "FallbackWarning: conversion from torch.int64 to torch.float32 is falling back\n"
+        "FallbackWarning: aten.cos.default is falling back to cpu\n"
+    )
+
+    assert runner.add_fallbacks("t", tmp_path, tmp_path / "t.log") is None
+
+    data = json.loads((tmp_path / "t.json").read_text())
+    assert data["spyre_fallbacks"]["count"] == 3
+    assert data["spyre_fallbacks"]["ops"] == [
+        "aten.cos.default",
+        "torch.int64->torch.float32",
+    ]
+    assert data["output_throughput"] == 1.5
+
+
+def test_a_clean_run_records_no_fallbacks(tmp_path):
+    (tmp_path / "t.json").write_text("{}")
+    (tmp_path / "t.log").write_text("Application startup complete\n")
+
+    assert runner.add_fallbacks("t", tmp_path, tmp_path / "t.log") is None
+    assert json.loads((tmp_path / "t.json").read_text())["spyre_fallbacks"] == {
+        "count": 0,
+        "ops": [],
+    }
+
+
+def test_fail_on_fallback_makes_a_contaminated_run_fail(monkeypatch, tmp_path):
+    monkeypatch.setenv("BENCH_FAIL_ON_FALLBACK", "1")
+    (tmp_path / "t.json").write_text("{}")
+    (tmp_path / "t.log").write_text("FallbackWarning: aten.cos.default is falling back to cpu\n")
+
+    failure = runner.add_fallbacks("t", tmp_path, tmp_path / "t.log")
+
+    assert failure is not None and "aten.cos.default" in failure
+
+
+def test_a_missing_log_is_not_a_fallback_failure(tmp_path):
+    assert runner.add_fallbacks("t", tmp_path, tmp_path / "absent.log") is None
+    assert not (tmp_path / "t.json").exists()

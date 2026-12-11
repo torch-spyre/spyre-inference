@@ -931,8 +931,8 @@ def test_remote_code_models_are_pinned():
 # ── compile cache modes ──
 
 # A stand-in for `python -m vllm.entrypoints.cli.main`: `serve` compiles into an empty
-# private cache (all misses) and hits on a filled one, then answers /health; `bench serve`
-# writes a result JSON.
+# private cache (all misses, or one fxgraph hit on its own write with FAKE_SELF_HIT=1) and
+# hits on a filled one, then answers /health; `bench serve` writes a result JSON.
 FAKE_VLLM = r"""
 import http.server, json, os, sys
 from pathlib import Path
@@ -949,6 +949,8 @@ if kernels is not None and kernels.is_dir():
     line = "fxgraph 2 hit 0 miss, aotautograd 2 hit 0 miss, spyre kernel 3 hit 0 miss"
 else:
     line = "fxgraph 0 hit 2 miss, aotautograd 0 hit 2 miss, spyre kernel 0 hit 3 miss"
+    if os.environ.get("FAKE_SELF_HIT") == "1":
+        line = line.replace("fxgraph 0 hit", "fxgraph 1 hit")
     if cache:
         for sub, n in [("inductor-spyre-cache", 3), ("fxgraph", 2), ("aotautograd", 2), ("ab", 1)]:
             Path(cache, sub).mkdir(parents=True, exist_ok=True)
@@ -1001,13 +1003,16 @@ def _run_fake_serve(monkeypatch, tmp_path, mode: str) -> tuple[str | None, dict]
     return error, json.loads((results / "t_startup.json").read_text())
 
 
-def test_cold_warm_records_a_cold_then_a_warm_start(monkeypatch, tmp_path, caplog):
+@pytest.mark.parametrize("self_hit", [0, 1])
+def test_cold_warm_records_a_cold_then_a_warm_start(monkeypatch, tmp_path, caplog, self_hit):
+    monkeypatch.setenv("FAKE_SELF_HIT", str(self_hit))
     error, startup = _run_fake_serve(monkeypatch, tmp_path, "cold-warm")
 
     assert error is None
     assert startup["mode"] == "cold-warm"
     cold, warm = startup["starts"]["cold"], startup["starts"]["warm"]
     assert cold["state"] == "cold" and warm["state"] == "warm"
+    assert cold["fxgraph_hits"] == self_hit
     assert (cold["spyre_kernel_misses"], warm["spyre_kernel_hits"]) == (3, 3)
     assert cold["spyre_kernel_new_files"] == 3
     assert (cold["output_code_new_files"], cold["vllm_new_files"]) == (1, 1)

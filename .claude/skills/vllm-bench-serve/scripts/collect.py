@@ -161,13 +161,15 @@ def parse_server_log(log: str) -> dict:
     }
 
 
-def cache_label(start: dict) -> str:
+def cache_label(start: dict, self_hits: bool = False) -> str:
     """`warm (1558 hit, 0 miss)`: the state of one start with its total hits and misses."""
-    if start.get("state", "unknown") == "unknown":
-        return "unknown (no cache line)"
     hits = sum(v for k, v in start.items() if k.endswith("_hits"))
     misses = sum(v for k, v in start.items() if k.endswith("_misses"))
-    return f"{start['state']} ({hits} hit, {misses} miss)"
+    if not hits and not misses:
+        return f"{start.get('state', 'unknown')} (no cache line)"
+    return (
+        f"{start['state']} ({hits} {'self-hits' if self_hits and hits else 'hit'}, {misses} miss)"
+    )
 
 
 def warm_start_warning(warm: dict) -> dict | None:
@@ -205,10 +207,15 @@ def add_starts(rec: dict, results: Path, name: str, server_log: str) -> None:
         for prefix, log in (("cold_", cold_log), ("warm_", server_log)):
             for key, v in parse_server_log(log).items():
                 rec[prefix + key] = v
+    if mode == "cold-warm" and "cold" in starts:
+        # Older records label a cold start partial (hits on its own writes) or unknown.
+        starts["cold"]["state"] = "cold"
     for start, srec in starts.items():
         for key, v in srec.items():
             rec[f"{start}_{'startup_s' if key == 'seconds' else key}"] = v
-        rec[f"{start}_state_label"] = cache_label(srec)
+        rec[f"{start}_state_label"] = cache_label(
+            srec, self_hits=mode == "cold-warm" and start == "cold"
+        )
     if "default" not in starts and mode == "default":
         rec["default_state"] = "unknown"
         rec["default_state_label"] = "unknown (no startup record)"

@@ -149,6 +149,29 @@ def test_cold_warm_splits_the_startup_rows(mod, tmp_path):
     assert "warm_fxgraph_misses" in keys and "startup_s" not in keys
 
 
+@pytest.mark.parametrize("cold_state", ["cold", "partial", "unknown"])
+def test_cold_start_with_self_hits_is_cold(mod, tmp_path, cold_state):
+    cold = (
+        _start(cold_state, 2, 9)
+        if cold_state != "unknown"
+        else {"seconds": 100.0, "state": "unknown"}
+    )
+    legs = []
+    for warm in (_start("warm", 9, 0), _start("partial", 8, 1)):
+        (tmp_path / str(len(legs))).mkdir()
+        leg = _write_config(tmp_path / str(len(legs)), RESULT)
+        startup = {"mode": "cold-warm", "starts": {"cold": cold, "warm": warm}}
+        (leg / "results" / "cfg_startup.json").write_text(json.dumps(startup))
+        legs.append({"configs": {"cfg": mod.check_config(leg, {"test_name": "cfg"}, {})}})
+    rec = legs[0]["configs"]["cfg"]
+    assert rec["cold_state"] == "cold"
+    assert rec["cold_state_label"] == (
+        "cold (2 self-hits, 9 miss)" if cold_state != "unknown" else "cold (no cache line)"
+    )
+    assert not mod.unreliable(legs[0], legs[0], "cfg", "cold")
+    assert mod.unreliable(legs[0], legs[1], "cfg", "warm")
+
+
 def test_cold_warm_warm_start_that_misses_is_a_warning(mod, tmp_path):
     leg = _write_config(tmp_path, RESULT)
     _write_cold_warm(leg, _start("partial", 8, 1, spyre_kernel_new_files=2))

@@ -189,7 +189,7 @@ if [[ $REBUILD -eq 1 ]]; then
         source "${PREFIX}/env.sh"
         export SEN_COMMON_HEADERS="${SENTIENT_BASE_INSTALL_DIR}/runtime/include"
         uv cache clean torch-spyre
-        uv sync --group dev --reinstall-package torch-spyre
+        uv sync --frozen --group dev --reinstall-package torch-spyre
     )
 fi
 
@@ -213,6 +213,6 @@ with an undefined flex::/senlib:: symbol. Re-run with --rebuild, or:
   source ${PREFIX}/env.sh
   export SEN_COMMON_HEADERS="\${SENTIENT_BASE_INSTALL_DIR}/runtime/include"
   uv cache clean torch-spyre
-  uv sync --group dev --reinstall-package torch-spyre
+  uv sync --frozen --group dev --reinstall-package torch-spyre
 EOF
 fi

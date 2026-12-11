@@ -22,9 +22,8 @@ revision-keyed wheel cache first. After an RPM-only update, `uv sync` by itself 
 reuse a wheel built against the old libraries. The installer leaves the system
 `/opt/ibm/spyre` tree unchanged and points the unpacked binaries' hardcoded paths at a
 `/tmp/<tag>/spyre` symlink to itself. Source its `env.sh` in each new shell.
-Unlike the Install command below, `--rebuild` runs
-`uv sync --group dev --reinstall-package torch-spyre` without `--frozen` and may update
-`uv.lock`.
+`--rebuild` installs from `uv.lock` as it stands (`uv sync --frozen`), so after editing
+dependencies in `pyproject.toml`, run `uv lock` first.
 
 ## Install
 

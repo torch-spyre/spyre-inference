@@ -31,7 +31,7 @@ If it prints a version, you are done. If it fails (no `.venv`, `No module named 
 bash scripts/install-pinned-rpms.sh --rebuild
 ```
 
-`--rebuild` clears uv's cached torch-spyre wheel, which is keyed by git revision only and so survives an RPM change, and recompiles it against the pinned libraries. Then repeat step 2; if it still fails, report its full output. The rebuild's `uv sync` is not `--frozen`: if it changed `uv.lock`, the lock was out of date with `pyproject.toml`, so commit that change only when your task is a dependency change.
+`--rebuild` clears uv's cached torch-spyre wheel, which is keyed by git revision only and so survives an RPM change, and recompiles it against the pinned libraries. Then repeat step 2; if it still fails, report its full output. The rebuild installs `uv.lock` as it stands (`--frozen`): if your task edits dependencies in `pyproject.toml`, run `uv lock` first.
 
 ## Every later command
 

@@ -122,9 +122,13 @@ def test_hybrid_kv_cache_manager_setting_survives_config_init(
     ("feature", "configure"),
     [
         pytest.param(
-            "speculative decoding other than DFlash/XPress",
-            lambda c: setattr(c, "speculative_config", SimpleNamespace(use_dflash=lambda: False)),
-            id="spec-decode-non-dflash",
+            "speculative decoding other than DFlash/XPress/DSpark",
+            lambda c: setattr(
+                c,
+                "speculative_config",
+                SimpleNamespace(use_dflash=lambda: False, use_dspark=lambda: False),
+            ),
+            id="spec-decode-unsupported-method",
         ),
         pytest.param(
             "batch-sharded sampling",
@@ -172,6 +176,16 @@ def test_a_plain_v2_config_passes_the_feature_check(
     monkeypatch: pytest.MonkeyPatch, vllm_config: VllmConfig
 ) -> None:
     _set_runner(monkeypatch, "v2")
+    TorchSpyrePlatform._reject_unsupported_v2_features(vllm_config)
+
+
+def test_a_dspark_config_passes_the_feature_check(
+    monkeypatch: pytest.MonkeyPatch, vllm_config: VllmConfig
+) -> None:
+    _set_runner(monkeypatch, "v2")
+    vllm_config.speculative_config = SimpleNamespace(  # ty: ignore[invalid-assignment]
+        use_dflash=lambda: False, use_dspark=lambda: True
+    )
     TorchSpyrePlatform._reject_unsupported_v2_features(vllm_config)
 
 
@@ -278,24 +292,33 @@ def test_the_config_hook_sweeps_the_launch_sites(
 def test_every_speculator_the_kernel_sweep_skips_is_refused(
     monkeypatch: pytest.MonkeyPatch, vllm_config: VllmConfig
 ) -> None:
-    """The sweep leaves out the kernels of the speculators the platform refuses; one it
-    started accepting would launch kernels nothing binds."""
+    """The sweep leaves out the kernels of the speculators the platform refuses, or of
+    the accepted ones whose draft step a Spyre speculator replaces; the platform verdict
+    must match each case, or a started method would launch kernels nothing binds."""
     from vllm.utils.import_utils import resolve_obj_by_qualname
     from vllm.v1.worker.gpu.spec_decode import speculator_config
 
     from spyre_inference.v1.worker.spyre import kernels
 
     _set_runner(monkeypatch, "v2")
-    skipped = []
+    refused = []
+    superseded = []
     for method, qualname in speculator_config._CONFIG_BY_METHOD.items():
         target = resolve_obj_by_qualname(qualname).speculator_class
         module = (target or "").rpartition(".")[0].removeprefix("vllm.v1.worker.")
+        vllm_config.speculative_config = SimpleNamespace(  # ty: ignore[invalid-assignment]
+            method=method,
+            use_dflash=lambda method=method: method == "dflash",
+            use_dspark=lambda method=method: method == "dspark",
+        )
+        if module in kernels._SUPERSEDED_SPECULATORS:
+            superseded.append(method)
+            TorchSpyrePlatform._reject_unsupported_v2_features(vllm_config)
+            continue
         if not kernels._REFUSED_SPECULATORS.match(module):
             continue
-        skipped.append(method)
-        vllm_config.speculative_config = SimpleNamespace(  # ty: ignore[invalid-assignment]
-            method=method, use_dflash=lambda method=method: method == "dflash"
-        )
+        refused.append(method)
         with pytest.raises(ValueError, match="speculative decoding other than DFlash"):
             TorchSpyrePlatform._reject_unsupported_v2_features(vllm_config)
-    assert skipped and "dflash" not in skipped
+    assert refused and "dflash" not in refused
+    assert superseded == ["dspark"]

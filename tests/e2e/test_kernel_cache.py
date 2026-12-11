@@ -117,8 +117,14 @@ def _run(
             # A new session lets a timeout kill the EngineCore and TP workers too.
             proc = subprocess.Popen(
                 [
-                    sys.executable, "-c", _RUN_SCRIPT, _MODEL,
-                    MODEL_REVISION, str(tp), _PROMPT, str(out_path),
+                    sys.executable,
+                    "-c",
+                    _RUN_SCRIPT,
+                    _MODEL,
+                    MODEL_REVISION,
+                    str(tp),
+                    _PROMPT,
+                    str(out_path),
                 ],
                 env=env,
                 stdout=log,

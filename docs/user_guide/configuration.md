@@ -102,6 +102,20 @@ vllm serve mistralai/Ministral-3-14B-Instruct-2512 --tensor-parallel-size 4 \
 The list must reach the largest image (3040 at 1540 px), or startup fails rather than compile
 mid-request.
 
+## Default batch size
+
+An unset `--max-num-seqs` comes from vLLM's own table of memory tiers per usage context,
+on a Spyre card's 96 GiB rather than the host's RAM, capped at 32. That gives 32 for `LLM`
+and `vllm serve` alike. `--performance-mode throughput` doubles it, and any other entry point
+gets vLLM's own default of 128. A pooling model instead defaults to the sequences at
+`--max-model-len` that its body holds, at least 4.
+
+The cap keeps decode on the shared-slot kernels described below, which run every batch of up
+to 32 sequences (64 for most layer groups) in one kernel. Larger batches run per-bucket
+kernels that are far slower per step: granite-4.2-8b at TP1 ran its decode steps about ten
+times slower above 64 running sequences than at 38. Pass a larger `--max-num-seqs` only after
+measuring it on your model.
+
 ## Decoder compile buckets
 
 The body pads the packed token count to the next `compile_sizes` bucket, and warmup

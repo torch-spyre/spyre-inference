@@ -270,10 +270,17 @@ class SpyrePixtralForConditionalGeneration(
         patch_weight_t = cast(torch.Tensor, tower.patch_conv.weight)
         # Batched, not unsqueezed after: the unsqueeze re-lays x off the blocks' layout.
         x = torch.matmul(values["patches"].unsqueeze(0), patch_weight_t)
-        # ln_pre by hand: its fp32 cast of all of x re-lays it too; only the variance needs fp32.
+        # ln_pre by hand, not tower.ln_pre: PixtralRMSNorm casts the whole tensor to fp32,
+        # which re-lays x off the blocks' layout and stops layer 0 sharing the block graph.
+        # Only the [rows, 1] statistics stay fp32; the elementwise math runs in x's dtype.
+        # The two scale roundings (rsqrt, then weight) are load-bearing: one rounding needs
+        # the fp32 full cast the layout forbids, or a folded [rows, D] fp32->fp16 operand --
+        # the mixed-EA case clip.py:_vision_layer_norm rules out. weight.to(x.dtype) keeps a
+        # fp32 weight (transformers' default) from promoting the activation.
         norm = tower.ln_pre
         variance = x.float().pow(2).mean(dim=-1, keepdim=True)
-        x = x * torch.rsqrt(variance + norm.variance_epsilon).to(x.dtype) * norm.weight
+        x = x * torch.rsqrt(variance + norm.variance_epsilon).to(x.dtype)
+        x = x * norm.weight.to(x.dtype)
         mask = values["key_pad"].to(x.dtype)[None, None, None, :]
         rope = self.spyre_rope_table.gather(values["positions"])
         freqs_cis = (rope[:, : self._head_dim], rope[:, self._head_dim :])

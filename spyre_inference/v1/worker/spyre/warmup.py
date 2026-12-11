@@ -25,9 +25,9 @@ already-bucketed token counts itself.
 """
 
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
 from vllm.config import CompilationMode, VllmConfig
@@ -36,6 +36,7 @@ from vllm.logger import init_logger
 from vllm.model_executor.models.interfaces_base import VllmModelForPooling
 from vllm.multimodal.encoder_budget import MultiModalBudget
 
+from spyre_inference.custom_ops.utils import convert
 from spyre_inference.models._vision_encoder import SpyreVisionEncoderMixin
 from spyre_inference.v1.attention import attn_layer
 from spyre_inference.v1.attention.backends.spyre_attn import (
@@ -46,8 +47,10 @@ from spyre_inference.v1.attention.backends.spyre_encoder_attn import encoder_inl
 from spyre_inference.v1.attention.warmup import record_attention_graphs
 from spyre_inference.v1.core.vision_slices import SpyreVisionSliceConnector
 from spyre_inference.v1.pool import select_rows
+from spyre_inference.v1.pool.encoder_grid import copy_declared_rows
 from spyre_inference.v1.pool.warmup import warm_pooler_row_widths
 from spyre_inference.v1.worker.compile_granularity import compile_granularity
+from spyre_inference.v1.worker.encoder_dynamic import runs_static
 from spyre_inference.v1.worker.spyre.model_wrapper import (
     _SpyreModelWrapper,
     warm_sample_row_gathers,
@@ -144,12 +147,22 @@ def _warm_encoder_inline_paths(runner: "SpyreModelRunnerV2", bodies: set[int]) -
     body-shape dummy only covers whichever rectangle its own batch landed on.
     """
     forced_plan = getattr(runner.model_state, "forced_plan", None)
-    if forced_plan is None or not encoder_inline_active():
+    if forced_plan is None:
+        return
+    ranges = getattr(runner.model_state, "dynamic_ranges", ())
+    # The tiled layer runs declared widths whether or not attention is traced in.
+    for rect in sorted(ranges, key=lambda r: r.extent, reverse=True):
+        _warm_declared_widths(runner, forced_plan, rect)
+    if not encoder_inline_active():
         return
     tables = encoder_shape_tables(runner.vllm_config)
+    # A length with a declared width range takes a static rectangle only where
+    # runs_static: a batch too wide for the range is too wide for each of its rectangles.
+    ranged = {rect.extent for rect in ranges}
     for extent, width in sorted(tables.rectangles, reverse=True):
-        if extent * width in bodies:
-            with forced_plan(rect=(extent, width)):
+        takes_static = extent not in ranged or runs_static(extent, width)
+        if extent * width in bodies and takes_static:
+            with forced_plan(rect=(extent, width), static=True):
                 _dummy_run(runner, extent * width, skip_attn=False)
     for body, groups in tables.tier_groups:
         if groups and body in bodies:
@@ -167,6 +180,47 @@ def _warm_encoder_embed_gather(runner: "SpyreModelRunnerV2", bodies: set[int]) -
     buffer = runner.model_state.encoder_runner.inputs_embeds
     for rows in sorted(rects & bodies):
         buffer[:rows].copy_(select_rows(buffer[:rows], torch.zeros(rows, dtype=torch.int64)))
+
+
+def _warm_declared_widths(runner: "SpyreModelRunnerV2", forced_plan, rect) -> None:
+    """Every width of one declared range, widest first.
+
+    The widest compiles the length's graphs; the rest should only run them, and warm the
+    pooler's eager gathers, which compile per row count. A graph compiled at a narrower
+    width means something in the trace split the range.
+    """
+    counters = torch._dynamo.utils.counters["stats"]
+    for i, width in enumerate(reversed(rect.widths())):
+        graphs = counters["unique_graphs"]
+        with forced_plan(rect=(rect.extent, width)):
+            hidden_states, _ = _dummy_run(runner, rect.extent * width, skip_attn=False)
+        if i and counters["unique_graphs"] != graphs:
+            logger.warning(
+                "Encoder length %d compiled again at width %d of its declared range %s; "
+                "set TORCH_LOGS=recompiles to see the guard.",
+                rect.extent,
+                width,
+                rect.declaration(),
+            )
+        _warm_declared_pooling(runner, hidden_states)
+
+
+def _warm_declared_pooling(runner: "SpyreModelRunnerV2", hidden_states: torch.Tensor) -> None:
+    """The pooler gathers after a declared-width grid, which ``pool_rows_for`` copies.
+
+    CLS pools a power-of-two count of rows; the rest pool a plain copy of the grid and its
+    unpad gather. No rectangle reduce: a declared grid pools MEAN through that gather.
+    """
+    if runner.pooling_runner is None or not runner.pooling_on_spyre:
+        return
+    pooler = cast(VllmModelForPooling, runner.get_model()).pooler
+    for i in range((runner.max_num_reqs - 1).bit_length() + 1):
+        cls_rows = copy_declared_rows(hidden_states, [0] * (1 << i))
+        warm_pooler_row_widths(pooler, cls_rows, [], 1 << i)
+    plain = convert(convert(hidden_states, "cpu"), device=hidden_states.device)
+    warm_pooler_row_widths(pooler, plain, [], runner.max_num_reqs)
+    packed = select_rows(plain, torch.zeros(plain.shape[0], dtype=torch.int64))
+    warm_pooler_row_widths(pooler, packed, [], runner.max_num_reqs)
 
 
 def _warm_multimodal(runner: "SpyreModelRunnerV2", sizes: list[int]) -> None:
@@ -293,10 +347,16 @@ def run(runner: "SpyreModelRunnerV2") -> None:
     )
     with _set_spyre_compilation_settings(runner.vllm_config), torch.inference_mode():
         widest = None
+        # With declared widths, serving takes no static rectangle of those lengths, but
+        # _dummy_run hides the model's ``spyre_dynamic_width`` and would plan one. Ragged
+        # compiles a graph that is needed anyway and still gives the pooler a plain body.
+        state = cast(Any, getattr(runner, "model_state", None))
+        ranged = bool(getattr(state, "dynamic_ranges", ()))
         for call in calls:
-            hidden_states, sample_hidden_states = _dummy_run(
-                runner, call.num_tokens, call.skip_attn
-            )
+            with state.forced_plan(ragged=True) if ranged else nullcontext():
+                hidden_states, sample_hidden_states = _dummy_run(
+                    runner, call.num_tokens, call.skip_attn
+                )
             if runner.pooling_runner is not None:
                 _warm_pooling(runner, hidden_states)
                 continue

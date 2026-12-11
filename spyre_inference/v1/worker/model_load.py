@@ -39,6 +39,7 @@ from spyre_inference.custom_ops.mlp_pad import (
 )
 from spyre_inference.v1.attention.backends.spyre_attn import SpyreAttentionImpl
 from spyre_inference.v1.worker import compile_guard
+from spyre_inference.v1.worker.kv_scale_fold import fold_kv_scales
 
 logger = init_logger(__name__)
 
@@ -86,7 +87,8 @@ def move_model_to_spyre(model: nn.Module, device: torch.device) -> None:
 
 
 def resolve_kv_scales(model: nn.Module, static_forward_context: dict[str, Any]) -> bool:
-    """Read each float8-cache layer's KV scales into its impl; True when any changed."""
+    """Fold or read each float8-cache layer's KV scales into its impl; True when any changed."""
+    folded = fold_kv_scales(model, static_forward_context)
     changed = False
     pairs = set()
     shared = []
@@ -109,6 +111,8 @@ def resolve_kv_scales(model: nn.Module, static_forward_context: dict[str, Any]) 
             )
         old = impl._kv_scales
         impl.prepare_kv_scales(module)
+        if module.layer_name in folded:
+            impl._kv_scales = folded[module.layer_name]
         changed |= old is not None and impl._kv_scales != old
         pairs.add(impl._kv_scales)
     # A sharing layer reads the cache its target wrote, so it dequantizes with the
@@ -125,14 +129,19 @@ def resolve_kv_scales(model: nn.Module, static_forward_context: dict[str, Any]) 
         if not module.impl.kv_cache_fp8:
             continue
         old = module.impl._kv_scales
-        module.impl._kv_scales = target.impl._kv_scales
+        if module.layer_name in folded:
+            module.impl._kv_scales = folded[module.layer_name]
+        else:
+            # Raw target scales: its pages hold K / k_scale even when the target is folded.
+            module.impl.prepare_kv_scales(target)
         changed |= old is not None and module.impl._kv_scales != old
+        pairs.add(module.impl._kv_scales)
     if len(pairs) > 1:
         # The scales are graph constants, so each distinct pair is its own compile.
         logger.warning_once(
-            "The fp8 KV cache has %d distinct per-layer (k_scale, v_scale) pairs; the "
-            "transformer block and every recorded attention kernel compile once per "
-            "pair, which lengthens warmup.",
+            "The fp8 KV cache has %d distinct per-layer (k_scale, v_scale) pairs left "
+            "after folding; the transformer block and every recorded attention kernel "
+            "compile once per pair, which lengthens warmup.",
             len(pairs),
         )
     return changed

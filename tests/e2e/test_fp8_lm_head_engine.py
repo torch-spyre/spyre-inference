@@ -28,6 +28,8 @@ import pytest
 import torch
 
 MODEL = "ibm-ai-platform/micro-g3.3-8b-instruct-1b-FP8"
+# The CI cache only holds sha-pinned snapshots (.github/cache_config/hf_models_and_datasets.yaml).
+MODEL_REVISION = "0dff8bacb968836dbbc7c2895c6d9ead0a05dc9e"
 
 
 def _fp8_head_checkpoint(dst: Path) -> Path:
@@ -35,7 +37,7 @@ def _fp8_head_checkpoint(dst: Path) -> Path:
     from safetensors.torch import load_file, save_file
 
     try:
-        src = Path(snapshot_download(MODEL, local_files_only=True))
+        src = Path(snapshot_download(MODEL, revision=MODEL_REVISION, local_files_only=True))
     except Exception:
         pytest.skip(f"{MODEL} not in the local HF cache")
 

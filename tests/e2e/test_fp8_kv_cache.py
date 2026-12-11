@@ -17,10 +17,18 @@
 from __future__ import annotations
 
 import gc
+import importlib.util
 import os
+import pathlib
 
 import pytest
 from spyre_testing_plugin.vfio_reaper import wait_until_card_free
+
+_helpers_path = pathlib.Path(__file__).parent / "_helpers.py"
+_spec = importlib.util.spec_from_file_location("_e2e_helpers", _helpers_path)
+_helpers = importlib.util.module_from_spec(_spec)  # type: ignore[arg-type]
+_spec.loader.exec_module(_helpers)  # type: ignore[union-attr]
+_MODEL_REVISION = _helpers.REVISION_BY_MODEL["ibm-ai-platform/micro-g3.3-8b-instruct-1b"]
 
 # enforce_eager=False spawns an EngineCore subprocess, which cannot claim the Spyre card if
 # an in-process test already has.
@@ -42,6 +50,8 @@ def _greedy(kv_cache_dtype: str) -> list[list[dict[int, float]]]:
 
     engine = LLM(
         model=_MODEL,
+        revision=_MODEL_REVISION,
+        tokenizer_revision=_MODEL_REVISION,
         enforce_eager=False,
         max_model_len=_MAX_MODEL_LEN,
         max_num_seqs=len(_PROMPTS),

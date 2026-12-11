@@ -28,6 +28,8 @@ from spyre_testing_plugin.pytest_plugin import spyre_device_count
 from spyre_testing_plugin.vfio_reaper import wait_until_card_free
 
 MODEL = "mistralai/Ministral-3-14B-Instruct-2512"
+# The CI cache only holds sha-pinned snapshots (.github/cache_config/hf_models_and_datasets.yaml).
+MODEL_REVISION = "d5c22c88d8d86ab6a1eb7a0a804720a111810dee"
 MISTRAL_FORMAT_FILES = {"consolidated.safetensors", "params.json", "tekken.json"}
 
 
@@ -35,7 +37,7 @@ def _hf_format_checkpoint(dst: Path) -> Path:
     from huggingface_hub import snapshot_download
 
     try:
-        src = Path(snapshot_download(MODEL, local_files_only=True))
+        src = Path(snapshot_download(MODEL, revision=MODEL_REVISION, local_files_only=True))
     except Exception:
         pytest.skip(f"{MODEL} not in the local HF cache")
     for f in src.iterdir():

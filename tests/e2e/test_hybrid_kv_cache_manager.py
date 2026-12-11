@@ -36,6 +36,8 @@ pytestmark = pytest.mark.uses_subprocess
 
 # Sliding and full attention layers, so the manager overlays the groups' pages.
 _MODEL = "joerunde/gemma-4-moe-nano"
+# The CI cache only holds sha-pinned snapshots (.github/cache_config/hf_models_and_datasets.yaml).
+MODEL_REVISION = "0838545005645c02abbc8b7184add582760d8501"
 _MAX_MODEL_LEN = 2048
 _CHUNK = 512
 # Both prompts cross a block boundary while decoding, so blocks are allocated after the
@@ -65,6 +67,8 @@ def _run(disable_hybrid_kv_cache_manager: bool) -> tuple[int, Trace]:
 
     llm = LLM(
         model=_MODEL,
+        revision=MODEL_REVISION,
+        tokenizer_revision=MODEL_REVISION,
         hf_overrides=GEMMA4_TEXT_BACKBONE_OVERRIDE,
         enforce_eager=False,
         max_model_len=_MAX_MODEL_LEN,

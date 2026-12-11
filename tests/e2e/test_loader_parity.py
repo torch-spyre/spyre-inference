@@ -23,6 +23,8 @@ from vllm.config import AttentionConfig
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
 _MODEL = "ibm-ai-platform/micro-g3.3-8b-instruct-1b"
+# The CI cache only holds sha-pinned snapshots (.github/cache_config/hf_models_and_datasets.yaml).
+MODEL_REVISION = "6e9c6465a9d7e5e9fa35004a29f0c90befa7d23f"
 _PROMPTS = [
     "The capital of France is",
     "Write one sentence about the sea:",
@@ -88,6 +90,8 @@ def _generate(load_format: str, tp_size: int):
     """Greedy outputs with logprobs, plus the load format the engine actually resolved."""
     llm = LLM(
         model=_MODEL,
+        revision=MODEL_REVISION,
+        tokenizer_revision=MODEL_REVISION,
         dtype="float16",
         max_model_len=256,
         max_num_seqs=4,

@@ -167,3 +167,44 @@ def test_lookup_config_returns_none_for_missing_combination():
 def test_registry_is_cached():
     """model_registry() must return the same dict object on repeated calls."""
     assert model_registry() is model_registry()
+
+
+def test_registry_yaml_has_no_duplicate_keys():
+    """yaml.safe_load keeps only the last of two same-named keys, so a duplicated model
+    entry would silently drop a declared serving config with no error anywhere."""
+    import collections
+    from pathlib import Path
+
+    import yaml
+
+    from spyre_inference import config as config_module
+
+    class UniqueKeyLoader(yaml.SafeLoader):
+        pass
+
+    def _construct_mapping(loader, node, deep=False):
+        keys = [loader.construct_object(key, deep=True) for key, _ in node.value]
+        counts = collections.Counter(keys)
+        duplicates = sorted(repr(key) for key, n in counts.items() if n > 1)
+        if duplicates:
+            raise ValueError(f"duplicate key(s) {', '.join(duplicates)}")
+        return yaml.SafeLoader.construct_mapping(loader, node, deep)
+
+    UniqueKeyLoader.construct_mapping = _construct_mapping
+    yaml.load(
+        Path(config_module.__file__).with_name("model_configs.yaml").read_text(),
+        Loader=UniqueKeyLoader,
+    )
+
+
+@pytest.mark.parametrize(
+    "model_id",
+    ["ibm-granite/granite-3.3-8b-instruct", "ibm-granite/granite-4.1-8b-fp8"],
+)
+def test_granite_tp1_configs_are_declared(model_id):
+    """The duplicated entries declared a TP1/4096 config next to a TP4/32768 one;
+    safe_load kept only the TP4 and dropped TP1 with no trace."""
+    cfg = lookup_config(model_id, tp_size=1, max_model_len=4096)
+    assert cfg is not None
+    assert cfg.tp_size == 1
+    assert cfg.max_model_len == 4096

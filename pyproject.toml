@@ -19,7 +19,7 @@ dependencies = [
     # Only reaches wheel consumers: the `[tool.uv.sources]` pin below drops this
     # specifier from uv's own resolution. `>=0.5.0` would reject the 0.5.0rc1 release.
     "torch-spyre[cpsat]>=0.5.0rc1",
-    "vllm[grpc]>=0.34.0,<0.35",
+    "vllm[grpc]>=0.35.0,<0.36",
 
     # Direct dep so it's picked up from the pytorch-cpu index. Pinned to the
     # [build-system] torch: the csrc/ extension links libtorch, so wheel consumers
@@ -35,7 +35,7 @@ dependencies = [
     # build it from source (see [tool.uv.sources]).
     "torchvision==0.29.1",
 ]
-requires-python = ">=3.11"
+requires-python = ">=3.11,<3.15"
 dynamic = ["version"]
 
 [project.urls]
@@ -169,7 +169,7 @@ SPYRE_RPM_BUNDLE = "main_snap_2026_12_02_00"
 [tool.uv.sources]
 vllm = [
   # Built from source with VLLM_TARGET_DEVICE=empty (no C kernels).
-  { git = "https://github.com/vllm-project/vllm", rev = "v0.34.0" },
+  { git = "https://github.com/vllm-project/vllm", rev = "v0.35.0" },
 ]
 torch-spyre = { git = "https://github.com/torch-spyre/torch-spyre", rev = "7460c2f66f9439ad89a1b042433e6faeb11bc43a" }
 torch = [
@@ -224,14 +224,12 @@ requires-dist = [
 ]
 provides-extras = ["optree", "opt-einsum", "pyyaml"]
 
-# Vendored static metadata for the source-built (ppc64le/s390x) torchvision, copied
-# from torchvision 0.29.1 on PyPI.
-# xgrammar 0.2.8's own metadata, without `triton; platform_machine == "x86_64"`: it
+# xgrammar 0.2.9's own metadata, without `triton; platform_machine == "x86_64"`: it
 # imports Triton lazily for an optional bitmask kernel, and only the opt-in triton-cpu group
 # installs Triton (#1238).
 [[tool.uv.dependency-metadata]]
 name = "xgrammar"
-version = "0.2.8"
+version = "0.2.9"
 requires-python = ">=3.8,<4"
 requires-dist = [
     "apache-tvm-ffi>=0.1.11",
@@ -242,6 +240,8 @@ requires-dist = [
     "typing-extensions>=4.9.0",
 ]
 
+# Vendored static metadata for the source-built (ppc64le/s390x) torchvision, copied
+# from torchvision 0.29.1 on PyPI.
 [[tool.uv.dependency-metadata]]
 name = "torchvision"
 version = "0.29.1"

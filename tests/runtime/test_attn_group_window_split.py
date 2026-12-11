@@ -14,10 +14,11 @@
 
 """Device-free tests for splitting attention groups by per-layer sliding window.
 
-A hybrid decoder whose layers share a head shape reaches the builders as one group
-carrying one window (``FullAttentionSpec.merge``), which would clamp its full-attention
-layers. Nothing in the e2e suite exercises gemma-3 past its 512-token window, so the
-clamp is invisible there and this is where a regression would be caught.
+With the hybrid KV cache manager off, vLLM promotes sliding layers to full allocation, so a
+hybrid decoder whose layers share a head shape reaches the builders as one group, and one
+mask would clamp its full-attention layers. Nothing in the e2e suite exercises gemma-3 past
+its 512-token window, so the clamp is invisible there and this is where a regression would
+be caught.
 """
 
 from __future__ import annotations
@@ -26,7 +27,7 @@ import types
 
 import pytest
 import torch
-from vllm.v1.kv_cache_interface import FullAttentionSpec, SlidingWindowSpec
+from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.worker.utils import AttentionGroup
 
 from spyre_inference.v1.worker.kv_cache_setup import split_attn_groups_by_window
@@ -67,7 +68,7 @@ def test_splits_one_group_per_distinct_window() -> None:
     """Each layer ends up under the window its own module declares, exactly once."""
     names = _names(range(_NUM_LAYERS))
     windows = {n: (None if _index(n) in _FULL_IDX else _WINDOW) for n in names}
-    merged = FullAttentionSpec(sliding_window=_WINDOW, **_SHAPE)
+    merged = AttentionSpec(**_SHAPE)
 
     groups, created = split(windows, [_group(names, merged)])
 
@@ -87,30 +88,21 @@ def test_splits_one_group_per_distinct_window() -> None:
     [
         pytest.param(
             {n: _WINDOW for n in _names(range(4))},
-            [_group(_names(range(4)), FullAttentionSpec(sliding_window=_WINDOW, **_SHAPE))],
+            [_group(_names(range(4)), AttentionSpec(**_SHAPE))],
             id="one_window_shared_by_every_layer",
-        ),
-        pytest.param(
-            {n: _WINDOW for n in _names(range(4))},
-            [_group(_names(range(4)), SlidingWindowSpec(sliding_window=_WINDOW, **_SHAPE))],
-            id="pure_swa_keeps_its_sliding_window_spec",
         ),
         pytest.param(
             {**{n: 1024 for n in _names(range(5))}, **{n: None for n in _names(range(5, 8))}},
             [
                 _group(
                     _names(range(5)),
-                    FullAttentionSpec(
-                        block_size=64,
-                        num_kv_heads=8,
-                        head_size=256,
-                        dtype=torch.float16,
-                        sliding_window=1024,
+                    AttentionSpec(
+                        block_size=64, num_kv_heads=8, head_size=256, dtype=torch.float16
                     ),
                 ),
                 _group(
                     _names(range(5, 8)),
-                    FullAttentionSpec(
+                    AttentionSpec(
                         block_size=64, num_kv_heads=2, head_size=512, dtype=torch.float16
                     ),
                 ),
@@ -122,7 +114,7 @@ def test_splits_one_group_per_distinct_window() -> None:
 def test_single_window_groups_are_left_alone(windows, groups) -> None:
     """A group that already carries one window is returned untouched.
 
-    Covers gemma-4, whose differing head shapes stop the merge, so vLLM hands the
-    builders per-layer specs already: re-splitting those would be wrong.
+    Covers gemma-4, whose differing head shapes already put each window in its own
+    attention group: re-splitting those would be wrong.
     """
     assert split(windows, groups) == (groups, [])

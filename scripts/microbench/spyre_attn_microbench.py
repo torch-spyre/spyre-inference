@@ -214,7 +214,7 @@ def build_metadata(
 
     from vllm.config import get_current_vllm_config
     from vllm.v1.attention.backend import AttentionType, CommonAttentionMetadata
-    from vllm.v1.kv_cache_interface import AttentionSpec, FullAttentionSpec
+    from vllm.v1.kv_cache_interface import AttentionSpec
 
     from spyre_inference.v1.attention.backends.spyre_attn import SpyreAttentionMetadataBuilder
 
@@ -226,15 +226,12 @@ def build_metadata(
         sliding_window=sliding_window, attn_type=AttentionType.DECODER, impl=None, query_quant=None
     )
 
-    spec_cls = FullAttentionSpec if sliding_window is not None else AttentionSpec
-    spec_kwargs = {"sliding_window": sliding_window} if sliding_window is not None else {}
     builder = SpyreAttentionMetadataBuilder(
-        kv_cache_spec=spec_cls(
+        kv_cache_spec=AttentionSpec(
             block_size=block_size,
             num_kv_heads=num_kv_heads,
             head_size=head_size,
             dtype=DTYPE,
-            **spec_kwargs,
         ),
         layer_names=["layers.0.self_attn"],
         vllm_config=vllm_config,

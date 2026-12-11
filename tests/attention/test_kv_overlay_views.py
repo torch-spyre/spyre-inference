@@ -19,17 +19,15 @@ as the hybrid KV cache manager overlays them."""
 import pytest
 import torch
 from spyre_testing_plugin.pytest_plugin import spyre_available
-from vllm.v1.kv_cache_interface import FullAttentionSpec, SlidingWindowSpec
+from vllm.v1.kv_cache_interface import AttentionSpec
 
 from spyre_inference.v1.attention.backends.spyre_attn import SpyreAttentionImpl, SpyrePagedKVCache
 
 pytestmark = pytest.mark.attention
 
 NUM_BLOCKS = 6
-SLIDING = SlidingWindowSpec(
-    block_size=128, num_kv_heads=8, head_size=256, dtype=torch.float16, sliding_window=1024
-)
-GLOBAL = FullAttentionSpec(block_size=128, num_kv_heads=2, head_size=512, dtype=torch.float16)
+SLIDING = AttentionSpec(block_size=128, num_kv_heads=8, head_size=256, dtype=torch.float16)
+GLOBAL = AttentionSpec(block_size=128, num_kv_heads=2, head_size=512, dtype=torch.float16)
 
 
 def _values(*shape: int) -> torch.Tensor:

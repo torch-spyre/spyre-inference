@@ -26,7 +26,12 @@ import pytest
 import torch
 from vllm.config import VllmConfig
 from vllm.utils.mem_utils import MemorySnapshot
-from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec, SlidingWindowSpec
+from vllm.v1.core.single_type_kv_cache_manager import (
+    FullAttentionManager,
+    MambaManager,
+    SlidingWindowManager,
+)
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayerConfig, MambaSpec
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 from vllm.v1.worker.utils import request_memory
 
@@ -41,8 +46,16 @@ BATCH_BLOCKS = 4 * (1024 // 128) + 1  # _worker's default max_num_seqs at max_mo
 NUM_LAYERS = 32
 
 
-def _full(dtype: torch.dtype = torch.float16) -> FullAttentionSpec:
-    return FullAttentionSpec(block_size=128, num_kv_heads=4, head_size=128, dtype=dtype)
+def _spec(dtype: torch.dtype = torch.float16) -> AttentionSpec:
+    return AttentionSpec(block_size=128, num_kv_heads=4, head_size=128, dtype=dtype)
+
+
+def _full(dtype: torch.dtype = torch.float16) -> KVCacheLayerConfig:
+    return FullAttentionManager.layer_config(_spec(dtype))
+
+
+def _sliding(window: int = 512) -> KVCacheLayerConfig:
+    return SlidingWindowManager.layer_config(_spec(), sliding_window=window)
 
 
 def _full_layers(dtype: torch.dtype = torch.float16, num_layers: int = NUM_LAYERS) -> dict:
@@ -57,7 +70,7 @@ def _worker(
     max_model_len: int = 1024,
     kv_cache_memory_bytes: int | None = None,
     dtype: torch.dtype = torch.float16,
-    kv_cache_spec: dict | None = None,
+    layer_configs: dict | None = None,
     hybrid_kv_cache_manager: bool = False,
 ) -> SpyreWorkerV2:
     """A worker that started on an empty card and whose model now leaves free_after_load."""
@@ -67,7 +80,7 @@ def _worker(
     monkeypatch.setattr(torch.accelerator, "memory_reserved", lambda *_: 0)
     monkeypatch.setattr(torch.accelerator, "reset_peak_memory_stats", lambda *_: None)
 
-    specs = kv_cache_spec if kv_cache_spec is not None else _full_layers(dtype)
+    configs = layer_configs if layer_configs is not None else _full_layers(dtype)
     vllm_config = VllmConfig()
     vllm_config.model_config = SimpleNamespace(
         max_model_len=max_model_len, multimodal_config=None, supports_kv_cache_grouping=False
@@ -85,7 +98,7 @@ def _worker(
     worker.model_config = vllm_config.model_config
     worker.scheduler_config = vllm_config.scheduler_config
     worker.model_runner = SimpleNamespace(
-        get_kv_cache_spec=lambda: dict(specs),
+        get_kv_cache_layer_configs=lambda: dict(configs),
         profile_run=lambda **_: None,
         model_memory_usage=0,
     )
@@ -125,7 +138,8 @@ def test_an_fp8_cache_fits_twice_the_blocks(monkeypatch):
     blocks = {}
     for dtype in (torch.float16, torch.uint8):
         worker = _worker(monkeypatch, free_after_load=60 * GiB, dtype=dtype)
-        page = next(iter(worker.model_runner.get_kv_cache_spec().values())).page_size_bytes
+        configs = worker.model_runner.get_kv_cache_layer_configs()
+        page = next(iter(configs.values())).spec.page_size_bytes
         blocks[dtype] = worker.determine_available_memory() // (NUM_LAYERS * page)
 
     assert blocks[torch.uint8] == 2 * blocks[torch.float16]
@@ -146,7 +160,7 @@ def test_a_shallow_models_kv_tensors_fit_the_16_gib_regions(monkeypatch, weights
     """A tensor never spans two of the card's six 16 GiB regions. Four layers at the
     default budget would make eight 10.75 GiB K/V tensors, of which only six fit."""
     worker = _worker(
-        monkeypatch, free_after_load=95 * GiB, kv_cache_spec=_full_layers(num_layers=4)
+        monkeypatch, free_after_load=95 * GiB, layer_configs=_full_layers(num_layers=4)
     )
     worker.cache_config.gpu_memory_utilization = 0.92
     worker.requested_memory = request_memory(worker.init_snapshot, worker.cache_config)
@@ -161,13 +175,14 @@ def test_a_shallow_models_kv_tensors_fit_the_16_gib_regions(monkeypatch, weights
 
 
 def _mamba_hybrid(num_mamba: int = 6) -> dict:
-    page = _full().page_size_bytes
-    mamba = MambaSpec(
-        shapes=((3, 1024), (8, 64, 128)),
-        dtypes=(torch.float16, torch.float16),
-        block_size=8192,
-        page_size_padded=page,
-        mamba_cache_mode="none",
+    page = _spec().page_size_bytes
+    mamba = MambaManager.layer_config(
+        MambaSpec(
+            shapes=((3, 1024), (8, 64, 128)),
+            dtypes=(torch.float16, torch.float16),
+            block_size=8192,
+            page_size_padded=page,
+        )
     )
     return {**{f"layers.{i}.mixer": mamba for i in range(num_mamba)}, "layers.99.attn": _full()}
 
@@ -178,9 +193,9 @@ def test_a_mamba_hybrid_is_sized_by_its_per_layer_device_cost(monkeypatch):
     Spyre's cost, so they fit on the card."""
     specs = _mamba_hybrid()
     worker = _worker(
-        monkeypatch, free_after_load=20 * GiB, kv_cache_spec=specs, hybrid_kv_cache_manager=True
+        monkeypatch, free_after_load=20 * GiB, layer_configs=specs, hybrid_kv_cache_manager=True
     )
-    mamba_bytes = specs["layers.0.mixer"].real_page_size_bytes
+    mamba_bytes = specs["layers.0.mixer"].spec.real_page_size_bytes
     spyre_bytes_per_block = 6 * mamba_bytes + BLOCK_BYTES
 
     blocks = worker.determine_available_memory() // BLOCK_BYTES
@@ -195,14 +210,12 @@ def test_a_hybrid_model_is_sized_at_upstreams_bytes_per_block(monkeypatch):
     bytes: here one full and one sliding layer share a slot, one page per block."""
     specs = {
         "layers.0.attn": _full(),
-        "layers.1.attn": SlidingWindowSpec(
-            block_size=128, num_kv_heads=4, head_size=128, dtype=torch.float16, sliding_window=512
-        ),
+        "layers.1.attn": _sliding(),
     }
     worker = _worker(
         monkeypatch,
         free_after_load=60 * GiB,
-        kv_cache_spec=specs,
+        layer_configs=specs,
         hybrid_kv_cache_manager=True,
         kv_cache_memory_bytes=3 * GiB,
     )
@@ -247,11 +260,9 @@ def test_sizing_a_sliding_window_model_logs_no_vllm_warning(monkeypatch, caplog)
     get_kv_cache_configs; sizing must not repeat it on every worker."""
     specs = {
         "layers.0.attn": _full(),
-        "layers.1.attn": SlidingWindowSpec(
-            block_size=128, num_kv_heads=4, head_size=128, dtype=torch.float16, sliding_window=512
-        ),
+        "layers.1.attn": _sliding(),
     }
-    worker = _worker(monkeypatch, free_after_load=60 * GiB, kv_cache_spec=specs)
+    worker = _worker(monkeypatch, free_after_load=60 * GiB, layer_configs=specs)
     kv_logger = logging.getLogger("vllm.v1.core.kv_cache_planning")
     monkeypatch.setattr(logging.getLogger("vllm"), "propagate", True)
 
@@ -279,7 +290,7 @@ def test_sizing_allocates_the_staging_buffers_and_runs_no_forward(monkeypatch):
     worker = _worker(monkeypatch, free_after_load=60 * GiB)
     runner = object.__new__(SpyreModelRunnerV2)
     runner.model_memory_usage = 0
-    runner.get_kv_cache_spec = worker.model_runner.get_kv_cache_spec
+    runner.get_kv_cache_layer_configs = worker.model_runner.get_kv_cache_layer_configs
     runner.compilation_config = SimpleNamespace(static_forward_context={})
     runner.spyre_device = torch.device("cpu")
     worker.model_runner = runner

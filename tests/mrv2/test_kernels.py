@@ -108,6 +108,28 @@ def test_bind_also_replaces_a_copy_imported_by_name() -> None:
     assert mamba_hybrid.preprocess_mamba_align_fused_kernel is original
 
 
+def test_suffix_kernels_bind_as_host_kernels() -> None:
+    import vllm.triton_utils
+    from vllm.v1.worker.gpu.spec_decode.suffix import speculator
+
+    global_has_triton = vllm.triton_utils.HAS_TRITON
+    names = ("_suffix_local_scan_kernel", "_suffix_finalize_kernel", "_suffix_ingest_kernel")
+    originals = {name: getattr(speculator, name) for name in names}
+    suffix_has_triton = speculator.HAS_TRITON
+    try:
+        kernels.bind(force_host=True)
+        for name in names:
+            assert isinstance(getattr(speculator, name), kernels.HostKernel)
+        assert isinstance(speculator._suffix_observe_kernel, kernels.UnsupportedKernel)
+        assert speculator.HAS_TRITON is True
+    finally:
+        kernels.unbind()
+    for name, original in originals.items():
+        assert getattr(speculator, name) is original
+    assert vllm.triton_utils.HAS_TRITON is global_has_triton
+    assert speculator.HAS_TRITON is suffix_has_triton
+
+
 def test_unbind_restores_top_k_top_p_and_triton_placeholder() -> None:
     from vllm.triton_utils import triton
     from vllm.v1.worker.gpu.sample import sampler, states

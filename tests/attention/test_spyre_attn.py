@@ -578,6 +578,7 @@ def test_block_size_validation():
             head_size=128,
             dtype=torch.float16,
         )
+        register_attn_layer(vllm_config, "test")
         with pytest.raises(ValueError, match="must be a multiple of 64"):
             SpyreAttentionMetadataBuilder(
                 kv_cache_spec=kv_cache_spec,
@@ -604,6 +605,7 @@ def test_block_size_validation():
             head_size=128,
             dtype=torch.float16,
         )
+        register_attn_layer(vllm_config, "test")
         builder = SpyreAttentionMetadataBuilder(
             kv_cache_spec=kv_cache_spec,
             layer_names=["test"],
@@ -812,6 +814,17 @@ def test_builder_reads_window_and_attention_type_from_its_layers(default_vllm_co
     mixed_windows = _builder_over({"a": {"sliding_window": 512}, "b": {}})
     with pytest.raises(ValueError, match="disagree on sliding_window"):
         mixed_windows.build(0, MagicMock())
+
+
+def test_builder_refuses_layers_missing_from_the_forward_context(default_vllm_config):
+    from vllm.config import get_current_vllm_config
+
+    vllm_config = get_current_vllm_config()
+    vllm_config.cache_config.block_size = 64
+    register_attn_layer(vllm_config, "a", attn_type=AttentionType.ENCODER_ONLY)
+    spec = AttentionSpec(block_size=64, num_kv_heads=4, head_size=64, dtype=torch.float16)
+    with pytest.raises(RuntimeError, match=r"\['b'\] are not registered"):
+        SpyreAttentionMetadataBuilder(spec, ["a", "b"], vllm_config, torch.device("cpu"))
 
 
 def test_sliding_window_boundary_conditions(default_vllm_config):
@@ -3463,6 +3476,7 @@ def test_spyre_attn_warmup_records_a_batched_decode_variant(
     spec = AttentionSpec(
         block_size=block_size, num_kv_heads=num_kv_heads, head_size=head_size, dtype=DTYPE
     )
+    register_attn_layer(vllm_config, "layers.0.self_attn")
     builder = SpyreAttentionMetadataBuilder(
         kv_cache_spec=spec,
         layer_names=["layers.0.self_attn"],

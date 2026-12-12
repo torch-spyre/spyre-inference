@@ -138,6 +138,22 @@ out["span_device_times"] = {
     "ops": sorted(by_op),
 }
 
+# The attention kernel starts after the leaf span closes, a copy launched before the
+# span starts inside it: each goes where its launch op started.
+leaf = types.SimpleNamespace(
+    events=lambda: [
+        event(mod.SPANS["layer"], 0, 100, 0.0, cpu),
+        event(mod.SPANS["online_softmax"], 10, 40, 0.0, cpu),
+        event("launch::H2D", 2, 4, 3.0, cpu),
+        event("Memcpy (HtoD)", 12, 15, 3.0, spyre),
+        event("Memset (Device)", 20, 24, 4.0, spyre),
+        event("launch::Compute", 30, 32, 50.0, cpu),
+        event("spyre_kernel_attn", 45, 95, 50.0, spyre),
+    ]
+)
+total, mem, n_compute, by_op = mod.span_device_times(leaf, mod.SPANS["online_softmax"])
+out["leaf_span"] = {"total": total, "mem": mem, "n_compute": n_compute, "ops": sorted(by_op)}
+
 launchers_only = types.SimpleNamespace(events=lambda: [event("launch::Compute", 0, 1, 50.0, cpu)])
 out["profiler_active"] = []
 for p in (prof, launchers_only):
@@ -229,3 +245,12 @@ def test_span_device_time_counts_device_events_only(probe):
 
 def test_profiler_check_needs_device_events_not_launchers(probe):
     assert probe["profiler_active"] == [True, False]
+
+
+def test_leaf_span_keys_device_events_on_their_launch_op(probe):
+    assert probe["leaf_span"] == {
+        "total": 54.0,
+        "mem": 4.0,
+        "n_compute": 1,
+        "ops": ["Memset (Device)", "spyre_kernel_attn"],
+    }

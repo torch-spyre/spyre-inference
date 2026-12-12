@@ -259,25 +259,25 @@ so it accumulates across a sweep; affected rows get
 Kineto does not propagate device time to `record_function` parents — every span
 reports `self_device_time_total == 0.0` — so device time is attributed by interval
 overlap. The CPU ops that launch a kernel or copy (`launch::Compute`, `launch::H2D`,
-`aiuIssueCallback`) do carry its device time, so only device events are counted.
-Keying each kernel on its launch op, whose CPU start lies inside the span, would
-remove the closing-edge race below; that change is left to a follow-up.
+`aiuIssueCallback`) carry its device time, so only device events are counted, and
+each goes to the innermost span containing the **CPU start of its launch op**.
 
-Each kernel is for now attributed to the innermost span containing the kernel's
-**start** timestamp. Start-based rather than containment-based because dispatch is
-async: a kernel can start inside a span and end after it closes.
+The device runs work in launch order, so the k-th `launch::Compute` pairs with the
+k-th kernel and the k-th `launch::H2D` with the k-th `Memcpy (HtoD)`. A launcher
+whose events do not pair up (same count, same device time) is not used, and its
+events fall back to their own device start, as memsets always do: they have no
+launch op.
 
-### Start-based attribution is fragile at the closing edge
+### The device start is fragile at the closing edge
 
-The device queue lags the CPU by roughly one kernel, so the **last** kernel of a
-multi-sequence loop starts within a few µs of the enclosing span closing — inside
-or outside it depending on the run. A dropped kernel silently divides the reported
-time, which is why a batch of *n* sequences could read as the cost of *n-1*.
+Dispatch is async and the device queue lags the CPU, so a kernel launched inside a
+leaf span can start on the device after the span closes, and a copy launched before
+a span can start inside it. Keying on the launch op removes both for kernels and H2D
+copies. Events left on the device-start rule can still land on the wrong side of a
+leaf span's edge, so:
 
-Two mitigations:
-
-- The `layer` span closes after a device synchronisation, so every kernel has
-  started by then. Its total is exact; the leaf spans are not. Hence the default.
+- The `layer` span closes after a device synchronisation, so every device event has
+  started by then. Its total is exact under either rule. Hence the default.
 - `kernels_attributed` vs `kernels_expected` is checked on every row, and a
   mismatch sets `error`. A short attribution is visible rather than silent.
 

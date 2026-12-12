@@ -1253,6 +1253,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#running-the-full-suite-on-a-multi-card-host" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Running the Full Suite on a Multi-Card Host
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#model-output-quality-gate" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2022,6 +2033,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#running-the-full-suite-on-a-multi-card-host" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Running the Full Suite on a Multi-Card Host
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#model-output-quality-gate" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2314,6 +2336,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#running-the-full-suite-on-a-multi-card-host" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Running the Full Suite on a Multi-Card Host
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#model-output-quality-gate" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2555,6 +2588,22 @@ already installs the default dev dependency group, including <code>pytest</code>
 <p><code>e2e_smoke</code> and <code>attention_smoke</code> are the opt-in subsets that carry e2e and attention
 coverage into the <code>integration</code> tier. Adding a test to either is an admission decision; see
 <a href="integration-tier.html">The Integration Tier</a>.</p>
+<h4 id="running-the-full-suite-on-a-multi-card-host">Running the Full Suite on a Multi-Card Host<a class="headerlink" href="#running-the-full-suite-on-a-multi-card-host" title="Permanent link">&para;</a></h4>
+<p><code>make tests TEST_TYPE=regression</code> (or <code>trunk</code>) runs the CI shard jobs one after another. On a
+host with more than one card, <code>PARALLEL</code> runs them at once, each with the card count CI gives
+it:</p>
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-6-1"><a id="__codelineno-6-1" name="__codelineno-6-1" href="#__codelineno-6-1"></a>make<span class="w"> </span>tests<span class="w"> </span><span class="nv">TEST_TYPE</span><span class="o">=</span>trunk<span class="w"> </span><span class="nv">PARALLEL</span><span class="o">=</span>auto<span class="w">   </span><span class="c1"># every card on the host</span>
+</span><span id="__span-6-2"><a id="__codelineno-6-2" name="__codelineno-6-2" href="#__codelineno-6-2"></a>make<span class="w"> </span>tests<span class="w"> </span><span class="nv">TEST_TYPE</span><span class="o">=</span>trunk<span class="w"> </span><span class="nv">PARALLEL</span><span class="o">=</span><span class="m">2</span><span class="w">      </span><span class="c1"># the first 2 cards</span>
+</span></code></pre></div>
+<p>It collects every shard first, with the card count that shard runs with and your <code>PYTEST_ARGS</code>,
+and stops if a shard is empty or a test is in no shard or in two. Each shard writes its log to
+<code>RESULTS_DIR/parallel-logs/</code> and its JUnit file to the same place as a serial run.</p>
+<p>Each shard compiles into its own copy of the Inductor and vLLM caches (<code>&lt;cache&gt;__card_&lt;n&gt;</code>).
+At the end of the run the new entries go back into your cache and the copies are removed.
+<code>PARALLEL</code> is for a developer's multi-card host; the GHA jobs do not use it.</p>
+<p>The shards share the host's memory and CPUs. A full <code>TEST_TYPE=trunk PARALLEL=4</code> run peaked at
+220 to 480 GB of host memory, as the model-loading shards happened to overlap. On a host with
+less memory, use a smaller <code>PARALLEL</code>.</p>
 <h4 id="model-output-quality-gate">Model Output Quality Gate<a class="headerlink" href="#model-output-quality-gate" title="Permanent link">&para;</a></h4>
 <p>The quality gate holds the product models to their output, and runs as one suite of two
 kinds of case:</p>
@@ -2569,17 +2618,17 @@ kinds of case:</p>
   server and running a batched eval. These live in the upstream vLLM tree, so the gate's
   marker expression pulls the cached checkout in automatically (no <code>--upstream</code> flag).</li>
 </ul>
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-6-1"><a id="__codelineno-6-1" name="__codelineno-6-1" href="#__codelineno-6-1"></a>make<span class="w"> </span>test-quality<span class="w">              </span><span class="c1"># the whole gate, one card</span>
-</span><span id="__span-6-2"><a id="__codelineno-6-2" name="__codelineno-6-2" href="#__codelineno-6-2"></a>make<span class="w"> </span>test-quality-shard-0<span class="w">      </span><span class="c1"># one CI shard (QUALITY_SHARDS=5)</span>
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-7-1"><a id="__codelineno-7-1" name="__codelineno-7-1" href="#__codelineno-7-1"></a>make<span class="w"> </span>test-quality<span class="w">              </span><span class="c1"># the whole gate, one card</span>
+</span><span id="__span-7-2"><a id="__codelineno-7-2" name="__codelineno-7-2" href="#__codelineno-7-2"></a>make<span class="w"> </span>test-quality-shard-0<span class="w">      </span><span class="c1"># one CI shard (QUALITY_SHARDS=5)</span>
 </span></code></pre></div>
 <p>CI runs the gate as <code>QUALITY_SHARDS</code> parallel 1-card jobs, weighted by recorded runtime like
 the smoke and attention suites. The slowest single case bounds the useful shard count, so
 resize with the <code>rebalance-test-shards</code> skill rather than by raising it on a hunch.</p>
 <p>The models are too large to run through transformers in CI, so the references are checked
 into <code>tests/data/</code> and regenerated by hand where the weights are cached:</p>
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-7-1"><a id="__codelineno-7-1" name="__codelineno-7-1" href="#__codelineno-7-1"></a>python<span class="w"> </span>tests/data/generate_decoder_output_refs.py<span class="w"> </span>--models<span class="w"> </span>ibm-granite/granite-4.1-8b
-</span><span id="__span-7-2"><a id="__codelineno-7-2" name="__codelineno-7-2" href="#__codelineno-7-2"></a>python<span class="w"> </span>tests/data/generate_encoder_embed_refs.py
-</span><span id="__span-7-3"><a id="__codelineno-7-3" name="__codelineno-7-3" href="#__codelineno-7-3"></a>python<span class="w"> </span>tests/data/generate_rerank_score_refs.py
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-8-1"><a id="__codelineno-8-1" name="__codelineno-8-1" href="#__codelineno-8-1"></a>python<span class="w"> </span>tests/data/generate_decoder_output_refs.py<span class="w"> </span>--models<span class="w"> </span>ibm-granite/granite-4.1-8b
+</span><span id="__span-8-2"><a id="__codelineno-8-2" name="__codelineno-8-2" href="#__codelineno-8-2"></a>python<span class="w"> </span>tests/data/generate_encoder_embed_refs.py
+</span><span id="__span-8-3"><a id="__codelineno-8-3" name="__codelineno-8-3" href="#__codelineno-8-3"></a>python<span class="w"> </span>tests/data/generate_rerank_score_refs.py
 </span></code></pre></div>
 <p>Regenerate only when the <em>expected</em> output changes (a new model or prompt), never to make a
 failing test pass — that is the regression the gate exists to catch. Prompt sets are per
@@ -2618,7 +2667,7 @@ a case where every prompt diverged on its first step asserted nothing at all.</p
 <div class="admonition tip">
 <p class="admonition-title">Tip</p>
 <p>To force a re-clone, remove <code>~/.cache/vllm-upstream-tests</code>.</p>
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-8-1"><a id="__codelineno-8-1" name="__codelineno-8-1" href="#__codelineno-8-1"></a>rm<span class="w"> </span>-rf<span class="w"> </span>~/.cache/vllm-upstream-tests
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-9-1"><a id="__codelineno-9-1" name="__codelineno-9-1" href="#__codelineno-9-1"></a>rm<span class="w"> </span>-rf<span class="w"> </span>~/.cache/vllm-upstream-tests
 </span></code></pre></div>
 </div>
 <h4 id="configuration">Configuration<a class="headerlink" href="#configuration" title="Permanent link">&para;</a></h4>
@@ -2633,14 +2682,14 @@ a case where every prompt diverged on its first step asserted nothing at all.</p
 </div>
 <h3 id="docs">Docs<a class="headerlink" href="#docs" title="Permanent link">&para;</a></h3>
 <p>Install MkDocs along with the <a href="https://github.com/torch-spyre/spyre-inference/blob/main/mkdocs.yaml">plugins</a> used in the Spyre Inference documentation.</p>
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-9-1"><a id="__codelineno-9-1" name="__codelineno-9-1" href="#__codelineno-9-1"></a>uv<span class="w"> </span>pip<span class="w"> </span>install<span class="w"> </span>-r<span class="w"> </span>docs/requirements-docs.txt
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-10-1"><a id="__codelineno-10-1" name="__codelineno-10-1" href="#__codelineno-10-1"></a>uv<span class="w"> </span>pip<span class="w"> </span>install<span class="w"> </span>-r<span class="w"> </span>docs/requirements-docs.txt
 </span></code></pre></div>
 <div class="admonition note">
 <p class="admonition-title">Note</p>
 <p>Ensure that your Python version is compatible with the plugins (e.g., <code>mkdocs-awesome-nav</code> requires Python 3.10+)</p>
 </div>
 <p>MkDocs comes with a built-in dev-server that lets you preview your documentation as you work on it. Make sure you're in the same directory as the <code>mkdocs.yaml</code> configuration file and run:</p>
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-10-1"><a id="__codelineno-10-1" name="__codelineno-10-1" href="#__codelineno-10-1"></a>mkdocs<span class="w"> </span>serve
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-11-1"><a id="__codelineno-11-1" name="__codelineno-11-1" href="#__codelineno-11-1"></a>mkdocs<span class="w"> </span>serve
 </span></code></pre></div>
 <p>Open up <a href="http://127.0.0.1:8000/">http://127.0.0.1:8000/</a> in your browser to see a live preview. For additional features and advanced configurations, refer to the official <a href="https://www.mkdocs.org/">MkDocs Documentation</a>.</p>
 <h2 id="issues">Issues<a class="headerlink" href="#issues" title="Permanent link">&para;</a></h2>
@@ -2658,7 +2707,7 @@ a case where every prompt diverged on its first step asserted nothing at all.</p
 <p><code>main</code> requires signed commits, so every commit must also carry a GPG or SSH signature from a key registered on your GitHub account. Sign with <code>git commit -s -S</code>, or set <code>git config commit.gpgsign true</code> once. See <a href="https://docs.github.com/en/authentication/managing-commit-signature-verification/signing-commits">GitHub's guide to signing commits</a>.</p>
 <h3 id="ci-time-report">CI time report<a class="headerlink" href="#ci-time-report" title="Permanent link">&para;</a></h3>
 <p>After each green CI run on a PR, the <code>ci-time-report</code> workflow compares the run's per-test durations with recent runs on the base branch. New tests and new matrix legs count as added time; tests the PR removes count against it. When the net addition is 3% or more of main's test time (measured on its trunk-tier push runs), a bot comment lists what was added and asks you to confirm it is intended. Expensive e2e tests should earn their place: prefer a smaller model, fewer parametrizations, or folding the check into a test that already loads the same model. The comment never blocks the merge. PRs against <code>release-*</code> branches are skipped, since those branches have no push runs to compare with. To see the numbers for any PR (needs an authenticated <a href="https://cli.github.com/">GitHub CLI</a>):</p>
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-11-1"><a id="__codelineno-11-1" name="__codelineno-11-1" href="#__codelineno-11-1"></a>uv<span class="w"> </span>run<span class="w"> </span>--no-project<span class="w"> </span>--with<span class="w"> </span>pyyaml<span class="w"> </span>python3<span class="w"> </span>.github/scripts/ci_time_report.py<span class="w"> </span>report<span class="w"> </span>--pr<span class="w"> </span>&lt;number&gt;
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-12-1"><a id="__codelineno-12-1" name="__codelineno-12-1" href="#__codelineno-12-1"></a>uv<span class="w"> </span>run<span class="w"> </span>--no-project<span class="w"> </span>--with<span class="w"> </span>pyyaml<span class="w"> </span>python3<span class="w"> </span>.github/scripts/ci_time_report.py<span class="w"> </span>report<span class="w"> </span>--pr<span class="w"> </span>&lt;number&gt;
 </span></code></pre></div>
 <h2 id="additional-resources">Additional Resources<a class="headerlink" href="#additional-resources" title="Permanent link">&para;</a></h2>
 <ul>

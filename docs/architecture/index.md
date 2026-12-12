@@ -167,9 +167,14 @@ Three adaptations worth knowing:
   `MoERunner` all-reduces the per-rank partial sums. Each model's own adaptation module
   supplies its recipe and any model-owned scaling (`configure_gemma4_moe_layers` in
   `models/gemma4.py`). `Gemma4DecoderLayer.forward` is untouched. `SpyreMoERunner`, an OOT
-  `MoERunner`, takes vLLM's direct `_moe_forward` entry — as upstream does on CPU and TPU —
-  instead of the opaque `torch.ops.vllm.moe_forward` custom op, so a compiled block traces
-  the expert forms into its own graph; an eager run dispatches them to compiled regions.
+  `MoERunner`, takes vLLM's direct `_moe_forward` / `_moe_forward_shared` entry at every batch
+  size — as upstream does on CPU and TPU — instead of the opaque `torch.ops.vllm.moe_forward`
+  custom op, so a compiled block traces the router, any shared experts and the expert forms
+  into its own graph rather than breaking there and running the router and shared experts op
+  by op. Traced, the forms are picked by the same token-count rule as above and run inline:
+  the gathered form up to the bound, in the layer's routing dtype as its region does, the
+  all-expert form above it in the logits' dtype. An eager run dispatches them to compiled
+  regions.
 
 - **Gemma-4 per-layer embeddings** (`models/gemma4.py`, E2B / E4B) retype the self-decoder
   to `SpyreGemma4SelfDecoderLayers`. Its upstream PLE lookup, including the in-vocab mask,

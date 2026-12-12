@@ -635,6 +635,43 @@ def test_named_dims_are_reset_when_a_region_raises(monkeypatch):
     assert resets == [1], "the reset must survive a failing region"
 
 
+@pytest.mark.parametrize(("tokens", "expected"), [(1, "_gathered"), (3, "_gathered_tokens")])
+def test_traced_small_batches_inline_the_gathered_form(monkeypatch, tokens, expected):
+    """A traced batch up to the gathered bound runs the gathered form inline, as the eager
+    dispatch would in its region."""
+    from spyre_inference import moe as moe_module
+
+    monkeypatch.setenv("SPYRE_MOE_GATHERED_MAX_TOKENS", "4")
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
+    monkeypatch.setattr(moe_module, "_region", lambda *args: pytest.fail("entered a region"))
+    calls = []
+    for name in ("_gathered", "_gathered_tokens"):
+        monkeypatch.setattr(moe_module, name, lambda *args, _name=name: calls.append(_name))
+    monkeypatch.setattr(
+        moe_module, "_moe_persistent_in_graph", lambda *a, **k: pytest.fail("ran all experts")
+    )
+    _apply(_dispatch_layer("full_softmax"), tokens=tokens)
+    assert calls == [expected]
+
+
+def test_a_traced_batch_above_the_gathered_bound_inlines_all_experts(monkeypatch):
+    """Past the bound a traced batch that is not whole sticks runs the all-expert form inline."""
+    from spyre_inference import moe as moe_module
+
+    monkeypatch.setenv("SPYRE_MOE_GATHERED_MAX_TOKENS", "4")
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
+    monkeypatch.setattr(moe_module, "_region", lambda *args: pytest.fail("entered a region"))
+    for name in ("_gathered", "_gathered_tokens"):
+        monkeypatch.setattr(moe_module, name, lambda *args: pytest.fail("ran the gathered form"))
+    calls = []
+    for name in ("_probs", "_route", "_moe_persistent_in_graph"):
+        monkeypatch.setattr(
+            moe_module, name, lambda *args, _name=name, **kwargs: calls.append(_name)
+        )
+    _apply(_dispatch_layer("full_softmax"), tokens=5)
+    assert calls == ["_probs", "_route", "_moe_persistent_in_graph"]
+
+
 @pytest.mark.parametrize(
     ("routing", "expected"),
     [
@@ -743,8 +780,9 @@ def test_the_expert_group_leaves_unsupported_layers_rejected():
             configure_spyre_moe_layer(_generic_layer(**overrides), recipe)
 
 
-def test_moe_runner_traces_only_stick_aligned_batches():
-    """In-graph routing only lowers at whole sticks; other batches keep the opaque op."""
+def test_moe_runner_traces_every_batch():
+    """Every batch takes vLLM's direct entry, so a compiled block traces the router, the
+    shared experts and the routed experts instead of breaking at the opaque op."""
     from vllm.model_executor.custom_op import op_registry_oot
     from vllm.model_executor.layers.fused_moe.runner import moe_runner
 
@@ -752,14 +790,10 @@ def test_moe_runner_traces_only_stick_aligned_batches():
 
     assert op_registry_oot["MoERunner"] is SpyreMoERunner
     runner = object.__new__(SpyreMoERunner)
-    runner.moe_config = SimpleNamespace(in_dtype=torch.float16)
     runner._shared_experts = None
-    runner._select_forward()
-    assert runner._entry_for(512) is moe_runner._moe_forward
-    assert runner._entry_for(8) is torch.ops.vllm.moe_forward
+    assert runner._select_forward() is moe_runner._moe_forward
     runner._shared_experts = object()
-    assert runner._entry_for(64) is moe_runner._moe_forward_shared
-    assert runner._entry_for(3) is torch.ops.vllm.moe_forward_shared
+    assert runner._select_forward() is moe_runner._moe_forward_shared
 
 
 def test_post_load_builds_the_quant_config_before_the_first_traced_call(monkeypatch):
@@ -1120,6 +1154,71 @@ def test_traced_persistent_dispatch_matches_dense_reference():
         host["down"],
         torch.ones(GEMMA4_EXPERTS),
         top_k,
+    )
+    assert actual.shape == x.shape
+    torch.testing.assert_close(actual.cpu().float(), expected, atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.parametrize("num_tokens", [1, 3, 16])
+def test_traced_unaligned_dispatch_matches_dense_reference(stick_aligned_moe_weights, num_tokens):
+    """A batch that is not whole sticks, traced as a compiled decode block now traces it: the
+    gathered form inline up to the bound (1 and 3 tokens), all experts inline past it (16)."""
+    from spyre_testing_plugin.pytest_plugin import spyre_available
+    from torch_spyre._C import get_elem_in_stick
+    from torch_spyre.ops.fallbacks import FallbackWarning
+
+    from spyre_inference.moe import SpyreMoERecipe, SpyreUnquantizedFusedMoEMethod
+
+    if not spyre_available():
+        pytest.skip("Spyre device not available")
+
+    host, device = stick_aligned_moe_weights
+    stick = get_elem_in_stick(torch.float16)
+    layer = SimpleNamespace(
+        spyre_moe_recipe=SpyreMoERecipe("gelu_tanh", "full_softmax"),
+        spyre_moe_gate=device["gate"],
+        spyre_moe_up=device["up"],
+        spyre_moe_down=device["down"],
+        spyre_moe_gate_alias=device["gate_alias"],
+        spyre_moe_up_alias=device["up_alias"],
+        spyre_moe_down_alias=device["down_alias"],
+        spyre_moe_chunks=device["chunks"],
+        spyre_moe_chunk_scale=device["chunk_scale"],
+        spyre_moe_chunk_offsets=device["chunk_offsets"],
+        spyre_moe_stick=stick,
+        # What _prepare_layer picks for a whole-stick expert count: the traced gathered form
+        # routes in it, as its region does.
+        spyre_moe_route_dtype=torch.float32,
+        spyre_moe_route_identity=torch.eye(stick, dtype=torch.float16).to("spyre"),
+        spyre_moe_biases=None,
+        spyre_moe_regions={},
+        top_k=TOP_K,
+    )
+    gen = torch.Generator().manual_seed(num_tokens)
+    x = torch.randn(num_tokens, HIDDEN, dtype=torch.float16, generator=gen) * 0.5
+    logits = torch.randn(num_tokens, STICK_EXPERTS, dtype=torch.float16, generator=gen)
+    logits = _with_topk_margin(logits, TOP_K)
+
+    def block(x, logits):
+        # In-graph producers, so the MoE inputs are compiler-laid-out as in a decoder block.
+        return SpyreUnquantizedFusedMoEMethod.apply_monolithic(None, layer, x * 1.0, logits * 1.0)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", FallbackWarning)
+        compiled = torch.compile(block, backend="inductor", fullgraph=True, dynamic=False)
+        actual = compiled(x.to("spyre"), logits.to("spyre"))
+
+    fallbacks = [str(w.message) for w in caught if issubclass(w.category, FallbackWarning)]
+    assert not fallbacks, f"the traced dispatch fell back to CPU: {fallbacks}"
+    assert not layer.spyre_moe_regions, "a traced batch must not build compiled regions"
+    expected = _dense_reference(
+        x,
+        torch.softmax(logits, dim=-1),
+        host["gate"],
+        host["up"],
+        host["down"],
+        host["scale"],
+        TOP_K,
     )
     assert actual.shape == x.shape
     torch.testing.assert_close(actual.cpu().float(), expected, atol=2e-2, rtol=2e-2)

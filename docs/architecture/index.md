@@ -467,7 +467,9 @@ its block `c * slots + k`. After the last chunk, an `[E, S]` one-hot sums each s
 block slots into its output row, as the per-bucket kernel sums a sequence's block slots.
 Output rows past the batch copy row 0, so they stay finite.
 
-One dynamic variant serves every batch of up to `S` sequences. Its chunk count runs from one
+One dynamic variant serves every batch of more than `SPYRE_ATTN_SMALL_DECODE_SEQS` (4) and up
+to `S` sequences; smaller batches keep their num-seqs buckets' kernels, whose rows and chunks
+fit them. Its chunk count runs from one
 chunk up to what `S` sequences at `max_model_len` need, or at the pages a one-token window
 touches for a sliding-window layer, so one call serves every such batch.
 `SPYRE_ATTN_SHARED_SLOT_MAX_CHUNKS` (32 by default; `0` or below for none) caps that range, at

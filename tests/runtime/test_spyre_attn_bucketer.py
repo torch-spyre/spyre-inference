@@ -18,7 +18,10 @@ from dataclasses import FrozenInstanceError
 from unittest.mock import MagicMock
 
 import pytest
-from spyre_testing_plugin.attn_helpers import use_per_bucket_decode
+from spyre_testing_plugin.attn_helpers import (
+    use_per_bucket_decode,
+    use_shared_slots_for_every_batch,
+)
 
 from spyre_inference import envs
 from spyre_inference.v1.attention.spyre_attn_bucketer import (
@@ -423,6 +426,7 @@ class TestDeclaredPages:
 
         monkeypatch.setenv("MIN_RESERVED_DIM_SIZE", "8")
         monkeypatch.setenv("MAX_BUCKETS", "32")
+        use_shared_slots_for_every_batch(monkeypatch)
         # 128 sequences: the bucket above shared_slot_seqs keeps a per-bucket chunk range.
         b = SpyreAttnBucketer(
             make_config(max_model_len=33 * BLOCK_SIZE, max_num_seqs=128),
@@ -536,6 +540,7 @@ class TestSharedSlotDecode:
         # The derived range, without the default chunk cap; TestSharedSlotChunkCap covers it.
         monkeypatch.setenv("SPYRE_ATTN_SHARED_SLOT_MAX_CHUNKS", "0")
         envs.clear_env_cache()
+        use_shared_slots_for_every_batch(monkeypatch)
 
         # Restores the limits the bucketer sets. Not monkeypatch: its undo deletes a
         # config-module entry, hiding it for later tests.
@@ -806,7 +811,7 @@ class TestSharedSlotChunkCap:
         assert b.shared_slot_plan([512]) is not None
 
     def test_per_bucket_chunk_ranges_cover_only_the_batch_sizes_above_it(self, monkeypatch):
-        envs.clear_env_cache()
+        use_shared_slots_for_every_batch(monkeypatch)
         b = SpyreAttnBucketer(
             make_config(max_model_len=8192, max_num_seqs=128),
             declare_pages=True,
@@ -814,6 +819,54 @@ class TestSharedSlotChunkCap:
         )
         assert b.shared_slot_seqs == 64
         assert set(b._chunk_ranges) == {128}
+
+
+class TestSmallDecodeSeqs:
+    @pytest.fixture(autouse=True)
+    def _declarable(self, monkeypatch):
+        from torch_spyre._inductor import config as ts_config
+
+        monkeypatch.setenv("SPYRE_ATTN_SHARED_SLOT_MAX_CHUNKS", "0")
+        envs.clear_env_cache()
+        with ts_config.patch(min_reserved_dim_size=8, max_buckets=32):
+            yield
+
+    @staticmethod
+    def _bucketer(monkeypatch, small=None, max_num_seqs=32):
+        if small is None:
+            monkeypatch.delenv("SPYRE_ATTN_SMALL_DECODE_SEQS", raising=False)
+        else:
+            monkeypatch.setenv("SPYRE_ATTN_SMALL_DECODE_SEQS", str(small))
+        envs.clear_env_cache()
+        return SpyreAttnBucketer(
+            make_config(max_model_len=8192, max_num_seqs=max_num_seqs),
+            declare_pages=True,
+            kv_row=NARROW_KV_ROW,
+        )
+
+    def test_batches_up_to_the_limit_get_per_bucket_kernels(self, monkeypatch):
+        b = self._bucketer(monkeypatch, 4)
+        assert b.shared_slot_seqs == 32
+        assert b.small_decode_seqs == 4
+        assert {v.num_seqs for v in b.batched_decode_variants()} == {1, 2, 4}
+        assert set(b._chunk_ranges) <= {1, 2, 4}
+        assert [v.num_seqs for v in b.shared_slot_variants()] == [32]
+
+    @pytest.mark.parametrize(("small", "expected"), [("0", 0), ("3", 2), ("8", 8), ("32", 0)])
+    def test_the_limit_is_a_num_seqs_bucket_below_the_shared_slot_rows(
+        self, monkeypatch, small, expected
+    ):
+        b = self._bucketer(monkeypatch, small)
+        assert b.small_decode_seqs == expected
+        assert {v.num_seqs for v in b.batched_decode_variants()} == {
+            n for n in (1, 2, 4, 8, 16, 32) if n <= expected
+        }
+
+    def test_without_shared_slot_kernels_the_limit_is_off(self, monkeypatch):
+        use_per_bucket_decode(monkeypatch)
+        b = self._bucketer(monkeypatch)
+        assert b.shared_slot_seqs is None
+        assert b.small_decode_seqs == 0
 
 
 class TestSlidingWindowPages:

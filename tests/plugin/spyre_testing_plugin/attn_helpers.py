@@ -428,3 +428,11 @@ def use_per_bucket_decode(monkeypatch) -> None:
     monkeypatch.setattr(
         spyre_attn_bucketer, "_shared_slot_chunk_range", lambda *args, **kwargs: None
     )
+
+
+def use_shared_slots_for_every_batch(monkeypatch) -> None:
+    """Make bucketers built afterwards run small decode batches on the shared-slot kernels too."""
+    from spyre_inference import envs
+
+    monkeypatch.setenv("SPYRE_ATTN_SMALL_DECODE_SEQS", "0")
+    envs.clear_env_cache()

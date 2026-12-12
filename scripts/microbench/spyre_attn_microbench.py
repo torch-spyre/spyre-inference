@@ -592,6 +592,10 @@ def make_forward(
             kv_cache,
             impl.kv_write_index(seed["slots_cpu"], device),
         )
+    if not kv_write and device.type == "spyre":
+        # Outside the span, so the timing is unchanged, but the kernel reads this step's
+        # K/V as serving does: the device pages start zeroed, unlike the host ones.
+        impl.do_kv_cache_update(None, inputs["key_dev"], inputs["value_dev"], kv_cache, slots_dev)
 
     @torch.inference_mode()
     def run():
@@ -868,7 +872,7 @@ def run_config(entry, variant, cfg, records, csv_path, block_size=None):
 
         record_attn_path(row, impl, inputs["attn_metadata"], meta["batched"], inputs["k_pages"])
 
-        # Correctness gate before timing, same semantics as
+        # Correctness gate before timing, with the tolerance of
         # tests/attention/test_spyre_attn.py. The reference reads KV pages back
         # off the device, not the host copy: the on-device contents are what the
         # kernel actually read.
@@ -892,14 +896,11 @@ def run_config(entry, variant, cfg, records, csv_path, block_size=None):
         n_outliers = int((diff > atol + rtol * ref.abs()).sum().item())
         row["max_abs_diff"] = diff.max().item()
         row["ref_abs_max"] = ref.abs().max().item()
-        if not ref.any():
-            print(
-                "    -> WARNING: reference is all zeros, so this comparison is vacuous "
-                "(the cache the kernel read holds no data)",
-                flush=True,
-            )
         row["num_outliers"] = n_outliers
-        row["allclose_pass"] = n_outliers <= max_outliers
+        # On long contexts the tolerance band holds the whole reference, so an all-zero
+        # output would pass. Also require the error to stay well under the signal.
+        tracks = row["max_abs_diff"] < 0.5 * row["ref_abs_max"]
+        row["allclose_pass"] = n_outliers <= max_outliers and tracks
         if not row["allclose_pass"]:
             print(
                 f"    -> CORRECTNESS FAIL (max_diff={row['max_abs_diff']:.4g}, "

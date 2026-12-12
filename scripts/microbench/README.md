@@ -91,7 +91,8 @@ make `pre_staged` False and move the staging copies inside the measured span.
 
 Step 1 only runs under `--kv-write`. Without it, `reshape_and_cache` and `layer`
 have no KV write to measure — `forward` has not performed the KV write since it
-moved to `attn_layer`.
+moved to `attn_layer`. The harness then writes the step's K/V once before the first
+call, outside the measured span, so attention still reads the cache production would.
 
 ### The KV write has no production counterpart
 
@@ -287,9 +288,11 @@ inside their window rather than using the innermost-span rule.
 ## Correctness gate
 
 Every configuration is checked against a CPU reference before timing, with the
-same semantics as `tests/attention/test_spyre_attn.py`: relative tolerance
-`atol + rtol*|expected|` (0.3/0.2) and up to `max_outliers` (default 5) fp16
-stragglers. `allclose_pass` and `max_abs_diff` are CSV columns, so a
+tolerance of `tests/attention/test_spyre_attn.py`: `atol + rtol*|expected|`
+(0.3/0.2) and up to `max_outliers` (default 5) fp16 stragglers. On long contexts
+the reference can be smaller than `atol`, so the gate also fails a run whose largest
+error is half the largest reference value or more, as an all-zero output's is.
+`allclose_pass` and `max_abs_diff` are CSV columns, so a
 fast-but-wrong config is visible rather than silently plotted as a win. Failures
 do not stop the sweep unless `--stop-on-failure`.
 

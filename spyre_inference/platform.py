@@ -364,9 +364,8 @@ class TorchSpyrePlatform(CpuPlatform):
 
     @classmethod
     def register_triton_kernel_overrides(cls) -> None:
-        # CpuPlatform's override_kernel_heuristics would retune Triton-CPU block sizes on
-        # the real kernels before kernels.bind() swaps them for host ops in the worker,
-        # so it never reaches a HostKernel; the host ops take their heuristics themselves.
+        # CpuPlatform's overrides retune Triton-CPU kernels that kernels.bind() later swaps
+        # for host ops, which read the kernels' heuristics themselves.
         pass
 
     @classmethod

@@ -103,8 +103,6 @@ class _Accelerator:
 
 
 class _Torch(types.ModuleType):
-    """``torch`` for _GENERIC_STREAM_MODULES, with host stream and event placeholders."""
-
     Event = _Event
     Stream = _Stream
     accelerator = _Accelerator()
@@ -114,9 +112,7 @@ class _Torch(types.ModuleType):
 
 
 def install() -> None:
-    """Install the torch.cuda placeholders (Stream, Event, stream, current_stream,
-    set_stream), and the same behind torch.Event/torch.Stream/torch.accelerator in
-    the MRV2 modules that use those instead. Idempotent."""
+    """Install the stream and event placeholders. Idempotent."""
     if _originals:
         return
     targets: dict[tuple[Any, str], Any] = {

@@ -66,9 +66,8 @@ _ADAPTED_ARCHS: dict[str, str] = {
     ),
 }
 
-# The Transformers backend classes with the Spyre RoPE adaptation, which every
-# architecture vLLM resolves to them picks up (Llama and Qwen2 by default since 0.35,
-# and any architecture with ``model_impl="transformers"``). MoE classes are unsupported.
+# Every arch vLLM resolves to these (Llama, Qwen2, ... by default) gets the Spyre RoPE.
+# The MoE variants are unsupported.
 _TRANSFORMERS_BACKEND = {
     cls: f"spyre_inference.transformers_backend:Spyre{cls}"
     for cls in ("TransformersForCausalLM", "TransformersEmbeddingModel")

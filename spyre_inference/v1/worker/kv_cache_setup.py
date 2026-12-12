@@ -35,9 +35,8 @@ def split_attn_groups_by_window(
 ) -> list[AttentionGroup]:
     """Give each distinct per-layer sliding window its own attention group, in place;
     returns the groups it created."""
-    # With the hybrid manager off, upstream promotes sliding layers to full allocation, so
-    # a hybrid decoder (gemma-3-1b-it) forms one group of mixed windows. Spyre masks per
-    # group, not per layer as upstream does, so the group is what has to split.
+    # With the hybrid manager off, a hybrid decoder (gemma-3-1b-it) forms one group of mixed
+    # windows; Spyre masks per group, not per layer, so the group has to split.
     created: list[AttentionGroup] = []
     for kv_cache_group_id, groups in enumerate(attn_groups):
         split_groups: list[AttentionGroup] = []
@@ -56,7 +55,6 @@ def split_attn_groups_by_window(
                 len(windows),
                 {w: len(n) for w, n in windows.items()},
             )
-            # A group's window is its layers'; the spec has none.
             new_groups = [
                 AttentionGroup(group.backend, layer_names, spec, kv_cache_group_id)
                 for layer_names in windows.values()

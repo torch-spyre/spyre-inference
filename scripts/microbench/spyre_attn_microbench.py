@@ -1170,6 +1170,13 @@ def main():
         default=_DEFAULT_MAX_BATCHED_TOKENS,
         help="the engine's token budget; a batch above it is reported as unschedulable",
     )
+    ap.add_argument(
+        "--num-blocks",
+        type=int,
+        default=None,
+        help="override the config's num_blocks; the compiled plan depends on the pool, "
+        "so match the serving pool per card (see README, KV pool size)",
+    )
     ap.add_argument("--stop-on-failure", action="store_true")
     ap.add_argument("--no-output", action="store_true")
     ap.add_argument("--allow-empty-device-profile", action="store_true")
@@ -1185,6 +1192,7 @@ def main():
         ("device", args.device),
         ("span", args.span),
         ("kv_write", args.kv_write or None),
+        ("num_blocks", args.num_blocks),
     ):
         if val is not None:
             cfg[key] = val

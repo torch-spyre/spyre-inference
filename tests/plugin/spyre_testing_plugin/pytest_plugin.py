@@ -909,6 +909,12 @@ def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
                 po.param_name, new_values
             ).mark
             break
+        else:
+            # Upstream changed the parametrize: the override would silently run its cases.
+            raise pytest.UsageError(
+                f"{test_name}: params.override {po.param_name!r} matches no parametrize of "
+                "the upstream test; update upstream_tests.yaml"
+            )
 
 
 # ---------------------------------------------------------------------------

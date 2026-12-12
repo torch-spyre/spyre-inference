@@ -28,6 +28,7 @@ from spyre_testing_plugin.attn_helpers import (
     split_by_chunk,
     use_per_bucket_decode,
     use_python_for_each_tile,
+    use_shared_slots_for_every_batch,
     use_static_pages,
 )
 from spyre_testing_plugin.pytest_plugin import spyre_available
@@ -1041,6 +1042,7 @@ def test_an_unstaged_query_reaches_the_batched_kernel_through_the_staging_buffer
     if kernels == "per_bucket":
         use_per_bucket_decode(monkeypatch)
     else:
+        use_shared_slots_for_every_batch(monkeypatch)
         # The jagged batch fits one chunk of 64 shared block slots, so it is not split.
         grouped = False
     cfg = get_current_vllm_config()

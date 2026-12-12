@@ -307,6 +307,12 @@ is. A batch that needs more chunks than the cap runs as several calls, whether o
 to that, since no call can split a sequence. `0` or below turns the cap off, so the range
 reaches what every sequence at `--max-model-len` needs and a batch never splits.
 
+Batches of up to `SPYRE_ATTN_SMALL_DECODE_SEQS` sequences, 4 by default, also keep their
+per-bucket kernels. The shared-slot kernel always computes `--max-num-seqs` output rows over its
+full chunk range, which a batch of one or two sequences mostly pads: on gemma-4 TP4 at
+`--max-num-seqs 32`, a single decode sequence runs about 9% faster on its own bucket's kernel.
+`0` turns this off.
+
 Batches of more than 64 sequences keep their per-bucket kernels. On a sliding-window layer, each
 sequence counts only the pages a one-token window touches, which shortens the range. These
 kernels need the same torch-spyre as the dynamic chunk count above.

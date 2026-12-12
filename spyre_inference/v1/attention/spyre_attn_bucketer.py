@@ -531,13 +531,20 @@ class SpyreAttnBucketer:
                 self._shared_slot_chunk_range["max"],
             )
 
-        # The batch sizes the shared-slot kernel does not take, above shared_slot_seqs or all
-        # of them without it, get one dynamic per-bucket kernel each, for every chunk count.
+        # The shared-slot kernel's rows and chunk range are sized for the largest batch.
+        self._small_decode_seqs = 0
+        if self.shared_slot_seqs is not None and envs.SPYRE_ATTN_SMALL_DECODE_SEQS > 0:
+            small = [n for n in self._num_seqs_buckets if n <= envs.SPYRE_ATTN_SMALL_DECODE_SEQS]
+            if small and small[-1] < self.shared_slot_seqs:
+                self._small_decode_seqs = small[-1]
+
+        # The batch sizes the shared-slot kernel does not take get one dynamic per-bucket
+        # kernel each, for every chunk count.
         self._chunk_ranges: dict[int, DynamicRange] = {}
         if self._page_range is not None:
-            served = self.shared_slot_seqs or 0
             self._chunk_ranges = _declared_chunk_ranges(
-                self._page_range, [n for n in self._num_seqs_buckets if n > served]
+                self._page_range,
+                [n for n in self._num_seqs_buckets if not self.takes_shared_slots(n)],
             )
 
         logger.info(
@@ -639,6 +646,14 @@ class SpyreAttnBucketer:
     def shared_slot_seqs(self) -> int | None:
         """The most decode sequences one shared-slot call serves, None without the kernels."""
         return None if self._shared_slot_chunk_range is None else self._shared_slot_seqs
+
+    @property
+    def small_decode_seqs(self) -> int:
+        """Decode batches of up to this many sequences skip the shared-slot kernel."""
+        return self._small_decode_seqs
+
+    def takes_shared_slots(self, num_seqs: int) -> bool:
+        return self._small_decode_seqs < num_seqs <= (self.shared_slot_seqs or 0)
 
     @property
     def shared_slot_chunk_range(self) -> DynamicRange | None:
@@ -791,12 +806,12 @@ class SpyreAttnBucketer:
         ``variants()`` there is no inter-axis bound to exploit, since a decode
         batch of any size can sit at any context length. With a chunk range, the kernel
         recorded at the largest of them runs every smaller chunk count too. With the
-        shared-slot kernels, only the buckets above ``shared_slot_seqs``.
+        shared-slot kernels, only the buckets up to ``small_decode_seqs`` or above
+        ``shared_slot_seqs``.
         """
-        shared_slot_seqs = self.shared_slot_seqs or 0
         pairs = []
         for num_seqs in self._num_seqs_buckets:
-            if num_seqs <= shared_slot_seqs:
+            if self.takes_shared_slots(num_seqs):
                 continue
             pairs.extend((nb, num_seqs) for nb in self.batched_blocks_buckets(num_seqs))
         out: list[SpyreAttnBatchedDecodeBucket] = []

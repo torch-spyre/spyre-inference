@@ -32,6 +32,7 @@ import torch
 from spyre_testing_plugin.attn_helpers import (
     use_per_bucket_decode,
     use_python_for_each_tile,
+    use_shared_slots_for_every_batch,
     use_static_pages,
 )
 from spyre_testing_plugin.pytest_plugin import spyre_available
@@ -825,7 +826,7 @@ class TestRecordBatchedDecode:
         assert _record(impl, wide_cache, builder) == first
         assert compiles() == snapshot
 
-    @pytest.mark.parametrize("kernels", ["per_bucket", "shared_slots"])
+    @pytest.mark.parametrize("kernels", ["per_bucket", "shared_slots", "small_decode"])
     def test_sliding_window_batches_run_the_recorded_graphs(
         self, impl, wide_cache, sliding_window_builder, kernels, monkeypatch, caplog
     ):
@@ -835,6 +836,8 @@ class TestRecordBatchedDecode:
 
         if kernels == "per_bucket":
             use_per_bucket_decode(monkeypatch)
+        elif kernels == "shared_slots":
+            use_shared_slots_for_every_batch(monkeypatch)
         # Not monkeypatch: its undo deletes a config-module entry, hiding it for later tests.
         with ts_config.patch(min_reserved_dim_size=1, max_buckets=32):
             bucketer = sliding_window_builder._attn_bucketer = make_window_bucketer()
@@ -845,7 +848,7 @@ class TestRecordBatchedDecode:
             with caplog.at_level(logging.WARNING):
                 recorded = _record(impl, wide_cache, sliding_window_builder)
             shared = bucketer.shared_slot_variants()
-            assert (kernels == "shared_slots") == bool(shared)
+            assert (kernels != "per_bucket") == bool(shared)
             assert recorded == self._expected(bucketer, len(batched) + len(shared))
             assert "diverged" not in caplog.text
 
@@ -869,9 +872,12 @@ class TestRecordBatchedDecode:
         if kernels == "per_bucket":
             # Only eight sequences need two chunks of 4 pages for 5.
             assert plans == [(1, True), (2, True), (1, False), (2, True)]
-        else:
+        elif kernels == "shared_slots":
             # Shared by length, 32 block slots hold every batch but eight windows of 5 pages.
             assert plans == [(1, True), (1, True), (1, True), (2, True)]
+        else:
+            # The 3-sequence batch runs its own bucket's kernel.
+            assert plans == [(1, True), (1, True), (1, False), (2, True)]
 
     def test_batched_dispatch_after_recording_compiles_nothing(self, impl, wide_cache, builder):
         """The acceptance criterion: no batched decode batch compiles a new variant.

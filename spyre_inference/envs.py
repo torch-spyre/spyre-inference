@@ -37,6 +37,7 @@ if TYPE_CHECKING:
     SPYRE_ATTN_MAX_CORES: int = 0
     SPYRE_JAGGED_DECODE: bool = True
     SPYRE_ATTN_SHARED_SLOT_MAX_CHUNKS: int = 32
+    SPYRE_ATTN_SMALL_DECODE_SEQS: int = 4
     SPYRE_BLOCKED_TRANSPOSE: bool = True
     SPYRE_KERNEL_CACHE: bool = False
     SPYRE_LOGITS_CPU_GATHER: bool = False
@@ -101,6 +102,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "SPYRE_ATTN_SHARED_SLOT_MAX_CHUNKS": lambda: int(
         os.getenv("SPYRE_ATTN_SHARED_SLOT_MAX_CHUNKS", "32")
     ),
+    # Decode batches of up to this many sequences run their num_seqs bucket's kernel instead of
+    # padding the shared-slot kernel's max_num_seqs rows. "0" turns this off.
+    "SPYRE_ATTN_SMALL_DECODE_SEQS": lambda: int(os.getenv("SPYRE_ATTN_SMALL_DECODE_SEQS", "4")),
     # When "1" (default), build each linear layer's transposed weight on the host in
     # blocks of source rows. A plain `w.t().contiguous()` copies on one thread; the
     # blocked copy runs on torch's CPU threads and cuts model load time. Bit-identical.

@@ -16,7 +16,11 @@
 
 import pytest
 import torch
-from spyre_testing_plugin.attn_helpers import _build_metadata, use_per_bucket_decode
+from spyre_testing_plugin.attn_helpers import (
+    _build_metadata,
+    use_per_bucket_decode,
+    use_shared_slots_for_every_batch,
+)
 
 BLOCK = 128
 KV_HEADS, HEAD = 2, 64
@@ -190,6 +194,7 @@ def shared_slot_config(default_vllm_config, monkeypatch):
     from spyre_inference.v1.attention import spyre_attn_bucketer
 
     monkeypatch.setenv("SPYRE_JAGGED_DECODE", "1")
+    use_shared_slots_for_every_batch(monkeypatch)
     monkeypatch.setattr(
         spyre_attn_bucketer,
         "shared_block_slots",
@@ -216,11 +221,12 @@ def test_a_narrow_kv_row_shares_64_slots(default_vllm_config, monkeypatch):
     assert md.decode_groups is None
 
 
-def test_a_small_kv_cache_clips_the_shared_slots_to_32(default_vllm_config):
+def test_a_small_kv_cache_clips_the_shared_slots_to_32(default_vllm_config, monkeypatch):
     """The builder passes the KV cache's block count on: 48 pages hold one 32-page gather, not
     a 64-page one, so a narrow KV row shares 32 slots instead of 64."""
     from vllm.config import get_current_vllm_config
 
+    use_shared_slots_for_every_batch(monkeypatch)
     cfg = get_current_vllm_config()
     cfg.scheduler_config.max_num_seqs = 32
     cfg.model_config.max_model_len = 32768
@@ -371,3 +377,40 @@ def test_shared_slot_call_covers_only_the_decode_prefix(shared_slot_config):
     onehot = md.slot_onehot_cpu.flatten(1)
     assert onehot.shape == (32, 32)
     assert torch.equal(onehot[:, 2:], onehot[:, :1].expand(-1, 30))
+
+
+@pytest.fixture()
+def small_decode_config(default_vllm_config, monkeypatch):
+    from vllm.config import get_current_vllm_config
+
+    from spyre_inference import envs
+
+    monkeypatch.delenv("SPYRE_ATTN_SMALL_DECODE_SEQS", raising=False)
+    monkeypatch.setenv("SPYRE_JAGGED_DECODE", "1")
+    envs.clear_env_cache()
+    cfg = get_current_vllm_config()
+    cfg.scheduler_config.max_num_seqs = 32
+    cfg.model_config.max_model_len = 32768
+    return cfg
+
+
+@pytest.mark.parametrize("num_seqs", [1, 3, 4])
+def test_a_small_decode_batch_runs_its_num_seqs_bucket_kernel(small_decode_config, num_seqs):
+    md = _build([5 * BLOCK] * num_seqs)
+    assert md.shared_slot_seqs is None
+    assert md.slot_onehot_cpu is None
+    assert md.padded_num_seqs == 1 << (num_seqs - 1).bit_length()
+    assert md.batched_out_rows == md.padded_num_seqs
+
+
+def test_a_batch_above_the_small_limit_runs_the_shared_slot_kernel(small_decode_config):
+    md = _build([5 * BLOCK] * 5)
+    assert md.shared_slot_seqs == 32
+    assert md.batched_out_rows == 32
+
+
+def test_a_jagged_small_batch_groups_on_the_per_bucket_kernels(small_decode_config):
+    md = _build([200 * BLOCK] + [5 * BLOCK] * 3)
+    assert md.shared_slot_seqs is None
+    for g in md.decode_groups or []:
+        assert g.shared_slot_seqs is None

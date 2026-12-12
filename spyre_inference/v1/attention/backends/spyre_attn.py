@@ -1256,9 +1256,8 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
         None when one call cannot run it: past ``SPYRE_ATTN_SHARED_SLOT_MAX_CHUNKS`` or without
         a kernel for its bucket."""
         bucketer = self._attn_bucketer
-        slot_plan = bucketer.shared_slot_plan(blocks)
-        if slot_plan is not None or len(blocks) <= (bucketer.shared_slot_seqs or 0):
-            return slot_plan
+        if bucketer.takes_shared_slots(len(blocks)):
+            return bucketer.shared_slot_plan(blocks)
         b_seqs = bucketer.find_sequence_bucket(len(blocks))
         return None if b_seqs is None else bucketer.batched_decode_plan(b_seqs, max(blocks))
 
@@ -1465,11 +1464,11 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
         """The decode sequences grouped into batched calls, one list of indices per call. None
         when one call runs them all, or when a group has no kernel.
 
-        For a batch the shared-slot kernels take (at most ``shared_slot_seqs`` sequences), two
+        For a batch the shared-slot kernels take (``bucketer.takes_shared_slots``), two
         groupings are compared: by power-of-two page count (``_bucket_groups``) and the split
         ``shared_slot_call_groups`` finds. The one with fewer chunks wins, counting
-        ``_GROUP_DISPATCH_CHUNKS`` for each call, and on a tie the power-of-two grouping. A
-        larger batch is grouped by page count.
+        ``_GROUP_DISPATCH_CHUNKS`` for each call, and on a tie the power-of-two grouping. Any
+        other batch is grouped by page count.
         """
         bucketer = self._attn_bucketer
 
@@ -1480,7 +1479,7 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
             plan = group_plan(members)
             return None if plan is None else plan.num_chunks
 
-        if len(decode_blocks) <= (bucketer.shared_slot_seqs or 0):
+        if bucketer.takes_shared_slots(len(decode_blocks)):
             # min() keeps the first of equal costs, so a tie keeps the power-of-two grouping.
             candidates = [
                 g

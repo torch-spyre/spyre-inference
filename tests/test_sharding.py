@@ -55,7 +55,11 @@ class _FakeItem:
 
 
 class _FakeConfig:
-    """Stands in for pytest.Config: _apply_shard only calls hook.pytest_deselected."""
+    """Stands in for pytest.Config: _apply_shard calls hook.pytest_deselected and writes
+    its partition to the stash."""
+
+    def __init__(self):
+        self.stash = pytest.Stash()
 
     class _Hook:
         def pytest_deselected(self, items):
@@ -458,6 +462,7 @@ class _ShardConfig(_FakeConfig):
     _load_durations) a durations file that _apply_suite makes sure is absent."""
 
     def __init__(self, options: dict, rootpath: Path):
+        super().__init__()
         self._options = options
         self._rootpath = rootpath
 

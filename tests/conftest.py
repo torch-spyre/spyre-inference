@@ -18,6 +18,9 @@ from spyre_testing_plugin.tags import result_tags
 from spyre_inference import envs
 from spyre_inference.v1.worker import compile_guard
 
+# The test plugin's own CPU-only tests run apart (tests/plugin/pyproject.toml).
+collect_ignore = ["plugin/tests"]
+
 
 def pytest_collection_modifyitems(items):
     """Stamp each item's JUnit tags at collection, not in a fixture: pytest skips a

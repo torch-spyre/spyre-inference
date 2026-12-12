@@ -333,36 +333,28 @@ jobs:
     env:
       STORAGE_1_DIR: /storage-1/spyre-inference
     outputs:
-      src_changed: ${{ steps.changed-src-files.outputs.any_changed }}
+      src_changed: ${{ steps.changed-src-files.outputs.src_changed }}
     steps:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
         with:
           repository: ${{ inputs.repository || github.repository }}
           ref: ${{ inputs.ref || github.ref }}
 
+      # git, not tj-actions/changed-files: the action's base fetch hung past the job timeout on
+      # fork PRs. Fail-open: uncertainty reports "changed" so the suite runs.
       - name: Get changed source files
         id: changed-src-files
-        uses: tj-actions/changed-files@9426d40962ed5378910ee2e21d5f8c6fcbf2dd96 # v47.0.6
-        with:
-          # Avoid using single or double quotes for multiline patterns.
-          files: |
-            .github/workflows/test_each_commit.yaml
-            .github/workflows/_test_matrix.yaml
-            .github/actions/override-spyre-rpms/action.yml
-            .github/actions/run-matrix-config/action.yml
-            .github/actions/spyre-rpm-install/action.yml
-            pyproject.toml
-            uv.lock
-            spyre-rpms.lock
-            tests/**/*.py
-            tests/**/*.yaml
-            tests/data/**
-            spyre_inference/**/*.py
-            spyre_inference/**/*.yaml
-            csrc/**
-            cmake/**
-            CMakeLists.txt
-            setup.py
+        shell: bash
+        env:
+          SKIP: ${{ inputs.skip_if_no_changes }}
+          BASE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before || '' }}
+        run: |
+          if [[ "${SKIP}" == "false" ]]; then
+            # Nothing downstream gates on the output; avoid the fetch entirely.
+            echo "src_changed=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          python3 .github/scripts/changed_source_files.py
 
       # Build whenever any test job may run: skipped only for a prebaked image (no workspace build)
       # or a PR that changed no source files (every test job skips too).
@@ -371,7 +363,7 @@ jobs:
         run: |
           if [[ "${{ inputs.use_prebaked_image }}" != "true" ]] \
              && [[ "${{ inputs.skip_if_no_changes }}" == "false" \
-                   || "${{ steps.changed-src-files.outputs.any_changed }}" == "true" ]]; then
+                   || "${{ steps.changed-src-files.outputs.src_changed }}" == "true" ]]; then
             echo "run=true" >> "$GITHUB_OUTPUT"
           else
             echo "run=false" >> "$GITHUB_OUTPUT"

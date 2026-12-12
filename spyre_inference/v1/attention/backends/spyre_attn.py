@@ -67,12 +67,14 @@ from spyre_inference.v1.attention.ops.reshape_and_cache import (
     reshape_and_cache_kernel,
 )
 from spyre_inference.v1.attention.spyre_attn_bucketer import (
+    PREFILL_PAGE_GRANULARITY,
     BatchedDecodePlan,
     DynamicRange,
     SharedSlotPlan,
     SpyreAttnBatchedDecodeBucket,
     SpyreAttnBucket,
     SpyreAttnBucketer,
+    calls_cost,
 )
 from spyre_inference.v1.worker import compile_guard
 
@@ -359,19 +361,24 @@ _PAGE_GROUP_MAX_QUERY_WIDTH = 1024
 _T = TypeVar("_T")
 
 
-def _prefill_page_group(num_blocks: int, num_heads: int, head_size: int) -> int:
+def _groups_prefill_pages(num_heads: int, head_size: int) -> bool:
     # Measured: grouping helps every shape up to num_heads * head_size = 1024 and regresses some
-    # beyond it. A group over most of a short context is slower too.
-    if num_heads * head_size > _PAGE_GROUP_MAX_QUERY_WIDTH:
+    # beyond it.
+    return num_heads * head_size <= _PAGE_GROUP_MAX_QUERY_WIDTH
+
+
+def _prefill_page_group(num_blocks: int, num_heads: int, head_size: int) -> int:
+    if not _groups_prefill_pages(num_heads, head_size):
         return 1
-    # A divisor of num_blocks itself, which need not be a multiple of the group.
+    # A divisor of num_blocks itself, which need not be a multiple of the group. At most a
+    # quarter of it: a group over most of a short context is slower.
     return math.gcd(_PAGE_GROUP, num_blocks, max(1, num_blocks // 4))
 
 
 def _prefill_page_group_for_range(page_range: DynamicRange, num_heads: int, head_size: int) -> int:
     """Return the prefill page group for a page range: a divisor of its granularity, so it
     divides every page count in the range."""
-    if num_heads * head_size > _PAGE_GROUP_MAX_QUERY_WIDTH:
+    if not _groups_prefill_pages(num_heads, head_size):
         return 1
     return math.gcd(_PAGE_GROUP, page_range["granularity"])
 
@@ -647,6 +654,13 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
         self._attn_bucketer = SpyreAttnBucketer(
             vllm_config,
             declare_pages=not self._encoder_only,
+            # Prefill rounds its page counts to the page group it gathers per trip; a query too
+            # wide to group walks one page per trip, so its counts need no rounding.
+            prefill_granularity=(
+                PREFILL_PAGE_GRANULARITY
+                if _groups_prefill_pages(self.num_heads, self.head_size)
+                else 1
+            ),
             sliding_window=self.sliding_window,
             kv_row=(self.num_kv_heads, self.head_size),
             # Set from the KV cache config before the builders exist. A layer's pages are this
@@ -1409,28 +1423,16 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
             mask_by_chunk_cpu,
         )
 
-    def _batched_decode_groups(
+    def _bucket_groups(
         self,
         decode_blocks: list[int],
-        blocks_per_seq: list[int],
-        block_table: torch.Tensor,
-        query_start_loc: torch.Tensor,
-        active_block_indices: list | None,
-        attention_mask_stacks: list[torch.Tensor],
-    ) -> "list[BatchedDecodeGroup] | None":
-        """The decode sequences in groups of one batched call each: by power-of-two block
-        count, a group past one shared-slot call split into calls that fit, then neighbours
-        merged while one call runs them in at most ``_GROUP_DISPATCH_CHUNKS`` more chunks than
-        two. None for a single group, or when a group has no kernel."""
+        group_plan: Callable[[list[int]], "BatchedDecodePlan | SharedSlotPlan | None"],
+        chunks: Callable[[list[int]], int | None],
+    ) -> list[list[int]] | None:
+        """Groups by power-of-two block count, a group past one shared-slot call split into
+        calls that fit, then neighbours merged while one call runs them in at most
+        ``_GROUP_DISPATCH_CHUNKS`` more chunks than two. None when a group has no kernel."""
         bucketer = self._attn_bucketer
-
-        def group_plan(members: list[int]) -> BatchedDecodePlan | SharedSlotPlan | None:
-            return self._batched_decode_call_plan([decode_blocks[m] for m in members])
-
-        def chunks(members: list[int]) -> int | None:
-            plan = group_plan(members)
-            return None if plan is None else plan.num_chunks
-
         # One seed group per power-of-two block count.
         by_bucket: dict[int, list[int]] = {}
         for s, nb in enumerate(decode_blocks):
@@ -1442,7 +1444,11 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
                 groups.append(members)
                 continue
             # Past one shared-slot call's chunks (SPYRE_ATTN_SHARED_SLOT_MAX_CHUNKS).
-            parts = bucketer.shared_slot_call_groups([decode_blocks[m] for m in members])
+            # First fit, not the cheapest split: the merges below are greedy, so a cheaper part
+            # here can leave the batch costlier. The cheapest split is its own candidate.
+            parts = bucketer.shared_slot_call_groups(
+                [decode_blocks[m] for m in members], _GROUP_DISPATCH_CHUNKS, first_fit_only=True
+            )
             if parts is None:
                 return None
             groups.extend([members[j] for j in part] for part in parts)
@@ -1461,6 +1467,54 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
                     groups[i : i + 2] = [groups[i] + groups[i + 1]]
                     merged = True
                     break
+        return groups
+
+    def _batched_decode_groups(
+        self,
+        decode_blocks: list[int],
+        blocks_per_seq: list[int],
+        block_table: torch.Tensor,
+        query_start_loc: torch.Tensor,
+        active_block_indices: list | None,
+        attention_mask_stacks: list[torch.Tensor],
+    ) -> "list[BatchedDecodeGroup] | None":
+        """The decode sequences grouped into batched calls, one list of indices per call. None
+        when one call runs them all, or when a group has no kernel.
+
+        For a batch the shared-slot kernels take (at most ``shared_slot_seqs`` sequences), two
+        groupings are compared: by power-of-two page count (``_bucket_groups``) and the split
+        ``shared_slot_call_groups`` finds. The one with fewer chunks wins, counting
+        ``_GROUP_DISPATCH_CHUNKS`` for each call, and on a tie the power-of-two grouping. A
+        larger batch is grouped by page count.
+        """
+        bucketer = self._attn_bucketer
+
+        def group_plan(members: list[int]) -> BatchedDecodePlan | SharedSlotPlan | None:
+            return self._batched_decode_call_plan([decode_blocks[m] for m in members])
+
+        def chunks(members: list[int]) -> int | None:
+            plan = group_plan(members)
+            return None if plan is None else plan.num_chunks
+
+        if len(decode_blocks) <= (bucketer.shared_slot_seqs or 0):
+            # min() keeps the first of equal costs, so a tie keeps the power-of-two grouping.
+            candidates = [
+                g
+                for g in (
+                    self._bucket_groups(decode_blocks, group_plan, chunks),
+                    bucketer.shared_slot_call_groups(decode_blocks, _GROUP_DISPATCH_CHUNKS),
+                )
+                if g is not None
+            ]
+            if not candidates:
+                return None
+            groups = min(
+                candidates, key=lambda calls: calls_cost(calls, chunks, _GROUP_DISPATCH_CHUNKS)
+            )
+        else:
+            groups = self._bucket_groups(decode_blocks, group_plan, chunks)
+            if groups is None:
+                return None
         if len(groups) == 1:
             return None
         out = []

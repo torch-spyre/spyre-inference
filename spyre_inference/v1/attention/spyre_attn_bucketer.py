@@ -132,8 +132,10 @@ def batched_decode_chunking(b_seqs: int, b_blocks: int) -> tuple[int, int]:
 def share_block_slots(blocks: list[int], slots: int) -> tuple[int, list[int]]:
     """The fewest chunks C with ``sum(ceil(b / C)) <= slots``, and each sequence's block slots.
 
-    Sequence i takes ``ceil(blocks[i] / C)`` consecutive block slots, so each of them reads at
-    least one real block. Every sequence needs at least one block and one block slot.
+    Sequence i takes at least ``ceil(blocks[i] / C)`` consecutive block slots. The slots left
+    over are dealt one at a time, round-robin, to the sequences that take all C chunks, the
+    longest first, at most one slot per block so each slot still reads a real block. Every
+    sequence needs at least one block and one block slot.
     """
     assert blocks and min(blocks) >= 1 and len(blocks) <= slots, (blocks, slots)
     lo, hi = -(-sum(blocks) // slots), max(blocks)
@@ -143,7 +145,30 @@ def share_block_slots(blocks: list[int], slots: int) -> tuple[int, list[int]]:
             hi = mid
         else:
             lo = mid + 1
-    return lo, [-(-b // lo) for b in blocks]
+    widths = [-(-b // lo) for b in blocks]
+    spare = slots - sum(widths)
+    if spare:
+        longest = sorted(
+            (i for i, b in enumerate(blocks) if -(-b // widths[i]) == lo), key=lambda i: -blocks[i]
+        )
+        while spare and (open_members := [i for i in longest if widths[i] < blocks[i]]):
+            for i in open_members[:spare]:
+                widths[i] += 1
+            spare -= min(spare, len(open_members))
+    return lo, widths
+
+
+def calls_cost(
+    calls: list[list[int]], chunks: Callable[[list[int]], int | None], call_chunks: int
+) -> int:
+    """The chunks a split into batched calls runs, counting ``call_chunks`` more for each call.
+    ``chunks`` gives one call's chunk count; every call of the split must have one."""
+    total = call_chunks * len(calls)
+    for call in calls:
+        n = chunks(call)
+        assert n is not None, call
+        total += n
+    return total
 
 
 @dataclass(frozen=True)
@@ -268,15 +293,19 @@ PREFILL_PAGE_GRANULARITY = 8
 MIN_PREFILL_PAGES = 2
 
 
-def _prefill_page_range(page_range: DynamicRange) -> DynamicRange:
-    """Return ``page_range`` with its bounds rounded up to multiples of
-    ``PREFILL_PAGE_GRANULARITY``.
+def _prefill_page_range(
+    page_range: DynamicRange, granularity: int = PREFILL_PAGE_GRANULARITY
+) -> DynamicRange:
+    """Return ``page_range`` with its bounds rounded up to multiples of ``granularity``.
 
-    Returns ``page_range`` unchanged when the rounded range holds a single page count.
+    Returns ``page_range`` unchanged when the granularity is 1 or the rounded range holds a
+    single page count.
     """
     from torch_spyre._inductor import config as ts_config
 
-    g = PREFILL_PAGE_GRANULARITY
+    g = granularity
+    if g == 1:
+        return page_range
     min_pages = -(-page_range["min"] // g) * g
     max_pages = -(-page_range["max"] // g) * g
     if not min_pages < max_pages:
@@ -393,6 +422,7 @@ class SpyreAttnBucketer:
         vllm_config: VllmConfig,
         *,
         declare_pages: bool = False,
+        prefill_granularity: int = PREFILL_PAGE_GRANULARITY,
         sliding_window: int | None = None,
         kv_row: tuple[int, int] | None = None,
         kv_pages: int | None = None,
@@ -459,7 +489,9 @@ class SpyreAttnBucketer:
             self._page_range = _declared_page_range(decode_pages)
         if self._page_range is not None:
             if sliding_window is None:
-                self._prefill_page_range = _prefill_page_range(self._page_range)
+                self._prefill_page_range = _prefill_page_range(
+                    self._page_range, prefill_granularity
+                )
             else:
                 self._prefill_page_range = _declared_page_range(prefill_pages)
 
@@ -550,9 +582,9 @@ class SpyreAttnBucketer:
 
     @property
     def prefill_page_range(self) -> DynamicRange | None:
-        """``page_range`` for a prefill sequence (query width > 1): in multiples of
-        ``PREFILL_PAGE_GRANULARITY``, or under a sliding window up to the pages its widest
-        query's windows touch."""
+        """``page_range`` for a prefill sequence (query width > 1): in multiples of the prefill
+        granularity (1 for a query too wide to group pages), or under a sliding window up to the
+        pages its widest query's windows touch."""
         return self._prefill_page_range
 
     def find_declared_pages(self, num_blocks: int, prefill: bool = False) -> int:
@@ -639,25 +671,87 @@ class SpyreAttnBucketer:
             return None
         return SharedSlotPlan(max(num_chunks, chunk_range["min"]), chunk_range, slots)
 
-    def shared_slot_call_groups(self, blocks: list[int]) -> list[list[int]] | None:
-        """The indices of ``blocks`` split into shared-slot calls, longest sequences first,
-        each taking the first call it fits; None without shared-slot kernels or when there
-        are more than ``shared_slot_seqs`` sequences.
+    def shared_slot_call_groups(
+        self, blocks: list[int], call_chunks: int, *, first_fit_only: bool = False
+    ) -> list[list[int]] | None:
+        """Split a decode batch into shared-slot calls that run as few chunks as possible.
 
-        A single sequence always fits one call, since the chunk range reaches what one
-        max_model_len sequence needs.
+        ``blocks`` is each sequence's page count. Returns the sequence indices of each call, or
+        None when there are no shared-slot kernels or more sequences than one call takes.
+
+        A call runs enough chunks for its longest sequences, and every sequence in it waits
+        through all of them, so splits that keep the long sequences apart tend to run fewer
+        chunks. Two kinds of split are tried, both placing the sequences longest first:
+
+        - first fit: each sequence joins the first call it fits in;
+        - balanced, for each call count from 1 to one more than first fit used: each sequence
+          joins the call with the fewest pages so far that it still fits in.
+
+        The split with the fewest chunks wins, counting ``call_chunks`` more for each call;
+        first fit wins a tie. A sequence fits a call if the call, with it added, still runs
+        within the chunk cap. A sequence on its own always fits: the cap is never below what
+        one max_model_len sequence needs. With ``first_fit_only``, the first-fit split alone.
         """
-        if self._shared_slot_chunk_range is None or len(blocks) > self._shared_slot_seqs:
+        chunk_range = self._shared_slot_chunk_range
+        if chunk_range is None or len(blocks) > self._shared_slot_seqs:
             return None
-        groups: list[list[int]] = []
-        for i in sorted(range(len(blocks)), key=lambda i: -blocks[i]):
-            for group in groups:
-                if self.shared_slot_plan([blocks[j] for j in (*group, i)]) is not None:
-                    group.append(i)
+        order = sorted(range(len(blocks)), key=lambda i: -blocks[i])
+        # A sequence's block slots only shrink as the chunk count grows, so a call runs within
+        # the cap exactly when its sequences' block slots at the cap fit in the call's slots.
+        cap = chunk_range["max"]
+        need = [-(-max(1, b) // cap) for b in blocks]
+
+        def fits(call: list[int], used: int, i: int) -> bool:
+            return len(call) < self._shared_slot_seqs and used + need[i] <= self.shared_slots
+
+        def chunks(call: list[int]) -> int | None:
+            plan = self.shared_slot_plan([blocks[j] for j in call])
+            return None if plan is None else plan.num_chunks
+
+        first_fit: list[list[int]] = []
+        used: list[int] = []
+        for i in order:
+            c = next((c for c, call in enumerate(first_fit) if fits(call, used[c], i)), None)
+            if c is None:
+                first_fit.append([i])
+                used.append(need[i])
+            else:
+                first_fit[c].append(i)
+                used[c] += need[i]
+        if first_fit_only:
+            return first_fit
+        candidates = [first_fit]
+        for num_calls in range(1, len(first_fit) + 2):
+            balanced = self._balanced_calls(order, blocks, need, num_calls, fits)
+            if balanced is not None:
+                candidates.append(balanced)
+        return min(candidates, key=lambda calls: calls_cost(calls, chunks, call_chunks))
+
+    @staticmethod
+    def _balanced_calls(
+        order: list[int],
+        blocks: list[int],
+        need: list[int],
+        num_calls: int,
+        fits: Callable[[list[int], int, int], bool],
+    ) -> list[list[int]] | None:
+        """Place the sequences of ``order`` onto ``num_calls`` calls, in that order, each on
+        the call with the fewest pages so far that it still fits in. ``need[i]`` is the block
+        slots sequence i takes at the chunk cap. Returns the non-empty calls, or None when a
+        sequence fits in none of them."""
+        calls: list[list[int]] = [[] for _ in range(num_calls)]
+        pages = [0] * num_calls
+        used = [0] * num_calls
+        for i in order:
+            for c in sorted(range(num_calls), key=lambda c: pages[c]):
+                if fits(calls[c], used[c], i):
+                    calls[c].append(i)
+                    pages[c] += blocks[i]
+                    used[c] += need[i]
                     break
             else:
-                groups.append([i])
-        return groups
+                return None
+        return [call for call in calls if call]
 
     def min_real_query_len(self, padded_query_len: int) -> int:
         """Smallest runtime query_len that rounds up onto ``padded_query_len``."""

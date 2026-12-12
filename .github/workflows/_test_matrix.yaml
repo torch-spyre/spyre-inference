@@ -269,12 +269,12 @@ jobs:
           sparse-checkout: spyre-rpms.lock
           sparse-checkout-cone-mode: false
 
-      # At torch-spyre main, the same ref the v2 ingest action runs, so both use one id formula.
+      # Script and library come from one pinned commit, not a floating main.
       - name: Checkout the identity library
         uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
         with:
           repository: torch-spyre/torch-spyre
-          ref: main
+          ref: e4ff7fe8e86232291d5d57e3099f5dc4b49c0726 # main pinned 2026-11-22
           path: .torch-spyre-identity
           sparse-checkout: |
             .github/scripts/derive_artifact_id.py
@@ -309,13 +309,38 @@ jobs:
           echo "installed on top: ${TOKENS}"
           echo "installed=${TOKENS}" >> "$GITHUB_OUTPUT"
 
-      - name: Derive and upload the artifact identity
-        uses: torch-spyre/torch-spyre/.github/actions/derive-gha-artifact-id@e4ff7fe8e86232291d5d57e3099f5dc4b49c0726 # main pinned 2026-11-22
+      # derive-gha-artifact-id inlined: the cross-repo action tarball download timed out on the
+      # fork-PR runners. Never fails the job; an unset id just drops the artifact row.
+      - name: Derive the artifact identity
+        id: derive
+        continue-on-error: true
+        shell: bash
+        env:
+          COMPONENT: spyre-inference
+          INSTALLED: ${{ steps.delta.outputs.installed }}
+        run: |
+          ROOT="${GITHUB_WORKSPACE}/.torch-spyre-identity"
+          if ! python3 "${ROOT}/.github/scripts/derive_artifact_id.py" \
+               --component "${COMPONENT}" \
+               --arch x86_64 \
+               --installed "${INSTALLED}" \
+               --library-dir "${ROOT}/extensions/clickhouse-ingest" \
+               --output-file artifact-id.txt; then
+            echo "artifact_id.py did not run — no artifact id will be derived."
+            echo "artifact_id=" >> "$GITHUB_OUTPUT"
+            echo "base_artifact_id=" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Upload the artifact identity
+        if: ${{ steps.derive.outputs.artifact_id != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          component: spyre-inference
-          arch: x86_64
-          installed: ${{ steps.delta.outputs.installed }}
-          library-dir: ${{ github.workspace }}/.torch-spyre-identity
+          # One record per run; a repeated prebaked leg derives the same identity.
+          name: artifact-id
+          path: artifact-id.txt
+          if-no-files-found: error
+          retention-days: 14
+          overwrite: true
 
   # Builds the csrc/ sampling kernels once, before any test job: a broken build fails CI here
   # instead of every test job silently falling back to PyTorch sampling, and the test jobs
@@ -331,36 +356,28 @@ jobs:
     env:
       STORAGE_1_DIR: /storage-1/spyre-inference
     outputs:
-      src_changed: ${{ steps.changed-src-files.outputs.any_changed }}
+      src_changed: ${{ steps.changed-src-files.outputs.src_changed }}
     steps:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
         with:
           repository: ${{ inputs.repository || github.repository }}
           ref: ${{ inputs.ref || github.ref }}
 
+      # git, not tj-actions/changed-files: the action's base fetch hung past the job timeout on
+      # fork PRs. Fail-open: uncertainty reports "changed" so the suite runs.
       - name: Get changed source files
         id: changed-src-files
-        uses: tj-actions/changed-files@9426d40962ed5378910ee2e21d5f8c6fcbf2dd96 # v47.0.6
-        with:
-          # Avoid using single or double quotes for multiline patterns.
-          files: |
-            .github/workflows/test_each_commit.yaml
-            .github/workflows/_test_matrix.yaml
-            .github/actions/override-spyre-rpms/action.yml
-            .github/actions/run-matrix-config/action.yml
-            .github/actions/spyre-rpm-install/action.yml
-            pyproject.toml
-            uv.lock
-            spyre-rpms.lock
-            tests/**/*.py
-            tests/**/*.yaml
-            tests/data/**
-            spyre_inference/**/*.py
-            spyre_inference/**/*.yaml
-            csrc/**
-            cmake/**
-            CMakeLists.txt
-            setup.py
+        shell: bash
+        env:
+          SKIP: ${{ inputs.skip_if_no_changes }}
+          BASE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before || '' }}
+        run: |
+          if [[ "${SKIP}" == "false" ]]; then
+            # Nothing downstream gates on the output; avoid the fetch entirely.
+            echo "src_changed=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          python3 .github/scripts/changed_source_files.py
 
       # Build whenever any test job may run: skipped only for a prebaked image (no workspace build)
       # or a PR that changed no source files (every test job skips too).
@@ -369,7 +386,7 @@ jobs:
         run: |
           if [[ "${{ inputs.use_prebaked_image }}" != "true" ]] \
              && [[ "${{ inputs.skip_if_no_changes }}" == "false" \
-                   || "${{ steps.changed-src-files.outputs.any_changed }}" == "true" ]]; then
+                   || "${{ steps.changed-src-files.outputs.src_changed }}" == "true" ]]; then
             echo "run=true" >> "$GITHUB_OUTPUT"
           else
             echo "run=false" >> "$GITHUB_OUTPUT"

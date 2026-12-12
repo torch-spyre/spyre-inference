@@ -44,6 +44,11 @@ except ImportError:  # pragma: no cover - private API moved; degrade gracefully
 _DURATIONS_CACHE: dict[str, float] | None = None
 _DURATIONS_LOADED = False
 
+# `make tests PARALLEL=...` (parallel.py) sets this to a path: the collection writes its
+# node IDs and this shard's partition there, so the runner can check shard parity.
+COLLECT_REPORT_ENV = "SPYRE_COLLECT_REPORT"
+_SHARD_REPORT = pytest.StashKey[dict]()
+
 
 def _will_skip(item: pytest.Item) -> bool:
     # Condition-aware via pytest's own evaluator (a false skipif is not zeroed);
@@ -94,6 +99,18 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
     the suite this shard job actually runs.
     """
     apply_shards(config, items)
+
+
+def pytest_collection_finish(session: pytest.Session) -> None:
+    path = os.environ.get(COLLECT_REPORT_ENV)
+    if not path:
+        return
+    report = {
+        "collected": [item.nodeid for item in session.items],
+        "shard": session.config.stash.get(_SHARD_REPORT, None),
+    }
+    with open(path, "w") as f:
+        json.dump(report, f)
 
 
 def apply_shards(config: pytest.Config, items: list[pytest.Item]) -> None:
@@ -252,6 +269,12 @@ def _apply_shard(
         loads[target] += weights[item.nodeid]
 
     selected_nodeids = {it.nodeid for it in selected}
+    config.stash[_SHARD_REPORT] = {
+        "suite": label,
+        "num_shards": num_shards,
+        "shard_id": shard_id,
+        "selection": sorted(selected_nodeids),
+    }
     kept, dropped = [], []
     for item in items:
         if item.nodeid in selected_nodeids and assigned[item.nodeid] != shard_id:

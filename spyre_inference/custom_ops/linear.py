@@ -197,11 +197,7 @@ _upstream_apply_flattened = vllm_linear.apply_flattened
 
 
 def _apply_flattened(fn, x):
-    """Upstream's, but restoring the batch dims with the output width, not ``-1``.
-
-    torch-spyre's ``_unflatten_mm_to_bmm`` pass builds its bmm from the view's literal
-    shape, so a ``-1`` there fails to compile (vision towers, the Transformers backend).
-    """
+    # Upstream views back with -1, which torch-spyre's _unflatten_mm_to_bmm cannot compile.
     if not isinstance(x, torch.Tensor) or x.ndim <= 2 or not x.is_contiguous():
         return _upstream_apply_flattened(fn, x)
     out = fn(x.view(-1, x.shape[-1]))

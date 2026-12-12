@@ -261,7 +261,6 @@ class _SpyreTransformersMixin:
         inner = self.model.model if hasattr(self.model, "model") else self.model
         backbone = cast(nn.Module, getattr(inner, "language_model", inner))
         cfg = getattr(backbone, "config", self.model.config)
-        # The rotation cache covers the whole head (e.g. Phi-3.5-mini rotates part of it).
         if _partial_rotary_factor(cfg) < 1:
             raise ValueError(
                 f"Partial rotary embeddings (partial_rotary_factor="

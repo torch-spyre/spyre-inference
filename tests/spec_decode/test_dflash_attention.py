@@ -46,8 +46,7 @@ def _layer(window: int | None, is_draft: bool = False, **shape) -> KVCacheLayerC
 
 @pytest.mark.parametrize("draft_window", [1024, 2048])
 def test_gemma4_draft_kv_group_preserves_head_shapes(draft_window):
-    """With the hybrid manager off, vLLM's own grouping gives gemma-4 DFlash the one
-    full-allocation group Spyre needs, every layer keeping its head shape."""
+    """vLLM's grouping gives gemma-4 DFlash one full-allocation group, head shapes kept."""
     config = _config()
     layer_configs = {
         "target.sliding": _layer(1024, num_kv_heads=8, head_size=256),

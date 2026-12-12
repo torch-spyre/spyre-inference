@@ -890,3 +890,23 @@ def test_per_tensor_qkv_loads_without_requant(scales, fused, tp_group, monkeypat
         expected = torch.tensor(scales, dtype=torch.float16).repeat_interleave(widths)
         assert torch.equal(weight_scale.flatten(), expected)
     assert cast(torch.Tensor, layer.input_scale).tolist() == [2.0]
+
+
+@pytest.mark.fp8
+def test_activation_scales_are_floored_at_fp16_tiny():
+    """A zero checkpoint input_scale or an all-zero activation keeps 1 / scale finite."""
+    from spyre_inference.custom_ops.fp8_linear_kernel import (
+        FP8_MIN_ACTIVATION_SCALE,
+        _per_tensor_activation_scale,
+        _static_activation_scale,
+    )
+
+    tiny = torch.tensor([FP8_MIN_ACTIVATION_SCALE], dtype=torch.float16)
+    for scale in (
+        _static_activation_scale(torch.zeros(3)),
+        _per_tensor_activation_scale(torch.zeros(4, 64, dtype=torch.float16)),
+    ):
+        assert scale.dtype == torch.float16 and scale.shape == (1,)
+        assert torch.equal(scale, tiny)
+        assert torch.isfinite(torch.reciprocal(scale)).all()
+    assert _static_activation_scale(torch.tensor([0.5, 2.0])).tolist() == [2.0]

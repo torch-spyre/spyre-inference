@@ -32,12 +32,7 @@ from vllm.v1.core.kv_cache_planning import (
     _pool_bytes_per_block_from_builder,
     get_kv_cache_groups_from_builder,
 )
-from vllm.v1.kv_cache_interface import (
-    AttentionSpec,
-    KVCacheGroupSpec,
-    KVCacheSpec,
-    UniformTypeKVCacheSpecs,
-)
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayerConfig
 from vllm.v1.worker.gpu_worker import Worker, init_worker_distributed_environment
 from vllm.v1.worker.utils import request_memory
 from vllm.v1.worker.worker_base import CompilationTimes
@@ -93,7 +88,7 @@ def format_compile_cache_line(
 
 
 def _kv_block_layout(
-    vllm_config: VllmConfig, kv_cache_spec: dict[str, KVCacheSpec]
+    vllm_config: VllmConfig, layer_configs: dict[str, KVCacheLayerConfig]
 ) -> tuple[int, list[int], int] | None:
     """``(pool bytes per block, bytes per block of each Spyre KV tensor, blocks per full
     request)``, or None without a KV cache.
@@ -102,7 +97,7 @@ def _kv_block_layout(
     ``allocate_spyre_kv_caches`` allocates them. A model with Mamba layers is sized per
     layer instead, each layer's own unpadded page, the Mamba state as one tensor.
     """
-    if not kv_cache_spec:
+    if not layer_configs:
         return None
     builder = get_kv_cache_config_builder(vllm_config)
     # The engine groups the same specs in get_global_kv_cache_groups and logs from there;
@@ -110,13 +105,13 @@ def _kv_block_layout(
     grouping_logger = logging.getLogger(get_kv_cache_groups_from_builder.__module__)
     was_disabled, grouping_logger.disabled = grouping_logger.disabled, True
     try:
-        groups = get_kv_cache_groups_from_builder(builder, vllm_config, dict(kv_cache_spec))
+        groups = get_kv_cache_groups_from_builder(builder, vllm_config, dict(layer_configs))
     finally:
         grouping_logger.disabled = was_disabled
     if not groups:
         return None
     pool_bytes = _pool_bytes_per_block_from_builder(builder, vllm_config, groups)
-    layer_specs = [_layer_spec(group, name) for group in groups for name in group.layer_names]
+    layer_specs = [spec for group in groups for spec in group.kv_cache_specs.values()]
     if all(isinstance(spec, AttentionSpec) for spec in layer_specs):
         # Offsets scale with the block count, which num_gpu_blocks_override may set.
         placement = builder.get_kv_cache_config_from_groups(
@@ -139,13 +134,6 @@ def _kv_block_layout(
             tensors += [page // 2] * 2 if isinstance(spec, AttentionSpec) else [page]
     per_request = _max_memory_usage_bytes_from_groups(builder, vllm_config, groups) // pool_bytes
     return pool_bytes, tensors, per_request
-
-
-def _layer_spec(group: KVCacheGroupSpec, layer_name: str) -> KVCacheSpec:
-    spec = group.kv_cache_spec
-    if isinstance(spec, UniformTypeKVCacheSpecs):
-        return spec.kv_cache_specs[layer_name]
-    return spec
 
 
 def _get_spyre_pcie_address(local_rank: int) -> str:
@@ -299,7 +287,7 @@ class SpyreWorkerV2(Worker):
         capped where the KV tensors still fit.
         """
         available = super().determine_available_memory()
-        layout = _kv_block_layout(self.vllm_config, self.model_runner.get_kv_cache_spec())
+        layout = _kv_block_layout(self.vllm_config, self.model_runner.get_kv_cache_layer_configs())
         if layout is None or available <= 0:
             return available
         pool_bytes, tensor_bytes, per_request = layout

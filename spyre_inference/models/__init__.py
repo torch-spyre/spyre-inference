@@ -64,10 +64,13 @@ _ADAPTED_ARCHS: dict[str, str] = {
     "PixtralForConditionalGeneration": (
         "spyre_inference.models.pixtral:SpyrePixtralForConditionalGeneration"
     ),
-    # So that ``model_impl="transformers"`` picks up the Spyre RoPE adaptation.
-    "TransformersForCausalLM": (
-        "spyre_inference.transformers_backend:SpyreTransformersForCausalLM"
-    ),
+}
+
+# Every arch vLLM resolves to these (Llama, Qwen2, ... by default) gets the Spyre RoPE.
+# The MoE variants are unsupported.
+_TRANSFORMERS_BACKEND = {
+    cls: f"spyre_inference.transformers_backend:Spyre{cls}"
+    for cls in ("TransformersForCausalLM", "TransformersEmbeddingModel")
 }
 
 
@@ -88,11 +91,19 @@ def spyre_models() -> dict[str, str]:
 
     # Filtered before unpacking, so the (module, class) shape is only assumed for the
     # handful of architectures this reads.
-    return {
-        arch: f"spyre_inference.models.{spec[0]}:Spyre{spec[1]}"
-        for arch, spec in _VLLM_MODELS.items()
-        if spec[0] in _ADAPTED_MODULES
-    } | _ADAPTED_ARCHS
+    return (
+        {
+            arch: f"spyre_inference.models.{spec[0]}:Spyre{spec[1]}"
+            for arch, spec in _VLLM_MODELS.items()
+            if spec[0] in _ADAPTED_MODULES
+        }
+        | {
+            arch: _TRANSFORMERS_BACKEND[spec[1]]
+            for arch, spec in _VLLM_MODELS.items()
+            if spec[0] == "transformers" and spec[1] in _TRANSFORMERS_BACKEND
+        }
+        | _ADAPTED_ARCHS
+    )
 
 
 def register_models() -> None:

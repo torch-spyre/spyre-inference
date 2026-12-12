@@ -17,87 +17,73 @@ from types import SimpleNamespace
 import pytest
 import torch
 from vllm.v1.core.kv_cache_planning import get_kv_cache_groups
-from vllm.v1.kv_cache_interface import FullAttentionSpec, SlidingWindowSpec, UniformTypeKVCacheSpecs
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayerConfig
 from vllm.v1.worker.utils import AttentionGroup
 
-from spyre_inference.models.gemma4 import SpyreGemma4ForCausalLM
 from spyre_inference.models.qwen3_dflash import SpyreDFlashQwen3Model
 from spyre_inference.v1.attention.backends.spyre_attn import SpyreAttentionBackend
 from spyre_inference.v1.worker.kv_cache_setup import split_attn_groups_by_window
 
 
-@pytest.mark.parametrize("draft_window", [1024, 2048])
-def test_gemma4_draft_kv_group_preserves_windows_and_head_shapes(draft_window):
-    config = SimpleNamespace(
-        speculative_config=SimpleNamespace(use_dflash=lambda: True),
+def _config() -> SimpleNamespace:
+    return SimpleNamespace(
+        speculative_config=SimpleNamespace(method="dflash"),
         scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=True),
         model_config=SimpleNamespace(max_model_len=4096),
         parallel_config=SimpleNamespace(decode_context_parallel_size=1),
     )
-    common = dict(block_size=128, dtype=torch.float16)
-    specs = {
-        "target.sliding": SlidingWindowSpec(
-            num_kv_heads=8, head_size=256, sliding_window=1024, **common
-        ),
-        "target.full": FullAttentionSpec(num_kv_heads=2, head_size=512, **common),
-        "draft.sliding": SlidingWindowSpec(
-            num_kv_heads=8, head_size=128, sliding_window=draft_window, is_draft=True, **common
-        ),
-        "draft.full": FullAttentionSpec(num_kv_heads=8, head_size=128, is_draft=True, **common),
+
+
+def _layer(window: int | None, is_draft: bool = False, **shape) -> KVCacheLayerConfig:
+    spec = AttentionSpec(block_size=128, dtype=torch.float16, **shape)
+    if window is None:
+        return KVCacheLayerConfig(FullAttentionManager.config(), spec, is_draft=is_draft)
+    return KVCacheLayerConfig(
+        SlidingWindowManager.config(sliding_window=window), spec, is_draft=is_draft
+    )
+
+
+@pytest.mark.parametrize("draft_window", [1024, 2048])
+def test_gemma4_draft_kv_group_preserves_head_shapes(draft_window):
+    """vLLM's grouping gives gemma-4 DFlash one full-allocation group, head shapes kept."""
+    config = _config()
+    layer_configs = {
+        "target.sliding": _layer(1024, num_kv_heads=8, head_size=256),
+        "target.full": _layer(None, num_kv_heads=2, head_size=512),
+        "draft.sliding": _layer(draft_window, is_draft=True, num_kv_heads=8, head_size=128),
+        "draft.full": _layer(None, is_draft=True, num_kv_heads=8, head_size=128),
     }
-    original = dict(specs)
-    groups = SpyreGemma4ForCausalLM.get_kv_cache_groups(config, specs)
-    assert len(groups) == 1
-    assert set(groups[0].layer_names) == set(specs)
-    grouped = groups[0].kv_cache_spec
-    assert isinstance(grouped, UniformTypeKVCacheSpecs)
-    assert specs == original
-    for name, spec in grouped.kv_cache_specs.items():
-        before = original[name]
-        assert isinstance(spec, FullAttentionSpec)
-        assert spec.sliding_window == getattr(before, "sliding_window", None)
-        assert (spec.num_kv_heads, spec.head_size, spec.is_draft) == (
-            before.num_kv_heads,
-            before.head_size,
-            before.is_draft,
-        )
-        assert spec.max_memory_usage_bytes(config) == 32 * spec.page_size_bytes
-    if draft_window == 1024:
-        assert groups == get_kv_cache_groups(config, dict(original))
+    original = dict(layer_configs)
+    (group,) = get_kv_cache_groups(config, dict(layer_configs))
+    assert group.manager_cls is FullAttentionManager
+    assert set(group.layer_names) == set(original)
+    for name, spec in group.kv_cache_specs.items():
+        before = original[name].spec
+        assert (spec.num_kv_heads, spec.head_size) == (before.num_kv_heads, before.head_size)
 
 
 def test_qwen3_mixed_draft_groups_preserve_target_full_attention():
-    config = SimpleNamespace(
-        scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=True),
-        model_config=SimpleNamespace(max_model_len=4096),
-        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
-    )
-    common = dict(block_size=128, num_kv_heads=8, head_size=128, dtype=torch.float16)
-    specs = {
-        "target.full": FullAttentionSpec(**common),
-        "draft.sliding": SlidingWindowSpec(sliding_window=2048, is_draft=True, **common),
-        "draft.full": FullAttentionSpec(is_draft=True, **common),
+    config = _config()
+    common = dict(num_kv_heads=8, head_size=128)
+    windows = {"target.full": None, "draft.sliding": 2048, "draft.full": None}
+    layer_configs = {
+        name: _layer(window, is_draft=name.startswith("draft."), **common)
+        for name, window in windows.items()
     }
-    groups = get_kv_cache_groups(config, dict(specs))
-    assert len(groups) == 1
-    merged = groups[0].kv_cache_spec
-    assert isinstance(merged, FullAttentionSpec)
-    assert merged.sliding_window == 2048
-    layers = {
-        name: SimpleNamespace(sliding_window=getattr(spec, "sliding_window", None))
-        for name, spec in specs.items()
-    }
+    (group,) = get_kv_cache_groups(config, dict(layer_configs))
+    assert group.manager_cls is FullAttentionManager
+    (spec,) = set(group.kv_cache_specs.values())
+    layers = {name: SimpleNamespace(sliding_window=window) for name, window in windows.items()}
     # The target runner sees all layers; the proposer rebuilds only the draft groups.
-    for names in (list(specs), [name for name in specs if name.startswith("draft.")]):
-        attn_groups = [[AttentionGroup(SpyreAttentionBackend, names, merged, 0)]]
-        split_attn_groups_by_window(attn_groups, layers)
+    for names in (list(windows), [name for name in windows if name.startswith("draft.")]):
+        attn_groups = [[AttentionGroup(SpyreAttentionBackend, names, spec, 0)]]
+        assert split_attn_groups_by_window(attn_groups, layers) == attn_groups[0]
         assert len(attn_groups[0]) == 2
-        for group in attn_groups[0]:
-            assert group.kv_cache_group_id == 0
-            for name in group.layer_names:
-                assert group.kv_cache_spec.sliding_window == layers[name].sliding_window
-                assert group.kv_cache_spec.num_kv_heads == specs[name].num_kv_heads
-                assert group.kv_cache_spec.head_size == specs[name].head_size
+        for split in attn_groups[0]:
+            assert split.kv_cache_group_id == 0
+            assert split.kv_cache_spec is spec
+            assert len({layers[name].sliding_window for name in split.layer_names}) == 1
 
 
 @pytest.mark.parametrize("rows", [1, 16, 64])

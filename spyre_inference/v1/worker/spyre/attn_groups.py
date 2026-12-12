@@ -14,8 +14,7 @@
 
 """MRV2: attention-group construction (vllm/v1/worker/gpu/attn_utils.py:init_attn_backend).
 
-Upstream's init_attn_backend on a config whose per-layer specs cover the KV-sharing
-layers, then the sliding-window split (kv_cache_setup.py).
+Upstream's init_attn_backend, then the sliding-window split (kv_cache_setup.py).
 """
 
 from collections.abc import Callable
@@ -25,14 +24,11 @@ import torch
 from vllm.config import VllmConfig, get_layers_from_vllm_config
 from vllm.model_executor.layers.attention.attention import Attention
 from vllm.v1.kv_cache_interface import KVCacheConfig
-from vllm.v1.worker.gpu.attn_utils import get_attn_cg_support, get_shared_kv_cache_layers
+from vllm.v1.worker.gpu.attn_utils import get_attn_cg_support
 from vllm.v1.worker.ubatch_utils import get_num_ubatches
 from vllm.v1.worker.utils import AttentionGroup
 
-from spyre_inference.v1.worker.kv_cache_setup import (
-    split_attn_groups_by_window,
-    with_kv_sharing_layer_specs,
-)
+from spyre_inference.v1.worker.kv_cache_setup import split_attn_groups_by_window
 
 
 def init(
@@ -43,13 +39,10 @@ def init(
     *args: Any,
     **kwargs: Any,
 ) -> tuple[list[list[AttentionGroup]], Any, list[int]]:
-    kv_cache_config = with_kv_sharing_layer_specs(
-        kv_cache_config, get_shared_kv_cache_layers(vllm_config)
-    )
     attn_groups, attn_cg_support, kernel_block_sizes = upstream_init_attn_backend(
         kv_cache_config, vllm_config, device, *args, **kwargs
     )
-    if split_by_window(attn_groups, vllm_config, device, kernel_block_sizes):
+    if split_by_window(attn_groups, kv_cache_config, vllm_config, device, kernel_block_sizes):
         # Upstream computed it over the pre-split groups.
         attn_cg_support = get_attn_cg_support(attn_groups, vllm_config)
     return attn_groups, attn_cg_support, kernel_block_sizes
@@ -57,27 +50,23 @@ def init(
 
 def split_by_window(
     attn_groups: list[list[AttentionGroup]],
+    kv_cache_config: KVCacheConfig,
     vllm_config: VllmConfig,
     device: torch.device,
-    kernel_block_sizes: list[int | None],
+    kernel_block_sizes: list[int],
 ) -> bool:
     """Split groups by sliding window in place; True when any group split."""
-    split_attn_groups_by_window(attn_groups, get_layers_from_vllm_config(vllm_config, Attention))
+    created = split_attn_groups_by_window(
+        attn_groups, get_layers_from_vllm_config(vllm_config, Attention)
+    )
     # Upstream builds builders before the split, so the groups it creates have none.
-    split = False
-    for kv_cache_group_id, groups in enumerate(attn_groups):
-        for group in groups:
-            if group.metadata_builders:
-                continue
-            split = True
-            group.create_metadata_builders(
-                vllm_config=vllm_config,
-                device=device,
-                kernel_block_size=(
-                    kernel_block_sizes[kv_cache_group_id]
-                    if kv_cache_group_id < len(kernel_block_sizes)
-                    else None
-                ),
-                num_metadata_builders=get_num_ubatches(vllm_config.parallel_config),
-            )
-    return split
+    for group in created:
+        gid = group.kv_cache_group_id
+        group.create_metadata_builders(
+            vllm_config=vllm_config,
+            device=device,
+            kernel_block_size=kernel_block_sizes[gid] if gid < len(kernel_block_sizes) else None,
+            num_metadata_builders=get_num_ubatches(vllm_config.parallel_config),
+            kv_cache_group=kv_cache_config.kv_cache_groups[gid],
+        )
+    return bool(created)

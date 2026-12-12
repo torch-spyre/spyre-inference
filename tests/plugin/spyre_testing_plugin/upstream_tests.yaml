@@ -59,9 +59,10 @@ tests:
           tags: [model, upstream, uses_subprocess]
           params:
             override:
-              "model,model_impl,num_fused":
-                - ["ibm-ai-platform/micro-g3.3-8b-instruct-1b", "transformers", [1, 1]]
-                - ["meta-llama/Llama-3.2-1B-Instruct", "transformers", [1, 1]]
+              # OLMoE, upstream's third case, is a Transformers MoE model, which Spyre lacks.
+              "model,model_impl,num_fused,trust_remote_code":
+                - ["ibm-ai-platform/micro-g3.3-8b-instruct-1b", "transformers", null, false]
+                - ["meta-llama/Llama-3.2-1B-Instruct", "transformers", null, false]
         - test: "test_distributed"
           mode: mandatory_pass
           tags: [model, upstream, uses_subprocess, distributed]

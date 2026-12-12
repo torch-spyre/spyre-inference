@@ -30,6 +30,7 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 from spyre_testing_plugin.attn_helpers import (
+    register_attn_layer,
     use_per_bucket_decode,
     use_python_for_each_tile,
     use_static_pages,
@@ -38,7 +39,7 @@ from spyre_testing_plugin.pytest_plugin import spyre_available
 from torch._dynamo.utils import counters
 from vllm.config import get_current_vllm_config
 from vllm.logger import _print_warning_once
-from vllm.v1.kv_cache_interface import AttentionSpec, FullAttentionSpec
+from vllm.v1.kv_cache_interface import AttentionSpec
 
 from spyre_inference import envs
 from spyre_inference.v1.attention.backends.spyre_attn import (
@@ -115,8 +116,11 @@ def kv_cache(spyre_device):
     return SpyreAttentionImpl.allocate_pages(NUM_PAGES, SPEC, spyre_device)
 
 
-def _make_builder(kv_cache_spec, backend=SpyreAttentionBackend) -> SpyreAttentionMetadataBuilder:
+def _make_builder(
+    kv_cache_spec, backend=SpyreAttentionBackend, sliding_window=None
+) -> SpyreAttentionMetadataBuilder:
     vllm_config = get_current_vllm_config()
+    register_attn_layer(vllm_config, "layers.0.self_attn", sliding_window=sliding_window)
     vllm_config.model_config.get_num_attention_heads = MagicMock(return_value=NUM_HEADS)
     vllm_config.model_config.get_num_kv_heads = MagicMock(return_value=NUM_KV_HEADS)
     vllm_config.cache_config.block_size = BLOCK_SIZE
@@ -147,16 +151,7 @@ def builder(default_vllm_config):
 @pytest.fixture()
 def sliding_window_builder(default_vllm_config):
     """A builder whose layers attend through a ``WINDOW``-token sliding window."""
-    return _make_builder(
-        FullAttentionSpec(
-            block_size=BLOCK_SIZE,
-            num_kv_heads=NUM_KV_HEADS,
-            head_size=HEAD_SIZE,
-            head_size_v=HEAD_SIZE,
-            dtype=torch.float16,
-            sliding_window=WINDOW,
-        )
-    )
+    return _make_builder(SPEC, sliding_window=WINDOW)
 
 
 def make_bucketer(

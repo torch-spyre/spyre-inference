@@ -36,8 +36,12 @@ import torch
 import torch.nn as nn
 from transformers import AutoConfig
 from transformers.configuration_utils import PretrainedConfig
+from transformers.modeling_utils import PreTrainedModel
 from vllm.logger import init_logger
-from vllm.model_executor.models.transformers import TransformersForCausalLM
+from vllm.model_executor.models.transformers import (
+    TransformersEmbeddingModel,
+    TransformersForCausalLM,
+)
 
 from spyre_inference.custom_ops.head_pad import original_head_dim
 
@@ -190,14 +194,24 @@ def _rope_at_original_head_dim(cfg, rope: nn.Module, orig_head_dim: int) -> nn.M
         cfg.head_dim = padded
 
 
-class SpyreTransformersForCausalLM(TransformersForCausalLM):
+def _partial_rotary_factor(cfg) -> float:
+    rope_parameters = getattr(cfg, "rope_parameters", None) or {}
+    factor = rope_parameters.get("partial_rotary_factor")
+    if factor is None:
+        factor = getattr(cfg, "partial_rotary_factor", None)
+    return 1.0 if factor is None else float(factor)
+
+
+class _SpyreTransformersMixin:
     """Transformers backend with the Spyre RoPE replacement wired in."""
+
+    model: PreTrainedModel
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         self._fix_generic_config(vllm_config)
         self._max_position = vllm_config.model_config.max_model_len
-        super().__init__(vllm_config=vllm_config, prefix=prefix)
-        logger.debug("SpyreTransformersForCausalLM ready: %s", type(self.model).__name__)
+        super().__init__(vllm_config=vllm_config, prefix=prefix)  # ty: ignore[unknown-argument]
+        logger.debug("%s ready: %s", type(self).__qualname__, type(self.model).__name__)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         result = super().load_weights(weights)
@@ -240,18 +254,19 @@ class SpyreTransformersForCausalLM(TransformersForCausalLM):
         )
 
     def _patch_rope(self):
-        """Swap HF's rotary embedding and ``apply_rotary_pos_emb`` for the Spyre ones.
-
-        Partial rotary dimensions (e.g. Phi-3) are unsupported — the cache would cover
-        only the rotated dims — but reach a shape mismatch here rather than a check:
-        ``_maybe_pad_head_dim`` already rejects them whenever padding is needed.
-        """
+        """Swap HF's rotary embedding and ``apply_rotary_pos_emb`` for the Spyre ones."""
         # The text backbone holding rotary_emb; multimodal models nest it one level
         # deeper, at model.model.language_model, and carry the rope config on its own
         # config rather than the top-level one.
         inner = self.model.model if hasattr(self.model, "model") else self.model
         backbone = cast(nn.Module, getattr(inner, "language_model", inner))
         cfg = getattr(backbone, "config", self.model.config)
+        if _partial_rotary_factor(cfg) < 1:
+            raise ValueError(
+                f"Partial rotary embeddings (partial_rotary_factor="
+                f"{_partial_rotary_factor(cfg)}) are not supported by Spyre's Transformers "
+                "backend."
+            )
 
         # head_dim is already stick-aligned (the platform pads it, and the weight pass
         # pads Q/K interleaved to match), so the rotation only needs the pre-pad
@@ -302,6 +317,15 @@ class SpyreTransformersForCausalLM(TransformersForCausalLM):
             patched_mods.add(id(mod))
 
 
+class SpyreTransformersForCausalLM(_SpyreTransformersMixin, TransformersForCausalLM):
+    pass
+
+
+class SpyreTransformersEmbeddingModel(_SpyreTransformersMixin, TransformersEmbeddingModel):
+    pass
+
+
 # using_transformers_backend() compares _ModelInfo.architecture, which is model_cls.__name__,
-# against "TransformersForCausalLM", so the subclass has to keep answering to that name.
+# against upstream's class name, so the subclasses have to keep answering to it.
 SpyreTransformersForCausalLM.__name__ = "TransformersForCausalLM"
+SpyreTransformersEmbeddingModel.__name__ = "TransformersEmbeddingModel"

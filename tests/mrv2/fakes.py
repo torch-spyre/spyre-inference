@@ -22,10 +22,11 @@ from types import SimpleNamespace
 import torch
 import torch.nn as nn
 from vllm.v1.core.sched.output import SchedulerOutput
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
+    AttentionSpec,
     KVCacheConfig,
-    KVCacheGroupSpec,
+    KVCacheGroup,
     KVCacheTensor,
 )
 
@@ -62,7 +63,7 @@ def make_fake_kv_cache_config(
     """A KVCacheConfig for num_layers independent full-attention layers,
     each with its own num_blocks-block group."""
     layer_names = [f"layer.{i}" for i in range(num_layers)]
-    spec = FullAttentionSpec(
+    spec = AttentionSpec(
         block_size=block_size,
         num_kv_heads=num_kv_heads,
         head_size=head_size,
@@ -81,7 +82,8 @@ def make_fake_kv_cache_config(
             for i, name in enumerate(layer_names)
         ],
         kv_cache_groups=[
-            KVCacheGroupSpec(layer_names=[name], kv_cache_spec=spec) for name in layer_names
+            KVCacheGroup.from_layers({name: FullAttentionManager.layer_config(spec)})
+            for name in layer_names
         ],
     )
 

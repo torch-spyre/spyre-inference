@@ -38,7 +38,12 @@ NUM_LOGPROBS = 5
 LOGPROB_TOLERANCE = 0.1
 
 
-def _generate_greedy(model: str, model_impl: str) -> Trace:
+# vLLM 0.35 resolves Llama to the Transformers backend whatever model_impl says, so the
+# native leg names vLLM's own class.
+NATIVE_LLAMA = {"LlamaForCausalLM": "vllm.model_executor.models.llama:LlamaForCausalLM"}
+
+
+def _generate_greedy(model: str, transformers: bool) -> Trace:
     from vllm import LLM, SamplingParams
     from vllm.distributed import cleanup_dist_env_and_memory
 
@@ -48,11 +53,9 @@ def _generate_greedy(model: str, model_impl: str) -> Trace:
         enforce_eager=True,
         max_model_len=128,
         max_num_seqs=2,
-        model_impl=model_impl,
+        model_class_overrides={} if transformers else NATIVE_LLAMA,
     )
-    assert llm.llm_engine.model_config.using_transformers_backend() == (
-        model_impl == "transformers"
-    )
+    assert llm.llm_engine.model_config.using_transformers_backend() == transformers
     outputs = llm.generate(
         PROMPTS, SamplingParams(max_tokens=MAX_TOKENS, temperature=0.0, logprobs=NUM_LOGPROBS)
     )
@@ -78,8 +81,8 @@ def test_transformers_matches_native(model: str) -> None:
     Content, not just non-empty output: a broken RoPE or a norm falling back to an
     unsupported fp32 promotion still yields fluent text, just unrelated to the prompt.
     """
-    transformers = _generate_greedy(model, "transformers")
-    native = _generate_greedy(model, "vllm")
+    transformers = _generate_greedy(model, transformers=True)
+    native = _generate_greedy(model, transformers=False)
     assert_greedy_runs_agree(
         native, transformers, LOGPROB_TOLERANCE, names=("native", "transformers")
     )

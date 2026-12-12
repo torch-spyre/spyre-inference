@@ -20,9 +20,8 @@ Coverage:
   3. "Fake TP=2" forward (patched rank/world, all_reduce stubbed) sums
      to the full-vocab `F.embedding` reference — i.e. masking +
      per-rank re-indexing compute the right thing.
-  4. The int64 `tensor >= int_const` compare compiles on Spyre. The int32
-     subtraction that still keeps this custom op is probed in
-     tests/probes/test_spyre_fallback_probes.py.
+  4. The integer ops behind upstream `get_masked_input_and_mask` (int64
+     compare, int32 subtraction) compile on Spyre.
 
 Real TP=2 collective correctness on hardware lives in
 `tests/e2e/test_distributed_tp2.py`.
@@ -132,10 +131,10 @@ def test_fake_tp2_forward_matches_reference(
 # --- integer ops behind upstream `get_masked_input_and_mask` ----------------
 #
 # Upstream masks TP shards with `input_ >= org_vocab_start_index` and
-# `input_ - valid_offset` under @torch.compile. The comparison lowers since
-# torch-spyre#3802; the subtraction does not, so SpyreVocabParallelEmbedding
-# keeps its lookup tables until test_spyre_int32_compiled_subtract_python_int
-# in tests/probes/test_spyre_fallback_probes.py passes.
+# `input_ - valid_offset` under @torch.compile. Both lower now (comparison
+# since torch-spyre#3802, int32 sub since torch-spyre#3610), but the serving
+# path feeds int64 ids and int64 sub still round-trips through fp32 (inexact
+# above 2**24), so SpyreVocabParallelEmbedding keeps its lookup tables.
 
 
 def test_int64_compiled_compare_against_python_int(tp_group) -> None:
@@ -148,6 +147,23 @@ def test_int64_compiled_compare_against_python_int(tp_group) -> None:
 
     out = cmp_ge(on_spyre, 8)
     expected = cpu >= 8
+    torch.testing.assert_close(out.cpu(), expected)
+
+
+def test_int32_compiled_subtract_against_python_int(tp_group) -> None:
+    """torch-spyre#3610 lowers int32 sub as `x + (-alpha) * y` on the native int32
+    add and mul (there is no int32 sub intrinsic), which is exact; guards the
+    arithmetic upstream `get_masked_input_and_mask` would need on an int32 id path."""
+
+    @torch.compile
+    def sub(x, c):
+        return x - c
+
+    cpu = torch.arange(16, dtype=torch.int32)
+    on_spyre = cpu.to(torch.device("spyre:0"))
+
+    out = sub(on_spyre, 8)
+    expected = cpu - 8
     torch.testing.assert_close(out.cpu(), expected)
 
 

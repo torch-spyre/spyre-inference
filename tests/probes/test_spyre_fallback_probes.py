@@ -965,6 +965,9 @@ def test_spyre_in_graph_slice_of_stacked_page_index(spyre_device):
     torch.testing.assert_close(fn(pages, table).cpu(), expected, atol=0, rtol=0)
 
 
+@pytest.mark.skip(
+    reason="faults the card after a large matmul earlier in the process (torch-spyre#6957)"
+)
 @pytest.mark.xfail(
     strict=True,
     reason=(
@@ -999,6 +1002,9 @@ def test_spyre_in_graph_slice_of_stacked_kv_row_index(spyre_device):
     torch.testing.assert_close(fn(pages, table).cpu(), expected, atol=0, rtol=0)
 
 
+@pytest.mark.skip(
+    reason="faults the card after a large matmul earlier in the process (torch-spyre#6957)"
+)
 @pytest.mark.xfail(
     strict=True,
     reason=(

@@ -494,16 +494,24 @@ class TestDynamicChunks:
 @pytest.mark.parametrize(
     ("blocks", "chunks", "slots"),
     [
-        ([256] * 3, 26, [10] * 3),
-        ([256] * 5, 43, [6] * 5),
-        ([256] * 10, 86, [3] * 10),
-        ([235, 5, 5, 5, 5], 9, [27, 1, 1, 1, 1]),
+        ([256] * 3, 26, [11, 11, 10]),
+        ([256] * 5, 43, [7, 7, 6, 6, 6]),
+        ([256] * 10, 86, [4, 4] + [3] * 8),
+        ([13] * 5, 3, [7, 7, 6, 6, 6]),
+        ([235, 5, 5, 5, 5], 9, [28, 1, 1, 1, 1]),
         ([256] + [8] * 31, 256, [1] * 32),
         ([3], 1, [3]),
+        ([33], 2, [32]),
+        # The spare slots go to the 4-block sequences (4 chunks), not the 6-block one (3).
+        ([6] + [4] * 16, 4, [2] + [2] * 14 + [1] * 2),
     ],
 )
 def test_share_block_slots_takes_the_fewest_chunks(blocks, chunks, slots):
+    """Spare block slots are dealt evenly to the sequences that take all the chunks, at most one
+    per block; the call still takes the fewest chunks, which no slot assignment can lower."""
     assert share_block_slots(blocks, 32) == (chunks, slots)
+    assert sum(slots) <= 32 and all(1 <= s <= b for b, s in zip(blocks, slots, strict=True))
+    assert max(-(-b // s) for b, s in zip(blocks, slots, strict=True)) == chunks
     assert chunks == 1 or sum(-(-b // (chunks - 1)) for b in blocks) > 32
 
 
@@ -555,7 +563,7 @@ class TestSharedSlotDecode:
         assert b.batched_decode_variants() == []
         # One chunk runs on the same kernel.
         assert b.shared_slot_plan([3, 3]) == (1, b.shared_slot_chunk_range, [3, 3])
-        assert b.shared_slot_plan([33]) == (2, b.shared_slot_chunk_range, [17])
+        assert b.shared_slot_plan([33]) == (2, b.shared_slot_chunk_range, [32])
         assert b.page_range == {"min": 1, "max": 128, "granularity": 1}
 
     def test_buckets_above_the_sequence_limit_keep_their_kernels(self):
@@ -752,11 +760,39 @@ class TestSharedSlotChunkCap:
         assert (variant.num_blocks, variant.num_chunks) == (2 * cap, cap)
         blocks = [512] * 32
         assert b.shared_slot_plan(blocks) is None
-        groups = b.shared_slot_call_groups(blocks)
+        groups = b.shared_slot_call_groups(blocks, 0)
         assert sorted(i for g in groups for i in g) == list(range(32))
         # A call covers cap * 64 pages: cap // 8 sequences of 512.
         assert {len(g) for g in groups} == {cap // 8}
         assert all(b.shared_slot_plan([blocks[i] for i in g]).num_chunks <= cap for g in groups)
+
+    def test_a_split_spreads_long_sequences_over_the_calls(self, monkeypatch):
+        envs.clear_env_cache()
+        # 32 slots of 128 pages, at most 32 chunks per call.
+        b = SpyreAttnBucketer(
+            make_config(max_model_len=8192, max_num_seqs=32),
+            declare_pages=True,
+            kv_row=WIDE_KV_ROW,
+        )
+        assert b.shared_slots == 32
+        blocks = [128] * 3 + [8] * 29
+        assert b.shared_slot_plan(blocks) is None
+
+        def cost(groups):
+            plans = [b.shared_slot_plan([blocks[i] for i in g]) for g in groups]
+            assert all(p is not None for p in plans)
+            return sum(p.num_chunks for p in plans) + 2 * len(groups)
+
+        groups = b.shared_slot_call_groups(blocks, 2)
+        assert sorted(i for g in groups for i in g) == list(range(32))
+        # First fit packs two long sequences with 21 short ones into a 32-chunk call and runs
+        # 32 + 3 chunks. The trip split spreads the long ones and runs 13 + 11.
+        assert sorted(b.shared_slot_plan([blocks[i] for i in g]).num_chunks for g in groups) == [
+            11,
+            13,
+        ]
+        assert cost(groups) == 28
+        assert all(any(i < 3 for i in g) for g in groups)
 
     def test_a_cap_above_the_derived_range_leaves_it(self, monkeypatch):
         b = self._bucketer(monkeypatch, 1000)

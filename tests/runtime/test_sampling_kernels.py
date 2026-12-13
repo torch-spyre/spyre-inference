@@ -219,12 +219,14 @@ def test_topp_search_cap_keeps_requested_mass(disabled_k: bool) -> None:
 
 @pytest.mark.parametrize("disabled_k", [False, True])
 def test_topp_leaves_degenerate_softmax_unchanged(disabled_k: bool) -> None:
-    x = torch.full((3, 67), float("-inf"))
+    x = torch.full((4, 67), float("-inf"))
     x[1] = torch.nan
     x[2, :5] = torch.arange(5, dtype=torch.float32)
-    x[2, -1] = torch.nan  # scalar tail makes the softmax sum NaN on every ISA
-    k = torch.full((3,), 67, dtype=torch.int32) if disabled_k else None
-    actual = apply_top_k_top_p_kernels(x.clone(), k, torch.full((3,), 0.5))
+    x[2, -1] = torch.nan  # NaN in the padded SIMD tail makes the softmax sum NaN
+    x[3, :5] = torch.arange(5, dtype=torch.float32)
+    x[3, 7] = float("inf")  # +inf - max_l is NaN, so the softmax sum is NaN
+    k = torch.full((4,), 67, dtype=torch.int32) if disabled_k else None
+    actual = apply_top_k_top_p_kernels(x.clone(), k, torch.full((4,), 0.5))
     torch.testing.assert_close(actual, x, rtol=0, atol=0, equal_nan=True)
 
 

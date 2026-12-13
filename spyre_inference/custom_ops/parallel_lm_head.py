@@ -40,6 +40,8 @@ from .fp8_linear_kernel import (
     FP8_E4M3FN_MAX,
     _dma_checkpoint_qfp8wt,
     _fp8_gemm_epilogue,
+    _quantize_with_scale,
+    _static_activation_scale,
 )
 from .lazy_compile import CompileOutermost, maybe_compile
 from .linear import SpyreTransposedWeightMethod
@@ -108,7 +110,7 @@ class SpyreFp8LMHeadMethod(SpyreUnquantizedLMHeadMethod):
         self._set_runtime_scale(layer, "padded_weight_scale", scale)
         input_scale = getattr(layer, "input_scale", None)
         if input_scale is not None:
-            static = input_scale.detach().max().to(torch.float16).reshape(1)
+            static = _static_activation_scale(input_scale)
             self._set_runtime_scale(layer, "padded_input_scale", static)
 
     @staticmethod
@@ -144,12 +146,9 @@ class SpyreFp8LMHeadMethod(SpyreUnquantizedLMHeadMethod):
                 x,  # ty: ignore[invalid-argument-type]
                 FP8_E4M3FN_MAX,  # ty: ignore[invalid-argument-type]
             )
-        x_fp8 = torch.ops.spyre.quantize_fp8_with_scale(
-            x,  # ty: ignore[invalid-argument-type]
-            scale_a,  # ty: ignore[invalid-argument-type]
-        )
+        x_fp8 = _quantize_with_scale(x, scale_a)
         y = torch.ops.spyre.scaled_mm(
-            x_fp8,
+            x_fp8,  # ty: ignore[invalid-argument-type]
             getattr(layer, self.WEIGHT_T_ATTR),  # ty: ignore[invalid-argument-type]
             out_dtype=torch.float16,  # ty: ignore[invalid-argument-type]
         )

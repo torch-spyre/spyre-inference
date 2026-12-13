@@ -166,7 +166,7 @@ def test_cold_start_with_self_hits_is_cold(mod, tmp_path, cold_state):
     rec = legs[0]["configs"]["cfg"]
     assert rec["cold_state"] == "cold"
     assert rec["cold_state_label"] == (
-        "cold (2 self-hits, 9 miss)" if cold_state != "unknown" else "cold (no cache line)"
+        "cold (2 self-hit, 9 miss)" if cold_state != "unknown" else "cold (no cache line)"
     )
     assert not mod.unreliable(legs[0], legs[0], "cfg", "cold")
     assert mod.unreliable(legs[0], legs[1], "cfg", "warm")

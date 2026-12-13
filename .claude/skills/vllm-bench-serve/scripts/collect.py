@@ -167,9 +167,7 @@ def cache_label(start: dict, self_hits: bool = False) -> str:
     misses = sum(v for k, v in start.items() if k.endswith("_misses"))
     if not hits and not misses:
         return f"{start.get('state', 'unknown')} (no cache line)"
-    return (
-        f"{start['state']} ({hits} {'self-hits' if self_hits and hits else 'hit'}, {misses} miss)"
-    )
+    return f"{start['state']} ({hits} {'self-hit' if self_hits and hits else 'hit'}, {misses} miss)"
 
 
 def warm_start_warning(warm: dict) -> dict | None:

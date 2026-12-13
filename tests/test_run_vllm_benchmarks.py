@@ -932,7 +932,8 @@ def test_remote_code_models_are_pinned():
 
 # A stand-in for `python -m vllm.entrypoints.cli.main`: `serve` compiles into an empty
 # private cache (all misses, or one fxgraph hit on its own write with FAKE_SELF_HIT=1) and
-# hits on a filled one, then answers /health; `bench serve` writes a result JSON.
+# hits on a filled one, or with FAKE_NO_CACHE=1 neither writes nor logs a cache line, then
+# answers /health; `bench serve` writes a result JSON.
 FAKE_VLLM = r"""
 import http.server, json, os, sys
 from pathlib import Path
@@ -943,7 +944,8 @@ if args[:2] == ["bench", "serve"]:
     out.write_text(json.dumps({"completed": 2, "num_prompts": 2, "failed": 0}))
     sys.exit(0)
 
-cache = os.environ.get("TORCHINDUCTOR_CACHE_DIR")
+no_cache = os.environ.get("FAKE_NO_CACHE") == "1"
+cache = None if no_cache else os.environ.get("TORCHINDUCTOR_CACHE_DIR")
 kernels = Path(cache, "inductor-spyre-cache") if cache else None
 if kernels is not None and kernels.is_dir():
     line = "fxgraph 2 hit 0 miss, aotautograd 2 hit 0 miss, spyre kernel 3 hit 0 miss"
@@ -958,7 +960,7 @@ else:
                 Path(cache, sub, f"f{i}").write_text("")
         Path(os.environ["VLLM_CACHE_ROOT"]).mkdir(parents=True, exist_ok=True)
         Path(os.environ["VLLM_CACHE_ROOT"], "graph.py").write_text("")
-for tp in (0, 1):
+for tp in () if no_cache else (0, 1):
     print(f"(Worker_TP{tp}) INFO Compile cache: {line}", flush=True)
 
 
@@ -1021,6 +1023,18 @@ def test_cold_warm_records_a_cold_then_a_warm_start(monkeypatch, tmp_path, caplo
     assert "TORCHINDUCTOR_CACHE_DIR=" in (tmp_path / "results" / "t_server.cmd").read_text()
     assert not (tmp_path / "results" / "t_compile_cache").exists()
     assert "not a full cache hit" not in caplog.text
+
+
+def test_warm_start_after_a_cold_start_that_wrote_nothing_is_not_cold(
+    monkeypatch, tmp_path, caplog
+):
+    monkeypatch.setenv("FAKE_NO_CACHE", "1")
+    error, startup = _run_fake_serve(monkeypatch, tmp_path, "cold-warm")
+
+    assert error is None
+    assert startup["starts"]["cold"]["state"] == "cold"
+    assert startup["starts"]["warm"]["state"] == "unknown"
+    assert "not a full cache hit" in caplog.text
 
 
 def test_default_mode_records_one_start_on_the_environments_cache(monkeypatch, tmp_path):

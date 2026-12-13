@@ -636,12 +636,16 @@ def _wait_healthy(
 
 
 def _start_record(
-    seconds: float, log_path: Path, cache_root: Path | None, before: dict[str, int] | None
+    seconds: float,
+    log_path: Path,
+    cache_root: Path | None,
+    before: dict[str, int] | None,
+    cold: bool = False,
 ) -> dict:
     """One start: its seconds, cache state, hits and misses, and new files on a private cache."""
     counts = parse_cache_counts(log_path.read_text(errors="replace"))
-    # On an empty cache, hits come from this start's own writes (another TP rank, same graph twice).
-    state = "cold" if before is not None and not any(before.values()) else cache_state(counts)
+    # The cold start's hits come from its own writes (another TP rank, same graph twice).
+    state = "cold" if cold else cache_state(counts)
     rec: dict = {"seconds": seconds, "state": state, **(counts or {})}
     if cache_root is not None and before is not None:
         for layer, n in cache_census(cache_root).items():
@@ -738,7 +742,9 @@ def run_serve_benchmark(
             if error or cold_sec is None:
                 return _server_failure(f"Cold start: {error}", cold_log)
             log.info("Cold start healthy after %.1fs", cold_sec)
-            startup["starts"]["cold"] = _start_record(cold_sec, cold_log, cache_root, census)
+            startup["starts"]["cold"] = _start_record(
+                cold_sec, cold_log, cache_root, census, cold=True
+            )
             census = cache_census(cache_root)
             _write_startup()
 

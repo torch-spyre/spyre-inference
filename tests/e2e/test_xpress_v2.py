@@ -24,6 +24,11 @@ import pytest
 
 pytestmark = [pytest.mark.model_quality, pytest.mark.uses_subprocess]
 
+# Greedy picks near an fp16 tie can flip between the speculative and target-alone runs,
+# so compare by logprob up to the first flip, as the prefix-caching e2e does.
+_NUM_LOGPROBS = 5
+_LOGPROB_TOLERANCE = 0.1
+
 QWEN3_PROMPTS = [
     "Continue counting by ones, separated by commas:\n1, 2, 3, 4, 5,",
     "What are the main businesses of IBM? Answer in one sentence.",
@@ -103,28 +108,50 @@ def _engine_outputs(case_name: str, speculative: bool) -> dict:
     )
     outputs = {}
     for name, (prompts, limits) in case["batches"].items():
-        params = [SamplingParams(temperature=0.0, max_tokens=n, ignore_eos=True) for n in limits]
-        results = llm.generate(prompts, params)
-        outputs[name] = [list(r.outputs[0].token_ids) for r in results]
-        outputs[name + "_prompt_len"] = [len(r.prompt_token_ids) for r in results]
+        params = [
+            SamplingParams(temperature=0.0, max_tokens=n, ignore_eos=True, logprobs=_NUM_LOGPROBS)
+            for n in limits
+        ]
+        outputs[name] = llm.generate(prompts, params)
     metrics = {m.name: getattr(m, "value", None) for m in llm.get_metrics()}
     outputs["drafted"] = metrics.get("vllm:spec_decode_num_draft_tokens")
     outputs["accepted"] = metrics.get("vllm:spec_decode_num_accepted_tokens")
+    # Used for the gemma4 window assertion; taken from the speculative run's prompts.
+    outputs["prompt_len"] = {
+        name: [len(r.prompt_token_ids) for r in outputs[name]] for name in case["batches"]
+    }
     # Frees the card for the next engine in this process.
     llm.llm_engine.engine_core.shutdown()
     return outputs
 
 
 def _both_engines(case_name: str) -> dict:
-    """Runs in the child: the Triton gate binds the runner at vLLM import."""
+    """Runs in the child: the Triton gate binds the runner at vLLM import.
+
+    The comparison happens here, not in the parent: a logprob trace's dict keys
+    are ints and do not survive the JSON round trip."""
     import warnings
 
     import torch  # noqa: F401  (autoloads torch_spyre)
+    from spyre_testing_plugin.greedy_checks import assert_greedy_runs_agree, logprob_trace
     from torch_spyre.ops.fallbacks import FallbackWarning
 
     warnings.simplefilter("error", FallbackWarning)
     reference = _engine_outputs(case_name, speculative=False)
-    return {"reference": reference, "spec": _engine_outputs(case_name, speculative=True)}
+    spec = _engine_outputs(case_name, speculative=True)
+    summary = {
+        "drafted": spec["drafted"],
+        "accepted": spec["accepted"],
+        "past_draft_window_prompt_len": spec["prompt_len"].get("past_draft_window"),
+    }
+    for name in CASES[case_name]["batches"]:
+        assert_greedy_runs_agree(
+            logprob_trace(reference[name]),
+            logprob_trace(spec[name]),
+            _LOGPROB_TOLERANCE,
+            names=("target alone", "speculative"),
+        )
+    return summary
 
 
 def _generate(case_name: str) -> dict:
@@ -154,15 +181,14 @@ def test_xpress_on_v2_matches_the_target_alone(case_name):
 
     if not spyre_hardware_present():
         pytest.skip("Requires a Spyre accelerator")
+    # The child raised the assertion on the near-tie check itself; reaching here means it
+    # passed and only the metric checks are left.
     result = _generate(case_name)
-    reference, speculative = result["reference"], result["spec"]
-    for name in CASES[case_name]["batches"]:
-        assert speculative[name] == reference[name], name
-    assert speculative["drafted"] and speculative["accepted"] > 0, speculative
+    assert result["drafted"] and result["accepted"] > 0, result
     if case_name == "gemma4":
-        assert speculative["past_draft_window_prompt_len"][0] > 2048
+        assert result["past_draft_window_prompt_len"][0] > 2048, result
         # These counting prompts accept over 80% on V1; allow numerical headroom.
-        assert speculative["accepted"] >= 0.5 * speculative["drafted"], speculative
+        assert result["accepted"] >= 0.5 * result["drafted"], result
 
 
 if __name__ == "__main__":

@@ -974,6 +974,35 @@ def test_engine_args_budget_reaches_the_scheduler(monkeypatch, flag, budget, siz
     assert vllm_config.compilation_config.compile_sizes[-len(sizes) :] == sizes
 
 
+@pytest.mark.parametrize(
+    ("usage_context", "performance_mode", "max_num_seqs", "want"),
+    [
+        ("LLM_CLASS", "balanced", None, 32),
+        ("OPENAI_API_SERVER", "balanced", None, 32),
+        # Upstream would double the default.
+        ("LLM_CLASS", "throughput", None, 32),
+        # Not in upstream's table, whose SchedulerConfig fallback would give 128.
+        ("ENGINE_CONTEXT", "balanced", None, 32),
+        ("LLM_CLASS", "balanced", 64, 64),
+    ],
+)
+def test_engine_args_caps_an_unset_max_num_seqs(
+    usage_context, performance_mode, max_num_seqs, want
+):
+    """An unset --max-num-seqs stays at 32 in every context and mode; a user's value is kept."""
+    from vllm.engine.arg_utils import EngineArgs
+    from vllm.usage.usage_lib import UsageContext
+
+    vllm_config = EngineArgs(
+        model="Qwen/Qwen3-0.6B",
+        max_model_len=2048,
+        max_num_seqs=max_num_seqs,
+        performance_mode=performance_mode,
+    ).create_engine_config(usage_context=UsageContext[usage_context])
+
+    assert vllm_config.scheduler_config.max_num_seqs == want
+
+
 def test_engine_args_honors_a_user_max_model_len_above_the_derived_cap():
     """``check_max_model_len`` caps only a derived length; a user's 128k passes through."""
     from vllm.engine.arg_utils import EngineArgs

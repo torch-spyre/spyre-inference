@@ -1,11 +1,11 @@
 # Spyre attention micro-benchmark
 
-Measures the Spyre paged-attention kernel with the torch profiler. Spyre has no
-CUDA-graph equivalent for excluding host overhead, so device time attributed to a
-`record_function` span is the signal. `--timing wall` switches to synchronized wall
-latency per forward — `perf_counter_ns` between two `torch.spyre.synchronize()`
-fences — which puts dispatch and host work inside the number and needs no profiler
-build.
+`spyre_attn_microbench.py` measures the Spyre paged-attention kernel with the torch
+profiler. Spyre has no CUDA-graph equivalent for excluding host overhead, so device
+time attributed to a `record_function` span is the signal for that harness.
+`--timing wall` switches to synchronized wall latency per forward —
+`perf_counter_ns` between two `torch.spyre.synchronize()` fences — which puts
+dispatch and host work inside the number and needs no profiler build.
 
 > **Notation:** `bs=64` / `bs=128` mean **`block_size`**, not batch size.
 

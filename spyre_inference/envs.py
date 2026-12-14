@@ -36,6 +36,8 @@ if TYPE_CHECKING:
     SPYRE_ATTN_NUM_SEQS_BUCKETS: str | None = None
     SPYRE_ATTN_MAX_CORES: int = 0
     SPYRE_JAGGED_DECODE: bool = True
+    SPYRE_JAGGED_PREFILL: bool = False
+    SPYRE_JAGGED_PARALLEL_ENTRIES: int = 64
     SPYRE_ATTN_SHARED_SLOT_MAX_CHUNKS: int = 32
     SPYRE_BLOCKED_TRANSPOSE: bool = True
     SPYRE_KERNEL_CACHE: bool = False
@@ -93,6 +95,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # When "1" (default), a decode batch spanning several KV buckets runs one batched
     # dispatch per bucket group instead of padding every sequence to the longest.
     "SPYRE_JAGGED_DECODE": lambda: bool(int(os.getenv("SPYRE_JAGGED_DECODE", "1"))),
+    # Experimental packed ("jagged") prefill: the multi-token requests of a step run as
+    # width-grouped query tiles over packed rows instead of one padded call per sequence.
+    # Off by default. The single-token prefix keeps the batched decode path. No ALiBi,
+    # no FP8 KV cache.
+    "SPYRE_JAGGED_PREFILL": lambda: bool(int(os.getenv("SPYRE_JAGGED_PREFILL", "0"))),
+    # Pages the short-query packed kernel walks in parallel per group slot. Rounded down
+    # to a power of two and bounded by the pages a sequence can hold.
+    "SPYRE_JAGGED_PARALLEL_ENTRIES": lambda: int(os.getenv("SPYRE_JAGGED_PARALLEL_ENTRIES", "64")),
     # The most chunks, the for_each_tile loop count, one shared-slot batched decode call runs:
     # "32" by default. A shorter range costs every launch less host time; a batch needing more
     # chunks runs as several calls. Raised to what one max_model_len sequence needs if it is

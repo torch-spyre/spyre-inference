@@ -22,6 +22,36 @@ import torch
 INT32_ELEMS_PER_STICK = 32
 
 
+def group_major_index_layout(shape):
+    """Int32 index layout with every leading axis outside the stick axis.
+
+    ``shape`` is ``[*lead, INT32_ELEMS_PER_STICK]``. A counted loop's indirect index
+    rows must advance through adjacent physical sticks, so no trip or batch axis may
+    sit between the row's outer-stick and inner-stick axes
+    (``spyre_kernel.py::_check_indirect_index_step``). The default tiled layout puts
+    one there for a packed group's ``[groups, width]`` query index, which then fails
+    to lower inside ``for_each_tile``.
+    """
+    from torch_spyre._C import SpyreTensorLayout, get_device_dtype
+
+    *lead, width = shape
+    if width != INT32_ELEMS_PER_STICK:
+        raise ValueError(f"index rows must be one whole int32 stick wide, got {width}")
+    strides, acc = [], 1
+    for d in reversed(lead):
+        strides.append(acc)
+        acc *= d
+    strides.reverse()
+    valid_elements = {(i,): d for i, d in enumerate(lead)}
+    valid_elements[(len(lead),)] = 1
+    return SpyreTensorLayout(
+        [*lead, INT32_ELEMS_PER_STICK],
+        [*strides, 0],
+        get_device_dtype(torch.int32),
+        valid_elements,
+    )
+
+
 def temporary_chunk_major_page_index_layout(num_chunks: int, entries_per_chunk: int):
     """TEMPORARY until torch-spyre#4603 is validated: one page ID per 128-byte stick.
 

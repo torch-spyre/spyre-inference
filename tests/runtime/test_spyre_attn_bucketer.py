@@ -25,6 +25,7 @@ from spyre_inference.v1.attention.spyre_attn_bucketer import (
     SpyreAttnBucketer,
     _parse_buckets,
     batched_decode_chunking,
+    batched_decode_query_len,
     share_block_slots,
     shared_block_slots,
 )
@@ -42,8 +43,15 @@ def make_config(
     block_size=BLOCK_SIZE,
     max_num_seqs=8,
     runner_type="generate",
+    num_speculative_tokens=None,
 ):
     config = MagicMock()
+    if num_speculative_tokens is None:
+        config.speculative_config = None
+    else:
+        config.speculative_config.num_speculative_tokens = num_speculative_tokens
+        config.speculative_config.num_speculative_tokens_per_batch_size = None
+        config.speculative_config.max_num_new_slots_for_drafting = 0
     config.cache_config.block_size = block_size
     config.model_config.max_model_len = max_model_len
     config.model_config.runner_type = runner_type
@@ -69,6 +77,27 @@ class TestBuckets:
     def test_query_buckets_lead_with_decode_case(self, bucketer):
         assert bucketer.query_buckets[0] == 1
         assert bucketer.query_buckets == [1, 512]
+
+    @pytest.mark.parametrize("k", [1, 3, 7])
+    def test_speculative_verification_width_gets_its_own_query_bucket(self, k):
+        b = SpyreAttnBucketer(make_config(num_speculative_tokens=k))
+        assert b.query_buckets == [1, 1 + k, 512]
+        for query_len in range(2, k + 2):
+            assert b.find_query_bucket(query_len) == 1 + k
+
+    def test_speculative_width_beyond_the_prefill_cap_is_clamped(self):
+        b = SpyreAttnBucketer(make_config(max_num_batched_tokens=4, num_speculative_tokens=7))
+        assert b.query_buckets == [1, 4]
+
+    def test_speculative_width_equal_to_the_step_adds_no_bucket(self):
+        b = SpyreAttnBucketer(make_config(num_speculative_tokens=511))
+        assert b.query_buckets == [1, 512]
+
+    def test_env_override_wins_over_the_speculative_default(self, monkeypatch):
+        monkeypatch.setenv("SPYRE_ATTN_QUERY_BUCKETS", "1,512")
+        envs.clear_env_cache()
+        b = SpyreAttnBucketer(make_config(num_speculative_tokens=3))
+        assert b.query_buckets == [1, 512]
 
     def test_query_buckets_are_multiples_of_the_step(self):
         b = SpyreAttnBucketer(make_config(max_num_batched_tokens=2048))
@@ -345,6 +374,73 @@ class TestBatchedDecodeVariants:
         assert len(b.batched_decode_variants()) < 100
 
 
+class TestSpeculativeVerifyWidth:
+    def test_no_speculative_decoding_is_plain_decode(self):
+        assert batched_decode_query_len(make_config()) == 1
+
+    @pytest.mark.parametrize("k", [1, 3, 7])
+    def test_speculative_decoding_verifies_one_plus_k(self, k):
+        assert batched_decode_query_len(make_config(num_speculative_tokens=k)) == 1 + k
+
+    def test_per_batch_size_k_has_no_single_width(self):
+        config = make_config(num_speculative_tokens=3)
+        config.speculative_config.num_speculative_tokens_per_batch_size = [(1, 3), (8, 1)]
+        assert batched_decode_query_len(config) == 1
+
+    def test_variants_wider_than_a_step_are_dropped(self):
+        b = SpyreAttnBucketer(
+            make_config(max_num_seqs=128, max_num_batched_tokens=512, num_speculative_tokens=7)
+        )
+        widths = {v.num_seqs * v.verify_len for v in b.batched_decode_variants()}
+        assert widths and max(widths) <= 512
+
+    def test_variants_carry_the_one_verification_width(self):
+        plain = SpyreAttnBucketer(make_config())
+        spec = SpyreAttnBucketer(make_config(num_speculative_tokens=3))
+        assert {v.verify_len for v in plain.batched_decode_variants()} == {1}
+        assert {v.verify_len for v in spec.batched_decode_variants()} == {4}
+        assert len(spec.batched_decode_variants()) == len(plain.batched_decode_variants())
+
+    @pytest.mark.parametrize("k", [1, 2, 3, 5, 7])
+    @pytest.mark.parametrize("num_seqs", [1, 2, 4, 5, 8, 32, 48])
+    @pytest.mark.parametrize("blocks", [1, 2, 3, 32, 100])
+    def test_verification_chunks_gather_whole_sticks(self, k, num_seqs, blocks):
+        # Spyre gathers wrong rows for an int32 index that ends mid-stick, and dropping
+        # padding rows after the gather is wrong at k = 2 and 5 too.
+        verify_len = 1 + k
+        width, chunks = batched_decode_chunking(num_seqs, blocks, verify_len)
+        assert num_seqs * width * verify_len % 32 == 0
+        assert width * chunks >= blocks
+
+    @pytest.mark.parametrize("declare_pages", [False, True])
+    def test_every_verification_variant_gathers_whole_sticks(self, declare_pages):
+        from torch_spyre._inductor import config as ts_config
+
+        # Restores the limits the bucketer sets.
+        with ts_config.patch(min_reserved_dim_size=8, max_buckets=32):
+            # gpt-oss: 3 pages of a 128-token window at k = 5, in one chunk.
+            b = SpyreAttnBucketer(
+                make_config(
+                    max_model_len=8192, block_size=128, max_num_seqs=32, num_speculative_tokens=5
+                ),
+                declare_pages=declare_pages,
+                sliding_window=128,
+                kv_row=(8, 64),
+            )
+        variants = b.batched_decode_variants()
+        assert {v.num_seqs for v in variants} >= {1, 2, 4, 8}
+        for v in variants:
+            assert v.num_seqs * v.blocks_per_chunk * v.verify_len % 32 == 0
+        plan = b.batched_decode_plan(8, 3)
+        assert plan is not None and (plan.blocks_per_chunk, plan.num_chunks) == (4, 1)
+
+    def test_a_verification_already_on_whole_sticks_keeps_plain_decode_chunking(self):
+        for num_seqs, blocks in [(8, 3), (8, 100), (16, 2), (1, 32)]:
+            assert batched_decode_chunking(num_seqs, blocks, 4) == batched_decode_chunking(
+                num_seqs, blocks
+            )
+
+
 class TestDeclaredPages:
     """The per-sequence kernels take a page range instead of the num_blocks bucket when it fits."""
 
@@ -604,6 +700,56 @@ class TestSharedSlotDecode:
         assert shape.chunk_range == b.shared_slot_chunk_range
         assert shape.num_chunks == chunks <= b.shared_slot_chunk_range["max"]
 
+    @pytest.mark.parametrize(
+        ("k", "kv_row", "seqs"),
+        [(5, NARROW_KV_ROW, 8), (3, NARROW_KV_ROW, 16), (5, WIDE_KV_ROW, 4), (15, WIDE_KV_ROW, 2)],
+    )
+    def test_verification_shares_slots_up_to_one_output_row_per_slot(self, k, kv_row, seqs):
+        b = SpyreAttnBucketer(
+            make_config(
+                max_model_len=8192,
+                max_num_seqs=32,
+                max_num_batched_tokens=2048,
+                num_speculative_tokens=k,
+            ),
+            declare_pages=True,
+            kv_row=kv_row,
+        )
+        assert b.shared_slot_seqs == seqs
+        (shared,) = b.shared_slot_variants()
+        assert (shared.num_seqs, shared.verify_len) == (seqs, 1 + k)
+        assert seqs * (1 + k) <= b.shared_slots
+        # Larger batches keep their own kernels, at the same width.
+        assert {v.num_seqs for v in b.batched_decode_variants()} == {
+            n for n in b.num_seqs_buckets if n > seqs
+        }
+        assert b.shared_slot_plan([1] * seqs) is not None
+        assert b.shared_slot_plan([1] * (seqs + 1)) is None
+
+    def test_a_chunk_cap_never_splits_a_verification(self, monkeypatch):
+        monkeypatch.setenv("SPYRE_ATTN_SHARED_SLOT_MAX_CHUNKS", "4")
+        envs.clear_env_cache()
+        b = SpyreAttnBucketer(
+            make_config(max_model_len=8192, num_speculative_tokens=5),
+            declare_pages=True,
+            kv_row=NARROW_KV_ROW,
+        )
+        assert b.shared_slot_chunk_range == {"min": 1, "max": 16, "granularity": 1}
+        assert not b.splits_shared_slot_calls
+        assert b.shared_slot_plan([128] * 8).num_chunks == 16
+
+    @pytest.mark.parametrize("why", ["gather_wider_than_a_step", "wider_than_the_slots"])
+    def test_a_verification_the_slots_cannot_hold_keeps_per_bucket_kernels(self, why):
+        step = {"gather_wider_than_a_step": 256, "wider_than_the_slots": 8192}[why]
+        k = {"gather_wider_than_a_step": 5, "wider_than_the_slots": 64}[why]
+        b = SpyreAttnBucketer(
+            make_config(max_model_len=8192, max_num_batched_tokens=step, num_speculative_tokens=k),
+            declare_pages=True,
+            kv_row=NARROW_KV_ROW,
+        )
+        assert b.shared_slot_seqs is None
+        assert {v.num_seqs for v in b.batched_decode_variants()} == set(b.num_seqs_buckets)
+
     @pytest.mark.parametrize("why", ["no_pages", "one_chunk_count"])
     def test_without_shared_slots_every_bucket_keeps_its_kernels(self, why):
         max_model_len = 8192
@@ -840,6 +986,19 @@ class TestSlidingWindowPages:
         assert b.page_range == {"min": 1, "max": 3, "granularity": 1}
         assert b.prefill_page_range == {"min": 1, "max": 11, "granularity": 1}
         assert [b.find_declared_pages(n, prefill=True) for n in (1, 3, 9, 11)] == [2, 3, 9, 11]
+
+    def test_a_verification_window_bounds_the_decode_pages(self):
+        b = SpyreAttnBucketer(
+            make_config(max_model_len=8192, num_speculative_tokens=3),
+            declare_pages=True,
+            sliding_window=128,
+            kv_row=NARROW_KV_ROW,
+        )
+        # Four verification rows' windows span 128 + 4 - 1 positions: one page past a
+        # one-token window's 3, or the batched kernel has no bucket for them.
+        assert b.page_range == {"min": 1, "max": 4, "granularity": 1}
+        assert max(v.num_blocks for v in b.batched_decode_variants()) == 4
+        assert b.find_batched_blocks_bucket(4, b.num_seqs_buckets[-1]) is not None
 
     def test_a_window_wider_than_the_context_walks_the_context(self):
         b = SpyreAttnBucketer(

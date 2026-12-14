@@ -289,6 +289,7 @@ def test_uploaded_metadata_matches_kernel(monkeypatch, c):
         padded_num_seqs=b,
         blocks_per_chunk=bpc,
         rep_row_ids_cpu=rep,
+        decode_out_rows_cpu=None,
         chunk_page_ids_cpu=page_ids,
         mask_by_chunk_cpu=mask,
         chunk_range=None,
@@ -366,7 +367,9 @@ def _shared_slot_case(
         block_size=BLOCK,
         model_dtype=dtype,
         num_kv_heads=kv,
-        _attn_bucketer=SimpleNamespace(shared_slot_seqs=rows, shared_slots=slots),
+        _attn_bucketer=SimpleNamespace(
+            shared_slot_seqs=rows, shared_slots=slots, batched_decode_query_len=1
+        ),
     )
     fields = SpyreAttentionMetadataBuilder._shared_slot_tensors(
         owner,
@@ -571,7 +574,9 @@ def test_shared_slots_walk_the_active_blocks():
         block_size=BLOCK,
         model_dtype=torch.float32,
         num_kv_heads=1,
-        _attn_bucketer=SimpleNamespace(shared_slot_seqs=1, shared_slots=32),
+        _attn_bucketer=SimpleNamespace(
+            shared_slot_seqs=1, shared_slots=32, batched_decode_query_len=1
+        ),
     )
     (_, _, _, _, page_ids, mask), _ = SpyreAttentionMetadataBuilder._shared_slot_tensors(
         owner,

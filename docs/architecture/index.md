@@ -467,6 +467,11 @@ its block `c * slots + k`. After the last chunk, an `[E, S]` one-hot sums each s
 block slots into its output row, as the per-bucket kernel sums a sequence's block slots.
 Output rows past the batch copy row 0, so they stay finite.
 
+Under speculative decoding each sequence has `V = 1 + num_speculative_tokens` output rows, so
+`S` is the largest num-sequences bucket with `S * V <= E`: the merge holds every block slot's
+state once per sequence, and that state is `V` times as large. Larger batches keep the
+per-bucket kernels, and the chunk cap below does not apply.
+
 One dynamic variant serves every batch of up to `S` sequences. Its chunk count runs from one
 chunk up to what `S` sequences at `max_model_len` need, or at the pages a one-token window
 touches for a sliding-window layer, so one call serves every such batch.

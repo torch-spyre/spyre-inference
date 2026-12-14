@@ -371,6 +371,11 @@ def use_python_for_each_tile(monkeypatch) -> None:
     monkeypatch.setattr(wsr, "for_each_tile", python_for_each_tile)
 
 
+def use_cpu_batched_matmul(monkeypatch) -> None:
+    """Run `spyre.batched_matmul`, registered for Spyre only, as `torch.matmul` for one test."""
+    monkeypatch.setattr(torch.ops.spyre, "batched_matmul", torch.matmul)
+
+
 def split_by_chunk(chunk_page_ids, mask_by_chunk, blocks_per_chunk):
     """The builder's [C*J, B] batched-decode metadata in the kernel's per-chunk layout.
 

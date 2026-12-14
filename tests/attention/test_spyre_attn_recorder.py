@@ -30,6 +30,7 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 from spyre_testing_plugin.attn_helpers import (
+    use_cpu_batched_matmul,
     use_per_bucket_decode,
     use_python_for_each_tile,
     use_static_pages,
@@ -277,6 +278,7 @@ def test_non_causal_draft_variant_keeps_future_block_tokens_visible(
 
     # Exercise the kernel bodies on CPU without the Spyre tiled-loop lowering.
     use_python_for_each_tile(monkeypatch)
+    use_cpu_batched_matmul(monkeypatch)
     shape = backend.get_kv_cache_shape(1, BLOCK_SIZE, NUM_KV_HEADS, HEAD_SIZE)
     k_pages, v_pages = (torch.zeros(shape, dtype=torch.float16) for _ in range(2))
     v_pages[0, :, -1] = 1

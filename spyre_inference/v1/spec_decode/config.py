@@ -36,7 +36,7 @@ def normalize_speculative_config(engine_args) -> None:
 
 def validate_dflash_config(config) -> None:
     spec = config.speculative_config
-    if spec is None or not spec.use_dflash():
+    if spec is None or spec.method != "dflash":
         return
     draft = spec.draft_model_config.hf_config
     architecture = spec.draft_model_config.architecture

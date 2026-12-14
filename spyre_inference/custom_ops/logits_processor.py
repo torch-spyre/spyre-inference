@@ -18,6 +18,7 @@ from vllm.distributed import get_tp_group, tensor_model_parallel_all_gather
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 
 from spyre_inference import envs
+from spyre_inference.v1.sample import device_greedy
 
 from .lazy_compile import CompileOutermost, maybe_compile
 from .utils import convert
@@ -26,6 +27,31 @@ from .vocab_parallel_embedding import promote_tied_lm_head
 
 @LogitsProcessor.register_oot(name="LogitsProcessor")
 class SpyreLogitsProcessor(CompileOutermost, LogitsProcessor):
+    def forward(self, lm_head, hidden_states, embedding_bias=None, skip_gather=False):
+        """All-greedy batches return ``[B]`` token ids from the card.
+
+        Everything else keeps the host path: full logits, copied in ``_apply_head``.
+        Soft-cap stays on the host too. A positive scale is monotonic, so it cannot
+        move the argmax and is skipped here (Granite scales its logits by 1/16);
+        a zero or negative scale stays on the host.
+        """
+        if (
+            device_greedy.sampling_active()
+            and not skip_gather
+            and not self.logits_as_input
+            and self.soft_cap is None
+            and self.scale > 0
+            and lm_head.tp_size <= 1
+        ):
+            promote_tied_lm_head(lm_head)
+            logits = LogitsProcessor._apply_head(self, lm_head, hidden_states, embedding_bias)
+            return convert(self._greedy_argmax(logits), device="cpu")
+        return super().forward(lm_head, hidden_states, embedding_bias, skip_gather)
+
+    @maybe_compile
+    def _greedy_argmax(self, logits: torch.Tensor) -> torch.Tensor:
+        return device_greedy.greedy_token_ids(logits, self.org_vocab_size)
+
     def _apply_head(self, lm_head, hidden_states, embedding_bias=None):
         """Project through the lm_head, then D2H the logits on the single-card path.
 

@@ -33,13 +33,16 @@ from spyre_inference.v1.attention.backends.spyre_encoder_attn import (
     SpyreEncoderAttentionImpl,
     _alignment_units_for,
     _encoder_gather_kernel,
+    _encoder_rect_kernel,
     _encoder_sdpa_kernel,
+    _kv_block,
+    _kv_loop,
     _tiled_attention,
     _untiled_attention,
     build_encoder_plan,
     encoder_attn_fits_tiled,
     encoder_attn_fits_untiled,
-    encoder_attn_tiled_in_one_chunk,
+    encoder_attn_head_pieces,
     encoder_index_dtype,
     encoder_key_pad_mask,
     encoder_row_table,
@@ -1079,12 +1082,48 @@ def test_tiled_attention_matches_sdpa(heads):
     torch.testing.assert_close(_tiled_attention(q, k, v, mask, 0.125), ref, atol=1e-5, rtol=1e-4)
 
 
-def test_tiled_loop_takes_a_lane_whose_key_block_fits():
-    assert encoder_attn_tiled_in_one_chunk(2, 1024, 16)  # body 2048: one chunk, as before
-    assert not encoder_attn_tiled_in_one_chunk(4, 1024, 16)  # body 4096: lane chunks
-    assert encoder_attn_fits_tiled(2048, 16, 16)
-    assert not encoder_attn_fits_tiled(4096, 16, 16)  # would split query rows: SDPA instead
-    assert encoder_attn_fits_tiled(4096, 8, 8)  # one head group of the same lane
+def test_kv_loop_matches_sdpa_over_several_key_blocks():
+    torch.manual_seed(0)
+    width, extent, heads = 2, 512, 4
+    q, k, v = (torch.randn(width, extent, heads, 64).transpose(1, 2) for _ in range(3))
+    mask = encoder_key_pad_mask(extent, [500, 260], torch.float32)
+    ref = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, scale=0.125)
+    out = _kv_loop(q.contiguous(), k, v, mask, 0.125, 128)
+    torch.testing.assert_close(out, ref, atol=1e-5, rtol=1e-4)
+
+
+def test_key_block_is_the_largest_that_fits():
+    assert _kv_block(2 * 1024 * 8, 1024, 64) == 512  # body 2048, half of 16 heads
+    assert _kv_block(4 * 1024 * 8, 1024, 64) == 256  # body 4096: rows double, block halves
+    assert _kv_block(4096 * 16, 4096, 64) is None  # would split query rows: SDPA instead
+    assert encoder_attn_fits_tiled(2048, 16, 16, 64)
+    assert not encoder_attn_fits_tiled(4096, 16, 16, 64)
+    assert encoder_attn_fits_tiled(4096, 8, 8, 64)  # one head group of the same lane
+
+
+def test_one_lane_splits_heads_where_one_head_fits():
+    assert encoder_attn_head_pieces(1, 2048, 16, 16) == 8
+    assert encoder_attn_head_pieces(1, 2048, 12, 12) == 4
+    assert encoder_attn_head_pieces(1, 4096, 16, 16) is None  # one head's scores do not fit
+    assert encoder_attn_head_pieces(2, 1024, 16, 16) is None  # more lanes group at the projections
+    assert encoder_attn_head_pieces(8, 256, 16, 16) is None  # fits whole
+
+
+def test_head_split_kernel_matches_sdpa(monkeypatch):
+    from spyre_inference import envs
+
+    monkeypatch.setattr(envs, "SPYRE_ENCODER_OWN_ATTN", True)
+    torch.manual_seed(0)
+    extent, heads = 2048, 12
+    q, k, v = (torch.randn(extent, heads, 64) for _ in range(3))
+    mask = encoder_key_pad_mask(extent, [1900], torch.float32)
+    out = _encoder_rect_kernel(q, k, v, mask, 0.125, 1, extent, heads, heads, 64)
+    ref = F.scaled_dot_product_attention(
+        *(t.view(1, extent, heads, 64).transpose(1, 2) for t in (q, k, v)),
+        attn_mask=mask,
+        scale=0.125,
+    )
+    torch.testing.assert_close(out, ref.transpose(1, 2).reshape(extent, heads, 64))
 
 
 @pytest.mark.parametrize("body", [2048, 4096, 8192])

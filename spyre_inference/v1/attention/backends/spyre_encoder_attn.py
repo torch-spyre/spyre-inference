@@ -228,9 +228,20 @@ def _encoder_rect_kernel(
     k = key.view(width, extent, num_kv_heads, head_size).transpose(1, 2)
     v = value.view(width, extent, num_kv_heads, head_size).transpose(1, 2)
     own = envs.SPYRE_ENCODER_OWN_ATTN and mask is not None
+    pieces = encoder_attn_head_pieces(width, extent, num_heads, num_kv_heads) if own else None
     if own and encoder_attn_fits_untiled(width, extent, num_heads, num_kv_heads):
         attn = _untiled_attention(q, k, v, mask, scale)
-    elif own and encoder_attn_fits_tiled(extent, num_heads, num_kv_heads):
+    elif pieces:
+        # One lane too big for plain softmax on all heads: plain softmax per slice of heads.
+        n = num_heads // pieces
+        attn = torch.cat(
+            [
+                _untiled_attention(q[:, i : i + n], k[:, i : i + n], v[:, i : i + n], mask, scale)
+                for i in range(0, num_heads, n)
+            ],
+            dim=1,
+        )
+    elif own and encoder_attn_fits_tiled(extent, num_heads, num_kv_heads, head_size):
         attn = _tiled_attention(q, k, v, mask, scale)
     else:
         attn = F.scaled_dot_product_attention(
@@ -245,13 +256,42 @@ def _encoder_rect_kernel(
     return attn.transpose(1, 2).reshape(width * extent, num_heads, head_size)
 
 
-# Score elements (width * heads * extent^2) that stay on chip at head size 64: the planner leaves
-# exactly these rectangles untiled, on every body (test_untiled_rule_matches_the_planner).
-_UNTILED_SCORES = 2048 * 6144
+def _lx_score_elements(per_row: int = 0) -> int:
+    """fp16 elements of score-shaped buffers that fit in LX across all cores. Plain softmax keeps
+    two score copies live, a loop body two score blocks plus three query-shaped rows
+    (``per_row``), the counts torch-spyre's SDPA planner uses."""
+    from torch_spyre._inductor import config
+    from torch_spyre._inductor.scratchpad.allocator import _lx_planning_size
+
+    return config.sencores * _lx_planning_size() // 2 - per_row
 
 
 def encoder_attn_fits_untiled(width: int, extent: int, num_heads: int, num_kv_heads: int) -> bool:
-    return num_heads == num_kv_heads and width * num_heads * extent * extent <= _UNTILED_SCORES
+    """The step's scores fit on chip: the planner leaves exactly these rectangles untiled
+    (test_untiled_rule_matches_the_planner)."""
+    return (
+        num_heads == num_kv_heads
+        and 2 * width * num_heads * extent * extent <= _lx_score_elements()
+    )
+
+
+def encoder_attn_head_pieces(
+    width: int, extent: int, num_heads: int, num_kv_heads: int
+) -> int | None:
+    """Fewest equal head slices whose scores fit untiled, for one lane too big for all heads.
+    Splitting heads is cheaper than looping over keys only on one lane: with more lanes the
+    slices cost more than projection-level head groups (bert.py)."""
+    if width != 1 or encoder_attn_fits_untiled(width, extent, num_heads, num_kv_heads):
+        return None
+    return next(
+        (
+            p
+            for p in range(2, num_heads + 1)
+            if num_heads % p == 0
+            and encoder_attn_fits_untiled(1, extent, num_heads // p, num_kv_heads // p)
+        ),
+        None,
+    )
 
 
 def _untiled_attention(q, k, v, mask, scale):
@@ -262,42 +302,53 @@ def _untiled_attention(q, k, v, mask, scale):
     return torch.matmul(probs, v) / probs.sum(dim=-1).unsqueeze(-1)
 
 
-# KV block of the own tiled loop: 256 matches SDPA on every tiled rectangle; 128 and 512 are slower.
-_OWN_KV_BLOCK = 256
-# Scores of one key block inside the loop: a loop body has less room than plain ops, so this is the
-# largest block measured on chip (16 heads x 2048 rows); a 2048 * 6144 block spills.
-_OWN_BLOCK_SCORES = 16 * 2048 * _OWN_KV_BLOCK
+# Smallest key block of the own loop: 128 measured slower than SDPA.
+_MIN_KV_BLOCK = 256
 
 
-def encoder_attn_fits_tiled(extent: int, num_heads: int, num_kv_heads: int) -> bool:
+def _kv_block(rows: int, extent: int, head_size: int) -> int | None:
+    """Largest key block (a power of two up to the lane) whose scores fit for ``rows`` query rows
+    on chip; one step past it the block spills to HBM."""
+    block = next_power_of_2(extent)
+    while block >= _MIN_KV_BLOCK:
+        if extent % block == 0 and 2 * rows * block <= _lx_score_elements(3 * rows * head_size):
+            return block
+        block //= 2
+    return None
+
+
+def encoder_attn_fits_tiled(extent: int, num_heads: int, num_kv_heads: int, head_size: int) -> bool:
     """One lane's key block fits. Splitting a lane's query rows re-reads every key per chunk and
     measured slower than SDPA, so a longer lane takes SDPA."""
     return (
-        num_heads == num_kv_heads
-        and extent % _OWN_KV_BLOCK == 0
-        and extent * num_heads * _OWN_KV_BLOCK <= _OWN_BLOCK_SCORES
+        num_heads == num_kv_heads and _kv_block(extent * num_heads, extent, head_size) is not None
     )
 
 
-def encoder_attn_tiled_in_one_chunk(width: int, extent: int, num_heads: int) -> bool:
-    return width * extent * num_heads * _OWN_KV_BLOCK <= _OWN_BLOCK_SCORES
-
-
 def _tiled_attention(q, k, v, mask, scale):
-    """Online softmax over 256-key blocks of the sequence dim, the loop body torch-spyre's SDPA
-    emits when its planner KV-tiles, at a fixed block instead of a planned one. A body whose key
-    block does not fit runs it per chunk of lanes, as the planner tiles the batch."""
-    width, heads, extent = q.shape[:3]
+    """Online softmax over key blocks of the sequence dim, the loop body torch-spyre's SDPA emits
+    when its planner KV-tiles, at the largest block that fits instead of a planned one. A body whose
+    smallest block does not fit runs it per chunk of lanes, as the planner tiles the batch."""
+    width, heads, extent, head_size = q.shape
     q = q.contiguous()
-    if encoder_attn_tiled_in_one_chunk(width, extent, heads):
-        out = _kv_loop(q, k, v, mask, scale)
+    lanes = max(
+        d
+        for d in range(1, width + 1)
+        if width % d == 0 and _kv_block(d * extent * heads, extent, head_size) is not None
+    )
+    block = cast(int, _kv_block(lanes * extent * heads, extent, head_size))
+    if lanes == width:
+        out = _kv_loop(q, k, v, mask, scale, block)
     else:
-        rows = _OWN_BLOCK_SCORES // (_OWN_KV_BLOCK * heads)
-        lanes = max(d for d in range(1, width + 1) if width % d == 0 and d * extent <= rows)
         out = torch.cat(
             [
                 _kv_loop(
-                    q[w : w + lanes], k[w : w + lanes], v[w : w + lanes], mask[w : w + lanes], scale
+                    q[w : w + lanes],
+                    k[w : w + lanes],
+                    v[w : w + lanes],
+                    mask[w : w + lanes],
+                    scale,
+                    block,
                 )
                 for w in range(0, width, lanes)
             ]
@@ -307,7 +358,7 @@ def _tiled_attention(q, k, v, mask, scale):
     return out.transpose(1, 2).contiguous().transpose(1, 2)
 
 
-def _kv_loop(q, k, v, mask, scale):
+def _kv_loop(q, k, v, mask, scale, block):
     from torch_spyre._inductor.wsr import for_each_tile
 
     def body(carry, tiles):
@@ -334,7 +385,7 @@ def _kv_loop(q, k, v, mask, scale):
         body,
         (q * scale, k, v, mask),
         dims=(None, -2, -2, -1),
-        tile_size=_OWN_KV_BLOCK,
+        tile_size=block,
         init=init,
     )
     return out / den.unsqueeze(-1)

@@ -313,12 +313,12 @@ def test_planner_groups_only_kv_tiled_rectangles():
     assert grouped_rectangles([(64, 8), (128, 4)], 16, 16, 64) == set()  # all-roberta, L 128
 
 
-def test_own_rule_groups_where_half_the_heads_fit(monkeypatch):
+def test_own_rule_groups_what_does_not_fit(monkeypatch):
     monkeypatch.setattr(envs, "SPYRE_ENCODER_OWN_ATTN", True)
+    # One lane whose single head fits splits heads in the kernel instead.
     body_2048 = [(64, 32), (128, 16), (256, 8), (512, 4), (1024, 2), (2048, 1)]
-    assert grouped_rectangles(body_2048, 16, 16, 64) == {(4, 512)}
+    assert grouped_rectangles(body_2048, 16, 16, 64) == {(4, 512), (2, 1024)}
     assert grouped_rectangles(body_2048, 12, 12, 64) == {(2, 1024)}
-    # Past 2048 rows a whole step's scores count, and heads split before the loop splits lanes.
     body_4096 = [(128, 32), (256, 16), (512, 8), (1024, 4), (2048, 2), (4096, 1)]
     assert grouped_rectangles(body_4096, 16, 16, 64) == {
         (16, 256),

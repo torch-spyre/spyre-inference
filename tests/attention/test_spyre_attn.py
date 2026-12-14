@@ -26,7 +26,6 @@ from spyre_testing_plugin.attn_helpers import (
     random_block_tables,
     ref_attn,
     split_by_chunk,
-    use_cpu_batched_matmul,
     use_per_bucket_decode,
     use_python_for_each_tile,
     use_static_pages,
@@ -1951,7 +1950,6 @@ def _prefill_case(num_blocks: int, page_group: int, soft_cap: float, sinks: bool
 @pytest.mark.parametrize("page_group", [2, 4, 8])
 def test_prefill_page_group_matches_one_page_per_update(monkeypatch, page_group, for_each_tile):
     """Grouping reassociates the online softmax, so the result must not move."""
-    use_cpu_batched_matmul(monkeypatch)
     if not for_each_tile:
         use_python_for_each_tile(monkeypatch)
     torch.set_default_device("cpu")
@@ -2012,7 +2010,6 @@ def test_prefill_page_group_keeps_the_group_as_a_batch_axis(monkeypatch):
     """No traced tensor merges the group into the token axis; one K/V gather per group."""
     from torch.fx.experimental.proxy_tensor import make_fx
 
-    use_cpu_batched_matmul(monkeypatch)
     use_python_for_each_tile(monkeypatch)
     torch.set_default_device("cpu")
     page_group, num_blocks, block_size = 4, 8, 16
@@ -2035,7 +2032,6 @@ def test_prefill_page_group_keeps_the_group_as_a_batch_axis(monkeypatch):
 def test_fp8_prefill_reads_match_the_dequantized_cache(monkeypatch):
     """A float8 cache read through the scales equals the model-dtype read of its values."""
 
-    use_cpu_batched_matmul(monkeypatch)
     use_python_for_each_tile(monkeypatch)
     set_random_seed(0)
     num_kv_heads, qpk, head_size, block_size, num_blocks, padded_q = 2, 4, 128, 64, 3, 4

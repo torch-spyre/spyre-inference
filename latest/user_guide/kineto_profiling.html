@@ -3055,9 +3055,9 @@ entries per container</strong>. Each Spyre tensor allocation that participates
 in a transfer consumes one entry. The KV cache is one dense K and one
 dense V tensor per layer, pages selected by indirect indexing, so it
 costs only <code>num_layers × 2</code> mappings whatever the block count.</p>
-<p><strong>Fix:</strong> keep the number of live Spyre allocations bounded. The platform
-already caps an unset <code>max_num_seqs</code> at 4; pass an explicit, modest value
-when you override it.
+<p><strong>Fix:</strong> keep the number of live Spyre allocations bounded: pass an
+explicit, modest <code>max_num_seqs</code>, since an unset one defaults to 32 (see
+<a href="configuration.html#default-batch-size">Default batch size</a>).
 The "consider restarting Linux" text in the error message is
 misleading — pod restart does not help. This is a configuration issue,
 not an IOMMU-state issue.</p>

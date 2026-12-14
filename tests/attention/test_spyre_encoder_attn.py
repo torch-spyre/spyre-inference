@@ -17,10 +17,11 @@ from unittest.mock import Mock
 import pytest
 import torch
 import torch.nn.functional as F
+from spyre_testing_plugin.attn_helpers import register_attn_layer
 from spyre_testing_plugin.pytest_plugin import spyre_available
 from vllm.utils.torch_utils import set_random_seed
-from vllm.v1.attention.backend import CommonAttentionMetadata
-from vllm.v1.kv_cache_interface import AttentionSpec, EncoderOnlyAttentionSpec
+from vllm.v1.attention.backend import AttentionType, CommonAttentionMetadata
+from vllm.v1.kv_cache_interface import AttentionSpec
 
 from spyre_inference.custom_ops.utils import convert
 from spyre_inference.v1.attention.backends.spyre_attn import (
@@ -158,7 +159,7 @@ def _build_metadata(
     query_start_loc: torch.Tensor,
     block_table: torch.Tensor,
     slot_mapping: torch.Tensor,
-    spec_cls: type[AttentionSpec] = EncoderOnlyAttentionSpec,
+    attn_type: str = AttentionType.ENCODER_ONLY,
 ):
     """Use the real SpyreAttentionMetadataBuilder to construct metadata."""
     from vllm.config import get_current_vllm_config
@@ -172,10 +173,10 @@ def _build_metadata(
     # cache_config one, so a test block_size has to be set in both places.
     vllm_config.cache_config.block_size = block_size
 
-    # Defaults to the spec upstream hands an ENCODER_ONLY group, not a plain
-    # AttentionSpec: build() branches on it to skip the KV-cache fields, so a plain
-    # one would exercise a path production never takes.
-    kv_cache_spec = spec_cls(
+    # Defaults to an ENCODER_ONLY layer, not a decoder: build() branches on it to skip
+    # the KV-cache fields, so a decoder would exercise a path production never takes.
+    register_attn_layer(vllm_config, "layers.0.self_attn", attn_type=attn_type)
+    kv_cache_spec = AttentionSpec(
         block_size=block_size,
         num_kv_heads=num_kv_heads,
         head_size=head_size,
@@ -746,7 +747,7 @@ def test_encoder_plan_built_once_and_reused_across_layers(default_vllm_config) -
     assert attn_metadata.encoder_plan is cached_plans
 
 
-def _profile_metadata(spec_cls, *, max_model_len: int, prompt_len: int, num_seqs: int):
+def _profile_metadata(attn_type, *, max_model_len: int, prompt_len: int, num_seqs: int):
     """Metadata for warmup's profiling batch: every sequence at the full body size.
 
     Upstream ``_dummy_run`` sets ``seq_lens = num_tokens`` for every request
@@ -765,12 +766,14 @@ def _profile_metadata(spec_cls, *, max_model_len: int, prompt_len: int, num_seqs
         query_start_loc=torch.arange(0, (num_seqs + 1) * prompt_len, prompt_len).to(torch.int32),
         block_table=torch.zeros((num_seqs, 8), dtype=torch.int32),
         slot_mapping=torch.zeros(num_seqs * prompt_len, dtype=torch.int64),
-        spec_cls=spec_cls,
+        attn_type=attn_type,
     )
 
 
 def test_encoder_build_skips_kv_cache_fields(default_vllm_config) -> None:
-    meta = _profile_metadata(EncoderOnlyAttentionSpec, max_model_len=512, prompt_len=64, num_seqs=2)
+    meta = _profile_metadata(
+        AttentionType.ENCODER_ONLY, max_model_len=512, prompt_len=64, num_seqs=2
+    )
     assert meta.padded_num_blocks is None
     assert not meta.attention_mask_stacks
     assert meta.page_index_tables_cpu is None
@@ -792,14 +795,14 @@ def test_encoder_build_survives_a_body_bucket_past_max_model_len(default_vllm_co
     blocks against a 2-block ladder and the engine died at init.
     """
     meta = _profile_metadata(
-        EncoderOnlyAttentionSpec, max_model_len=256, prompt_len=512, num_seqs=1
+        AttentionType.ENCODER_ONLY, max_model_len=256, prompt_len=512, num_seqs=1
     )
     assert meta.padded_num_blocks is None
 
     # Same input on the paged builder still raises: the guard is what makes the
     # encoder case work, not a widened ladder.
     with pytest.raises(AssertionError, match="exceeds the largest recorded bucket"):
-        _profile_metadata(AttentionSpec, max_model_len=256, prompt_len=512, num_seqs=1)
+        _profile_metadata(AttentionType.DECODER, max_model_len=256, prompt_len=512, num_seqs=1)
 
 
 @pytest.mark.parametrize(

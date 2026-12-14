@@ -104,11 +104,10 @@ mid-request.
 
 ## Default batch size
 
-An unset `--max-num-seqs` comes from vLLM's own table of memory tiers per usage context,
-on a Spyre card's 96 GiB rather than the host's RAM, capped at 32. That gives 32 for `LLM`
-and `vllm serve` alike. `--performance-mode throughput` doubles it, and any other entry point
-gets vLLM's own default of 128. A pooling model instead defaults to the sequences at
-`--max-model-len` that its body holds, at least 4.
+An unset `--max-num-seqs` is vLLM's own default capped at 32, which gives 32 for every entry
+point (`LLM`, `vllm serve`, `LLMEngine.from_engine_args`). `--performance-mode throughput`
+does not double it. A pooling model instead defaults to the sequences at `--max-model-len`
+that its body holds, at least 4.
 
 The cap keeps decode on the shared-slot kernels described below, which run every batch of up
 to 32 sequences (64 for most layer groups) in one kernel. Larger batches run per-bucket

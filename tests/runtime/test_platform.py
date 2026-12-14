@@ -979,16 +979,17 @@ def test_engine_args_budget_reaches_the_scheduler(monkeypatch, flag, budget, siz
     [
         ("LLM_CLASS", "balanced", None, 32),
         ("OPENAI_API_SERVER", "balanced", None, 32),
-        ("LLM_CLASS", "throughput", None, 64),
-        # A context the table has no entry for gets upstream's SchedulerConfig default.
-        ("ENGINE_CONTEXT", "balanced", None, 128),
-        ("LLM_CLASS", "balanced", 8, 8),
+        # Upstream would double the default.
+        ("LLM_CLASS", "throughput", None, 32),
+        # Not in upstream's table, whose SchedulerConfig fallback would give 128.
+        ("ENGINE_CONTEXT", "balanced", None, 32),
+        ("LLM_CLASS", "balanced", 64, 64),
     ],
 )
-def test_engine_args_default_max_num_seqs_follows_upstream(
+def test_engine_args_caps_an_unset_max_num_seqs(
     usage_context, performance_mode, max_num_seqs, want
 ):
-    """An unset --max-num-seqs takes the Spyre table's default the way upstream does."""
+    """An unset --max-num-seqs stays at 32 in every context and mode; a user's value is kept."""
     from vllm.engine.arg_utils import EngineArgs
     from vllm.usage.usage_lib import UsageContext
 

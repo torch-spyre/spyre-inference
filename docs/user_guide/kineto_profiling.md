@@ -344,7 +344,7 @@ costs only `num_layers × 2` mappings whatever the block count.
 
 **Fix:** keep the number of live Spyre allocations bounded: pass an
 explicit, modest `max_num_seqs`, since an unset one defaults to 32 (see
-the configuration guide).
+[Default batch size](configuration.md#default-batch-size)).
 The "consider restarting Linux" text in the error message is
 misleading — pod restart does not help. This is a configuration issue,
 not an IOMMU-state issue.

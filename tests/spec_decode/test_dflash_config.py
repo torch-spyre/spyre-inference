@@ -91,7 +91,7 @@ def config():
     )
     return NS(
         speculative_config=NS(
-            use_dflash=lambda: True,
+            method="dflash",
             # The draft's positions are the target's: it sets no length limit.
             speculator_config=NS(max_model_len=None),
             max_model_len=None,

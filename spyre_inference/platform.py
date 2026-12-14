@@ -278,10 +278,14 @@ class TorchSpyrePlatform(CpuPlatform):
     # `check_max_model_len` runs only in vLLM's model-derived branch.
     _DEFAULT_DERIVED_MAX_MODEL_LEN = 2048
 
-    # Applied only when the user didn't pass `--max-num-seqs`; vLLM's own
-    # LLM_CLASS default is 256, which is heavy for CI/fixtures. Enforced by
-    # `pre_register_and_update`.
-    _DEFAULT_MAX_NUM_SEQS = 4
+    # Cap on an unset max_num_seqs, applied after upstream's default and its throughput-mode
+    # doubling. Past 32, a wide KV row's decode leaves the shared-slot kernels for far slower
+    # per-bucket ones.
+    _MAX_DEFAULT_MAX_NUM_SEQS = 32
+
+    # Floor of a pooling model's default max_num_seqs, so a long model keeps batching short
+    # documents.
+    _MIN_POOLING_MAX_NUM_SEQS = 4
 
     # A `--max-num-batched-tokens` the user passes (recorded by `pre_register_and_update`) wins.
     _DEFAULT_PREFILL_BUCKET = 512
@@ -327,16 +331,23 @@ class TorchSpyrePlatform(CpuPlatform):
             user_supplied = self.max_num_seqs is not None
             cls._user_max_num_batched_tokens = self.max_num_batched_tokens
             original(self, usage_context, model_config, parallel_config)
-            if not user_supplied and self.max_num_seqs is not None:
-                default = cls._DEFAULT_MAX_NUM_SEQS
-                if getattr(model_config, "runner_type", None) == "pooling":
-                    from spyre_inference.v1.worker.spyre_shape_bucketer import (
-                        pooling_default_max_num_seqs,
-                    )
+            if user_supplied or self.max_num_seqs is None:
+                return
+            cap = cls._MAX_DEFAULT_MAX_NUM_SEQS
+            if getattr(model_config, "runner_type", None) == "pooling":
+                from spyre_inference.v1.worker.spyre_shape_bucketer import (
+                    pooling_default_max_num_seqs,
+                )
 
-                    # Only widen: a long model keeps batching short documents.
-                    default = max(default, pooling_default_max_num_seqs(model_config.max_model_len))
-                self.max_num_seqs = min(self.max_num_seqs, default)
+                # Only widen: a long model keeps batching short documents.
+                cap = min(
+                    cap,
+                    max(
+                        cls._MIN_POOLING_MAX_NUM_SEQS,
+                        pooling_default_max_num_seqs(model_config.max_model_len),
+                    ),
+                )
+            self.max_num_seqs = min(self.max_num_seqs, cap)
 
         _spyre_patched._spyre_patched = True
         EngineArgs._set_default_max_num_seqs_and_batched_tokens_args = _spyre_patched  # ty: ignore[invalid-assignment]
@@ -621,11 +632,11 @@ class TorchSpyrePlatform(CpuPlatform):
         # Encoder (pooling) layers have no KV cache and run bidirectional SDPA;
         # decoders use the paged backend. vLLM passes attn_type via the selector
         # config, so the choice lives here rather than as a branch in the impl.
-        from vllm.v1.attention.backend import AttentionType
+        from spyre_inference.v1.attention.backends.spyre_attn import ENCODER_ATTN_TYPES
 
         attn_selector_config = kwargs.get("attn_selector_config") or (args[0] if args else None)
         attn_type = getattr(attn_selector_config, "attn_type", None)
-        if attn_type in (AttentionType.ENCODER, AttentionType.ENCODER_ONLY):
+        if attn_type in ENCODER_ATTN_TYPES:
             # Specific Spyre attention for encoder models.
             backend_path = (
                 "spyre_inference.v1.attention.backends.spyre_encoder_attn."
@@ -847,7 +858,7 @@ class TorchSpyrePlatform(CpuPlatform):
         unsupported = {
             "speculative decoding other than DFlash/XPress": (
                 vllm_config.speculative_config is not None
-                and not vllm_config.speculative_config.use_dflash()
+                and vllm_config.speculative_config.method != "dflash"
             ),
             # compute_logits_local bypasses the wrapper's H2D copy of the sampled rows.
             "batch-sharded sampling": bool(parallel_config.enable_batch_sharded_sampling),

@@ -210,10 +210,11 @@ def build_metadata(
     The builder comes back so callers can ask it what a shape should have been
     rather than restating its formulas.
     """
+    from types import SimpleNamespace
     from unittest.mock import Mock
 
     from vllm.config import get_current_vllm_config
-    from vllm.v1.attention.backend import CommonAttentionMetadata
+    from vllm.v1.attention.backend import AttentionType, CommonAttentionMetadata
     from vllm.v1.kv_cache_interface import AttentionSpec, FullAttentionSpec
 
     from spyre_inference.v1.attention.backends.spyre_attn import SpyreAttentionMetadataBuilder
@@ -221,6 +222,10 @@ def build_metadata(
     vllm_config = get_current_vllm_config()
     vllm_config.model_config.get_num_attention_heads = Mock(return_value=num_query_heads)
     vllm_config.model_config.get_num_kv_heads = Mock(return_value=num_kv_heads)
+    # The builder reads the window and attention type from the layer, not the spec.
+    vllm_config.compilation_config.static_forward_context["layers.0.self_attn"] = SimpleNamespace(
+        sliding_window=sliding_window, attn_type=AttentionType.DECODER, impl=None, query_quant=None
+    )
 
     spec_cls = FullAttentionSpec if sliding_window is not None else AttentionSpec
     spec_kwargs = {"sliding_window": sliding_window} if sliding_window is not None else {}

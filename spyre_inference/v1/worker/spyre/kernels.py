@@ -320,6 +320,18 @@ def _module(name: str) -> Any:
     return importlib.import_module(f"{_WORKER}.{name.rpartition('.')[0]}")
 
 
+def _module_or_none(name: str) -> Any:
+    """The module holding ``name``, or None if vLLM no longer has it (bind_or_raise names
+    its kernels). A missing import inside the module still raises."""
+    path = f"{_WORKER}.{name.rpartition('.')[0]}"
+    try:
+        return importlib.import_module(path)
+    except ModuleNotFoundError as e:
+        if e.name is None or not (path == e.name or path.startswith(f"{e.name}.")):
+            raise
+        return None
+
+
 def kernel_params(kernel: object) -> list[str]:
     """The kernel's argument names, as the Triton launcher binds them."""
     fn = getattr(kernel, "fn", kernel)  # a JITFunction wraps the Python function
@@ -401,8 +413,11 @@ def launch_sites() -> frozenset[str]:
 # name -> (the module holding it, the upstream kernel, the stand-in registered over it).
 _bound: dict[str, tuple[Any, Any, Any]] = {}
 _top_k_top_p_originals: dict[str, Callable[..., Any]] = {}
+_SUFFIX_KERNELS = tuple(
+    name for name in HOST_KERNELS if name.startswith("gpu.spec_decode.suffix.speculator.")
+)
 # The suffix speculator's own HAS_TRITON before bind() set it, for unbind().
-_suffix_has_triton: list[bool] = []
+_suffix_has_triton: bool | None = None
 
 
 def original(name: str) -> Any:
@@ -413,6 +428,7 @@ def original(name: str) -> Any:
 
 def bind(force_host: bool = False) -> set[str]:
     """Returns the names bound; ``force_host`` binds host ops under =triton too (parity)."""
+    global _suffix_has_triton
     bound = set()
     for site in _TOP_K_TOP_P_SITES:
         module = _module(f"{site}.x")
@@ -424,9 +440,9 @@ def bind(force_host: bool = False) -> set[str]:
 
     stand_ins: dict[str, Any] = {}
     for name, op_name in HOST_KERNELS.items():
-        module, attr = _module(name), name.rpartition(".")[2]
-        if name in _bound or not hasattr(module, attr):  # gone upstream: bind_or_raise names it
-            continue
+        module, attr = _module_or_none(name), name.rpartition(".")[2]
+        if name in _bound or module is None or not hasattr(module, attr):
+            continue  # gone upstream: bind_or_raise names it
         stand_ins[name] = HostKernel(
             name,
             getattr(_host_namespace(), op_name),
@@ -434,8 +450,8 @@ def bind(force_host: bool = False) -> set[str]:
             op_params(op_name),
         )
     for name, feature in UNSUPPORTED_KERNELS.items():
-        module, attr = _module(name), name.rpartition(".")[2]
-        if name in _bound or not hasattr(module, attr):
+        module, attr = _module_or_none(name), name.rpartition(".")[2]
+        if name in _bound or module is None or not hasattr(module, attr):
             continue
         stand_ins[name] = UnsupportedKernel(name, feature)
     if stand_ins:
@@ -450,12 +466,13 @@ def bind(force_host: bool = False) -> set[str]:
 
     if not hasattr(triton, "next_power_of_2"):
         triton.next_power_of_2 = _next_power_of_2
-    # The suffix speculator refuses to build without Triton; its kernels are bound above.
-    import vllm.v1.worker.gpu.spec_decode.suffix.speculator as suffix_speculator
-
-    if not _suffix_has_triton:
-        _suffix_has_triton.append(suffix_speculator.HAS_TRITON)
-    suffix_speculator.HAS_TRITON = True
+    # The suffix speculator refuses to build without Triton: let it build once all of its
+    # kernels are bound, and only then (bind_or_raise names any that are not).
+    if all(name in _bound for name in _SUFFIX_KERNELS):
+        suffix_speculator = _module(_SUFFIX_KERNELS[0])
+        if _suffix_has_triton is None:
+            _suffix_has_triton = suffix_speculator.HAS_TRITON
+        suffix_speculator.HAS_TRITON = True
     return bound
 
 
@@ -479,6 +496,7 @@ def _next_power_of_2(n: int) -> int:
 
 def unbind() -> None:
     """Restore upstream's kernels (tests only)."""
+    global _suffix_has_triton
     for site, kernel in _top_k_top_p_originals.items():
         _module(f"{site}.x").apply_top_k_top_p = kernel
     _top_k_top_p_originals.clear()
@@ -488,10 +506,9 @@ def unbind() -> None:
 
     if getattr(triton, "next_power_of_2", None) is _next_power_of_2:
         del triton.next_power_of_2
-    if _suffix_has_triton:
-        import vllm.v1.worker.gpu.spec_decode.suffix.speculator as suffix_speculator
-
-        suffix_speculator.HAS_TRITON = _suffix_has_triton.pop()
+    if _suffix_has_triton is not None:
+        _module(_SUFFIX_KERNELS[0]).HAS_TRITON = _suffix_has_triton
+        _suffix_has_triton = None
 
 
 def check_launch_sites() -> None:

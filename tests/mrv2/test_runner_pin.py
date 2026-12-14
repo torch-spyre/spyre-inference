@@ -131,6 +131,15 @@ def test_hybrid_kv_cache_manager_setting_survives_config_init(
             id="spec-decode-ngram",
         ),
         pytest.param(
+            "adaptive draft verification",
+            lambda c: setattr(
+                c,
+                "speculative_config",
+                SimpleNamespace(use_dflash=lambda: True, enable_adaptive_verification=True),
+            ),
+            id="adaptive-verification",
+        ),
+        pytest.param(
             "batch-sharded sampling",
             lambda c: setattr(c.parallel_config, "enable_batch_sharded_sampling", True),
             id="batch-sharded-sampling",

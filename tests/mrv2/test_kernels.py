@@ -78,6 +78,36 @@ def test_bind_or_raise_names_a_kernel_missing_upstream(monkeypatch: pytest.Monke
         kernels.unbind()
 
 
+def test_bind_or_raise_names_the_kernels_of_a_module_missing_upstream(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(kernels, "use_triton", lambda: False)
+    moved = "gpu.spec_decode._moved_module._some_kernel"
+    monkeypatch.setitem(kernels.HOST_KERNELS, moved, "mrv2_post_update")
+    try:
+        with pytest.raises(RuntimeError, match=re.escape(moved)):
+            kernels.bind_or_raise()
+    finally:
+        kernels.unbind()
+
+
+def test_suffix_speculator_keeps_has_triton_while_a_suffix_kernel_is_unbound(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vllm.v1.worker.gpu.spec_decode.suffix import speculator
+
+    monkeypatch.setattr(kernels, "use_triton", lambda: False)
+    monkeypatch.delattr(speculator, "_suffix_finalize_kernel")
+    suffix_has_triton = speculator.HAS_TRITON
+    try:
+        with pytest.raises(RuntimeError, match="_suffix_finalize_kernel"):
+            kernels.bind_or_raise()
+        assert speculator.HAS_TRITON is suffix_has_triton
+    finally:
+        kernels.unbind()
+    assert speculator.HAS_TRITON is suffix_has_triton
+
+
 def test_bind_then_unbind_restores_upstream() -> None:
     from vllm.v1.worker.gpu import input_batch
 

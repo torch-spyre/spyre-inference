@@ -8,8 +8,8 @@
 # latencies comparable: every request generates exactly 2048 tokens. The
 # records carry no output_tokens, so -1 would fail rather than default.
 #
-# No registry entry fetches SPYRE_RAG_DATASET yet: run with FETCH_BENCH_DATA=0
-# and the variable pointing at the file.
+# SPYRE_RAG_DATASET resolves from the cache like the other traces;
+# FETCH_BENCH_DATA=0 with the variable set by hand bypasses the fetch.
 
 defaults:
   server_health_timeout: 3600

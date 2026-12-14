@@ -528,6 +528,7 @@ def test_kernel_blocks_are_cache_block_size(monkeypatch):
                 AttentionSpec(
                     block_size=block_size, num_kv_heads=2, head_size=512, dtype=torch.float16
                 ),
+                "layers.0.self_attn",
             )
             assert select_common_block_size(block_size, [backend], [spec]) == 128
             assert spec.page_size_bytes % spec.get_block_stride_alignment() == 0

@@ -171,9 +171,10 @@ def _taps(tiles: int) -> list[torch.Tensor]:
     return [torch.randn(tiles, SIDE * SIDE, HIDDEN) for _ in range(2)]
 
 
-@pytest.mark.parametrize("tiles", [1, 2, 4, 8])
+@pytest.mark.parametrize("tiles", [1, 2, 3, 4, 5, 8])
 def test_vision_project_chunks_match_one_call(tiles):
-    """Tiles are independent, so projecting them in chunks equals projecting them at once."""
+    """Tiles are independent, so projecting them in chunks equals projecting them at once,
+    including a tile count the chunk size does not divide (a final short chunk)."""
     from spyre_inference.models.granite4_vision import (
         SpyreGranite4VisionForConditionalGeneration as Spyre,
     )
@@ -201,12 +202,218 @@ def test_vision_project_compiles_projector_at_chunk_sizes_only():
 
     model = _chunking_model(2)
     model._spyre_project = torch.compile(
-        model._project, backend=backend, fullgraph=True, dynamic=False
+        lambda proj, tap, down: Spyre._project(model, proj, tap, down),
+        backend=backend,
+        fullgraph=True,
+        dynamic=False,
     )
     with torch.no_grad():
         for tiles in (1, 2, 4, 8):
             Spyre.vision_project(model, None, _taps(tiles))
     assert len(graphs) == 2
+
+
+def _recording_model(chunk_tiles: int = 2) -> tuple[SimpleNamespace, list, list]:
+    """The model ``vision_project`` reads, with a projector that returns each tile's first
+    patch row (``[tiles, 2]``) and records its tap, and a gather that records its arguments.
+    The output then shows which tiles reached which call, with no Q-Former in the way."""
+    from functools import partial
+
+    from spyre_inference.models.granite4_vision import (
+        SpyreGranite4VisionForConditionalGeneration as Spyre,
+    )
+
+    projected: list[torch.Tensor] = []
+    taken: list[tuple[tuple[torch.Tensor, ...], torch.Tensor]] = []
+
+    def project(proj, tap, down):
+        projected.append(tap)
+        return tap[:, 0, :2]
+
+    def take(taps, index):
+        taken.append((taps, index))
+        return Spyre._take_tiles(taps, index)
+
+    model = SimpleNamespace(
+        layerwise_projectors=[object()],
+        spatial_projectors=[object() for _ in range(4)],
+        _down_mean=torch.zeros(1),
+        _PROJECT_CHUNK_TILES=chunk_tiles,
+        _chunk_indices={},
+        _project=project,
+        _take_tiles=take,
+        **{f"_down_offset{k}": torch.zeros(1) for k in range(4)},
+    )
+    model._tile_index = partial(Spyre._tile_index, model)
+    return model, projected, taken
+
+
+def _recorded_output(taps: list[torch.Tensor]) -> torch.Tensor:
+    """What ``_recording_model`` yields for ``taps``: the deepstack level, then the four spatial
+    levels, which all read the second tap, each packed on the last dimension."""
+    return torch.cat([taps[0][:, 0, :2]] + [taps[1][:, 0, :2]] * 4, dim=-1)
+
+
+@pytest.mark.parametrize("tiles", [3, 4, 5, 8])
+def test_vision_project_keeps_tile_order_across_chunks(tiles):
+    """Every tile comes back once, in its original place, whatever the chunk boundaries."""
+    from spyre_inference.models.granite4_vision import (
+        SpyreGranite4VisionForConditionalGeneration as Spyre,
+    )
+
+    model, _, _ = _recording_model()
+    taps = _taps(tiles)
+    got = Spyre.vision_project(model, None, taps)
+    torch.testing.assert_close(got, _recorded_output(taps), atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("tiles", [4, 5, 8])
+def test_vision_project_feeds_the_projector_whole_chunks_at_offset_zero(tiles):
+    """A compiled input's storage offset is a Dynamo guard, so a slice of the tap at a varying
+    offset would recompile ``_project`` per chunk. Each chunk must be a fresh tensor of at most
+    ``_PROJECT_CHUNK_TILES`` tiles, at offset 0."""
+    from spyre_inference.models.granite4_vision import (
+        SpyreGranite4VisionForConditionalGeneration as Spyre,
+    )
+
+    model, projected, _ = _recording_model()
+    Spyre.vision_project(model, None, _taps(tiles))
+
+    per_chunk = 5  # one deepstack projector and four spatial ones
+    assert len(projected) % per_chunk == 0
+    assert all(t.storage_offset() == 0 for t in projected)
+    assert all(t.shape[0] <= 2 for t in projected)
+    # The deepstack call opens each chunk; its sizes cover the tiles, the last one short.
+    sizes = [t.shape[0] for t in projected[::per_chunk]]
+    assert sum(sizes) == tiles
+    assert sizes == [2] * (tiles // 2) + [1] * (tiles % 2)
+
+
+@pytest.mark.parametrize("tiles", [1, 2])
+def test_vision_project_skips_the_gather_when_one_chunk_covers_the_bucket(tiles):
+    """A bucket of at most ``_PROJECT_CHUNK_TILES`` tiles is one chunk: the taps go to
+    ``_project`` as they are, with no gather and no index built."""
+    from spyre_inference.models.granite4_vision import (
+        SpyreGranite4VisionForConditionalGeneration as Spyre,
+    )
+
+    model, projected, taken = _recording_model()
+    taps = _taps(tiles)
+    Spyre.vision_project(model, None, taps)
+
+    assert taken == []
+    assert model._chunk_indices == {}
+    assert projected[0] is taps[0]
+    assert all(t is taps[1] for t in projected[1:])
+
+
+def test_vision_project_gathers_every_tap_once_per_chunk():
+    """One gather per chunk takes that chunk's tiles from all the taps together."""
+    from spyre_inference.models.granite4_vision import (
+        SpyreGranite4VisionForConditionalGeneration as Spyre,
+    )
+
+    model, _, taken = _recording_model()
+    taps = _taps(5)
+    Spyre.vision_project(model, None, taps)
+
+    assert [index.tolist() for _, index in taken] == [[0, 1], [2, 3], [4]]
+    for gathered, _ in taken:
+        assert len(gathered) == len(taps)
+        assert all(g is t for g, t in zip(gathered, taps, strict=True))
+
+
+def test_vision_project_reuses_chunk_indices_across_buckets():
+    """The 4- and 8-tile buckets share their leading chunks, so the index tensors are built
+    once and the same objects are handed to the gather."""
+    from spyre_inference.models.granite4_vision import (
+        SpyreGranite4VisionForConditionalGeneration as Spyre,
+    )
+
+    model, _, taken = _recording_model()
+    Spyre.vision_project(model, None, _taps(4))
+    Spyre.vision_project(model, None, _taps(8))
+
+    assert [index.tolist() for _, index in taken] == [
+        [0, 1],
+        [2, 3],
+        [0, 1],
+        [2, 3],
+        [4, 5],
+        [6, 7],
+    ]
+    assert taken[2][1] is taken[0][1]
+    assert taken[3][1] is taken[1][1]
+    assert len(model._chunk_indices) == 4
+
+
+def test_vision_project_moves_no_output_between_devices(monkeypatch):
+    """The chunks are joined where they are, so the caller's single copy to the host is the only
+    one. The only tensors ``vision_project`` hands to ``convert`` are the integer indices."""
+    from spyre_inference.models import granite4_vision as ours
+    from spyre_inference.models.granite4_vision import (
+        SpyreGranite4VisionForConditionalGeneration as Spyre,
+    )
+
+    real = ours.convert
+    converted: list[torch.Tensor] = []
+
+    def spy(tensor, *args, **kwargs):
+        converted.append(tensor)
+        return real(tensor, *args, **kwargs)
+
+    monkeypatch.setattr(ours, "convert", spy)
+    model, _, _ = _recording_model()
+    Spyre.vision_project(model, None, _taps(8))
+
+    assert converted
+    assert not any(t.is_floating_point() for t in converted)
+
+
+def test_take_tiles_selects_the_same_tiles_of_every_tap():
+    from spyre_inference.models.granite4_vision import (
+        SpyreGranite4VisionForConditionalGeneration as Spyre,
+    )
+
+    taps = tuple(_taps(6))
+    index = torch.tensor([4, 1])
+    got = Spyre._take_tiles(taps, index)
+
+    assert len(got) == len(taps)
+    for tap, taken in zip(taps, got, strict=True):
+        torch.testing.assert_close(taken, tap[[4, 1]], atol=0, rtol=0)
+
+
+def test_tile_index_is_cached_per_chunk():
+    from spyre_inference.models.granite4_vision import (
+        SpyreGranite4VisionForConditionalGeneration as Spyre,
+    )
+
+    model = SimpleNamespace(_chunk_indices={})
+    device = torch.device("cpu")
+    first = Spyre._tile_index(model, 2, 3, device)
+
+    assert first.tolist() == [2, 3, 4]
+    assert first.dtype == torch.int64
+    assert Spyre._tile_index(model, 2, 3, device) is first
+    assert Spyre._tile_index(model, 2, 2, device) is not first
+    assert len(model._chunk_indices) == 2
+
+
+def test_tile_index_is_int32_on_spyre(monkeypatch):
+    """Spyre has no int64, so the index is built as int32 there."""
+    from spyre_inference.models import granite4_vision as ours
+    from spyre_inference.models.granite4_vision import (
+        SpyreGranite4VisionForConditionalGeneration as Spyre,
+    )
+
+    monkeypatch.setattr(ours, "convert", lambda tensor, **kwargs: tensor)
+    index = Spyre._tile_index(
+        SimpleNamespace(_chunk_indices={}), 2, 2, SimpleNamespace(type="spyre")
+    )
+
+    assert index.dtype == torch.int32
+    assert index.tolist() == [2, 3]
 
 
 def test_init_fails_clearly_without_spatial_sampling():
@@ -273,7 +480,9 @@ def test_vision_project_pairs_each_projector_with_its_tap_and_down():
         layerwise_projectors=[object() for _ in range(layerwise)],
         spatial_projectors=[object() for _ in range(spatial)],
         _down_mean=torch.zeros(1),
+        _PROJECT_CHUNK_TILES=2,
         _project=project,
+        _take_tiles=Spyre._take_tiles,
         **{f"_down_offset{k}": torch.full((1,), float(k)) for k in range(spatial)},
     )
     taps = [torch.full((1,), float(i)) for i in range(layerwise + 1)]

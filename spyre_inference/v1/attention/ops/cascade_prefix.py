@@ -82,11 +82,7 @@ def cascade_prefix_kernel(
     # KV-major with the batch folded into the matmul's M axis, contiguous so the trip reads
     # one tile: the batch must not be a bmm batch axis of its own (see the module docstring).
     query_rows = num_seqs * num_queries_per_kv
-    q = (
-        rows.permute(1, 0, 2, 3)
-        .reshape(1, num_kv_heads, query_rows, head_size)
-        .contiguous()
-    )
+    q = rows.permute(1, 0, 2, 3).reshape(1, num_kv_heads, query_rows, head_size).contiguous()
 
     def chunk_body(carry, tiles):
         page_ids, mask_rows, k_pages, v_pages, q = tiles
@@ -141,7 +137,6 @@ def cascade_prefix_kernel(
         t.reshape(num_kv_heads, num_seqs, num_queries_per_kv, -1).permute(1, 0, 2, 3)
         for t in (merged_max, merged_sum, merged_out)
     )
-
 
 
 def merge_cascade_states(

@@ -185,9 +185,7 @@ def _detect(metadata_builder_batch):
         SpyreAttentionMetadataBuilder,
     )
 
-    return SpyreAttentionMetadataBuilder._common_prefix_blocks(
-        None, num_seqs, block_table
-    )
+    return SpyreAttentionMetadataBuilder._common_prefix_blocks(None, num_seqs, block_table)
 
 
 # --- detection ----------------------------------------------------------------
@@ -445,9 +443,7 @@ def test_the_merge_is_symmetric_in_its_two_states(cascade_config):
     shape = (4, KV_HEADS, 2)
     a = (torch.randn(*shape, 1) * 4, torch.rand(*shape, 1) + 0.5, torch.randn(*shape, HEAD))
     b = (torch.randn(*shape, 1) * 4, torch.rand(*shape, 1) + 0.5, torch.randn(*shape, HEAD))
-    common = dict(
-        num_seqs=4, num_kv_heads=KV_HEADS, num_queries_per_kv=2, head_size=HEAD
-    )
+    common = dict(num_seqs=4, num_kv_heads=KV_HEADS, num_queries_per_kv=2, head_size=HEAD)
     torch.testing.assert_close(
         merge_cascade_states(prefix_state=a, suffix_state=b, **common),
         merge_cascade_states(prefix_state=b, suffix_state=a, **common),
@@ -487,8 +483,7 @@ def test_the_merge_writes_its_rows_from_row_zero(cascade_config):
     out = torch.full((5, KV_HEADS * 2, HEAD), float("nan"))
     expected = merge_cascade_states(prefix_state=a, suffix_state=b, **common) * 0.5
     assert (
-        merge_cascade_states(prefix_state=a, suffix_state=b, v_scale=0.5, out=out, **common)
-        is out
+        merge_cascade_states(prefix_state=a, suffix_state=b, v_scale=0.5, out=out, **common) is out
     )
     torch.testing.assert_close(out[:2], expected)
     assert out[2:].isnan().all()

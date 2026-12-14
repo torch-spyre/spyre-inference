@@ -261,11 +261,10 @@ class _SpyreTransformersMixin:
         inner = self.model.model if hasattr(self.model, "model") else self.model
         backbone = cast(nn.Module, getattr(inner, "language_model", inner))
         cfg = getattr(backbone, "config", self.model.config)
-        if _partial_rotary_factor(cfg) < 1:
+        if (factor := _partial_rotary_factor(cfg)) < 1:
             raise ValueError(
-                f"Partial rotary embeddings (partial_rotary_factor="
-                f"{_partial_rotary_factor(cfg)}) are not supported by Spyre's Transformers "
-                "backend."
+                f"Partial rotary embeddings (partial_rotary_factor={factor}) are not "
+                "supported by Spyre's Transformers backend."
             )
 
         # head_dim is already stick-aligned (the platform pads it, and the weight pass

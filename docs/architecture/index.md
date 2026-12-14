@@ -757,7 +757,7 @@ Every architecture vLLM resolves to its Transformers backend, by default (Llama,
 Phi-3 and the others vLLM lists so) or with `model_impl="transformers"`, is registered to
 `SpyreTransformersForCausalLM`, or `SpyreTransformersEmbeddingModel` for the embedding
 architectures (`spyre_inference/transformers_backend.py`); the MoE variants are unsupported.
-Partial rotary embeddings (`partial_rotary_factor < 1`) are refused at load. vLLM's
+Partial rotary embeddings (`partial_rotary_factor < 1`, e.g. Phi-2 and Phi-4-mini) are refused at load. vLLM's
 stock Transformers backend still handles model creation, weight loading, attention
 routing, the KV cache, and scheduling, and its fusers replace HF's linear/norm/GLU
 modules with vLLM layers — which the OOT registrations above then pick up automatically.

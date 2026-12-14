@@ -374,7 +374,7 @@ void mrv2_compute_local_logits_stats(
       }
       // Greedy rows skip sampling-param processing, so their logits stay fp16.
       if (const uint16_t* t16 = target.f16(); t16 && temp == 0.0f) {
-        const int64_t v = mrv2_vx::first_nan_or_max_f16(t16 + row, begin, end);
+        const int64_t v = first_nan_or_max_f16(t16 + row, begin, end);
         t_argmax.set(i * target_local_argmax_stride + blk, v);
         t_max[i * target_local_max_stride + blk] = target[row + v];
         continue;
@@ -776,7 +776,7 @@ void mrv2_prepare_dflash_inputs(
 // costs more to wake than the early-exit scan of a few thousand tokens.
 constexpr int64_t kSuffixParallelTokens = 1 << 16;
 
-const int32_t* int32_rows(const torch::Tensor& t, const char* name) {
+int32_t* int32_rows(const torch::Tensor& t, const char* name) {
   TORCH_CHECK(t.scalar_type() == at::kInt, name, " must be int32, got ", t.scalar_type());
   return ptr<int32_t>(t);
 }
@@ -824,13 +824,24 @@ void mrv2_suffix_local_scan(std::vector<int64_t> grid, const torch::Tensor& toke
   }
 }
 
+// suffix_corpus_draft's per-candidate buffers for C = 2 * SLOTS candidates and K draft
+// slots, allocated once per launch rather than once per request.
+struct SuffixDraftScratch {
+  SuffixDraftScratch(int64_t C, int64_t K)
+      : vals(C), cpos(C), c_len(C), cont(C * K), ok(C), alive(C), has(C), best_chain(K),
+        chain(K) {}
+  std::vector<int64_t> vals, cpos, c_len, cont;
+  std::vector<char> ok, alive, has;
+  std::vector<int64_t> best_chain, chain;
+};
+
 // _corpus_draft: candidates from the request's 4- and 2-token buckets, verified and
 // extended against the corpus, then a frequency vote per candidate match length.
 // Returns the match length; fills chain[0, K) and n_emit.
 int64_t suffix_corpus_draft(const int32_t* row, int64_t seq_len, const int64_t* table,
                             const int32_t* corpus, int64_t corpus_len, int64_t HASH_MUL,
                             int64_t NUM_BUCKETS, int64_t SLOTS, int64_t MAX_DEPTH, int64_t K,
-                            int64_t* chain_out, int64_t& n_out) {
+                            SuffixDraftScratch& s, int64_t* chain_out, int64_t& n_out) {
   const int64_t C = 2 * SLOTS;
   int64_t hv = 0, bucket2 = 0;
   for (int64_t d = 0; d < 4; ++d) {
@@ -840,8 +851,9 @@ int64_t suffix_corpus_draft(const int32_t* row, int64_t seq_len, const int64_t* 
   }
   const int64_t bucket4 = suffix_bucket(hv, NUM_BUCKETS);
 
-  std::vector<int64_t> vals(C), cpos(C), c_len(C), cont(C * K, -1);
-  std::vector<char> ok(C), alive(C), has(C);
+  auto &vals = s.vals, &cpos = s.cpos, &c_len = s.c_len, &cont = s.cont;
+  auto &ok = s.ok, &alive = s.alive, &has = s.has;
+  std::fill(cont.begin(), cont.end(), -1);
   for (int64_t c = 0; c < C; ++c) {
     const bool is4 = c < SLOTS;
     const int64_t slot =
@@ -878,7 +890,8 @@ int64_t suffix_corpus_draft(const int32_t* row, int64_t seq_len, const int64_t* 
   // A chain's score is (sum of its vote counts) / (candidates at the start), compared
   // as integer fractions so ties are exact.
   int64_t best_num = -1, best_den = 1, best_len = 0, best_n = 0;
-  std::vector<int64_t> best_chain(K, 0), chain(K);
+  auto &best_chain = s.best_chain, &chain = s.chain;
+  std::fill(best_chain.begin(), best_chain.end(), 0);
   for (int64_t i = 0; i < C; ++i) {
     if (!ok[i]) continue;
     bool first = true;  // candidates sharing a match length draft identical chains
@@ -922,7 +935,7 @@ int64_t suffix_corpus_draft(const int32_t* row, int64_t seq_len, const int64_t* 
       best_den = den;
       best_len = L;
       best_n = n_emit;
-      best_chain = chain;
+      std::copy(chain.begin(), chain.end(), best_chain.begin());
     }
   }
   std::copy(best_chain.begin(), best_chain.end(), chain_out);
@@ -955,6 +968,7 @@ void mrv2_suffix_finalize(
       last_sampled(last_sampled_ptr), drafts(drafts_ptr), num_valid(num_valid_ptr);
   std::vector<int64_t> draft(K), g_chain(K);
   std::vector<char> draft_ok(K);
+  SuffixDraftScratch draft_scratch(HAS_CORPUS ? 2 * SLOTS : 0, HAS_CORPUS ? K : 0);
   for (int64_t b = 0; b < grid[0]; ++b) {
     const int64_t req = idx[b];
     const int64_t seq_len = total_len[req];
@@ -972,7 +986,7 @@ void mrv2_suffix_finalize(
       int64_t g_n = 0;
       const int64_t g_len =
           suffix_corpus_draft(row, seq_len, table, corpus, corpus_len, HASH_MUL, NUM_BUCKETS,
-                              SLOTS, MAX_DEPTH, K, g_chain.data(), g_n);
+                              SLOTS, MAX_DEPTH, K, draft_scratch, g_chain.data(), g_n);
       // The longer match wins; ties go to the request's own history.
       if (g_len > l_len) {
         for (int64_t k = 0; k < K; ++k) {
@@ -1004,7 +1018,7 @@ void mrv2_suffix_ingest(std::vector<int64_t> grid, const torch::Tensor& token_id
                         int64_t SLOTS, int64_t BLOCK) {
   if (num_docs <= 0) return;
   const int32_t* tokens = int32_rows(token_ids_ptr, "token_ids");
-  int32_t* corpus = const_cast<int32_t*>(int32_rows(corpus_ptr, "corpus"));
+  int32_t* corpus = int32_rows(corpus_ptr, "corpus");
   int64_t* table = ptr<int64_t>(table_ptr);
   const Ints docs(docs_ptr), total_len(total_len_ptr), head_in(head_ptr),
       doc_seq_in(doc_seq_ptr), head_out(head_out_ptr), doc_seq_out(doc_seq_out_ptr);

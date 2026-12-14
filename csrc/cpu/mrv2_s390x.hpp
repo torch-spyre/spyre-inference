@@ -128,12 +128,13 @@ inline int64_t first_nan_or_max_f16(const uint16_t* row, int64_t begin, int64_t 
     m = std::max(m, key1(row[v]));
   }
   const uint16_t bits = m & 0x8000 ? m & 0x7fff : uint16_t(~m);
-  // The max is in [begin, end), so both scans stop inside it.
-  if ((bits & 0x7fff) == 0) {
-    for (v = begin; v < end && (row[v] & 0x7fff) != 0; ++v) {}
-    return v;
-  }
-  for (v = begin; v < end && row[v] != bits; ++v) {}
+  // Locate the first max, 8 lanes at a time; a zero max matches either sign. The max is
+  // in [begin, end), so the scalar tail stops inside it.
+  const uint16_t cmp = (bits & 0x7fff) == 0 ? 0x7fff : 0xffff;
+  const vu16 vcmp = vec_splats(cmp), vbits = vec_splats(uint16_t(bits & cmp));
+  v = begin;
+  while (v + 8 <= end && !vec_any_eq(vec_xl(0, row + v) & vcmp, vbits)) v += 8;
+  while ((row[v] & cmp) != (bits & cmp)) ++v;
   return v;
 }
 

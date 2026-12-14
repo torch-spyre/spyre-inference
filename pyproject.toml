@@ -351,6 +351,9 @@ dout = "dout"
 indicies = "indicies"
 subtile = "subtile"
 arange = "arange"
+# Surname of vLLM contributors mgoin / michaelgoin, credited by open PRs/RFCs.
+# The hook's default dictionary rewrites it to "Going".
+goin = "goin"
 
 [tool.typos.files]
 # SVGs are generated (and full of compressed/escaped text that trips false

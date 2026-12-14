@@ -41,9 +41,10 @@ class SpyreLogitsProcessor(CompileOutermost, LogitsProcessor):
             and not self.logits_as_input
             and self.soft_cap is None
             and self.scale > 0
-            and lm_head.tp_size <= 1
         ):
             promote_tied_lm_head(lm_head)
+            if lm_head.tp_size > 1:
+                return self._tp_greedy_ids(lm_head, hidden_states, embedding_bias)
             logits = LogitsProcessor._apply_head(self, lm_head, hidden_states, embedding_bias)
             return convert(self._greedy_argmax(logits), device="cpu")
         return super().forward(lm_head, hidden_states, embedding_bias, skip_gather)
@@ -51,6 +52,32 @@ class SpyreLogitsProcessor(CompileOutermost, LogitsProcessor):
     @maybe_compile
     def _greedy_argmax(self, logits: torch.Tensor) -> torch.Tensor:
         return device_greedy.greedy_token_ids(logits, self.org_vocab_size)
+
+    def _tp_greedy_ids(self, lm_head, hidden_states, embedding_bias) -> torch.Tensor:
+        """Each rank takes the max over its own vocab shard on the card; only ``[B]``
+        values and ids cross ranks, gathered on the host, instead of the full logits."""
+        shard = lm_head.shard_indices
+        start = shard.org_vocab_start_index
+        num_real = shard.org_vocab_end_index - start
+        rows = hidden_states.shape[0]
+
+        def local() -> tuple[torch.Tensor, torch.Tensor]:
+            if num_real <= 0:
+                # All padding: ids past every real one, so -inf ties never pick them.
+                return torch.full((rows,), float("-inf")), torch.zeros(rows, dtype=torch.int64)
+            logits = LogitsProcessor._apply_head(self, lm_head, hidden_states, embedding_bias)
+            values, ids = self._shard_max(logits, num_real)
+            return convert(values, device="cpu"), convert(ids, device="cpu")
+
+        packed = device_greedy.pack_shard(local, start, rows)
+        tp = get_tp_group()
+        gathered = [torch.empty_like(packed) for _ in range(tp.world_size)]
+        dist.all_gather(gathered, packed, group=tp.cpu_group)  # ty: ignore[possibly-missing-attribute]
+        return device_greedy.combine_shards(gathered, rows)
+
+    @maybe_compile
+    def _shard_max(self, logits: torch.Tensor, num_real: int) -> tuple[torch.Tensor, torch.Tensor]:
+        return device_greedy.shard_max(logits, num_real)
 
     def _apply_head(self, lm_head, hidden_states, embedding_bias=None):
         """Project through the lm_head, then D2H the logits on the single-card path.

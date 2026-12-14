@@ -119,7 +119,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # On by default: an all-greedy batch with no penalties, masks, logprobs or
     # structured outputs takes torch.argmax on the card and copies back only the token
     # ids. Warmup checks the device argmax against the host one and keeps the host
-    # sampler if it fails or differs. "0" turns it off. Single card only.
+    # sampler if it fails or differs. "0" turns it off. With tensor parallel each card
+    # takes the max over its vocab shard and only the [B] values and ids are gathered.
     "SPYRE_DEVICE_GREEDY": lambda: os.getenv("SPYRE_DEVICE_GREEDY", "1") == "1",
     # Maximum number of sequences allowed to prefill in the same batch. "1" (default)
     # serialises prefills, so a batch spends the whole token budget on one prompt

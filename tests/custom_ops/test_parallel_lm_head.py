@@ -624,6 +624,66 @@ def test_cpu_all_gather_logits_concatenates_the_vocab_shards_in_rank_order():
     mp.spawn(_cpu_gather_worker, args=(world_size, port, shards), nprocs=world_size)
 
 
+def _tp_greedy_worker(rank: int, world_size: int, port: int, logits: torch.Tensor, vocab: int):
+    from types import SimpleNamespace
+
+    import torch.distributed as dist
+    import vllm.distributed.parallel_state as ps
+    from vllm.distributed.parallel_state import GroupCoordinator
+
+    from spyre_inference.custom_ops.logits_processor import SpyreLogitsProcessor
+    from spyre_inference.v1.sample import device_greedy
+
+    dist.init_process_group(
+        "gloo", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=world_size
+    )
+    ps._TP = GroupCoordinator(
+        group_ranks=[list(range(world_size))],
+        local_rank=rank,
+        torch_distributed_backend="gloo",
+        use_device_communicator=False,
+        group_name="tp",
+    )
+    per_rank = logits.shape[1] // world_size
+    start = rank * per_rank
+    shard = logits[:, start : start + per_rank]
+    lm_head = SimpleNamespace(
+        tp_size=world_size,
+        shard_indices=SimpleNamespace(
+            org_vocab_start_index=start, org_vocab_end_index=min(vocab, start + per_rank)
+        ),
+        quant_method=SimpleNamespace(apply=lambda layer, x, bias=None: shard),
+    )
+    processor = SimpleNamespace(head_dtype=None, _shard_max=device_greedy.shard_max)
+    hidden = torch.zeros(logits.shape[0], 8, dtype=torch.float16)
+
+    ids = SpyreLogitsProcessor._tp_greedy_ids(processor, lm_head, hidden, None)
+
+    assert ids.tolist() == logits[:, :vocab].float().argmax(dim=-1).tolist()
+    dist.destroy_process_group()
+
+
+@pytest.mark.parallel_lm_head
+@pytest.mark.parametrize("world_size", [2, 4])
+def test_tp_greedy_ids_match_the_argmax_over_the_gathered_vocab(world_size: int):
+    """Each rank sends only its shard's max and id; every rank gets the full-vocab argmax."""
+    import socket
+
+    import torch.multiprocessing as mp
+
+    vocab, padded = 1000, 1024
+    torch.manual_seed(0)
+    logits = torch.randn(6, padded, dtype=torch.float16)
+    logits[:, vocab:] = 100  # padding never wins
+    logits[0, 3] = logits[0, padded // 2 + 1] = 50  # tie across ranks: the lower id
+    logits[1, padded // 2 + 5] = float("nan")  # NaN on a later rank wins
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+
+    mp.spawn(_tp_greedy_worker, args=(world_size, port, logits, vocab), nprocs=world_size)
+
+
 @pytest.fixture
 def spyre_or_cpu_device():
     """Use Spyre if available, otherwise CPU."""

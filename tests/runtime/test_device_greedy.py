@@ -98,10 +98,14 @@ def test_not_armed_or_empty_step_stays_on_the_host() -> None:
     assert not dg.eligible(_runner(), _batch(()), None)
 
 
+@pytest.mark.parametrize("tp", [2, 4])
+def test_tensor_parallel_is_eligible(tp: int) -> None:
+    assert dg.eligible(_runner(tp=tp), _batch(), None)
+
+
 @pytest.mark.parametrize(
     "runner_kwargs",
     [
-        {"tp": 2},
         {"pp": 2},
         {"speculator": object()},
         {"batch_sharder": object()},
@@ -157,6 +161,70 @@ def test_padding_columns_cannot_win() -> None:
     got = dg.greedy_token_ids(logits, VOCAB)
     assert got[0] == logits[0, :VOCAB].argmax()
     assert int(got.max()) < VOCAB
+
+
+def _tp_ids(logits: torch.Tensor, tp: int, failed_rank: int | None = None) -> torch.Tensor:
+    """What every rank gets from the TP path for ``[B, PADDED]`` logits split over ``tp``."""
+    per_rank = PADDED // tp
+    rows = logits.shape[0]
+    gathered = []
+    for rank in range(tp):
+        start = rank * per_rank
+        num_real = max(0, min(VOCAB, start + per_rank) - start)
+        shard = logits[:, start : start + per_rank]
+
+        def local(shard=shard, num_real=num_real, rank=rank):
+            if rank == failed_rank:
+                raise RuntimeError("DL16_TO_FP32")
+            if num_real <= 0:
+                return torch.full((rows,), float("-inf")), torch.zeros(rows, dtype=torch.int64)
+            return dg.shard_max(shard, num_real)
+
+        gathered.append(dg.pack_shard(local, start, rows))
+    return dg.combine_shards(gathered, rows)
+
+
+@pytest.mark.parametrize("tp", [2, 4])
+def test_tp_shards_combine_to_the_full_vocab_argmax(tp: int) -> None:
+    torch.manual_seed(0)
+    logits = torch.randn(16, PADDED).half()
+    logits[:, VOCAB:] = 100  # padding never wins
+    assert torch.equal(_tp_ids(logits, tp), logits[:, :VOCAB].argmax(dim=-1))
+
+
+@pytest.mark.parametrize("tp", [2, 4])
+def test_tp_ties_and_nan_follow_torch_argmax(tp: int) -> None:
+    per_rank = PADDED // tp
+    logits = torch.randn(4, PADDED).half()
+    logits[:, VOCAB:] = 0
+    # Row 0: the same max on two ranks, the lower id wins.
+    logits[0, per_rank + 1] = 50
+    logits[0, 5] = 50
+    # Row 1: NaN on a later rank beats a larger value on an earlier one.
+    logits[1, 2] = 60
+    logits[1, per_rank + 3] = float("nan")
+    # Row 2: NaN on two ranks, the first one wins.
+    logits[2, per_rank + 7] = float("nan")
+    logits[2, 9] = float("nan")
+    # Row 3: every logit -inf.
+    logits[3] = float("-inf")
+    expected = [5, per_rank + 3, 9, 0]
+    assert logits[:, :VOCAB].float().argmax(dim=-1).tolist() == expected
+    assert _tp_ids(logits, tp).tolist() == expected
+
+
+def test_tp_rank_with_only_padding_cannot_win() -> None:
+    """A vocab small enough that the last rank's shard is all padding."""
+    logits = torch.full((2, PADDED), float("-inf")).half()
+    logits[0, 3] = 1.0
+    got = _tp_ids(logits, tp=PADDED // 32)  # 32 columns per rank, rank 4 and 5 all padding
+    assert got.tolist() == [3, 0]
+
+
+def test_tp_failure_on_one_rank_fails_every_rank() -> None:
+    logits = torch.randn(2, PADDED).half()
+    with pytest.raises(RuntimeError, match="tensor-parallel rank"):
+        _tp_ids(logits, tp=2, failed_rank=1)
 
 
 def _head(logits: torch.Tensor, ids: object = None, error: bool = False):

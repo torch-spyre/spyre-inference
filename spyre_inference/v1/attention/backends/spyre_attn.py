@@ -345,6 +345,23 @@ def _scatter_rows_kernel(dst: torch.Tensor, rows: torch.Tensor, src: torch.Tenso
 
 _scatter_rows_compiled = torch.compile(_scatter_rows_kernel, dynamic=False)
 
+
+def _without_sdsc_reuse(fn):
+    """Compile ``fn`` with one SDSC per op: reusing one in a bundle that scatters faults
+    the card (torch-spyre#7169), which the fp8 store hits. Scoped to this graph so other
+    compiles keep reuse. The kernel cache is bypassed too: its key ignores sdsc_cache.
+    Probe: test_spyre_fp8_store_with_sdsc_reuse_faults."""
+
+    @functools.wraps(fn)
+    def run(*args, **kwargs):
+        from torch_spyre._inductor import config as spyre_config
+
+        with spyre_config.patch(sdsc_cache=False, spyre_kernel_cache=False):
+            return fn(*args, **kwargs)
+
+    return run
+
+
 # Warmup's recorder covers these, so a compile afterwards is a coverage gap.
 compile_guard.watch(page_attn_prefill, "page attention prefill kernel")
 compile_guard.watch(batched_decode, "batched decode kernel")
@@ -1795,6 +1812,8 @@ class SpyreAttentionImpl(AttentionImpl[SpyreAttentionMetadata]):
         # Always compiled: eager index_copy_ rejects an int32 index and falls
         # back to CPU with an int64 one.
         self._reshape_fn = torch.compile(reshape_and_cache_kernel, dynamic=False)
+        if self.kv_cache_fp8:
+            self._reshape_fn = _without_sdsc_reuse(self._reshape_fn)
         self._decode_fn = _batched_decode_compiled
 
         self._kv_slots: SpyrePagedKVCache | None = None

@@ -1179,7 +1179,8 @@ def main():
         type=int,
         default=None,
         help="override the config's num_blocks; the compiled plan depends on the pool, "
-        "so match the serving pool per card (see README, KV pool size)",
+        "so match the serving pool per card (see README, KV pool size). The README's "
+        "counts are at block size 128; scale them by 128 / block_size",
     )
     ap.add_argument("--stop-on-failure", action="store_true")
     ap.add_argument("--no-output", action="store_true")

@@ -144,8 +144,7 @@ def vision_slicing(vllm_config: VllmConfig) -> VisionSlicing | None:
             continue
         if explicit is not None:
             raise ValueError(f"SPYRE_VISION_BLOCKS_PER_STEP does not support {feature}.")
-        # The model's default must not stop an engine that never asked for slicing
-        # (vLLM turns async scheduling on by default).
+        # A default must not stop an engine that never asked: vLLM defaults async scheduling on.
         logger.info("Vision encoder slicing is off: it does not support %s.", feature)
         return None
 

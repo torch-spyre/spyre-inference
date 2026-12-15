@@ -215,7 +215,7 @@ class SpyreVisionEncoderMixin:
     vision_modalities: ClassVar[tuple[str, ...]] = ("image",)
     # The mm_kwargs key vision_inputs reads an item's pixels from.
     vision_pixels_key: ClassVar[str] = "pixel_values"
-    # SPYRE_VISION_BLOCKS_PER_STEP when unset, from benchmarks; 0 keeps slicing off.
+    # SPYRE_VISION_BLOCKS_PER_STEP when unset; 0 keeps slicing off.
     vision_blocks_per_step: ClassVar[int] = 0
     # Hidden states passed to vision_project: 0 is vision_embed's output, i is layer i's,
     # negative indices count from the last layer.

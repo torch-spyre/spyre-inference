@@ -146,9 +146,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Experimental. Vision encoder blocks run per engine step while other requests are
     # running, so an image's encoder pass spreads over several steps instead of stalling
     # every running decode for its whole length. The image's prefill waits until its pass
-    # completes. Unset (default) uses the model's benchmarked value: 8 for Gemma 4, 10 for
-    # Ministral / Pixtral, 7 for Granite 4 Vision, off for any other model. "0" encodes each
-    # image in one step. Compiled vision towers (SpyreVisionEncoderMixin) only.
+    # completes. Unset (default): 8 for Gemma 4, 10 for Ministral, 7 for Granite Vision, off
+    # otherwise. "0" encodes each image in one step. Compiled vision towers only.
     "SPYRE_VISION_BLOCKS_PER_STEP": lambda: (
         int(value) if (value := os.getenv("SPYRE_VISION_BLOCKS_PER_STEP")) is not None else None
     ),

@@ -141,7 +141,7 @@ help: ## Show this help message
 	@echo "Variables: TEST_TYPE=unit|integration|regression|trunk|perf (default regression), MARK_OVERRIDE (raw -m expr, bypasses TEST_TYPE),"
 	@echo "  PYTEST_ARGS (default '$(PYTEST_ARGS)'), JUNIT_XML (single-run path; unset = no JUnit file),"
 	@echo "  RESULTS_DIR (aggregate JUnit output dir for TEST_TYPE=regression/trunk, default '$(RESULTS_DIR)'),"
-	@echo "  PARALLEL=auto|N (regression/trunk: run the CI shards at once, one card set each),"
+	@echo "  PARALLEL=auto|N (trunk: run the CI shards at once, one card set each),"
 	@echo "  COVERAGE=1 (measure coverage during test runs), then \`make coverage\` to aggregate"
 	@echo "  (COVERAGE_DATA=dir of data files, COVERAGE_TOOL=coverage for a standalone runner)"
 
@@ -457,9 +457,9 @@ tests-parallel: ##Run SINGLE_CARD_TARGETS + MULTI_CARD_TARGETS at once across th
 # jobs, not one unfiltered run -- mirror that here so
 # `make test TEST_TYPE=trunk` is GHA-parity, one flat JUnit file per
 # combo in RESULTS_DIR, same convention hf-adapters' Makefile uses.
-tests: ## Run tests. TEST_TYPE=unit|integration|regression|trunk|perf (default regression) or set MARK_OVERRIDE directly. PARALLEL=auto|N spreads regression/trunk across cards.
-	if [ -n "$(PARALLEL)" ] && { [ -n "$(MARK_OVERRIDE)" ] || { [ "$(TEST_TYPE)" != "regression" ] && [ "$(TEST_TYPE)" != "trunk" ]; }; }; then \
-	  echo "ERROR: PARALLEL needs TEST_TYPE=regression or trunk, and no MARK_OVERRIDE" >&2; exit 2; \
+tests: ## Run tests. TEST_TYPE=unit|integration|regression|trunk|perf (default regression) or set MARK_OVERRIDE directly. PARALLEL=auto|N spreads trunk across cards.
+	if [ -n "$(PARALLEL)" ] && { [ -n "$(MARK_OVERRIDE)" ] || [ "$(TEST_TYPE)" != "trunk" ]; }; then \
+	  echo "ERROR: PARALLEL needs TEST_TYPE=trunk and no MARK_OVERRIDE" >&2; exit 2; \
 	elif [ "$(TEST_TYPE)" = "perf" ]; then \
 	  $(MAKE) perf-tests RESULTS_DIR="$(RESULTS_DIR)"; \
 	elif [ -z "$(MARK_OVERRIDE)" ] && [ "$(TEST_TYPE)" = "integration" ]; then \

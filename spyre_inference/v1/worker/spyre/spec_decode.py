@@ -44,7 +44,11 @@ from spyre_inference.v1.worker.compile_granularity import compile_for_spyre
 from spyre_inference.v1.worker.kv_cache_setup import with_kv_sharing_layer_specs
 from spyre_inference.v1.worker.model_load import move_model_to_spyre
 from spyre_inference.v1.worker.spyre.attn_groups import split_by_window
-from spyre_inference.v1.worker.spyre.model_wrapper import _SpyreModelWrapper, model_dtype
+from spyre_inference.v1.worker.spyre.model_wrapper import (
+    _SpyreHiddenStates,
+    _SpyreModelWrapper,
+    model_dtype,
+)
 from spyre_inference.v1.worker.spyre_shape_bucketer import SpyreShapeBucketer, logits_row_buckets
 
 if TYPE_CHECKING:
@@ -415,8 +419,16 @@ class SpyreGemma4Speculator(Gemma4Speculator):
         rows = self.last_token_indices[:num_reqs]
         input_ids = buffers.input_ids[rows]
         positions = buffers.positions[rows]
-        # The target's hidden states stay on Spyre for its sampled-row gather.
-        hidden_states = convert(last_hidden_states.as_subclass(torch.Tensor), device="cpu")[rows]
+        # The target's hidden states stay on Spyre for its sampled-row gather. Pick the request
+        # rows there, on a warmed row bucket, so only those rows come back to the host rather
+        # than the whole batch (up to max_num_batched_tokens rows at chunked prefill).
+        if isinstance(last_hidden_states, _SpyreHiddenStates):
+            picked = last_hidden_states[rows]
+            padded = getattr(picked, "_spyre_padded_rows", picked)
+            hidden_states = convert(padded, device="cpu")[:num_reqs]
+        else:
+            plain = last_hidden_states.as_subclass(torch.Tensor)
+            hidden_states = convert(plain, device="cpu")[rows]
 
         buffers.positions[:num_reqs] = positions
         buffers.query_start_loc[: num_reqs + 1] = torch.arange(num_reqs + 1)
@@ -464,7 +476,11 @@ class SpyreGemma4Speculator(Gemma4Speculator):
                 )
             if on_card:
                 # Every padded row is projected; the padding's tokens are dropped here.
-                logits = model.compute_logits(draft_hidden_states)[:num_reqs]
+                # The draft output already sits on a warmed row bucket on the card, so project it
+                # as is. The wrapper's compute_logits would copy it to the host and back first.
+                # contiguous() is a no-op on the usual fresh output, and keeps a view from
+                # changing the lm_head's work division.
+                logits = model._model.compute_logits(draft_hidden_states.contiguous())[:num_reqs]
                 self._maybe_predict_acceptance(logits, idx_mapping, self.current_draft_step)
                 tokens = logits.argmax(dim=-1)
             else:

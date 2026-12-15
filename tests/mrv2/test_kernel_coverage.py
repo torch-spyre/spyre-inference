@@ -50,9 +50,20 @@ _FAKE_WORKER = {
         "import triton\n\n@triton.jit\ndef _k_shared(x):\n    pass\n\n"
         "def go():\n    _k_shared[(1,)](0)\n"
     ),
-    # Kept: imports the refused package's helper, and launches through a module attribute.
+    "gpu/spec_decode/eagle/utils.py": (
+        "import triton\n\n@triton.jit\ndef _k_rel(x):\n    pass\n\ndef go():\n    _k_rel[(1,)](0)\n"
+    ),
+    # Reached through the package's __init__, which imports it relatively.
+    "gpu/spec_decode/dspark/__init__.py": "from .kernels import go\n",
+    "gpu/spec_decode/dspark/kernels.py": (
+        "import triton\n\n@triton.jit\ndef _k_pkg(x):\n    pass\n\ndef go():\n    _k_pkg[(1,)](0)\n"
+    ),
+    # Kept: imports refused packages' helpers (absolute, relative, a whole package), and
+    # launches through a module attribute.
     "gpu/spec_decode/dflash/speculator.py": (
         "from fakeworker.gpu.spec_decode.eagle.eagle3_utils import go\n"
+        "from ..eagle import utils\n"
+        "from fakeworker.gpu.spec_decode import dspark\n"
         "from fakeworker.gpu import ops\n\ndef run():\n    ops._k_op[(2,)](0)\n"
     ),
 }
@@ -78,6 +89,8 @@ def test_sweep_skips_only_what_refused_speculators_alone_reach(tmp_path, monkeyp
         "gpu.ops._k_dup",
         "gpu.runner._k_op",
         "gpu.spec_decode.eagle.eagle3_utils._k_shared",
+        "gpu.spec_decode.eagle.utils._k_rel",
+        "gpu.spec_decode.dspark.kernels._k_pkg",
     }
     assert "gpu.spec_decode.ngram.speculator" in skipped
     assert "gpu.spec_decode.eagle.eagle3_utils" not in skipped

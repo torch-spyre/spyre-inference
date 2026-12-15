@@ -423,27 +423,36 @@ def _is_jit(decorator: ast.expr) -> bool:
     return isinstance(target, ast.Attribute) and target.attr == "jit"
 
 
-def _imported(tree: ast.Module, modules: set[str]) -> set[str]:
+def _from_base(module: str, node: ast.ImportFrom) -> str | None:
+    """The worker module a ``from … import`` reads from, relative ones resolved."""
+    if node.level:
+        package = module.split(".")[: -node.level]  # a package's own key ends in __init__
+        return ".".join([*package, *([node.module] if node.module else [])])
+    prefix = f"{_WORKER}."
+    if node.module and node.module.startswith(prefix):
+        return node.module.removeprefix(prefix)
+    return None
+
+
+def _imported(module: str, tree: ast.Module, modules: set[str]) -> set[str]:
     prefix = f"{_WORKER}."
     out = set()
     for node in ast.walk(tree):
         names = []
-        if isinstance(node, ast.ImportFrom) and node.module and node.module.startswith(prefix):
-            base = node.module.removeprefix(prefix)
+        if isinstance(node, ast.ImportFrom) and (base := _from_base(module, node)) is not None:
             names = [base, *(f"{base}.{a.name}" for a in node.names)]
         elif isinstance(node, ast.Import):
             names = [a.name.removeprefix(prefix) for a in node.names if a.name.startswith(prefix)]
-        out |= modules.intersection(names)
+        out |= modules.intersection([*names, *(f"{n}.__init__" for n in names)])
     return out
 
 
-def _aliases(tree: ast.Module) -> dict[str, str]:
+def _aliases(module: str, tree: ast.Module) -> dict[str, str]:
     """Local name (or dotted path) -> the worker module it is bound to."""
     prefix = f"{_WORKER}."
     out = {}
     for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom) and node.module and node.module.startswith(prefix):
-            base = node.module.removeprefix(prefix)
+        if isinstance(node, ast.ImportFrom) and (base := _from_base(module, node)) is not None:
             out |= {a.asname or a.name: f"{base}.{a.name}" for a in node.names}
         elif isinstance(node, ast.Import):
             out |= {
@@ -466,7 +475,7 @@ def _site(
     if isinstance(target, ast.Attribute) and target.attr in jitted:
         definers = jitted[target.attr] - skipped
         if len(definers) > 1:
-            definers &= {_aliases(tree).get(ast.unparse(target.value))}
+            definers &= {_aliases(module, tree).get(ast.unparse(target.value))}
         if len(definers) != 1:
             raise RuntimeError(
                 f"{module}: can't tell which of {sorted(jitted[target.attr])} "
@@ -497,11 +506,16 @@ def _sweep() -> tuple[frozenset[str], frozenset[str]]:
         for m in sources
         if m.startswith("gpu.spec_decode.") and m.split(".")[2] in _REFUSED_SPECULATORS
     }
-    names = re.compile(rf"spec_decode\.(?:{'|'.join(sorted(_REFUSED_SPECULATORS))})\b")
+    # A refused package by name (``spec_decode.eagle``, ``spec_decode import eagle``), or any
+    # relative import, which can reach one without naming it.
+    names = re.compile(
+        rf"\b(?:{'|'.join(sorted(_REFUSED_SPECULATORS))})\b|^\s*from\s+\.", re.MULTILINE
+    )
     pending = list(set(sources) - skipped)
     while pending:
         module = pending.pop()
-        reached = _imported(tree(module), skipped) if names.search(sources[module]) else set()
+        source = sources[module]
+        reached = _imported(module, tree(module), skipped) if names.search(source) else set()
         skipped -= reached
         pending += reached
     launch = re.compile(rf"\b(?:{'|'.join(map(re.escape, jitted))})\s*\[")

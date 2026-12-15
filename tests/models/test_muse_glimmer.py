@@ -17,7 +17,6 @@
 resulting limits rather than the hook's output.
 """
 
-import os
 import subprocess
 import sys
 import textwrap
@@ -136,10 +135,10 @@ def test_final_norm_is_built_in_the_model_dtype(tmp_path):
             ensure_model_parallel_initialized(1, 1)
             with set_default_torch_dtype(dtype):
                 model = SpyreMuseGlimmerForCausalLM(vllm_config=config)
-        print(dtype, model.model.norm.weight.dtype)
+        print("norm dtypes:", dtype, model.model.norm.weight.dtype)
     """)
     result = subprocess.run(
-        [sys.executable, "-c", script], capture_output=True, text=True, env=os.environ, timeout=300
+        [sys.executable, "-c", script], capture_output=True, text=True, timeout=300
     )
     assert result.returncode == 0, result.stderr[-3000:]
-    assert result.stdout.split("\n")[-2] == "torch.float16 torch.float16", result.stdout[-1000:]
+    assert "norm dtypes: torch.float16 torch.float16" in result.stdout, result.stdout[-1000:]

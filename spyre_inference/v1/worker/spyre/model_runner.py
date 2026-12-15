@@ -65,6 +65,7 @@ class SpyreModelRunnerV2(GPUModelRunner):
             return
         with sleep_mode.record_uploads(sleep_mode.Uploads()) as uploads:
             load.load_and_wrap(self, *args, **kwargs)
+        uploads.keep_for(self.model)
         self.sleep_uploads = uploads
 
     def get_model(self) -> nn.Module:

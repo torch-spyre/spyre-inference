@@ -49,6 +49,15 @@ def test_the_staging_buffer_lives_on_the_spyre_device() -> None:
     assert runner.inputs_embeds.dtype == torch.float16
 
 
+def test_the_staging_buffer_is_an_inference_tensor() -> None:
+    """Layer 0 reads it, every other layer a block output made under inference_mode. A plain
+    tensor carries ADInplaceOrView, and the dispatch-key guard gives layer 0 its own graph."""
+    # Built at model load, outside the inference_mode every test runs in.
+    with torch.inference_mode(False):
+        runner = _runner(_wrapper())
+    assert runner.inputs_embeds.is_inference()
+
+
 def test_the_wrapper_stages_into_the_runners_buffer() -> None:
     """The wrapper's own buffer, not a forwarded attribute on the model."""
     wrapper = _wrapper()

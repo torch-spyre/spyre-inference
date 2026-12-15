@@ -17,12 +17,14 @@
 # resolves only while the repo root is on sys.path, which the two-tree rootdir the
 # upstream job builds breaks.
 
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import torch
+from vllm.config import VllmConfig
 from vllm.utils.math_utils import cdiv
-from vllm.v1.attention.backend import CommonAttentionMetadata
-from vllm.v1.kv_cache_interface import AttentionSpec, FullAttentionSpec
+from vllm.v1.attention.backend import AttentionType, CommonAttentionMetadata
+from vllm.v1.kv_cache_interface import AttentionSpec
 
 from spyre_inference.custom_ops.utils import convert
 from spyre_inference.v1.attention.backends.spyre_attn import (
@@ -75,6 +77,20 @@ def random_block_tables(
     return block_tables
 
 
+def register_attn_layer(
+    vllm_config: VllmConfig,
+    name: str,
+    *,
+    sliding_window: int | None = None,
+    attn_type: str = AttentionType.DECODER,
+) -> None:
+    """A stand-in layer the builder reads its window and attention type from; with no
+    ``impl`` it skips the traced KV write."""
+    vllm_config.compilation_config.static_forward_context[name] = SimpleNamespace(
+        sliding_window=sliding_window, attn_type=attn_type, impl=None, query_quant=None
+    )
+
+
 def _build_metadata(
     num_query_heads: int,
     num_kv_heads: int,
@@ -108,26 +124,18 @@ def _build_metadata(
     # cache_config one, so a test block_size has to be set in both places.
     vllm_config.cache_config.block_size = block_size
 
-    if sliding_window is not None:
-        kv_cache_spec = FullAttentionSpec(
-            block_size=block_size,
-            num_kv_heads=num_kv_heads,
-            head_size=head_size,
-            head_size_v=head_size,
-            dtype=dtype,
-            sliding_window=sliding_window,
-        )
-    else:
-        kv_cache_spec = AttentionSpec(
-            block_size=block_size,
-            num_kv_heads=num_kv_heads,
-            head_size=head_size,
-            dtype=dtype,
-        )
+    kv_cache_spec = AttentionSpec(
+        block_size=block_size,
+        num_kv_heads=num_kv_heads,
+        head_size=head_size,
+        dtype=dtype,
+    )
+    layer_name = "layers.0.self_attn"
+    register_attn_layer(vllm_config, layer_name, sliding_window=sliding_window)
 
     builder = SpyreAttentionMetadataBuilder(
         kv_cache_spec=kv_cache_spec,
-        layer_names=["layers.0.self_attn"],
+        layer_names=[layer_name],
         vllm_config=vllm_config,
         device=torch.device("cpu"),
     )
@@ -416,4 +424,15 @@ def use_static_pages(monkeypatch) -> None:
         spyre_attn,
         "SpyreAttnBucketer",
         lambda vllm_config, **kw: SpyreAttnBucketer(vllm_config, **kw | {"declare_pages": False}),
+    )
+
+
+def use_per_bucket_decode(monkeypatch) -> None:
+    """Make bucketers built afterwards run batched decode on one kernel per num_seqs bucket,
+    as they do above the shared-slot kernels' batch sizes, rather than on the shared-slot
+    kernels."""
+    from spyre_inference.v1.attention import spyre_attn_bucketer
+
+    monkeypatch.setattr(
+        spyre_attn_bucketer, "_shared_slot_chunk_range", lambda *args, **kwargs: None
     )

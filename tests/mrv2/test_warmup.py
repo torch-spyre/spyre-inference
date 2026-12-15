@@ -487,6 +487,9 @@ def _parallel_runner(monkeypatch, *, cold, max_reqs=2, chunk=8):
     from spyre_inference import envs, moe
 
     monkeypatch.setenv("SPYRE_PARALLEL_WARMUP_PRECOMPILE", "3")
+    # These tests count every compute_logits call; the device greedy check adds its own
+    # (test_warm_logits_widths_checks_device_greedy_only_when_asked covers it).
+    monkeypatch.setenv("SPYRE_DEVICE_GREEDY", "0")
     envs.clear_env_cache()
     monkeypatch.setattr(torch, "get_num_threads", lambda: 8)
     monkeypatch.setattr(warmup, "allocate_staging_buffers", lambda *args: None)

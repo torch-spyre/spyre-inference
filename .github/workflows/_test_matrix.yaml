@@ -669,7 +669,7 @@ jobs:
               - linux
             image_label: image_torch_spyre
             test_target: test-e2e-smoke-shard-2
-          - cfg: Spyre e2e smoke TP=2 (shard 1/2)
+          - cfg: Spyre e2e smoke TP=2 (shard 1/1)
             test_types: integration
             runs_on:
               - x86_64
@@ -677,14 +677,6 @@ jobs:
               - linux
             image_label: image_torch_spyre
             test_target: test-e2e-smoke-dist-shard-0
-          - cfg: Spyre e2e smoke TP=2 (shard 2/2)
-            test_types: integration
-            runs_on:
-              - x86_64
-              - spyre_pf_x2
-              - linux
-            image_label: image_torch_spyre
-            test_target: test-e2e-smoke-dist-shard-1
           # Model-output quality gate: the product-model output checks (model_quality)
           # plus the GSM8K accuracy evals (gsm8k). Its own jobs and not in `integration`,
           # since every case compiles a product model or starts a vLLM server. Sharded

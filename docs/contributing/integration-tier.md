@@ -66,9 +66,20 @@ regression on them is caught in `trunk`, not here:
 
 - whole-model compile granularity (`test_whole_model_granularity`); block discovery and
   the granularity switch are covered on host by `tests/runtime/test_compile_granularity.py`
-- FP8 KV cache at TP1 (`test_fp8_kv_cache_tracks_the_fp16_cache`); the TP2 row is in
+- FP8 KV cache at TP1 (`test_fp8_kv_cache_tracks_the_fp16_cache`); the TP2 run is in, as the
+  last leg of `test_tp2_compiled_llm_generate_matches_tp1[micro-g3.3]`
 - logprobs independent of KV-bucket padding (`test_logprobs_do_not_depend_on_the_padded_blocks`)
 - the compiled gemma-3-1b decoder (sliding-window attention); its slot went to the gemma-4 MoE case
+
+A later audit removed these duplicates. Each still runs in `trunk`:
+
+- eager TP2 (`test_tp2_llm_generate_matches_tp1`); compiled is the serving default, and
+  `test_tp2_compiled_llm_generate_matches_tp1[micro-g3.3]` checks the same TP1-vs-TP2 match
+- the TP2 kernel cache (`test_kernel_cache[tp2-shared]`); `[tp1-shared]` checks the same
+  cache, and TP2 only adds the per-rank key
+- the compiled micro-g3.3 decoder (`test_basic_llm_inference[micro-g3.3]`); the TP1 leg of
+  `test_tp2_compiled_llm_generate_matches_tp1[micro-g3.3]` checks its greedy output, and the
+  `[micro-g3.3-fp8]` row compiles the same model
 
 Admitting one of these follows the swap rule below.
 

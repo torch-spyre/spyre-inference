@@ -235,7 +235,7 @@ test-e2e-smoke-shard: ## Run one 1-card e2e_smoke shard (E2E_SMOKE_SHARDS=N E2E_
 test-e2e-smoke-shard-%:
 	$(MAKE) test-e2e-smoke-shard E2E_SMOKE_SHARD_ID=$* JUNIT_XML=$(JUNIT_XML)
 
-E2E_SMOKE_DIST_SHARDS ?= 2
+E2E_SMOKE_DIST_SHARDS ?= 1
 E2E_SMOKE_DIST_SHARD_ID ?= 0
 test-e2e-smoke-dist-shard: ## Run one 2-card e2e_smoke shard (E2E_SMOKE_DIST_SHARDS=N E2E_SMOKE_DIST_SHARD_ID=i). Needs 2 cards.
 	$(MAKE) run-one MARK_OVERRIDE='e2e_smoke and distributed and not distributed_tp4' \

@@ -84,3 +84,22 @@ perspectives:
       runner, or a marker that no Makefile test target selects, means CI never runs the
       test. A test that fails or skips here, a test CI would never run, or device code no
       test exercises on the card, is changes_requested. Cite the node ID and the job
+
+  - name: test-necessity
+    focus: >-
+      tests the PR adds that cost more than they protect. For each new test function or
+      parametrize case, ask whether it would fail on a plausible bug in the code the PR
+      adds, and flag it when it is one of: a test of minor behaviour nobody would notice
+      breaking; a test that re-implements the code, so the expected value comes from the
+      same logic as the code under test; a test of Python, torch or vLLM rather than this
+      repo's code; a test that never reaches the changed code, with everything mocked or
+      assertions on the mocks; a test pinning constants, defaults, log text or private
+      names; a duplicate of an existing test, or a parametrize case that takes the same
+      path as another case; a vLLM engine start or Spyre run for something a unit test or
+      an existing e2e test covers, where extending the existing test would do. Never flag
+      a regression test for the bug the PR fixes, a numerical check against a CPU
+      reference, or a probe on an upstream bug. Also flag a new test file for a component
+      that already has one: tests stay grouped by component (like
+      tests/runtime/test_platform.py), and a new file is for a new component only. Name
+      each test by node ID with a one-line reason. These are findings only, never
+      changes_requested: whether a test earns its place is the author's call

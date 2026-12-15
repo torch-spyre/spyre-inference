@@ -46,7 +46,7 @@ from vllm.v1.attention.backend import (
     MultipleOf,
 )
 from vllm.v1.attention.backends.utils import split_decodes_and_prefills
-from vllm.v1.kv_cache_interface import AttentionSpec, EncoderOnlyAttentionSpec, KVCacheSpec
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from spyre_inference import envs
@@ -67,6 +67,7 @@ from spyre_inference.v1.attention.ops.reshape_and_cache import (
     reshape_and_cache_kernel,
 )
 from spyre_inference.v1.attention.spyre_attn_bucketer import (
+    PREFILL_PAGE_GRANULARITY,
     BatchedDecodePlan,
     DynamicRange,
     SharedSlotPlan,
@@ -84,6 +85,9 @@ if TYPE_CHECKING:
     )
 
 logger = init_logger(__name__)
+
+# Attention types with no KV cache, served by the encoder path.
+ENCODER_ATTN_TYPES = (AttentionType.ENCODER, AttentionType.ENCODER_ONLY)
 
 # When set, wraps forward(), _online_softmax_attention() and the batched
 # decode K/V/mask gather blocks in torch.profiler.record_function spans for
@@ -341,6 +345,23 @@ def _scatter_rows_kernel(dst: torch.Tensor, rows: torch.Tensor, src: torch.Tenso
 
 _scatter_rows_compiled = torch.compile(_scatter_rows_kernel, dynamic=False)
 
+
+def _without_sdsc_reuse(fn):
+    """Compile ``fn`` with one SDSC per op: reusing one in a bundle that scatters faults
+    the card (torch-spyre#7169), which the fp8 store hits. Scoped to this graph so other
+    compiles keep reuse. The kernel cache is bypassed too: its key ignores sdsc_cache.
+    Probe: test_spyre_fp8_store_with_sdsc_reuse_faults."""
+
+    @functools.wraps(fn)
+    def run(*args, **kwargs):
+        from torch_spyre._inductor import config as spyre_config
+
+        with spyre_config.patch(sdsc_cache=False, spyre_kernel_cache=False):
+            return fn(*args, **kwargs)
+
+    return run
+
+
 # Warmup's recorder covers these, so a compile afterwards is a coverage gap.
 compile_guard.watch(page_attn_prefill, "page attention prefill kernel")
 compile_guard.watch(batched_decode, "batched decode kernel")
@@ -357,19 +378,24 @@ _PAGE_GROUP_MAX_QUERY_WIDTH = 1024
 _T = TypeVar("_T")
 
 
-def _prefill_page_group(num_blocks: int, num_heads: int, head_size: int) -> int:
+def _groups_prefill_pages(num_heads: int, head_size: int) -> bool:
     # Measured: grouping helps every shape up to num_heads * head_size = 1024 and regresses some
-    # beyond it. A group over most of a short context is slower too.
-    if num_heads * head_size > _PAGE_GROUP_MAX_QUERY_WIDTH:
+    # beyond it.
+    return num_heads * head_size <= _PAGE_GROUP_MAX_QUERY_WIDTH
+
+
+def _prefill_page_group(num_blocks: int, num_heads: int, head_size: int) -> int:
+    if not _groups_prefill_pages(num_heads, head_size):
         return 1
-    # A divisor of num_blocks itself, which need not be a multiple of the group.
+    # A divisor of num_blocks itself, which need not be a multiple of the group. At most a
+    # quarter of it: a group over most of a short context is slower.
     return math.gcd(_PAGE_GROUP, num_blocks, max(1, num_blocks // 4))
 
 
 def _prefill_page_group_for_range(page_range: DynamicRange, num_heads: int, head_size: int) -> int:
     """Return the prefill page group for a page range: a divisor of its granularity, so it
     divides every page count in the range."""
-    if num_heads * head_size > _PAGE_GROUP_MAX_QUERY_WIDTH:
+    if not _groups_prefill_pages(num_heads, head_size):
         return 1
     return math.gcd(_PAGE_GROUP, page_range["granularity"])
 
@@ -583,13 +609,24 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
         )
         self.block_size = kv_cache_spec.block_size
         self.head_size = kv_cache_spec.head_size
+        # Window and attention type come from the layers, not the spec: vLLM 0.35 keeps
+        # them only there once the planner promotes sliding layers to full allocation.
+        static_ctx = vllm_config.compilation_config.static_forward_context
+        # vLLM's own backend tests build a builder over unregistered placeholder names.
+        own_layers = [static_ctx[name] for name in layer_names if name in static_ctx]
+        windows = {getattr(layer, "sliding_window", None) for layer in own_layers}
+        # Upstream builds builders for a mixed-window group before our split replaces it,
+        # so such a builder is only an error once it builds.
+        self._mixed_windows = windows if len(windows) > 1 else None
         # No KV cache, so build() skips every block-, page- and tile-shaped field.
-        self._encoder_only = isinstance(kv_cache_spec, EncoderOnlyAttentionSpec)
+        self._encoder_only = bool(own_layers) and all(
+            layer.attn_type in ENCODER_ATTN_TYPES for layer in own_layers
+        )
         # Real requests satisfy query_len == seq_len <= max_model_len; build()
         # clamps to this when a pooling model's dummy warmup batch does not.
         self._is_pooling = vllm_config.model_config.runner_type == "pooling"
         self._max_model_len = vllm_config.model_config.max_model_len
-        self.sliding_window = getattr(kv_cache_spec, "sliding_window", None)
+        self.sliding_window = windows.pop() if len(windows) == 1 else None
         # Set for a draft's groups: one KV group can hold both causal and non-causal
         # draft layers, so upstream's per-KV-group causality can't reach them.
         self.causal_override: bool | None = None
@@ -623,8 +660,6 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
         # Shared fully-masked tiles for the sliding-window path's padded blocks.
         self._masked_tiles: dict[int, torch.Tensor] = {}
 
-        static_ctx = vllm_config.compilation_config.static_forward_context
-        own_layers = [static_ctx[name] for name in layer_names if name in static_ctx]
         self._slot_mapping = attn_layer.install(own_layers)
         # Imported here, not at module scope: spyre_encoder_attn imports this module.
         from spyre_inference.v1.attention.backends.spyre_encoder_attn import install_encoder
@@ -636,6 +671,13 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
         self._attn_bucketer = SpyreAttnBucketer(
             vllm_config,
             declare_pages=not self._encoder_only,
+            # Prefill rounds its page counts to the page group it gathers per trip; a query too
+            # wide to group walks one page per trip, so its counts need no rounding.
+            prefill_granularity=(
+                PREFILL_PAGE_GRANULARITY
+                if _groups_prefill_pages(self.num_heads, self.head_size)
+                else 1
+            ),
             sliding_window=self.sliding_window,
             kv_row=(self.num_kv_heads, self.head_size),
             # Set from the KV cache config before the builders exist. A layer's pages are this
@@ -932,6 +974,10 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
         ``window_pages`` pads a sliding window's sequences to that many pages instead of
         their own count, as warmup records them.
         """
+        if self._mixed_windows is not None:
+            raise ValueError(
+                f"layers of one attention group disagree on sliding_window: {self._mixed_windows}"
+            )
 
         seq_lens = common_attn_metadata.seq_lens
         query_start_loc = common_attn_metadata.query_start_loc
@@ -1766,6 +1812,8 @@ class SpyreAttentionImpl(AttentionImpl[SpyreAttentionMetadata]):
         # Always compiled: eager index_copy_ rejects an int32 index and falls
         # back to CPU with an int64 one.
         self._reshape_fn = torch.compile(reshape_and_cache_kernel, dynamic=False)
+        if self.kv_cache_fp8:
+            self._reshape_fn = _without_sdsc_reuse(self._reshape_fn)
         self._decode_fn = _batched_decode_compiled
 
         self._kv_slots: SpyrePagedKVCache | None = None

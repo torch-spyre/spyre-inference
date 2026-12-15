@@ -146,6 +146,11 @@ then lowered to `R / 64` if it was higher, since no batch wider than that fits.
 
 - **Body** (Linear / LN): one shape, `R` rows. Every pooling step pads to it.
   Fixing it is what keeps the attention kernels keyed on sequence shapes alone.
+  With `SPYRE_ENCODER_SMALL_BODIES=1`, a model whose `R` is at most 2048 also gets
+  bodies of `--max-model-len` (rounded up as for the lengths) doubling up to `R`, and a
+  step pads to the smallest one with a rectangle for its batch. A step with one or a few
+  requests then runs far fewer rows, at the cost of compiling every body's rectangles at
+  startup. Only `R` keeps ragged groups.
 - **Lengths**: powers of two from 64 (one Spyre stick) up to `--max-model-len`, rounded
   up to a power-of-two multiple of 64. Every length is then `64 * 2^k`, so each divides
   `R` and each rectangle covers the body exactly. `SPYRE_ATTN_QUERY_BUCKETS` overrides the

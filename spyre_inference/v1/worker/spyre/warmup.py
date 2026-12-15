@@ -137,6 +137,22 @@ def _warm_pooling(runner: "SpyreModelRunnerV2", hidden_states: torch.Tensor) -> 
         warm_pooler_row_widths(pooler, packed, rectangles, runner.max_num_reqs)
 
 
+@contextmanager
+def _small_body_rectangle(runner: "SpyreModelRunnerV2", rows: int):
+    """A small body has no ragged groups, so its dummy runs on its longest rectangle."""
+    forced_plan = getattr(getattr(runner, "model_state", None), "forced_plan", None)
+    rect = None
+    if forced_plan is not None and encoder_inline_active():
+        tables = encoder_shape_tables(runner.vllm_config)
+        if tables.by_rectangle and rows != tables.budgets[-1]:
+            rect = max((r for r in tables.rectangles if r[0] * r[1] == rows), default=None)
+    if forced_plan is None or rect is None:
+        yield
+        return
+    with forced_plan(rect=rect):
+        yield
+
+
 def _warm_encoder_inline_paths(runner: "SpyreModelRunnerV2", bodies: set[int]) -> None:
     """One block graph per rectangle of a warmed body, plus the opaque-attention one.
 
@@ -294,9 +310,10 @@ def run(runner: "SpyreModelRunnerV2") -> None:
     with _set_spyre_compilation_settings(runner.vllm_config), torch.inference_mode():
         widest = None
         for call in calls:
-            hidden_states, sample_hidden_states = _dummy_run(
-                runner, call.num_tokens, call.skip_attn
-            )
+            with _small_body_rectangle(runner, call.num_tokens):
+                hidden_states, sample_hidden_states = _dummy_run(
+                    runner, call.num_tokens, call.skip_attn
+                )
             if runner.pooling_runner is not None:
                 _warm_pooling(runner, hidden_states)
                 continue

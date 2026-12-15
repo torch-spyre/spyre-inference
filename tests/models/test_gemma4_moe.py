@@ -599,6 +599,8 @@ def test_sparse_moe_rejects_unsupported_expert_semantics(monkeypatch, mode, acti
     )
     with pytest.raises(NotImplementedError, match="bias-free SiLU or GELU"):
         configure_spyre_moe_layer(layer, SpyreMoERecipe(activation, "topk_softmax"))
+
+
 def _opaque_warm_model(monkeypatch, stick):
     """A model with one MoE layer whose ``apply_monolithic`` records the token counts it saw."""
     import sys

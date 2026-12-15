@@ -213,6 +213,19 @@ def test_vision_project_compiles_projector_at_chunk_sizes_only():
     assert len(graphs) == 2
 
 
+def test_project_chunk_tiles_keeps_remainder_chunks_to_one_tile():
+    """The "compiles at one or two tile counts" bound holds only while the chunk size leaves a
+    remainder of at most one tile, as 2 does. A larger size gives a chunk of every size up to
+    it, and a compile of the projector graph for each."""
+    from spyre_inference.models.granite4_vision import (
+        SpyreGranite4VisionForConditionalGeneration as Spyre,
+    )
+
+    step = Spyre._PROJECT_CHUNK_TILES
+    shapes = {min(step, tiles - start) for tiles in range(1, 33) for start in range(0, tiles, step)}
+    assert shapes <= {1, step}
+
+
 def _recording_model(chunk_tiles: int = 2) -> tuple[SimpleNamespace, list, list]:
     """The model ``vision_project`` reads, with a projector that returns each tile's first
     patch row (``[tiles, 2]``) and records its tap, and a gather that records its arguments.

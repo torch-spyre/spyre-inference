@@ -116,6 +116,11 @@ class SpyreGranite4VisionForConditionalGeneration(
     # Tiles per ``_project`` call. A bucket of more tiles runs the projectors once per chunk of
     # this many, so the Q-Former graph compiles at one or two tile counts (1 and this value)
     # instead of at every bucket's size.
+    #
+    # That bound holds only for 2: a bucket's last chunk has ``tiles % step`` tiles, which is
+    # always 1 when step is 2. A larger step gives remainders 1..step-1, so shapes (step, ..., 1)
+    # and a compile per remainder. Change it only together with this reasoning and
+    # ``test_project_chunk_tiles_keeps_remainder_chunks_to_one_tile``.
     _PROJECT_CHUNK_TILES = 2
 
     # --- construction ---
@@ -154,6 +159,8 @@ class SpyreGranite4VisionForConditionalGeneration(
                 f"strategy 'full'; got downsample_rate={cfg.downsample_rate!r}, "
                 f"{side}x{side} patches, strategy {cfg.vision_feature_select_strategy!r}"
             )
+        # Never evicted: keys are (start, count, device) of chunks of the fixed buckets, so the
+        # set is small and bounded. A bucket count that grows at runtime would break that.
         self._chunk_indices: dict[tuple[int, int, str], torch.Tensor] = {}
         self._side, self._window, self._query = side, window, query
         self._windows = (side // window) ** 2
@@ -333,6 +340,7 @@ class SpyreGranite4VisionForConditionalGeneration(
         project = getattr(self, "_spyre_project", self._project)
         take = getattr(self, "_spyre_take_tiles", self._take_tiles)
         tiles, step = taps[0].shape[0], self._PROJECT_CHUNK_TILES
+        assert tiles > 0, "vision_project needs at least one tile; got an empty bucket"
         chunks = []
         for start in range(0, tiles, step):
             count = min(step, tiles - start)
@@ -367,7 +375,8 @@ class SpyreGranite4VisionForConditionalGeneration(
         key = (start, count, str(device))
         if key not in self._chunk_indices:
             # int32 on Spyre, which has no int64; int64 elsewhere, where eager index_select
-            # takes only that.
+            # takes only that. Spyre and CPU are the only devices this runs on: a new device type
+            # needs its index dtype checked here.
             dtype = torch.int32 if device.type == "spyre" else torch.int64
             self._chunk_indices[key] = convert(
                 torch.arange(start, start + count, dtype=dtype), device=device

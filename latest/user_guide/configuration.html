@@ -2665,6 +2665,9 @@ size. An entry above <code>max_num_batched_tokens</code> (512 unless <code>--max
 needs chunked MM input, so <code>--disable-chunked-mm-input</code> with it fails at startup.
 Raising the engine-wide <code>--mm-processor-kwargs '{"max_soft_tokens": 560}'</code> instead makes
 every image that size.</p>
+<p>Spyre ignores <code>encoder_cudagraph_max_token_budget</code>: the default budgets run up to the largest
+image with no cap, because a batch past the largest budget would compile mid-request. To bound
+the budgets, list them in <code>encoder_cudagraph_token_budgets</code>.</p>
 <h2 id="ministral-3-image-budgets">Ministral-3: image budgets<a class="headerlink" href="#ministral-3-image-budgets" title="Permanent link">&para;</a></h2>
 <p>The vision tower compiles two budgets by default, <code>[2048, 3040]</code> at 1540 px, and each image
 pads up to the next one, so images under 2048 tokens pad up to 2048: a 256-token image then

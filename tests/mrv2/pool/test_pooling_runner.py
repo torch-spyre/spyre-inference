@@ -219,7 +219,6 @@ def test_dummy_run_on_the_host_defers_to_upstream(monkeypatch) -> None:
     assert seen == [("cpu", "embed")]
 
 
-@pytest.mark.spyre_device
 def test_grid_cls_on_spyre_matches_the_host() -> None:
     """The device path: a CPU body is moved to Spyre, then CLS reads the grid there."""
     if not spyre_available():

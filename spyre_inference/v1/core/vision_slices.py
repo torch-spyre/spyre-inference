@@ -111,7 +111,12 @@ def vision_slicing(vllm_config: VllmConfig) -> VisionSlicing | None:
     if model_cls is None or not issubclass(model_cls, SpyreVisionEncoderMixin):
         return None
     blocks = model_cls.vision_blocks_per_step if explicit is None else explicit
-    if blocks <= 0:
+    mm_config = model_config.multimodal_config
+    # A limit of 0 for every modality leaves a placeholder in place of the tower.
+    if blocks <= 0 or (
+        mm_config is not None
+        and not any(mm_config.get_limit_per_prompt(m) for m in model_cls.vision_modalities)
+    ):
         return None
     if vllm_config.compilation_config.mode is CompilationMode.NONE:
         if explicit is not None:
@@ -120,7 +125,6 @@ def vision_slicing(vllm_config: VllmConfig) -> VisionSlicing | None:
             )
         return None
 
-    mm_config = model_config.multimodal_config
     ec_config = vllm_config.ec_transfer_config
     conflicts = {
         # Step counting needs schedule() and execute_model() in lockstep.

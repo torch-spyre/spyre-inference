@@ -22,45 +22,16 @@ from spyre_inference.v1.spec_decode.config import (
     normalize_speculative_config,
     validate_dflash_config,
 )
-from spyre_inference.v1.spec_decode.dflash import accepted_context_length
 
 
-def test_platform_rejects_v2_before_constructing_a_worker(monkeypatch):
-    from spyre_inference import threading_config
-    from spyre_inference.platform import TorchSpyrePlatform
-
-    config = NS(
-        model_config=None,
-        parallel_config=NS(
-            data_parallel_size=1, pipeline_parallel_size=1, tensor_parallel_size=1, world_size=1
-        ),
-        speculative_config=NS(use_dflash=lambda: True),
-    )
-    monkeypatch.setenv("SPYRE_MODEL_RUNNER", "v2")
-    monkeypatch.setattr(TorchSpyrePlatform, "log_server_boot", lambda config: None)
-    monkeypatch.setattr(threading_config, "configure_threading", lambda world_size: None)
-    with pytest.raises(ValueError, match="requires SPYRE_MODEL_RUNNER=v1"):
-        TorchSpyrePlatform.check_and_update_config(config)
-
-
-@pytest.mark.parametrize(
-    "scheduled,drafts,sampled,expected",
-    [(64, 0, 0, 64), (5, 0, 1, 5), (16, 15, 1, 1), (16, 15, 4, 4), (16, 15, 16, 16)],
-)
-def test_context_excludes_rejected_rows_and_uncomputed_correction(
-    scheduled, drafts, sampled, expected
-):
-    assert accepted_context_length(scheduled, drafts, sampled) == expected
-
-
-def test_dflash_bridge_disables_padding_and_only_the_default_prefix_cache():
+def test_dflash_bridge_disables_only_the_default_prefix_cache():
     original = dict(method="dflash", model="checkpoint", num_speculative_tokens=15, xpress_topc=128)
     args = NS(speculative_config=original, enable_prefix_caching=None)
     normalize_speculative_config(args)
     assert original == dict(
         method="dflash", model="checkpoint", num_speculative_tokens=15, xpress_topc=128
     )
-    assert args.speculative_config == original | {"disable_padded_drafter_batch": True}
+    assert args.speculative_config == original
     assert args.enable_prefix_caching is False
     args.speculative_config = original
     args.enable_prefix_caching = True
@@ -81,9 +52,7 @@ def test_inferred_dflash_normalizes_before_vllm_cache_defaults(method, prefix_ca
     original = dict(model="z-lab/Qwen3-8B-DFlash", **method)
     args = NS(speculative_config=original, enable_prefix_caching=prefix_cache)
     normalize_speculative_config(args)
-    assert args.speculative_config == dict(
-        model=original["model"], method="dflash", disable_padded_drafter_batch=True
-    )
+    assert args.speculative_config == dict(model=original["model"], method="dflash")
     assert args.enable_prefix_caching is (prefix_cache is True)
     assert original == dict(model="z-lab/Qwen3-8B-DFlash", **method)
 
@@ -113,6 +82,7 @@ def config():
         architectures=["DFlashQwen3XPressModel"],
         hidden_size=4096,
         vocab_size=151936,
+        num_hidden_layers=5,
         layer_types=["full_attention"] * 5,
         dflash_config={"target_layer_ids": [1, 9, 17, 25, 33]},
         xpress_block_size=16,
@@ -121,12 +91,16 @@ def config():
     )
     return NS(
         speculative_config=NS(
-            use_dflash=lambda: True,
+            method="dflash",
+            # The draft's positions are the target's: it sets no length limit.
+            speculator_config=NS(max_model_len=None),
+            max_model_len=None,
             draft_model_config=NS(
                 hf_config=draft,
                 architecture="DFlashQwen3XPressModel",
                 quantization=None,
                 dtype=torch.float16,
+                max_model_len=2048,
             ),
             num_speculative_tokens=15,
             max_num_new_slots_for_drafting=15,
@@ -134,6 +108,7 @@ def config():
         ),
         model_config=NS(
             hf_text_config=target,
+            max_model_len=2048,
             is_multimodal_model=False,
             dtype=torch.float16,
             enforce_eager=False,
@@ -150,8 +125,62 @@ def test_published_contract_is_accepted(config, batch):
     config.scheduler_config.max_num_seqs = batch
     config.scheduler_config.max_num_batched_tokens = 128
     validate_dflash_config(config)
-    assert config.speculative_config.disable_padded_drafter_batch
     assert config.speculative_config.draft_model_config.hf_config.xpress_topc == 128
+
+
+@pytest.mark.parametrize("model_type", ["gemma4", "gemma4_text"])
+def test_gemma4_xpress_contract_is_accepted(config, model_type):
+    target = config.model_config.hf_text_config
+    target.model_type = model_type
+    target.hidden_size, target.vocab_size, target.num_hidden_layers = 2816, 262144, 30
+    draft = config.speculative_config.draft_model_config.hf_config
+    draft.hidden_size, draft.vocab_size = target.hidden_size, target.vocab_size
+    draft.layer_types = ["sliding_attention"] * 4 + ["full_attention"]
+    draft.sliding_window = 2048
+    draft.dflash_config = {"target_layer_ids": [1, 6, 11, 17, 22, 27], "mask_token_id": 4}
+    validate_dflash_config(config)
+    assert draft.xpress_topc == 128
+    assert draft.layer_types == ["sliding_attention"] * 4 + ["full_attention"]
+
+
+@pytest.mark.parametrize(
+    "requested,shares_positions,expected",
+    [(None, True, 8192), (1024, True, 1024), (None, False, 2048)],
+)
+def test_draft_context_limit_respects_target_positions(
+    config, requested, shares_positions, expected
+):
+    config.model_config.max_model_len = 8192
+    spec = config.speculative_config
+    spec.max_model_len = requested
+    spec.draft_model_config.max_model_len = requested or 2048
+    spec.speculator_config.max_model_len = None if shares_positions else 2048
+    validate_dflash_config(config)
+    assert spec.draft_model_config.max_model_len == expected
+
+
+@pytest.mark.parametrize("window", [None, 0, -1, True])
+def test_sliding_draft_requires_a_window(config, window):
+    draft = config.speculative_config.draft_model_config.hf_config
+    draft.layer_types[0] = "sliding_attention"
+    draft.sliding_window = window
+    with pytest.raises(ValueError, match="positive window"):
+        validate_dflash_config(config)
+
+
+@pytest.mark.parametrize("layer_types", [["full_attention"], ["linear_attention"] * 5])
+def test_invalid_draft_attention_types_are_rejected(config, layer_types):
+    config.speculative_config.draft_model_config.hf_config.layer_types = layer_types
+    with pytest.raises(ValueError, match="per draft layer"):
+        validate_dflash_config(config)
+
+
+@pytest.mark.parametrize("model_type,multimodal", [("llama", False), ("gemma4_text", True)])
+def test_unsupported_targets_are_rejected(config, model_type, multimodal):
+    config.model_config.hf_text_config.model_type = model_type
+    config.model_config.is_multimodal_model = multimodal
+    with pytest.raises(ValueError, match="text targets"):
+        validate_dflash_config(config)
 
 
 @pytest.mark.parametrize("checkpoint,expected", [(None, 128), (1, 1), (512, 512), (1024, 1024)])
@@ -222,12 +251,6 @@ def test_shifted_anchor_layout_is_rejected(config, nested):
         validate_dflash_config(config)
 
 
-def test_v2_runner_is_rejected_before_model_loading(config, monkeypatch):
-    monkeypatch.setenv("SPYRE_MODEL_RUNNER", "v2")
-    with pytest.raises(ValueError, match="SPYRE_MODEL_RUNNER=v1"):
-        validate_dflash_config(config)
-
-
 @pytest.mark.parametrize(
     "invalid",
     [
@@ -284,20 +307,3 @@ def test_token_budget_includes_the_vllm_drafting_reservation(config, batch, budg
     config.scheduler_config.max_num_seqs = batch
     config.scheduler_config.max_num_batched_tokens = budget
     validate_dflash_config(config)
-
-
-def test_v1_keeps_upstreams_other_refusals_but_allows_xpress(monkeypatch):
-    from vllm.config.vllm import VllmConfig
-
-    from spyre_inference.v1.spec_decode.config import allow_xpress_on_v1
-
-    monkeypatch.setattr(
-        VllmConfig,
-        "_get_v1_model_runner_unsupported_features",
-        lambda self: ["prefill context parallel", "xpress speculative decoding"],
-    )
-    allow_xpress_on_v1()
-    allow_xpress_on_v1()
-    assert VllmConfig._get_v1_model_runner_unsupported_features(None) == [
-        "prefill context parallel"
-    ]

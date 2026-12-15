@@ -82,6 +82,29 @@ pytest --upstream -m "attention"
 coverage into the `integration` tier. Adding a test to either is an admission decision; see
 [The Integration Tier](integration-tier.md).
 
+#### Running the Full Suite on a Multi-Card Host
+
+`make tests TEST_TYPE=regression` (or `trunk`) runs the CI shard jobs one after another. On a
+host with more than one card, `PARALLEL` runs them at once, each with the card count CI gives
+it:
+
+```bash
+make tests TEST_TYPE=trunk PARALLEL=auto   # every card on the host
+make tests TEST_TYPE=trunk PARALLEL=2      # the first 2 cards
+```
+
+It collects every shard first, with the card count that shard runs with and your `PYTEST_ARGS`,
+and stops if a shard is empty or a test is in no shard or in two. Each shard writes its log to
+`RESULTS_DIR/parallel-logs/` and its JUnit file to the same place as a serial run.
+
+Each shard compiles into its own copy of the Inductor and vLLM caches (`<cache>__card_<n>`).
+At the end of the run the new entries go back into your cache and the copies are removed.
+`PARALLEL` is for a developer's multi-card host; the GHA jobs do not use it.
+
+The shards share the host's memory and CPUs. A full `TEST_TYPE=trunk PARALLEL=4` run peaked at
+220 to 480 GB of host memory, as the model-loading shards happened to overlap. On a host with
+less memory, use a smaller `PARALLEL`.
+
 #### Model Output Quality Gate
 
 The quality gate holds the product models to their output, and runs as one suite of two
@@ -99,7 +122,7 @@ kinds of case:
 
 ```bash
 make test-quality              # the whole gate, one card
-make test-quality-shard-0      # one CI shard (QUALITY_SHARDS=8)
+make test-quality-shard-0      # one CI shard (QUALITY_SHARDS=5)
 ```
 
 CI runs the gate as `QUALITY_SHARDS` parallel 1-card jobs, weighted by recorded runtime like
@@ -213,6 +236,18 @@ You can also reach out for support in the `#sig-spyre` channel in the [vLLM Slac
 When contributing, you must agree to the <gh-file:DCO>. Commits must include a `Signed-off-by:` header which certifies agreement with the terms of the DCO.
 
 Using `-s` with `git commit` will automatically add this header.
+
+### Signed commits
+
+`main` requires signed commits, so every commit must also carry a GPG or SSH signature from a key registered on your GitHub account. Sign with `git commit -s -S`, or set `git config commit.gpgsign true` once. See [GitHub's guide to signing commits](https://docs.github.com/en/authentication/managing-commit-signature-verification/signing-commits).
+
+### CI time report
+
+After each green CI run on a PR, the `ci-time-report` workflow compares the run's per-test durations with recent runs on the base branch. New tests and new matrix legs count as added time; tests the PR removes count against it. When the net addition is 3% or more of main's test time (measured on its trunk-tier push runs), a bot comment lists what was added and asks you to confirm it is intended. Expensive e2e tests should earn their place: prefer a smaller model, fewer parametrizations, or folding the check into a test that already loads the same model. The comment never blocks the merge. PRs against `release-*` branches are skipped, since those branches have no push runs to compare with. To see the numbers for any PR (needs an authenticated [GitHub CLI](https://cli.github.com/)):
+
+```bash
+uv run --no-project --with pyyaml python3 .github/scripts/ci_time_report.py report --pr <number>
+```
 
 ## Additional Resources
 

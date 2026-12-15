@@ -17,12 +17,14 @@
 # resolves only while the repo root is on sys.path, which the two-tree rootdir the
 # upstream job builds breaks.
 
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import torch
+from vllm.config import VllmConfig
 from vllm.utils.math_utils import cdiv
-from vllm.v1.attention.backend import CommonAttentionMetadata
-from vllm.v1.kv_cache_interface import AttentionSpec, FullAttentionSpec
+from vllm.v1.attention.backend import AttentionType, CommonAttentionMetadata
+from vllm.v1.kv_cache_interface import AttentionSpec
 
 from spyre_inference.custom_ops.utils import convert
 from spyre_inference.v1.attention.backends.spyre_attn import (
@@ -75,6 +77,20 @@ def random_block_tables(
     return block_tables
 
 
+def register_attn_layer(
+    vllm_config: VllmConfig,
+    name: str,
+    *,
+    sliding_window: int | None = None,
+    attn_type: str = AttentionType.DECODER,
+) -> None:
+    """A stand-in layer the builder reads its window and attention type from; with no
+    ``impl`` it skips the traced KV write."""
+    vllm_config.compilation_config.static_forward_context[name] = SimpleNamespace(
+        sliding_window=sliding_window, attn_type=attn_type, impl=None, query_quant=None
+    )
+
+
 def _build_metadata(
     num_query_heads: int,
     num_kv_heads: int,
@@ -87,6 +103,7 @@ def _build_metadata(
     sliding_window: int | None = None,
     model_num_kv_heads: int | None = None,
     dtype: torch.dtype = torch.float16,
+    is_prefilling: torch.Tensor | None = None,
 ):
     """Use the real SpyreAttentionMetadataBuilder to construct metadata.
 
@@ -107,26 +124,18 @@ def _build_metadata(
     # cache_config one, so a test block_size has to be set in both places.
     vllm_config.cache_config.block_size = block_size
 
-    if sliding_window is not None:
-        kv_cache_spec = FullAttentionSpec(
-            block_size=block_size,
-            num_kv_heads=num_kv_heads,
-            head_size=head_size,
-            head_size_v=head_size,
-            dtype=dtype,
-            sliding_window=sliding_window,
-        )
-    else:
-        kv_cache_spec = AttentionSpec(
-            block_size=block_size,
-            num_kv_heads=num_kv_heads,
-            head_size=head_size,
-            dtype=dtype,
-        )
+    kv_cache_spec = AttentionSpec(
+        block_size=block_size,
+        num_kv_heads=num_kv_heads,
+        head_size=head_size,
+        dtype=dtype,
+    )
+    layer_name = "layers.0.self_attn"
+    register_attn_layer(vllm_config, layer_name, sliding_window=sliding_window)
 
     builder = SpyreAttentionMetadataBuilder(
         kv_cache_spec=kv_cache_spec,
-        layer_names=["layers.0.self_attn"],
+        layer_names=[layer_name],
         vllm_config=vllm_config,
         device=torch.device("cpu"),
     )
@@ -147,7 +156,7 @@ def _build_metadata(
         block_table_tensor=block_table,
         slot_mapping=slot_mapping,
         causal=True,
-        is_prefilling=(query_lens_per_seq > 1),
+        is_prefilling=(query_lens_per_seq > 1) if is_prefilling is None else is_prefilling,
     )
 
     return builder.build(
@@ -264,7 +273,8 @@ def ref_attn(
         num_kv_blocks = (kv_len + block_size - 1) // block_size
         block_indices = block_tables_np[i, :num_kv_blocks]
 
-        # Pages are token-major, so dim 0 of the concat is the token axis.
+        # ref_attn takes [num_blocks, block_size, KV, D] pages, so dim 0 of the concat is
+        # the token axis.
         k_blocks = [key_cache[idx] for idx in block_indices]
         v_blocks = [value_cache[idx] for idx in block_indices]
         k = torch.cat(k_blocks, dim=0)[:kv_len]  # [kv_len, num_kv_heads, head_size]
@@ -341,4 +351,88 @@ def _padded_mask_metadata(
         block_table=block_table,
         slot_mapping=slot_mapping,
         sliding_window=sliding_window,
+    )
+
+
+def python_for_each_tile(body, operands, *, dims, tile_size, init):
+    """`for_each_tile`'s reduction form as a plain Python loop over the same tiles.
+
+    Outside a compile the real op still traces its body through Dynamo into a `scan`,
+    which adds graphs to the compile counters and hides per-trip calls from tests.
+    """
+    (extent,) = {o.shape[d] for o, d in zip(operands, dims, strict=True) if d is not None}
+    assert extent % tile_size == 0, f"extent {extent} is not a multiple of {tile_size}"
+    carry = init
+    for start in range(0, extent, tile_size):
+        tiles = tuple(
+            o if d is None else o.narrow(d, start, tile_size)
+            for o, d in zip(operands, dims, strict=True)
+        )
+        carry, _ = body(carry, tiles)
+    return carry, None
+
+
+def use_python_for_each_tile(monkeypatch) -> None:
+    """Run the attention kernels' tile walks as `python_for_each_tile` for one test."""
+    from torch_spyre._inductor import wsr
+
+    monkeypatch.setattr(wsr, "for_each_tile", python_for_each_tile)
+
+
+def split_by_chunk(chunk_page_ids, mask_by_chunk, blocks_per_chunk):
+    """The builder's [C*J, B] batched-decode metadata in the kernel's per-chunk layout.
+
+    The reshape `_mirror_batched_decode_indices` uploads, without the device layout.
+    """
+    num_chunks, num_seqs = chunk_page_ids.shape[0] // blocks_per_chunk, chunk_page_ids.shape[1]
+    return (
+        chunk_page_ids.reshape(num_chunks, blocks_per_chunk * num_seqs, 1),
+        mask_by_chunk.reshape(num_chunks, blocks_per_chunk, *mask_by_chunk.shape[1:]),
+    )
+
+
+def drop_cpu_device_layouts(monkeypatch) -> None:
+    """Transfer to CPU without the Spyre-only device layout and dynamic reservation.
+
+    The batched decode index upload places both; the plain transfer carries the same values.
+    """
+    orig_to = torch.Tensor.to
+
+    def to(tensor, *args, device_layout=None, dynamic=None, **kwargs):
+        if device_layout is None and dynamic is None:
+            return orig_to(tensor, *args, **kwargs)
+        target = kwargs.get("device", args[0] if args else None)
+        if not isinstance(target, (str, torch.device)):
+            target = tensor.device
+        if torch.device(target).type != "spyre":
+            return orig_to(tensor, *args, **kwargs)
+        if device_layout is not None:
+            kwargs["device_layout"] = device_layout
+        if dynamic is not None:
+            kwargs["dynamic"] = dynamic
+        return orig_to(tensor, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "to", to)
+
+
+def use_static_pages(monkeypatch) -> None:
+    """Make metadata builders pad to the num_blocks buckets rather than use a page range."""
+    from spyre_inference.v1.attention.backends import spyre_attn
+    from spyre_inference.v1.attention.spyre_attn_bucketer import SpyreAttnBucketer
+
+    monkeypatch.setattr(
+        spyre_attn,
+        "SpyreAttnBucketer",
+        lambda vllm_config, **kw: SpyreAttnBucketer(vllm_config, **kw | {"declare_pages": False}),
+    )
+
+
+def use_per_bucket_decode(monkeypatch) -> None:
+    """Make bucketers built afterwards run batched decode on one kernel per num_seqs bucket,
+    as they do above the shared-slot kernels' batch sizes, rather than on the shared-slot
+    kernels."""
+    from spyre_inference.v1.attention import spyre_attn_bucketer
+
+    monkeypatch.setattr(
+        spyre_attn_bucketer, "_shared_slot_chunk_range", lambda *args, **kwargs: None
     )

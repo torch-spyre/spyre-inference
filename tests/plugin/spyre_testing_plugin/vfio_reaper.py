@@ -54,19 +54,51 @@ def _read_cmdline(pid: int) -> str:
         return "<unknown>"
 
 
+# Set per shard by `make tests PARALLEL=...`: shards on other cards also hold /dev/vfio.
+CARD_SCOPE_ENV = "SPYRE_TEST_CARD_SCOPE"
+
+
+def _scope_cards(scope: str) -> set[str]:
+    # "cards-0-1-<pid>" -> {"0", "1"}
+    return set(scope.split("-")[1:-1])
+
+
+def _in_card_scope(pid: int, scope: str | None) -> bool:
+    # A holder with no scope (an orphan of an earlier run) stays ours to reap.
+    if not scope:
+        return True
+    try:
+        with open(f"/proc/{pid}/environ", "rb") as f:
+            env = f.read().split(b"\0")
+    except OSError:
+        return False  # another user's process, or gone: not ours
+    prefix = f"{CARD_SCOPE_ENV}=".encode()
+    theirs = [e for e in env if e.startswith(prefix)]
+    if not theirs:
+        return True
+    # The pool never runs two shards on one card, so a holder tagged with one of our
+    # cards is a leftover of an earlier job or run.
+    return bool(_scope_cards(scope) & _scope_cards(theirs[0][len(prefix) :].decode()))
+
+
 def _pids_holding_vfio(exclude_pids: set[int]) -> list[tuple[int, str, str]]:
     """(pid, device, cmdline) for every process holding the Spyre card open,
     found by scanning `/proc/*/fd` for `/dev/vfio/*` or `anon_inode:[vfio-device]`."""
+    scope = os.environ.get(CARD_SCOPE_ENV)
     holders: dict[int, tuple[int, str, str]] = {}
+    other_scope: set[int] = set()
     for fd_path in glob.glob("/proc/[0-9]*/fd/*"):
         pid = int(fd_path.split("/")[2])
-        if pid in exclude_pids or pid in holders:
+        if pid in exclude_pids or pid in holders or pid in other_scope:
             continue
         try:
             target = os.readlink(fd_path)
         except OSError:
             continue  # fd or process vanished mid-scan — expected race
         if target.startswith("/dev/vfio/") or target == "anon_inode:[vfio-device]":
+            if not _in_card_scope(pid, scope):
+                other_scope.add(pid)
+                continue
             holders[pid] = (pid, target, _read_cmdline(pid))
     return list(holders.values())
 
@@ -115,12 +147,17 @@ def reap_vfio_holders(
     log: Callable[[str], None] = print,
     timeout: float = 5.0,
     poll: float = 0.1,
+    settle: float = 0.0,
 ) -> None:
     """SIGKILL every process holding a Spyre card fd, then poll until the card is
     free. If it can't be freed, warn and keep going: a best-effort cleanup should
     not abort the whole session (the holder may be an unrelated VFIO device or a
     process we can't kill), and any genuinely card-blocked test still fails loudly
-    on its own."""
+    on its own.
+
+    The fds leave /proc as soon as the holder dies, but the kernel may still be
+    releasing the device, and an open right after fails with ``0x332b`` "PCIe
+    address was not found". `settle` waits that much longer after a kill."""
     holders = _pids_holding_vfio(exclude_pids)
     if not holders:
         return
@@ -130,4 +167,5 @@ def reap_vfio_holders(
         with contextlib.suppress(ProcessLookupError, PermissionError):
             os.kill(pid, signal.SIGKILL)
 
-    wait_until_card_free(exclude_pids, log=log, timeout=timeout, poll=poll)
+    if wait_until_card_free(exclude_pids, log=log, timeout=timeout, poll=poll):
+        time.sleep(settle)

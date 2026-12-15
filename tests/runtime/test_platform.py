@@ -14,8 +14,9 @@
 
 """Unit tests for platform.py configuration logic."""
 
-import math
 import os
+import subprocess
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -106,6 +107,21 @@ def test_memory_info_falls_back_to_host_ram(monkeypatch):
     assert total >= free
 
 
+def test_memory_info_raises_for_the_spyre_device(monkeypatch):
+    """The worker sizes the KV cache from the Spyre device's answer; host RAM there would
+    size the device cache from the host."""
+    from spyre_inference.platform import _disable_torch_accelerator
+
+    def _unimplemented(*args, **kwargs):
+        raise NotImplementedError("getMemoryInfo is not implemented for this allocator yet.")
+
+    monkeypatch.setattr(torch.accelerator, "get_memory_info", _unimplemented, raising=True)
+    _disable_torch_accelerator()
+
+    with pytest.raises(NotImplementedError, match="KV cache"):
+        torch.accelerator.get_memory_info(torch.device("spyre", 1))
+
+
 def test_memory_info_passes_through_when_the_native_call_works(monkeypatch):
     from spyre_inference.platform import _disable_torch_accelerator
 
@@ -115,95 +131,93 @@ def test_memory_info_passes_through_when_the_native_call_works(monkeypatch):
     assert torch.accelerator.get_memory_info() == (123, 456)
 
 
-def test_num_gpu_blocks_override_homogeneous():
-    """Non-hybrid models get seqs × blocks/seq pinned, plus the null block."""
+@pytest.mark.parametrize(
+    ("cpu_kvcache_space", "warns"), [(None, False), ("0", False), ("64", True)]
+)
+@pytest.mark.parametrize("runner_type", ["generate", "pooling"])
+def test_kv_cache_size_is_left_to_the_worker(
+    monkeypatch, caplog, runner_type, cpu_kvcache_space, warns
+):
+    """Neither the block count nor the KV budget is fixed here: the worker measures the
+    card (spyre-inference#901), and both flags stay user bypasses. A leftover
+    VLLM_CPU_KVCACHE_SPACE, which CpuPlatform would turn into a fixed budget, is dropped,
+    with a warning only when it asks for a size."""
+    import logging
+
     from spyre_inference.platform import TorchSpyrePlatform
 
+    if cpu_kvcache_space is None:
+        monkeypatch.delenv("VLLM_CPU_KVCACHE_SPACE", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_CPU_KVCACHE_SPACE", cpu_kvcache_space)
     model_config = ModelConfig(
         model="Qwen/Qwen3-0.6B",
         max_model_len=1024,
         dtype=torch.float16,
         trust_remote_code=True,
     )
-    cache_config = CacheConfig(block_size=64)
-    compilation_config = CompilationConfig(custom_ops=["all"])
-
-    vllm_config = VllmConfig(
-        model_config=model_config,
-        cache_config=cache_config,
-        compilation_config=compilation_config,
-    )
-
-    TorchSpyrePlatform.check_and_update_config(vllm_config)
-
-    max_num_seqs = vllm_config.scheduler_config.max_num_seqs
-    blocks_per_seq = math.ceil(
-        vllm_config.model_config.max_model_len / vllm_config.cache_config.block_size
-    )
-    assert vllm_config.cache_config.num_gpu_blocks_override == max_num_seqs * blocks_per_seq + 1
-
-
-def test_num_gpu_blocks_override_hybrid_matches_homogeneous():
-    """Hybrid models get the same block count: one collapsed KV cache group.
-
-    ``disable_hybrid_kv_cache_manager`` merges every layer into a single group, so the
-    single-group formula applies unchanged.
-    """
-    from spyre_inference.platform import TorchSpyrePlatform
-
-    model_config = ModelConfig(
-        model="Qwen/Qwen3-0.6B",
-        max_model_len=1024,
-        dtype=torch.float16,
-        trust_remote_code=True,
-    )
-    # Simulate a hybrid model with two interleaved attention types.
-    interleaved = ["sliding_attention", "full_attention"] * 13
-    model_config.hf_config.layer_types = interleaved
-    model_config.hf_text_config.layer_types = interleaved
-
-    cache_config = CacheConfig(block_size=64)
-    compilation_config = CompilationConfig(custom_ops=["all"])
-
-    vllm_config = VllmConfig(
-        model_config=model_config,
-        cache_config=cache_config,
-        compilation_config=compilation_config,
-    )
-
-    TorchSpyrePlatform.check_and_update_config(vllm_config)
-
-    max_num_seqs = vllm_config.scheduler_config.max_num_seqs
-    blocks_per_seq = math.ceil(
-        vllm_config.model_config.max_model_len / vllm_config.cache_config.block_size
-    )
-    assert vllm_config.cache_config.num_gpu_blocks_override == max_num_seqs * blocks_per_seq + 1
-
-
-def test_num_gpu_blocks_override_skipped_for_pooling():
-    """Encoder/pooling models have no KV cache — do not invent a block count."""
-    from spyre_inference.platform import TorchSpyrePlatform
-
-    model_config = ModelConfig(
-        model="Qwen/Qwen3-0.6B",
-        max_model_len=1024,
-        dtype=torch.float16,
-        trust_remote_code=True,
-    )
-    object.__setattr__(model_config, "runner_type", "pooling")
-
-    cache_config = CacheConfig(block_size=64)
-    compilation_config = CompilationConfig(custom_ops=["all"])
-
-    vllm_config = VllmConfig(
-        model_config=model_config,
-        cache_config=cache_config,
-        compilation_config=compilation_config,
-    )
-
-    TorchSpyrePlatform.check_and_update_config(vllm_config)
+    object.__setattr__(model_config, "runner_type", runner_type)
+    # VllmConfig already runs the platform's check_and_update_config once.
+    with caplog.at_level(logging.WARNING, logger="spyre_inference.platform"):
+        caplog.clear()
+        vllm_config = VllmConfig(
+            model_config=model_config,
+            cache_config=CacheConfig(block_size=64),
+            compilation_config=CompilationConfig(custom_ops=["all"]),
+        )
+        TorchSpyrePlatform.check_and_update_config(vllm_config)
 
     assert vllm_config.cache_config.num_gpu_blocks_override is None
+    assert vllm_config.cache_config.kv_cache_memory_bytes is None
+    assert "VLLM_CPU_KVCACHE_SPACE" not in os.environ
+    warned = any("Ignoring VLLM_CPU_KVCACHE_SPACE" in r.getMessage() for r in caplog.records)
+    assert warned == warns
+
+
+@pytest.mark.parametrize(("cpu_kvcache_space", "conflicts"), [("0", False), ("64", True)])
+def test_a_cpu_kv_cache_space_next_to_kv_cache_memory_bytes(
+    monkeypatch, cpu_kvcache_space, conflicts
+):
+    """Both name a KV cache size, so which one the user meant is ambiguous; a 0 names
+    none, and the flag stays as given."""
+    monkeypatch.setenv("VLLM_CPU_KVCACHE_SPACE", cpu_kvcache_space)
+    model_config = ModelConfig(
+        model="Qwen/Qwen3-0.6B",
+        max_model_len=1024,
+        dtype=torch.float16,
+        trust_remote_code=True,
+    )
+
+    def build() -> VllmConfig:
+        return VllmConfig(
+            model_config=model_config,
+            cache_config=CacheConfig(block_size=64, kv_cache_memory_bytes=3 << 30),
+            compilation_config=CompilationConfig(custom_ops=["all"]),
+        )
+
+    if conflicts:
+        with pytest.raises(ValueError, match="both set the KV cache size"):
+            build()
+    else:
+        assert build().cache_config.kv_cache_memory_bytes == 3 << 30
+    assert "VLLM_CPU_KVCACHE_SPACE" not in os.environ
+
+
+def test_rejects_kv_sharing_fast_prefill():
+    model_config = ModelConfig(
+        model="Qwen/Qwen3-0.6B",
+        max_model_len=128,
+        dtype=torch.float16,
+        trust_remote_code=True,
+    )
+    cache_config = CacheConfig(block_size=64, kv_sharing_fast_prefill=True)
+
+    with pytest.raises(ValueError, match="kv_sharing_fast_prefill"):
+        VllmConfig(
+            model_config=model_config,
+            cache_config=cache_config,
+            compilation_config=CompilationConfig(custom_ops=["all"]),
+        )
 
 
 def _pooling_platform_config(*, max_model_len=512, max_num_seqs=32, max_num_batched_tokens=512):
@@ -525,11 +539,16 @@ def _defaults_config(enforce_eager: bool, mode) -> VllmConfig:
     if mode is not None:
         compilation_config.mode = getattr(CompilationMode, mode)
 
-    return VllmConfig(
+    vllm_config = VllmConfig(
         model_config=model_config,
         cache_config=CacheConfig(),
         compilation_config=compilation_config,
     )
+    # On POWER, construction resolves `auto` to `spyre`. These tests then mutate the config
+    # (quantization, speculative_config, ...) into one the spyre loader rejects, and none of
+    # them is about the loader, so keep the stock `auto`.
+    vllm_config.load_config.load_format = "auto"
+    return vllm_config
 
 
 def test_compile_default_is_stock_when_not_eager():
@@ -588,49 +607,6 @@ def test_only_tensor_parallelism_is_accepted(field):
         TorchSpyrePlatform.check_and_update_config(vllm_config)
 
 
-@pytest.mark.parametrize("requested", ["1", "true", "0", None])
-def test_v1_model_runner_is_pinned(monkeypatch, requested):
-    """TorchSpyreWorker only builds the V1 runner, so the resolved config must agree
-    whatever the user asked for. An explicit VLLM_USE_V2_MODEL_RUNNER=1 short-circuits
-    upstream's HAS_TRITON fallback, so the override is what prevents V2 here."""
-    from spyre_inference.platform import TorchSpyrePlatform
-
-    # After construction: register() pins the env var before VllmConfig reads it.
-    vllm_config = _defaults_config(enforce_eager=True, mode=None)
-    if requested is None:
-        monkeypatch.delenv("VLLM_USE_V2_MODEL_RUNNER", raising=False)
-    else:
-        monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", requested)
-
-    TorchSpyrePlatform.check_and_update_config(vllm_config)
-
-    assert os.environ["VLLM_USE_V2_MODEL_RUNNER"] == "0"
-    assert vllm_config.use_v2_model_runner is False
-
-
-@pytest.mark.parametrize("feature", ["hisparse", "watermark", "aux_output"])
-def test_v2_only_features_are_rejected(monkeypatch, feature):
-    """hisparse and watermarking outrank VLLM_USE_V2_MODEL_RUNNER inside
-    use_v2_model_runner: hisparse raises an error blaming the env var *we* set, and
-    watermarking silently returns V2. AuxOutput never flips the runner, so the tripwire
-    cannot catch it, and it would be accepted and never produced. Reject all three here."""
-    from spyre_inference.platform import TorchSpyrePlatform
-
-    monkeypatch.delenv("VLLM_USE_V2_MODEL_RUNNER", raising=False)
-    vllm_config = _defaults_config(enforce_eager=True, mode=None)
-    if feature == "hisparse":
-        monkeypatch.setattr(
-            vllm_config.attention_config, "hisparse_config", object(), raising=False
-        )
-    elif feature == "watermark":
-        monkeypatch.setattr(vllm_config, "watermark_config", object(), raising=False)
-    else:
-        monkeypatch.setattr(vllm_config.aux_output_config, "enable_return_routed_experts", True)
-
-    with pytest.raises(ValueError, match="Spyre does not support"):
-        TorchSpyrePlatform.check_and_update_config(vllm_config)
-
-
 def test_fly_rejection_sampling_is_rejected(monkeypatch):
     """FLy is Triton-only, and upstream's CPU guard misses the spyre runner device."""
     from types import SimpleNamespace
@@ -638,6 +614,8 @@ def test_fly_rejection_sampling_is_rejected(monkeypatch):
     from spyre_inference.platform import TorchSpyrePlatform
 
     vllm_config = _defaults_config(enforce_eager=True, mode=None)
+    # Reset load_format to "auto" because speculative decoding configs stay on the stock loader
+    vllm_config.load_config.load_format = "auto"
     monkeypatch.setattr(
         vllm_config, "speculative_config", SimpleNamespace(rejection_sample_method="fly")
     )
@@ -673,6 +651,74 @@ def test_quantization_is_rejected_with_bfloat16():
         TorchSpyrePlatform.check_and_update_config(vllm_config)
 
 
+def _compressed_tensors_config(weight_bits: int, weight_type: str, targets: list[str]) -> dict:
+    """The part of a compressed-tensors ``quantization_config`` the FP8 check reads."""
+    return {
+        "quant_method": "compressed-tensors",
+        "config_groups": {
+            "group_0": {
+                "targets": targets,
+                "weights": {"num_bits": weight_bits, "type": weight_type},
+            }
+        },
+    }
+
+
+_FP8_LINEARS = _compressed_tensors_config(8, "float", ["Linear"])
+
+
+@pytest.mark.parametrize(
+    ("quantization", "quant_cfg", "requested", "expected"),
+    [
+        ("fp8", None, "auto", "fp8"),
+        ("compressed-tensors", _FP8_LINEARS, "auto", "fp8"),
+        ("fp8", None, "fp8_e4m3", "fp8_e4m3"),
+        ("fp8", None, "float16", "float16"),
+        ("fp8", None, "bfloat16", "float16"),
+        ("compressed-tensors", _compressed_tensors_config(4, "int", ["Linear"]), "auto", "auto"),
+        ("compressed-tensors", _compressed_tensors_config(8, "float", ["lm_head"]), "auto", "auto"),
+        ("gptq", None, "auto", "auto"),
+        (None, None, "auto", "auto"),
+        (None, None, "fp8", "fp8"),
+    ],
+)
+def test_fp8_model_defaults_to_an_fp8_kv_cache(
+    monkeypatch, quantization, quant_cfg, requested, expected
+):
+    """``auto`` gives a model with FP8 linears an FP8 cache; an explicit dtype wins, and
+    either 16-bit one keeps a float16 cache. vLLM runs the hook again after the EngineCore
+    handshake, so a second pass must leave the result alone."""
+    from spyre_inference.platform import TorchSpyrePlatform
+
+    vllm_config = _defaults_config(enforce_eager=True, mode=None)
+    vllm_config.load_config.load_format = "auto"
+    vllm_config.model_config.quantization = quantization
+    monkeypatch.setattr(
+        vllm_config.model_config.hf_config, "quantization_config", quant_cfg, raising=False
+    )
+    vllm_config.cache_config.cache_dtype = requested
+
+    TorchSpyrePlatform.check_and_update_config(vllm_config)
+    assert vllm_config.cache_config.cache_dtype == expected
+
+    TorchSpyrePlatform.check_and_update_config(vllm_config)
+    assert vllm_config.cache_config.cache_dtype == expected
+
+
+def test_fp8_model_keeps_a_model_dtype_cache_below_a_float8_stick(monkeypatch):
+    """A head size that does not fill a float8 stick cannot hold an FP8 cache."""
+    from spyre_inference.platform import TorchSpyrePlatform
+
+    vllm_config = _defaults_config(enforce_eager=True, mode=None)
+    vllm_config.load_config.load_format = "auto"
+    vllm_config.model_config.quantization = "fp8"
+    monkeypatch.setattr(vllm_config.model_config, "get_head_size", lambda: 64)
+
+    TorchSpyrePlatform.check_and_update_config(vllm_config)
+
+    assert vllm_config.cache_config.cache_dtype == "auto"
+
+
 def test_alibi_model_is_rejected(monkeypatch):
     """Neither attention layout implements ALiBi; fail in the front end, not in the worker."""
     from spyre_inference.platform import TorchSpyrePlatform
@@ -693,25 +739,6 @@ def test_bfloat16_is_accepted_at_tp1():
     vllm_config.model_config.dtype = torch.bfloat16
 
     TorchSpyrePlatform.check_and_update_config(vllm_config)
-
-
-@pytest.mark.parametrize(("kv_buckets", "raises"), [(None, True), ("256,1024", False)])
-def test_an_unknown_kv_ladder_fails_at_startup(monkeypatch, kv_buckets, raises):
-    from spyre_inference import envs
-    from spyre_inference.platform import TorchSpyrePlatform
-
-    # Built first: VllmConfig runs this hook on construction too.
-    vllm_config = _defaults_config(enforce_eager=True, mode=None)
-    monkeypatch.setenv("SPYRE_ATTN_KV_LADDER", "7_4")
-    if kv_buckets:
-        monkeypatch.setenv("SPYRE_ATTN_KV_BUCKETS", kv_buckets)
-    envs.clear_env_cache()
-
-    if raises:
-        with pytest.raises(ValueError, match="SPYRE_ATTN_KV_LADDER='7_4'"):
-            TorchSpyrePlatform.check_and_update_config(vllm_config)
-    else:
-        TorchSpyrePlatform.check_and_update_config(vllm_config)
 
 
 def test_raise_dynamo_recompile_limits_survives_a_clobber():
@@ -739,13 +766,83 @@ def test_raise_dynamo_recompile_limits_survives_a_clobber():
         ) = saved
 
 
+_opaque_region: list = []
+
+
+@torch.library.custom_op("spyre_platform_test::opaque", mutates_args=())
+def _opaque(x: torch.Tensor) -> torch.Tensor:
+    return _opaque_region[0](x)
+
+
+@_opaque.register_fake
+def _(x):
+    return torch.empty_like(x)
+
+
+def test_a_region_compiled_inside_an_opaque_op_compiles_once_with_the_check_off():
+    """A region an opaque op compiles on first use, as moe_forward's are.
+
+    Its first compile runs inside a graph's first call, which AOTAutograd's custom-op aliasing
+    check wraps in a dispatch mode; the region's guards then fail on a plain tensor's dispatch
+    keys at the next call, and it compiles again. The worker turns the check off.
+    """
+    import torch._functorch.config
+    from torch._dynamo.testing import CompileCounter
+
+    counter = CompileCounter()
+    # A plain tensor, as the MoE expert aliases are (built at load, outside the
+    # inference_mode every test runs in); the calls' inputs are inference tensors.
+    with torch.inference_mode(False):
+        weight = torch.randn(8, 8)
+    _opaque_region[:] = [torch.compile(lambda x: x @ weight, backend=counter, fullgraph=True)]
+    block = torch.compile(lambda x: _opaque(x.sin()).cos(), backend="aot_eager", fullgraph=True)
+    with torch._functorch.config.patch(check_custom_op_aliasing=False):
+        for _ in range(3):
+            block(torch.randn(4, 8))
+
+    assert counter.frame_count == 1
+
+
+def test_the_check_off_only_for_warmup_compiles_the_region_at_the_first_request():
+    """Why the worker keeps the check off instead of patching it around warmup: a graph's
+    first call counts only while the check is on, so the first request after warmup runs
+    under the dispatch mode and compiles the region again there."""
+    import torch._functorch.config
+    from torch._dynamo.testing import CompileCounter
+
+    counter = CompileCounter()
+    with torch.inference_mode(False):
+        weight = torch.randn(8, 8)
+    _opaque_region[:] = [torch.compile(lambda x: weight @ x.t(), backend=counter, fullgraph=True)]
+    block = torch.compile(lambda x: _opaque(x.cos()).sin(), backend="aot_eager", fullgraph=True)
+    with torch._functorch.config.patch(check_custom_op_aliasing=False):
+        block(torch.randn(8, 8))  # warmup
+    warmed = counter.frame_count
+    with torch._functorch.config.patch(check_custom_op_aliasing=True):
+        block(torch.randn(8, 8))  # the first request
+
+    assert (warmed, counter.frame_count) == (1, 2)
+
+
+def test_the_worker_turns_the_custom_op_aliasing_check_off():
+    """Set in the worker, where the graphs are compiled and run, not at platform import:
+    the API server, tests and tools keep the check."""
+    import inspect
+
+    import spyre_inference.platform
+    from spyre_inference.v1.worker.spyre.worker import SpyreWorkerV2
+
+    assert "check_custom_op_aliasing = False" in inspect.getsource(SpyreWorkerV2.init_device)
+    assert "check_custom_op_aliasing" not in inspect.getsource(spyre_inference.platform)
+
+
 def test_worker_reasserts_recompile_limits_after_autoload():
     """The re-assert must come *after* torch_spyre._autoload(), or it is undone."""
     import inspect
 
-    from spyre_inference.v1.worker import spyre_worker
+    from spyre_inference.v1.worker.spyre.worker import SpyreWorkerV2
 
-    src = inspect.getsource(spyre_worker.TorchSpyreWorker.init_device)
+    src = inspect.getsource(SpyreWorkerV2.init_device)
     assert src.index("torch_spyre._autoload()") < src.index("_raise_dynamo_recompile_limits()")
 
 
@@ -875,6 +972,49 @@ def test_engine_args_budget_reaches_the_scheduler(monkeypatch, flag, budget, siz
 
     assert vllm_config.scheduler_config.max_num_batched_tokens == budget
     assert vllm_config.compilation_config.compile_sizes[-len(sizes) :] == sizes
+
+
+@pytest.mark.parametrize(
+    ("usage_context", "performance_mode", "max_num_seqs", "want"),
+    [
+        ("LLM_CLASS", "balanced", None, 32),
+        ("OPENAI_API_SERVER", "balanced", None, 32),
+        # Upstream would double the default.
+        ("LLM_CLASS", "throughput", None, 32),
+        # Not in upstream's table, whose SchedulerConfig fallback would give 128.
+        ("ENGINE_CONTEXT", "balanced", None, 32),
+        ("LLM_CLASS", "balanced", 64, 64),
+    ],
+)
+def test_engine_args_caps_an_unset_max_num_seqs(
+    usage_context, performance_mode, max_num_seqs, want
+):
+    """An unset --max-num-seqs stays at 32 in every context and mode; a user's value is kept."""
+    from vllm.engine.arg_utils import EngineArgs
+    from vllm.usage.usage_lib import UsageContext
+
+    vllm_config = EngineArgs(
+        model="Qwen/Qwen3-0.6B",
+        max_model_len=2048,
+        max_num_seqs=max_num_seqs,
+        performance_mode=performance_mode,
+    ).create_engine_config(usage_context=UsageContext[usage_context])
+
+    assert vllm_config.scheduler_config.max_num_seqs == want
+
+
+def test_engine_args_honors_a_user_max_model_len_above_the_derived_cap():
+    """``check_max_model_len`` caps only a derived length; a user's 128k passes through."""
+    from vllm.engine.arg_utils import EngineArgs
+
+    from spyre_inference.platform import TorchSpyrePlatform
+
+    vllm_config = EngineArgs(
+        model="ibm-ai-platform/micro-g3.3-8b-instruct-1b", max_model_len=131072, max_num_seqs=8
+    ).create_engine_config()
+
+    assert vllm_config.model_config.max_model_len == 131072
+    assert TorchSpyrePlatform._DEFAULT_DERIVED_MAX_MODEL_LEN < 131072
 
 
 def test_compile_sizes_empty_list_opts_out():
@@ -1168,3 +1308,149 @@ def test_validate_request_rejects_an_item_above_its_modality_limit(monkeypatch, 
     with pytest.raises(VLLMValidationError, match="encoder_cudagraph_token_budgets") as err:
         TorchSpyrePlatform.validate_request(_image_input(256, 281, modality=modality), None)
     assert (err.value.parameter, err.value.value) == ("mm_processor_kwargs", 281)
+
+
+def test_vision_slicing_installs_its_connector_as_a_consumer(monkeypatch):
+    from vllm.distributed.ec_transfer.ec_connector.base import ECConnectorRole
+    from vllm.distributed.ec_transfer.ec_connector.factory import ECConnectorFactory
+
+    from spyre_inference.platform import TorchSpyrePlatform
+    from spyre_inference.v1.core import vision_slices
+
+    slicing = vision_slices.VisionSlicing(6, 4, ("image",), "images")
+    monkeypatch.setattr(vision_slices, "vision_slicing", lambda vllm_config: slicing)
+    monkeypatch.setattr(TorchSpyrePlatform, "_sliced_modalities", ())
+    monkeypatch.setattr(TorchSpyrePlatform, "_sliced_pixels_key", "pixel_values")
+    config = SimpleNamespace(ec_transfer_config=None)
+    TorchSpyrePlatform._install_vision_slicing(config)
+
+    ec_config = config.ec_transfer_config
+    # A producer would also make vLLM load the encoder alone.
+    assert ec_config.is_ec_consumer and not ec_config.is_ec_producer
+    connector = ECConnectorFactory.create_connector(config, ECConnectorRole.SCHEDULER)
+    assert isinstance(connector, vision_slices.SpyreVisionSliceConnector)
+    assert connector._slicing == slicing
+    assert TorchSpyrePlatform._sliced_modalities == ("image",)
+    assert TorchSpyrePlatform._sliced_pixels_key == "images"
+
+
+def test_pixtral_names_its_pixels_images():
+    from spyre_inference.models._vision_encoder import SpyreVisionEncoderMixin
+    from spyre_inference.models.pixtral import SpyrePixtralForConditionalGeneration
+
+    assert SpyreVisionEncoderMixin.vision_pixels_key == "pixel_values"
+    assert SpyrePixtralForConditionalGeneration.vision_pixels_key == "images"
+
+
+def _mm_items(modality: str, *items):
+    return {"type": "multimodal", "mm_kwargs": {modality: list(items)}, "mm_placeholders": {}}
+
+
+def _pixels(missing: bool = False, key: str = "pixel_values"):
+    return {key: SimpleNamespace(data=None if missing else torch.zeros(1))}
+
+
+def _sliced(monkeypatch, pixels_key: str = "pixel_values") -> None:
+    from spyre_inference.platform import TorchSpyrePlatform
+
+    monkeypatch.setattr(TorchSpyrePlatform, "_sliced_modalities", ("image",))
+    monkeypatch.setattr(TorchSpyrePlatform, "_sliced_pixels_key", pixels_key)
+
+
+@pytest.mark.parametrize("key", ["pixel_values", "images"])
+def test_sliced_vision_accepts_pixels_and_processor_cache_hits(monkeypatch, key):
+    from spyre_inference.platform import TorchSpyrePlatform
+
+    _sliced(monkeypatch, key)
+    TorchSpyrePlatform.validate_request(_mm_items("image", _pixels(key=key), None), None)
+
+
+@pytest.mark.parametrize(
+    ("pixels_key", "item"),
+    [
+        ("pixel_values", {"image_embeds": SimpleNamespace(data=torch.zeros(1))}),
+        ("pixel_values", _pixels(missing=True)),
+        ("images", _pixels(missing=True, key="images")),
+        # The model reads ``images``, so these pixels would never reach the tower.
+        ("images", _pixels()),
+    ],
+    ids=["embeddings", "missing", "missing-images", "another-models-key"],
+)
+def test_sliced_vision_rejects_images_without_pixels(monkeypatch, pixels_key, item):
+    """As an encoder cache consumer, vLLM accepts these; a pass needs the pixels."""
+    from vllm.exceptions import VLLMValidationError
+
+    from spyre_inference.platform import TorchSpyrePlatform
+
+    _sliced(monkeypatch, pixels_key)
+    with pytest.raises(VLLMValidationError, match="pre-computed embeddings"):
+        TorchSpyrePlatform.validate_request(_mm_items("image", item), None)
+    monkeypatch.setattr(TorchSpyrePlatform, "_sliced_modalities", ())
+    TorchSpyrePlatform.validate_request(_mm_items("image", item), None)
+
+
+def test_sliced_vision_rejects_embeddings_for_other_modalities(monkeypatch):
+    """The consumer role turns embeddings on engine-wide, not just for the sliced modalities."""
+    from vllm.exceptions import VLLMValidationError
+
+    from spyre_inference.platform import TorchSpyrePlatform
+
+    _sliced(monkeypatch)
+    audio = {"audio_features": SimpleNamespace(data=torch.zeros(1))}
+    TorchSpyrePlatform.validate_request(_mm_items("audio", audio), None)
+    embeds = {"audio_embeds": SimpleNamespace(data=torch.zeros(1))}
+    with pytest.raises(VLLMValidationError, match="pre-computed embeddings"):
+        TorchSpyrePlatform.validate_request(_mm_items("audio", embeds), None)
+
+
+@pytest.mark.parametrize(
+    ("max_model_len", "want"),
+    [(128, 16), (256, 8), (512, 4), (514, 4), (2048, 4), (8192, 4)],
+)
+def test_pooling_default_max_num_seqs_widens_short_models_only(monkeypatch, max_model_len, want):
+    from vllm.engine.arg_utils import EngineArgs
+
+    from spyre_inference.platform import TorchSpyrePlatform
+
+    def _vllm_default(self, usage_context, model_config, parallel_config):
+        self.max_num_seqs = 256
+
+    monkeypatch.setattr(
+        EngineArgs, "_set_default_max_num_seqs_and_batched_tokens_args", _vllm_default
+    )
+    monkeypatch.setattr(EngineArgs, "create_model_config", EngineArgs.create_model_config)
+    TorchSpyrePlatform.pre_register_and_update()
+
+    model_config = SimpleNamespace(runner_type="pooling", max_model_len=max_model_len)
+    args = SimpleNamespace(max_num_seqs=None, max_num_batched_tokens=None)
+    EngineArgs._set_default_max_num_seqs_and_batched_tokens_args(args, None, model_config, None)
+    assert args.max_num_seqs == want
+
+
+# Only a process's first multi-threaded MKL call is affected, so each check needs a fresh
+# interpreter. One process misses a missing warm-up now and then; two in parallel rarely do.
+# The fp16 and meta defaults make a warm-up that relies on the defaults fail too.
+_HOST_COS_SCRIPT = """
+import numpy as np
+import torch
+from spyre_inference import register
+
+torch.set_default_dtype(torch.float16)
+torch.set_default_device("meta")
+register()
+x = torch.linspace(0, 4096, 1 << 22, dtype=torch.float32, device="cpu")
+ref = np.cos(x.numpy().astype(np.float64))
+print(np.abs(x.cos().numpy() - ref).max())
+"""
+
+
+def test_register_initializes_host_vector_math():
+    env = {**os.environ, "OMP_NUM_THREADS": "32"}
+    procs = [
+        subprocess.Popen(
+            [sys.executable, "-c", _HOST_COS_SCRIPT], env=env, stdout=subprocess.PIPE, text=True
+        )
+        for _ in range(2)
+    ]
+    errors = [float(p.communicate(timeout=300)[0].split()[-1]) for p in procs]
+    assert max(errors) < 1e-6, f"first host cos max error {errors}, expected ~4e-8"

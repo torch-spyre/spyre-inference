@@ -153,7 +153,7 @@ def compile_for_spyre(model: nn.Module, vllm_config: VllmConfig) -> nn.Module:
     granularity = compile_granularity()
 
     if vllm_config.model_config.enforce_eager or mode is CompilationMode.NONE:
-        logger.info("Compilation disabled (enforce_eager=True)")
+        logger.debug("Compilation disabled (enforce_eager=True)")
         return model
 
     model_name = type(model).__name__

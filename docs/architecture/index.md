@@ -247,7 +247,7 @@ persistent form. Down's output slices are concatenated, not summed.
 
 ## Compilation Granularity
 
-Why: [ADR 0005](adr/0005-compiled-by-default-one-graph-per-block.md).
+Why: [ADR 0006](adr/0006-compiled-by-default-one-graph-per-block.md).
 
 Under `CompilationMode.STOCK_TORCH_COMPILE`, `compile_for_spyre` compiles each entry of
 the model's block `ModuleList` in place via `block.compile(backend="inductor",
@@ -398,7 +398,7 @@ Constraints the layout follows:
 
 ## Attention Backend
 
-Why: [ADR 0008](adr/0008-one-pytorch-native-paged-attention-backend.md).
+Why: [ADR 0009](adr/0009-one-pytorch-native-paged-attention-backend.md).
 
 `SpyreAttentionBackend` is the decoder attention backend. It implements paged attention
 using pure PyTorch operations (no custom CUDA kernels). The KV cache holds two dense
@@ -665,7 +665,7 @@ attention kernels.
 
 ## Device Placement Strategy
 
-Why: [ADR 0006](adr/0006-runner-on-host-model-on-spyre.md).
+Why: [ADR 0007](adr/0007-runner-on-host-model-on-spyre.md).
 
 `SpyreModelRunnerV2` (`v1/worker/spyre/model_runner.py`) subclasses Model Runner V2's
 `GPUModelRunner` (`vllm/v1/worker/gpu/model_runner.py`) on `device=cpu`: every MRV2 buffer,
@@ -717,7 +717,7 @@ rotation-cache gather and the embedding gather also run on-device.
 
 ## Host-side sampling
 
-Why: [ADR 0007](adr/0007-host-side-sampling-in-native-kernels.md).
+Why: [ADR 0008](adr/0008-host-side-sampling-in-native-kernels.md).
 
 `SpyreLogitsProcessor` hands the sampler CPU logits, so every sampling step runs on the
 host, serially between device forwards, through MRV2's own sampler. Its Triton kernels
@@ -781,7 +781,7 @@ registry covers the fused norms (`SpyreTPAwareRMSNorm`, `SpyreTPAwareGemmaRMSNor
 
 ## Distributed (TP)
 
-Why: [ADR 0009](adr/0009-tensor-parallelism-only-lowered-collectives.md).
+Why: [ADR 0010](adr/0010-tensor-parallelism-only-lowered-collectives.md).
 
 `TorchSpyrePlatform.get_device_communicator_cls` returns `SpyreCommunicator`, a
 `DeviceCommunicatorBase` override in

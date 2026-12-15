@@ -1,4 +1,4 @@
-# 5. Compiled by default, one graph per transformer block, attention in its own domain
+# 6. Compiled by default, one graph per transformer block, attention in its own domain
 
 Status: Accepted
 
@@ -11,7 +11,8 @@ run compiled programs.
 Compiling the whole model as one graph has the opposite problem. Its compile time grows with the number of layers,
 even though every decoder block is structurally the same
 ([#581](https://github.com/torch-spyre/spyre-inference/pull/581)), and with every shape compiled at warmup
-([0004](0004-every-compiled-shape-known-at-startup.md)) that cost is paid once per shape at every startup. Identical
+([0004](0004-every-compiled-shape-known-at-startup.md)) that cost is paid once per shape at every startup, against
+a budget ([0005](0005-compile-time-is-a-budgeted-cost.md)). Identical
 blocks share their code, so a compiler that sees one block can reuse the result for all of them.
 
 Attention doesn't fit in a block graph. Its core walks the pages of each sequence and dispatches on the batch's
@@ -41,5 +42,5 @@ Sharing one artifact across blocks depends on vLLM keeping layer names out of th
 time grows with depth again. Models without an attention-bearing block, and vision towers that
 assemble constants on the host, fall back to other granularities and need opting in. Attention kernels are compiled
 even in an eager run, because some of what they do fails eagerly on Spyre
-([0008](0008-one-pytorch-native-paged-attention-backend.md)), so an eager run is never fully eager. A tested
+([0009](0009-one-pytorch-native-paged-attention-backend.md)), so an eager run is never fully eager. A tested
 configuration runs either fully compiled or with `--enforce-eager`, and a test that wants eager says so.

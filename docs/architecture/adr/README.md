@@ -28,8 +28,9 @@ Start a new record from [template.md](template.md).
 | [0002](0002-out-of-tree-platform-on-cpu-platform.md) | An out-of-tree vLLM platform on torch-spyre, built on vLLM's CPU platform | Accepted |
 | [0003](0003-smallest-plug-points.md) | Adapt vLLM through its smallest plug points, never by forking model code | Accepted |
 | [0004](0004-every-compiled-shape-known-at-startup.md) | Every compiled shape is known at startup and compiled at warmup | Accepted |
-| [0005](0005-compiled-by-default-one-graph-per-block.md) | Compiled by default, one graph per transformer block, attention in its own domain | Accepted |
-| [0006](0006-runner-on-host-model-on-spyre.md) | The runner lives on the host; the model and its KV cache live on Spyre | Accepted |
-| [0007](0007-host-side-sampling-in-native-kernels.md) | Host-side sampling in plugin-built native kernels that match upstream's draws | Accepted |
-| [0008](0008-one-pytorch-native-paged-attention-backend.md) | One PyTorch-native paged-attention backend, with head-major pages | Accepted |
-| [0009](0009-tensor-parallelism-only-lowered-collectives.md) | Tensor parallelism only, through functional collectives lowered in the graph | Accepted |
+| [0005](0005-compile-time-is-a-budgeted-cost.md) | Compile time is a budgeted cost: fewer graphs over small step-time wins | Accepted |
+| [0006](0006-compiled-by-default-one-graph-per-block.md) | Compiled by default, one graph per transformer block, attention in its own domain | Accepted |
+| [0007](0007-runner-on-host-model-on-spyre.md) | The runner lives on the host; the model and its KV cache live on Spyre | Accepted |
+| [0008](0008-host-side-sampling-in-native-kernels.md) | Host-side sampling in plugin-built native kernels that match upstream's draws | Accepted |
+| [0009](0009-one-pytorch-native-paged-attention-backend.md) | One PyTorch-native paged-attention backend, with head-major pages | Accepted |
+| [0010](0010-tensor-parallelism-only-lowered-collectives.md) | Tensor parallelism only, through functional collectives lowered in the graph | Accepted |

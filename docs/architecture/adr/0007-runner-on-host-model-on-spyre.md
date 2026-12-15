@@ -1,4 +1,4 @@
-# 6. The runner lives on the host; the model and its KV cache live on Spyre
+# 7. The runner lives on the host; the model and its KV cache live on Spyre
 
 Status: Accepted
 
@@ -42,6 +42,6 @@ host ops run on every host architecture the plugin ships on.
 The plugin has to replace every Triton kernel MRV2 launches, and a new one upstream fails a coverage test until it
 has a host op; keeping those ops identical to upstream's is tested against Triton's CPU backend, which stays as a
 development-only reference. The native extension is required, not optional
-([0007](0007-host-side-sampling-in-native-kernels.md)). MRV2's CUDA stream and event calls need host shims. Sampling
+([0008](0008-host-side-sampling-in-native-kernels.md)). MRV2's CUDA stream and event calls need host shims. Sampling
 and the other host work run serially between forwards, so their cost adds directly to each step. The patch past
 vLLM's Triton check is fragile until upstream offers a hook ([0003](0003-smallest-plug-points.md)).

@@ -32,11 +32,11 @@ another torch. Device work is PyTorch that torch-spyre compiles; the plugin writ
 ## Consequences
 
 The plugin runs vLLM's own models, scheduler and API unchanged, and follows vLLM as a dependency, not a fork. The CPU
-platform's host-side assumptions match where the runner lives ([0006](0006-runner-on-host-model-on-spyre.md)), and
+platform's host-side assumptions match where the runner lives ([0007](0007-runner-on-host-model-on-spyre.md)), and
 moving to vLLM's next runner was a small subclass rather than a rewrite.
 
 Being out of tree costs the fast paths vLLM keeps for its in-tree CPU platform: an out-of-tree platform isn't "the
 CPU", so vLLM's CPU-only branches (fused sampling kernels among them) are skipped, and the plugin has to provide
-them ([0007](0007-host-side-sampling-in-native-kernels.md)). Without vLLM's compiled kernels, anything vLLM does in
+them ([0008](0008-host-side-sampling-in-native-kernels.md)). Without vLLM's compiled kernels, anything vLLM does in
 native code the plugin builds itself. vLLM is built from source on every install. Every capability on the card is
 bounded by what torch-spyre can compile, which shapes most of the other records here.

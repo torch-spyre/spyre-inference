@@ -1,11 +1,11 @@
-# 7. Host-side sampling in plugin-built native kernels that match upstream's draws
+# 8. Host-side sampling in plugin-built native kernels that match upstream's draws
 
 Status: Accepted
 
 ## Context
 
 The card can't sample: torch-spyre has no sort, top-k or random number ops. The logits come to the host
-([0006](0006-runner-on-host-model-on-spyre.md)), and sampling runs there, serially between device forwards, so every
+([0007](0007-runner-on-host-model-on-spyre.md)), and sampling runs there, serially between device forwards, so every
 microsecond it takes adds to the time per output token.
 
 vLLM's fast samplers aren't available to the plugin. Its fused CPU sampling kernels run only on its in-tree CPU

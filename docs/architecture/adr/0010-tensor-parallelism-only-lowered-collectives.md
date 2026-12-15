@@ -1,4 +1,4 @@
-# 9. Tensor parallelism only, through functional collectives lowered in the graph
+# 10. Tensor parallelism only, through functional collectives lowered in the graph
 
 Status: Accepted
 
@@ -49,5 +49,5 @@ starts honouring process groups, data and pipeline parallelism become possible a
 Every new collective shape is a hardware risk worth a probe of its own, as the rank-2 gather faults showed ([#1167](https://github.com/torch-spyre/spyre-inference/pull/1167),
 [#1448](https://github.com/torch-spyre/spyre-inference/pull/1448)).
 
-See also [0005](0005-compiled-by-default-one-graph-per-block.md): the collectives are on the card only inside a
+See also [0006](0006-compiled-by-default-one-graph-per-block.md): the collectives are on the card only inside a
 compiled graph.

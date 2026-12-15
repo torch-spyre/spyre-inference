@@ -1,4 +1,4 @@
-# 8. One PyTorch-native paged-attention backend, with head-major pages
+# 9. One PyTorch-native paged-attention backend, with head-major pages
 
 Status: Accepted
 
@@ -46,4 +46,4 @@ eager run, because its gather fails eagerly; a probe tracks when that changes. A
 (sliding windows, shared KV, encoder attention, FP8 KV) has to be built into this one backend.
 
 See also [0004](0004-every-compiled-shape-known-at-startup.md) for the dynamic page counts and
-[0005](0005-compiled-by-default-one-graph-per-block.md) for why attention compiles apart from the blocks.
+[0006](0006-compiled-by-default-one-graph-per-block.md) for why attention compiles apart from the blocks.

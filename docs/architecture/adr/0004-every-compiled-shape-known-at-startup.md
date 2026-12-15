@@ -42,7 +42,7 @@ warmup can't enumerate is exempted from that guard explicitly, in code, so the e
 
 Serving latency carries no compile stalls, and a missed shape shows up as a guard report rather than as a slow
 request. The cost moves to startup: warmup time grows with every bucket and every axis, which is why bucket sets stay
-coarse and a new axis needs a reason.
+coarse and a new axis needs a reason ([0005](0005-compile-time-is-a-budgeted-cost.md)).
 
 Padding wastes work, up to about half the FLOPs of a step that lands just above a bucket, and padded rows must never
 reach live output. The code that builds a shape and the warmup that records it must agree exactly. A dynamic range is
@@ -57,5 +57,5 @@ that way, a new record should supersede the bucketing of their axes.
 What stays either way is the rule that no shape is compiled for the first time while serving: dropping warmup, or
 compiling lazily, would need a record that supersedes this one.
 
-See also [0005](0005-compiled-by-default-one-graph-per-block.md), which keeps the number of graphs per shape small, and
-[0008](0008-one-pytorch-native-paged-attention-backend.md), whose kernels carry the dynamic page counts.
+See also [0006](0006-compiled-by-default-one-graph-per-block.md), which keeps the number of graphs per shape small, and
+[0009](0009-one-pytorch-native-paged-attention-backend.md), whose kernels carry the dynamic page counts.

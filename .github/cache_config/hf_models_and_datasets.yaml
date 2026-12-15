@@ -37,6 +37,10 @@ public_models:
     revision: 4ab61ffd423be45cd932b21a7c696063d82bf45f
   - repo: ibm-granite/granite-embedding-278m-multilingual
     revision: a9cb5338491faf32b73dd17b714a31821c021bbf
+  # Upstream test_pooling's classifier and the Transformers-backend NER compile test;
+  # unpinned because both load the default revision.
+  - vllm-project/xlm-roberta-base-language-detection
+  - dslim/bert-base-NER
   - repo: intfloat/multilingual-e5-large
     revision: 3d7cfbdacd47fdda877c5cd8a79fbcc4f2a574f3
   - repo: sentence-transformers/all-roberta-large-v1

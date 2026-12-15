@@ -123,7 +123,7 @@ def test_hybrid_kv_cache_manager_setting_survives_config_init(
     [
         pytest.param(
             "speculative decoding other than DFlash/XPress",
-            lambda c: setattr(c, "speculative_config", SimpleNamespace(use_dflash=lambda: False)),
+            lambda c: setattr(c, "speculative_config", SimpleNamespace(method="ngram")),
             id="spec-decode-non-dflash",
         ),
         pytest.param(
@@ -290,12 +290,33 @@ def test_every_speculator_the_kernel_sweep_skips_is_refused(
     for method, qualname in speculator_config._CONFIG_BY_METHOD.items():
         target = resolve_obj_by_qualname(qualname).speculator_class
         module = (target or "").rpartition(".")[0].removeprefix("vllm.v1.worker.")
-        if not kernels._REFUSED_SPECULATORS.match(module):
+        if module not in kernels._sweep()[0]:
             continue
         skipped.append(method)
-        vllm_config.speculative_config = SimpleNamespace(  # ty: ignore[invalid-assignment]
-            method=method, use_dflash=lambda method=method: method == "dflash"
-        )
+        vllm_config.speculative_config = SimpleNamespace(method=method)  # ty: ignore[invalid-assignment]
         with pytest.raises(ValueError, match="speculative decoding other than DFlash"):
             TorchSpyrePlatform._reject_unsupported_v2_features(vllm_config)
     assert skipped and "dflash" not in skipped
+    # Modules DFlash imports from a refused speculator's package are swept.
+    assert "gpu.spec_decode.eagle.eagle3_utils" not in kernels._sweep()[0]
+
+
+def test_every_accepted_dflash_draft_runs_a_swept_speculator() -> None:
+    """Under method="dflash" the draft's declared config picks the speculator, which the
+    method walk above can't see; the draft allowlist must not admit a skipped one."""
+    from vllm.model_executor.models.registry import _SPECULATIVE_DECODING_MODELS
+    from vllm.utils.import_utils import resolve_obj_by_qualname
+    from vllm.v1.worker.gpu.spec_decode.dflash.config import DFlashSpeculatorConfig
+
+    from spyre_inference.v1.spec_decode.config import SUPPORTED_DRAFTS
+    from spyre_inference.v1.worker.spyre import kernels
+
+    for architecture in sorted(SUPPORTED_DRAFTS):
+        module, name = _SPECULATIVE_DECODING_MODELS[architecture]
+        model = resolve_obj_by_qualname(f"vllm.model_executor.models.{module}.{name}")
+        config = getattr(model, "speculator_config_class", None) or DFlashSpeculatorConfig
+        if isinstance(config, str):
+            config = resolve_obj_by_qualname(config)
+        assert issubclass(config, DFlashSpeculatorConfig), architecture
+        speculator = config.speculator_class.rpartition(".")[0].removeprefix("vllm.v1.worker.")
+        assert speculator not in kernels._sweep()[0], (architecture, speculator)

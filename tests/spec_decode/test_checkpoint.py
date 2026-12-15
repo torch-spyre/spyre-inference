@@ -55,6 +55,30 @@ def test_backbone_without_shared_embedding_and_head_is_complete(checkpoint):
     validate_dflash_weights(*checkpoint)
 
 
+def test_shared_embedding_and_head_pass_the_shape_check(checkpoint):
+    config, weights = checkpoint
+    weights["embed_tokens.weight"] = torch.empty(256, 128, device="meta")
+    weights["lm_head.weight"] = torch.empty(256, 128, device="meta")
+    validate_dflash_weights(config, weights)
+
+
+@pytest.mark.parametrize("name", ["embed_tokens.weight", "lm_head.weight"])
+def test_one_shared_tensor_passes_the_shape_check(checkpoint, name):
+    config, weights = checkpoint
+    weights[name] = torch.empty(256, 128, device="meta")
+    validate_dflash_weights(config, weights)
+
+
+@pytest.mark.parametrize("name", ["embed_tokens.weight", "lm_head.weight"])
+@pytest.mark.parametrize("shape", [(128, 128), (256, 64)])
+def test_shared_tensor_of_the_wrong_shape_fails(checkpoint, name, shape):
+    """A wrong-shaped shared tensor must fail even though it is optional."""
+    config, weights = checkpoint
+    weights[name] = torch.empty(*shape, device="meta")
+    with pytest.raises(ValueError, match=f"Invalid {name} shape"):
+        validate_dflash_weights(config, weights)
+
+
 @pytest.mark.parametrize(
     "name", ["fc.weight", "layers.0.self_attn.k_proj.weight", "layers.0.mlp.up_proj.weight"]
 )

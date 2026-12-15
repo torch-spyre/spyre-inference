@@ -278,10 +278,14 @@ class TorchSpyrePlatform(CpuPlatform):
     # `check_max_model_len` runs only in vLLM's model-derived branch.
     _DEFAULT_DERIVED_MAX_MODEL_LEN = 2048
 
-    # Applied only when the user didn't pass `--max-num-seqs`; vLLM's own
-    # LLM_CLASS default is 256, which is heavy for CI/fixtures. Enforced by
-    # `pre_register_and_update`.
-    _DEFAULT_MAX_NUM_SEQS = 4
+    # Cap on an unset max_num_seqs, applied after upstream's default and its throughput-mode
+    # doubling. Past 32, a wide KV row's decode leaves the shared-slot kernels for far slower
+    # per-bucket ones.
+    _MAX_DEFAULT_MAX_NUM_SEQS = 32
+
+    # Floor of a pooling model's default max_num_seqs, so a long model keeps batching short
+    # documents.
+    _MIN_POOLING_MAX_NUM_SEQS = 4
 
     # A `--max-num-batched-tokens` the user passes (recorded by `pre_register_and_update`) wins.
     _DEFAULT_PREFILL_BUCKET = 512
@@ -327,16 +331,23 @@ class TorchSpyrePlatform(CpuPlatform):
             user_supplied = self.max_num_seqs is not None
             cls._user_max_num_batched_tokens = self.max_num_batched_tokens
             original(self, usage_context, model_config, parallel_config)
-            if not user_supplied and self.max_num_seqs is not None:
-                default = cls._DEFAULT_MAX_NUM_SEQS
-                if getattr(model_config, "runner_type", None) == "pooling":
-                    from spyre_inference.v1.worker.spyre_shape_bucketer import (
-                        pooling_default_max_num_seqs,
-                    )
+            if user_supplied or self.max_num_seqs is None:
+                return
+            cap = cls._MAX_DEFAULT_MAX_NUM_SEQS
+            if getattr(model_config, "runner_type", None) == "pooling":
+                from spyre_inference.v1.worker.spyre_shape_bucketer import (
+                    pooling_default_max_num_seqs,
+                )
 
-                    # Only widen: a long model keeps batching short documents.
-                    default = max(default, pooling_default_max_num_seqs(model_config.max_model_len))
-                self.max_num_seqs = min(self.max_num_seqs, default)
+                # Only widen: a long model keeps batching short documents.
+                cap = min(
+                    cap,
+                    max(
+                        cls._MIN_POOLING_MAX_NUM_SEQS,
+                        pooling_default_max_num_seqs(model_config.max_model_len),
+                    ),
+                )
+            self.max_num_seqs = min(self.max_num_seqs, cap)
 
         _spyre_patched._spyre_patched = True
         EngineArgs._set_default_max_num_seqs_and_batched_tokens_args = _spyre_patched  # ty: ignore[invalid-assignment]
@@ -631,11 +642,11 @@ class TorchSpyrePlatform(CpuPlatform):
         # Encoder (pooling) layers have no KV cache and run bidirectional SDPA;
         # decoders use the paged backend. vLLM passes attn_type via the selector
         # config, so the choice lives here rather than as a branch in the impl.
-        from vllm.v1.attention.backend import AttentionType
+        from spyre_inference.v1.attention.backends.spyre_attn import ENCODER_ATTN_TYPES
 
         attn_selector_config = kwargs.get("attn_selector_config") or (args[0] if args else None)
         attn_type = getattr(attn_selector_config, "attn_type", None)
-        if attn_type in (AttentionType.ENCODER, AttentionType.ENCODER_ONLY):
+        if attn_type in ENCODER_ATTN_TYPES:
             # Specific Spyre attention for encoder models.
             backend_path = (
                 "spyre_inference.v1.attention.backends.spyre_encoder_attn."
@@ -857,7 +868,7 @@ class TorchSpyrePlatform(CpuPlatform):
         unsupported = {
             "speculative decoding other than DFlash/XPress and Gemma-4 MTP": (
                 vllm_config.speculative_config is not None
-                and not vllm_config.speculative_config.use_dflash()
+                and vllm_config.speculative_config.method != "dflash"
                 and not vllm_config.speculative_config.use_gemma4_mtp()
             ),
             # compute_logits_local bypasses the wrapper's H2D copy of the sampled rows.
@@ -875,32 +886,6 @@ class TorchSpyrePlatform(CpuPlatform):
         for feature, requested in unsupported.items():
             if requested:
                 raise ValueError(f"The Spyre V2 model runner does not support {feature}.")
-
-    @classmethod
-    def _warn_if_not_in_registry(cls, vllm_config: VllmConfig) -> None:
-        """Warn when the requested model/tp/max_model_len/platform is not in the registry.
-
-        The registry is not exhaustive — unknown models may still work — so this
-        is a warning, not an error.
-        """
-        from spyre_inference.config import current_platform, lookup_config
-
-        model_id = vllm_config.model_config.model
-        tp_size = vllm_config.parallel_config.tensor_parallel_size
-        max_model_len = vllm_config.model_config.max_model_len
-        machine = current_platform()
-
-        cfg = lookup_config(model_id, tp_size=tp_size, max_model_len=max_model_len, machine=machine)
-        if cfg is None:
-            logger.warning(
-                "Model %r with tp_size=%d max_model_len=%d platform=%s is not in the "
-                "Spyre model registry. The run may still succeed, but this "
-                "configuration has not been validated.",
-                model_id,
-                tp_size,
-                max_model_len,
-                machine,
-            )
 
     @classmethod
     def _set_vision_token_limit(cls, vllm_config: VllmConfig) -> None:
@@ -1002,8 +987,6 @@ class TorchSpyrePlatform(CpuPlatform):
         # A bare VllmConfig() (no model) reaches this hook too; guard each
         # model_config access like upstream CpuPlatform.
         if vllm_config.model_config is not None:
-            cls._warn_if_not_in_registry(vllm_config)
-
             # From here, not from `hf_overrides`, so a user-supplied override does not skip
             # it; no-op for every other model. Runs again for the nested text config a
             # multimodal model builds its decoder from.

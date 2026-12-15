@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""CI fetches torch-spyre's clickhouse-ingest code from one reviewed commit (#1541)."""
+"""CI fetches torch-spyre's clickhouse-ingest code and actions from one reviewed commit (#1541)."""
 
 from __future__ import annotations
 
@@ -23,19 +23,38 @@ _GITHUB = pathlib.Path(__file__).resolve().parents[1]
 _REF = re.compile(
     r"torch-spyre/torch-spyre@(?P<install>[^#\s\"']+)#subdirectory=extensions/clickhouse-ingest"
     r"|raw\.githubusercontent\.com/torch-spyre/torch-spyre/(?P<raw>[^/\s\"']+)/extensions/clickhouse-ingest/"
+    r"|uses:\s*torch-spyre/torch-spyre/[^@\s]+@(?P<uses>[^\s\"'#]+)"
 )
-# requirements-benchmark.txt, the ingest and run-matrix-config actions, pre-commit.yml
-# and push-to-clickhouse.yaml; a lower count means the scan stopped matching.
-_KNOWN_SITES = 5
+_CHECKOUT = re.compile(
+    r"^(?P<indent>\s*)repository:\s*[\"']?torch-spyre/torch-spyre[\"']?\s*(#.*)?$"
+)
+_CHECKOUT_REF = re.compile(r"^\s*ref:\s*[\"']?(?P<ref>[^\s\"'#]+)")
+# 5 ingest installs and fetches, 5 uses: of torch-spyre actions, 2 actions/checkout of
+# torch-spyre; a lower count means the scan stopped matching.
+_KNOWN_SITES = 12
+
+
+def _checkout_ref(lines, start, indent):
+    """The ref: among the with: keys after a repository: line; none means the default branch."""
+    for line in lines[start:]:
+        if line.strip() and len(line) - len(line.lstrip()) < len(indent):
+            break
+        if m := _CHECKOUT_REF.match(line):
+            return m["ref"]
+    return "<default branch>"
 
 
 def _refs():
     for path in sorted(_GITHUB.rglob("*")):
         if path.suffix not in (".yml", ".yaml", ".txt") or not path.is_file():
             continue
-        for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        lines = path.read_text(encoding="utf-8").splitlines()
+        for lineno, line in enumerate(lines, 1):
+            site = f"{path.relative_to(_GITHUB)}:{lineno}"
             for m in _REF.finditer(line):
-                yield f"{path.relative_to(_GITHUB)}:{lineno}", m["install"] or m["raw"]
+                yield site, m["install"] or m["raw"] or m["uses"]
+            if m := _CHECKOUT.match(line):
+                yield site, _checkout_ref(lines, lineno, m["indent"])
 
 
 def test_torch_spyre_refs_are_pinned_to_one_full_commit_sha():

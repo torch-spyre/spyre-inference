@@ -20,11 +20,16 @@ Destagger of a device fp32 sum is garbage; see
 
 from __future__ import annotations
 
+import dataclasses
+from types import SimpleNamespace
+
 import pytest
 import torch
 from spyre_testing_plugin.pytest_plugin import spyre_available
+from vllm.v1.pool.metadata import PoolingCursor
 
-from spyre_inference.v1.pool.spyre_pooler import SpyreMeanPool
+from spyre_inference.v1.pool.encoder_grid import pool_rows_for
+from spyre_inference.v1.pool.spyre_pooler import SpyreMeanPool, SpyrePoolingCursor
 
 
 @pytest.fixture()
@@ -172,3 +177,30 @@ def test_spyre_mean_pool_grid_matches_cpu_fp32(spyre_device, lanes, lens):
     assert out.dtype == torch.float16
     assert out.shape[0] == len(lens)
     torch.testing.assert_close(out.cpu().to(torch.float32), expected, atol=1e-2, rtol=1e-3)
+
+
+def test_rectangular_mean_step_copies_a_slotted_cursor():
+    """vLLM 0.35 makes ``PoolingCursor`` a ``slots=True`` dataclass, which ``vars()`` refuses."""
+    fields = dataclasses.fields(PoolingCursor)
+    slotted = dataclasses.make_dataclass(
+        "SlottedPoolingCursor", [(f.name, f.type) for f in fields], slots=True
+    )
+    lens = torch.tensor([3, 5], dtype=torch.int64)
+    cursor = slotted(
+        first_token_indices_gpu=torch.tensor([0, 3]),
+        last_token_indices_gpu=torch.tensor([2, 7]),
+        prompt_lens_cpu=lens,
+        seq_lens_cpu=lens,
+        num_scheduled_tokens_cpu=lens,
+        partial_prefill=False,
+        finished_mask=[True, True],
+    )
+    meta = SimpleNamespace(tasks=["embed", "embed"], pooling_cursor=cursor)
+    meta.get_pooling_cursor = lambda: meta.pooling_cursor
+    hidden = torch.zeros(2, 8, 4)
+
+    assert pool_rows_for(hidden, SpyreMeanPool(), meta, (2, 8, [3, 5])) is hidden
+    assert isinstance(meta.pooling_cursor, SpyrePoolingCursor)
+    assert meta.pooling_cursor.spyre_grid_extent == 2
+    for f in fields:
+        assert getattr(meta.pooling_cursor, f.name) is getattr(cursor, f.name)

@@ -123,11 +123,7 @@ def test_hybrid_kv_cache_manager_setting_survives_config_init(
     [
         pytest.param(
             "speculative decoding other than DFlash/XPress and suffix",
-            lambda c: setattr(
-                c,
-                "speculative_config",
-                SimpleNamespace(use_dflash=lambda: False, method="ngram"),
-            ),
+            lambda c: setattr(c, "speculative_config", SimpleNamespace(method="ngram")),
             id="spec-decode-ngram",
         ),
         pytest.param(
@@ -135,7 +131,7 @@ def test_hybrid_kv_cache_manager_setting_survives_config_init(
             lambda c: setattr(
                 c,
                 "speculative_config",
-                SimpleNamespace(use_dflash=lambda: True, enable_adaptive_verification=True),
+                SimpleNamespace(method="dflash", enable_adaptive_verification=True),
             ),
             id="adaptive-verification",
         ),
@@ -193,7 +189,7 @@ def test_suffix_decoding_passes_the_v2_feature_check(
 ) -> None:
     _set_runner(monkeypatch, "v2")
     vllm_config.speculative_config = SimpleNamespace(  # ty: ignore[invalid-assignment]
-        use_dflash=lambda: False, method="suffix"
+        method="suffix"
     )
     TorchSpyrePlatform._reject_unsupported_v2_features(vllm_config)
 
@@ -316,9 +312,7 @@ def test_every_speculator_the_kernel_sweep_skips_is_refused(
         if not kernels._REFUSED_SPECULATORS.match(module):
             continue
         skipped.append(method)
-        vllm_config.speculative_config = SimpleNamespace(  # ty: ignore[invalid-assignment]
-            method=method, use_dflash=lambda method=method: method == "dflash"
-        )
+        vllm_config.speculative_config = SimpleNamespace(method=method)  # ty: ignore[invalid-assignment]
         with pytest.raises(ValueError, match="speculative decoding other than DFlash"):
             TorchSpyrePlatform._reject_unsupported_v2_features(vllm_config)
     assert skipped and "dflash" not in skipped

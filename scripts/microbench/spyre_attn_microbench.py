@@ -77,6 +77,7 @@ for _k in (
 import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
 import torch  # noqa: E402
+from torch.autograd.profiler import DeviceType  # noqa: E402
 from torch.profiler import ProfilerActivity, profile  # noqa: E402
 
 SPANS = {
@@ -209,10 +210,11 @@ def build_metadata(
     The builder comes back so callers can ask it what a shape should have been
     rather than restating its formulas.
     """
+    from types import SimpleNamespace
     from unittest.mock import Mock
 
     from vllm.config import get_current_vllm_config
-    from vllm.v1.attention.backend import CommonAttentionMetadata
+    from vllm.v1.attention.backend import AttentionType, CommonAttentionMetadata
     from vllm.v1.kv_cache_interface import AttentionSpec, FullAttentionSpec
 
     from spyre_inference.v1.attention.backends.spyre_attn import SpyreAttentionMetadataBuilder
@@ -220,6 +222,10 @@ def build_metadata(
     vllm_config = get_current_vllm_config()
     vllm_config.model_config.get_num_attention_heads = Mock(return_value=num_query_heads)
     vllm_config.model_config.get_num_kv_heads = Mock(return_value=num_kv_heads)
+    # The builder reads the window and attention type from the layer, not the spec.
+    vllm_config.compilation_config.static_forward_context["layers.0.self_attn"] = SimpleNamespace(
+        sliding_window=sliding_window, attn_type=AttentionType.DECODER, impl=None, query_quant=None
+    )
 
     spec_cls = FullAttentionSpec if sliding_window is not None else AttentionSpec
     spec_kwargs = {"sliding_window": sliding_window} if sliding_window is not None else {}
@@ -464,7 +470,11 @@ def assert_extension_matches_timing(timing):
 
 def assert_device_profiler_active(prof):
     """Abort unless the probe profile carries real Spyre device events."""
-    total = sum(getattr(e, "self_device_time_total", 0.0) or 0.0 for e in prof.events())
+    total = sum(
+        getattr(e, "self_device_time_total", 0.0) or 0.0
+        for e in prof.events()
+        if e.device_type != DeviceType.CPU
+    )
     if total <= 0.0:
         raise SystemExit(
             "No Spyre device events in the probe profile. The AIUPTI backend is "
@@ -488,10 +498,10 @@ def assert_span_present(prof, span):
 def span_device_times(prof, span=SPANS["layer"]):
     """Device time (us) attributed to `span`, and its memory-op subtotal.
 
-    Kineto does not propagate device time to record_function parents and AIUPTI
-    emits no correlation ids, so attribute each kernel to the innermost span
-    containing its *start* (dispatch is async, so containment would drop kernels
-    that finish after the span closes).
+    Kineto does not propagate device time to record_function parents, so attribute
+    each kernel to the innermost span containing its *start* (dispatch is async, so
+    containment would drop kernels that finish after the span closes). CPU events are
+    skipped: the ops that launch a kernel (``launch::Compute``) carry its device time too.
     """
     events = list(prof.events())
     spans = sorted(
@@ -519,7 +529,7 @@ def span_device_times(prof, span=SPANS["layer"]):
 
     for e in events:
         dev = getattr(e, "self_device_time_total", 0.0) or 0.0
-        if dev <= 0:
+        if dev <= 0 or e.device_type == DeviceType.CPU:
             continue
         start = e.time_range.start
         if outer:
@@ -1053,12 +1063,13 @@ def _infer_type(query_lens):
 
 
 def derive_lattice(entries, max_batched_tokens):
-    """The bucket lattice that makes the builder's padding the identity.
+    """The bucket lattice that makes the builder's query padding the identity.
 
-    One bucket per declared length, so ``find_*_bucket`` returns it unchanged. Page counts
-    are not bucketed: each sequence walks its own, and ``max_model_len`` is the longest
-    declared one, so one lattice holds for a whole ``block_sizes`` sweep, which ``envs``
-    caching on first read requires.
+    One query bucket per declared length, so ``find_query_bucket`` returns it unchanged.
+    Batch sizes round up onto production's num_seqs ladder, powers of two up to the
+    largest declared one. Page counts are not bucketed: each sequence walks its own, and
+    ``max_model_len`` is the longest declared one, so one lattice holds for a whole
+    ``block_sizes`` sweep, which ``envs`` caching on first read requires.
     """
     kv = sorted({s for e in entries for s in e["seq_lens"]})
     # max_num_batched_tokens is pinned, not derived: staging_rows is it plus one and
@@ -1067,13 +1078,11 @@ def derive_lattice(entries, max_batched_tokens):
     # ladder because _resolve_buckets appends a limit its ladder tops out below.
     # 1 is the decode rung, reached by a config that declares no wider query at all.
     query = sorted({q for e in entries for q in e["query_lens"]} | {1, max_batched_tokens})
-    num_seqs = sorted({len(e["query_lens"]) for e in entries})
     return {
         "max_model_len": kv[-1],
         "max_num_batched_tokens": max_batched_tokens,
-        "max_num_seqs": num_seqs[-1],
+        "max_num_seqs": max(len(e["query_lens"]) for e in entries),
         "SPYRE_ATTN_QUERY_BUCKETS": ",".join(map(str, query)),
-        "SPYRE_ATTN_NUM_SEQS_BUCKETS": ",".join(map(str, num_seqs)),
     }
 
 
@@ -1165,6 +1174,13 @@ def main():
         default=_DEFAULT_MAX_BATCHED_TOKENS,
         help="the engine's token budget; a batch above it is reported as unschedulable",
     )
+    ap.add_argument(
+        "--num-blocks",
+        type=int,
+        default=None,
+        help="override the config's num_blocks; the compiled plan depends on the pool, "
+        "so match the serving pool per card (see README, KV pool size)",
+    )
     ap.add_argument("--stop-on-failure", action="store_true")
     ap.add_argument("--no-output", action="store_true")
     ap.add_argument("--allow-empty-device-profile", action="store_true")
@@ -1180,6 +1196,7 @@ def main():
         ("device", args.device),
         ("span", args.span),
         ("kv_write", args.kv_write or None),
+        ("num_blocks", args.num_blocks),
     ):
         if val is not None:
             cfg[key] = val
@@ -1246,7 +1263,6 @@ def main():
     print(f"  variants   : {variants}")
     print(f"  shapes     : {len(entries)}")
     print(f"  q buckets  : {limits['SPYRE_ATTN_QUERY_BUCKETS']}")
-    print(f"  seq buckets: {limits['SPYRE_ATTN_NUM_SEQS_BUCKETS']}")
     print(f"  iterations : {cfg.get('iterations', 10)} (warmup {cfg.get('warmup', 2)})")
     print(f"  output     : {out_dir if not args.no_output else 'none'}\n", flush=True)
 

@@ -71,7 +71,9 @@ class _EncoderBuilder:
     def build(self, common_prefix_len, common_attn_metadata, **kwargs):
         common = copy(common_attn_metadata)
         common.causal = self.causal
-        fake_self = SimpleNamespace(_encoder_only=True, block_size=64, num_kv_heads=1, num_heads=4)
+        fake_self = SimpleNamespace(
+            _encoder_only=True, _mixed_windows=None, block_size=64, num_kv_heads=1, num_heads=4
+        )
         return SpyreAttentionMetadataBuilder.build(
             fake_self,  # ty: ignore[invalid-argument-type]
             common_prefix_len,

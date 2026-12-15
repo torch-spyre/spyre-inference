@@ -22,6 +22,7 @@ NaN) and #6848 (the host copy of the small index tensor).
 With tensor parallel each card holds a vocab shard: it takes the max over its own
 columns, and only the ``[B]`` values and ids cross cards, gathered on the host, where
 ``combine_shards`` picks the winner as ``torch.argmax`` over the full vocab would.
+A single-row step keeps the host path there (``TP_MIN_ROWS``).
 
 A step takes this path only when every request is greedy and nothing else reads or
 edits the logits: penalties, logit bias, bad words, logprobs, structured output,
@@ -44,6 +45,11 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 _active: ContextVar[bool] = ContextVar("spyre_device_greedy", default=False)
+
+# With tensor parallel the shard maxima meet in a host all_gather, a CPU sync point between
+# the ranks on every step. At one row that costs more than the full-logits gather it
+# replaces (granite-3.3-8b, TP2: 2.3 ms per step slower), so such steps keep the host path.
+TP_MIN_ROWS = 2
 
 
 def sampling_active() -> bool:
@@ -130,6 +136,8 @@ def eligible(runner: "SpyreModelRunnerV2", input_batch: Any, grammar_output: Any
         or runner.batch_sharder is not None
         or grammar_output is not None
         or input_batch.has_structured_output_reqs
+        # Same count on every rank, so the ranks agree on the path.
+        or (parallel.tensor_parallel_size > 1 and input_batch.num_reqs < TP_MIN_ROWS)
     ):
         return False
     sampler = runner.sampler

@@ -103,6 +103,14 @@ def test_tensor_parallel_is_eligible(tp: int) -> None:
     assert dg.eligible(_runner(tp=tp), _batch(), None)
 
 
+@pytest.mark.parametrize("tp", [2, 4])
+def test_tensor_parallel_single_row_stays_on_the_host(tp: int) -> None:
+    assert not dg.eligible(_runner(tp=tp), _batch((0,)), None)
+    assert dg.eligible(_runner(tp=tp), _batch((0, 1)), None)
+    # A single card has no host gather: one row takes the device path.
+    assert dg.eligible(_runner(), _batch((0,)), None)
+
+
 @pytest.mark.parametrize(
     "runner_kwargs",
     [

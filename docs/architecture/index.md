@@ -46,6 +46,8 @@ are built by the plugin itself, as `spyre_inference._C` (see
 
 ## Custom Op Replacement
 
+Why: [ADR 0003](adr/0003-smallest-plug-points.md).
+
 Most layers that require Spyre-specific handling are replaced via vLLM's
 `@ClassName.register_oot()` decorator (a few, like `SiluAndMul`, need no replacement and
 run upstream in the compiled graph). Most replacements are pure class swaps that run
@@ -105,6 +107,8 @@ compiled kernels, and materializes fused K/V views before cache writes (see
 [Attention Backend](#attention-backend)).
 
 ## Model adaptations
+
+Why: [ADR 0003](adr/0003-smallest-plug-points.md).
 
 Some models need more than a swapped-out layer: a different transport for an input, a buffer
 that has to follow `.to("spyre")`, an expert dispatch Spyre can lower. Those live in
@@ -637,6 +641,8 @@ decomposition does `amax` then `exp(scores - max)`, which NaNs a fully masked ro
 the `finfo.min / 2` mask fill and the single attendable key a batch-pad lane gets.
 
 ## Encoder / embedding models: compile shape axes
+
+Why: [ADR 0004](adr/0004-every-compiled-shape-known-at-startup.md).
 
 The body always runs at `R` rows. Attention adds one rectangle per declared length on the
 rectangular path and one `(width, extent)` pair per group on the ragged one (a *group* being

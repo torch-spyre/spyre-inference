@@ -80,3 +80,25 @@ def test_same_host_redirect_keeps_authorization():
     )
     assert new is not None
     assert new.get_header("Authorization") == "Bearer s3cr3t"
+
+
+def test_same_host_downgrade_strips_authorization():
+    import urllib.request
+
+    handler = mc._StripAuthOnCrossHostRedirect()
+    req = urllib.request.Request(
+        "https://artifactory.example/a",
+        headers={"Authorization": "Bearer s3cr3t"},
+    )
+    # urllib whitelists http/https/ftp for redirects; a same-host https->http
+    # downgrade must not keep the bearer token.
+    new = handler.redirect_request(
+        req,
+        fp=None,
+        code=302,
+        msg="Found",
+        headers={},
+        newurl="http://artifactory.example/b",
+    )
+    assert new is not None
+    assert new.get_header("Authorization") is None

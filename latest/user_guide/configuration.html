@@ -2627,16 +2627,19 @@ model adaptations, including the Spyre Transformers backend (used for
 <code>google/gemma-4-26B-A4B</code>, <code>google/gemma-4-E2B</code> and <code>google/gemma-4-E4B</code> load as
 <code>Gemma4ForConditionalGeneration</code> and build a vision tower — weights to load and graphs to
 warm up that a text-only workload never runs.</p>
-<p>To use one of those repositories for text only, pin its decoder architecture:</p>
+<p>To use one of those repositories for text only, pass vLLM's <code>--language-model-only</code>
+(<code>language_model_only=True</code> offline). It sets every modality limit to 0, so the tower is
+neither built nor warmed up:</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-2-1"><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="n">llm</span> <span class="o">=</span> <span class="n">LLM</span><span class="p">(</span>
 </span><span id="__span-2-2"><a id="__codelineno-2-2" name="__codelineno-2-2" href="#__codelineno-2-2"></a>    <span class="n">model</span><span class="o">=</span><span class="s2">"google/gemma-4-26B-A4B"</span><span class="p">,</span>
-</span><span id="__span-2-3"><a id="__codelineno-2-3" name="__codelineno-2-3" href="#__codelineno-2-3"></a>    <span class="n">hf_overrides</span><span class="o">=</span><span class="p">{</span><span class="s2">"architectures"</span><span class="p">:</span> <span class="p">[</span><span class="s2">"Gemma4ForCausalLM"</span><span class="p">]},</span>
+</span><span id="__span-2-3"><a id="__codelineno-2-3" name="__codelineno-2-3" href="#__codelineno-2-3"></a>    <span class="n">language_model_only</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span>
 </span><span id="__span-2-4"><a id="__codelineno-2-4" name="__codelineno-2-4" href="#__codelineno-2-4"></a>    <span class="n">tensor_parallel_size</span><span class="o">=</span><span class="mi">2</span><span class="p">,</span>
 </span><span id="__span-2-5"><a id="__codelineno-2-5" name="__codelineno-2-5" href="#__codelineno-2-5"></a><span class="p">)</span>
 </span></code></pre></div>
-<p>That is also the configuration the tensor-parallel and compile e2e tests run these
-checkpoints under. A repository with no vision tower gets the override by default, so
-this is only needed for the multimodal ones.</p>
+<p>The tensor-parallel and compile e2e tests instead pin the decoder architecture,
+<code>hf_overrides={"architectures": ["Gemma4ForCausalLM"]}</code>, which loads the decoder alone
+without the multimodal wrapper. A repository with no vision tower gets that override by
+default.</p>
 <h2 id="gemma-4-per-request-image-sizes">Gemma-4: per-request image sizes<a class="headerlink" href="#gemma-4-per-request-image-sizes" title="Permanent link">&para;</a></h2>
 <p>The vision tower is compiled per token budget at warmup, for the image size the engine runs
 at: <code>max_soft_tokens</code> from <code>--mm-processor-kwargs</code>, default 280. A request can ask for a
@@ -2782,7 +2785,7 @@ prefill step reads every expert's weights however many tokens it carries. Pass a
 prefills don't pad up to the larger one:</p>
 <div class="language-bash highlight"><pre><span></span><code><span id="__span-8-1"><a id="__codelineno-8-1" name="__codelineno-8-1" href="#__codelineno-8-1"></a>vllm<span class="w"> </span>serve<span class="w"> </span>google/gemma-4-26B-A4B<span class="w"> </span>-tp<span class="w"> </span><span class="m">4</span><span class="w"> </span>--max-model-len<span class="w"> </span><span class="m">32768</span><span class="w"> </span><span class="se">\</span>
 </span><span id="__span-8-2"><a id="__codelineno-8-2" name="__codelineno-8-2" href="#__codelineno-8-2"></a><span class="w">    </span>--max-num-batched-tokens<span class="w"> </span><span class="m">1024</span><span class="w"> </span><span class="se">\</span>
-</span><span id="__span-8-3"><a id="__codelineno-8-3" name="__codelineno-8-3" href="#__codelineno-8-3"></a><span class="w">    </span>--limit-mm-per-prompt<span class="w"> </span><span class="s1">'{"image": 0, "video": 0, "audio": 0}'</span>
+</span><span id="__span-8-3"><a id="__codelineno-8-3" name="__codelineno-8-3" href="#__codelineno-8-3"></a><span class="w">    </span>--language-model-only
 </span></code></pre></div>
 <p>Warmup takes longer, and for prompts under a few thousand tokens it gains little; decode
 can get slightly slower. At a long <code>--max-model-len</code>, a 2048-token bucket can push the

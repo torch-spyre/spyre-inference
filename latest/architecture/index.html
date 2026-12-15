@@ -2619,7 +2619,7 @@ sub-stick half) run directly in the compiled graph (see below).</p>
 <td><code>GemmaRMSNorm</code></td>
 <td><code>SpyreGemmaRMSNorm</code></td>
 <td>Spyre</td>
-<td>A <code>maybe_compile(force=True)</code> <code>forward_native</code>, so the fp32 promotion is kept. Plain <code>RMSNorm</code>'s <code>forward_native</code> lowers eagerly, but Gemma's trailing fp32 <code>weight</code> multiply does not: a STANDARD <code>[hidden]</code> operand that torch-spyre can neither broadcast against a staggered-EA activation nor de-stagger, so the kernel has to be compiled even under <code>enforce_eager</code>. Built inside <code>rms_norms_in_activation_dtype()</code>, it runs the same <code>F.rms_norm</code> as <code>SpyreRMSNorm</code> instead, with Gemma's <code>1 + w</code> folded into an fp16 buffer in <code>process_weights_after_loading</code> (vLLM runs it after every load and reload). If the fold never ran, the norm raises an error instead of silently normalizing without its weight. That happens when forward runs before the loader, or when the norm sits under a quantized module, whose children <code>finalize_model_weights</code> skips. No in-tree model opts a GemmaRMSNorm in yet.</td>
+<td>A <code>maybe_compile</code> <code>forward_native</code>, so the fp32 promotion is kept. Like plain <code>RMSNorm</code>, it compiles only in compiled mode: Gemma's trailing fp32 <code>weight</code> multiply, a STANDARD <code>[hidden]</code> operand against a staggered-EA activation, lowers eagerly since torch-spyre's EA shuffle (torch-spyre#5495). Built inside <code>rms_norms_in_activation_dtype()</code>, it runs the same <code>F.rms_norm</code> as <code>SpyreRMSNorm</code> instead, with Gemma's <code>1 + w</code> folded into an fp16 buffer in <code>process_weights_after_loading</code> (vLLM runs it after every load and reload). If the fold never ran, the norm raises an error instead of silently normalizing without its weight. That happens when forward runs before the loader, or when the norm sits under a quantized module, whose children <code>finalize_model_weights</code> skips. No in-tree model opts a GemmaRMSNorm in yet.</td>
 </tr>
 <tr>
 <td><code>RotaryEmbedding</code>, <code>Llama3RotaryEmbedding</code>, <code>YaRNScalingRotaryEmbedding</code>, <code>Gemma4RotaryEmbedding</code></td>
@@ -2923,10 +2923,7 @@ own layer name and compiles separately, which is worse than the whole-model grap
 runner logs a warning when it detects this. Inductor freezing (enabled by <code>max_autotune</code>)
 defeats sharing the same way, by folding each block's weights into its own graph.</p>
 <p>Embeddings and the final norm sit outside the block list, so no enclosing block graph
-covers them. Both stay eager when compilation is off, except a Gemma final norm:
-<code>SpyreGemmaRMSNorm</code> passes <code>force=True</code>, so it compiles as its own one-op graph
-in every mode, including <code>enforce_eager</code>, because its fp32 weight multiply has no working
-eager form. <code>lm_head</code> is never in a block graph either — <code>compute_logits</code> is a separate call
+covers them. Both stay eager when compilation is off. <code>lm_head</code> is never in a block graph either — <code>compute_logits</code> is a separate call
 on the wrapper — so its projection compiles its own graph, over row widths warmup pads onto (see <a href="../user_guide/configuration.html#decoder-compile-buckets">Decoder compile buckets</a>).</p>
 <p><code>SPYRE_COMPILE_GRANULARITY=model</code> restores the whole-model fullgraph, whose compile cost
 grows with layer count.</p>
@@ -3474,10 +3471,7 @@ this backend only has to rebuild the rotation cache at the pre-pad frequencies.<
 <p><code>RMSNorm</code> and <code>GemmaRMSNorm</code> run upstream <code>forward_native</code>, or <code>F.rms_norm</code> in the
 activation dtype where the model file opts in, compiled as their own graph wherever no
 block graph encloses them, which is the final norm after the last block; eagerly that norm
-launches one Spyre program per op. <code>GemmaRMSNorm</code> also compiles under <code>--enforce-eager</code>,
-because its trailing fp32 <code>weight</code> multiply hits a torch-spyre gap eagerly: a STANDARD
-<code>[hidden]</code> operand that can neither broadcast against nor de-stagger the staggered-EA
-activation. Because the fusers key on class names, the OOT registry covers the fused norms
+launches one Spyre program per op. Because the fusers key on class names, the OOT registry covers the fused norms
 (<code>SpyreTPAwareRMSNorm</code>, <code>SpyreTPAwareGemmaRMSNorm</code>) too.</p>
 <h2 id="distributed-tp">Distributed (TP)<a class="headerlink" href="#distributed-tp" title="Permanent link">&para;</a></h2>
 <p><code>TorchSpyrePlatform.get_device_communicator_cls</code> returns <code>SpyreCommunicator</code>, a

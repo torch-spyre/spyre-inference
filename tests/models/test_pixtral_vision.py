@@ -432,6 +432,21 @@ def test_compiled_graphs_match_eager_on_the_same_inputs_on_spyre(tp_group):
     torch.testing.assert_close(compiled.float(), eager.float(), atol=2e-2, rtol=2e-2)
 
 
+def test_layer_zero_reads_the_layout_every_block_returns_on_spyre(tp_group):
+    """Layer 0's input needs the blocks' layout, or every budget compiles the block twice."""
+    if not spyre_available():
+        pytest.skip("Spyre device not available")
+
+    images = _images()[:1]
+    model = _spyre_model(_args(num_layers=1)).to("spyre")
+    with torch.inference_mode():
+        model.compile_vision_graphs()
+        x, block_kwargs = model._spyre_vision_embed(_padded_device_inputs(model, images, 64))
+        out = model.vision_call_block(model.vision_blocks()[0], x, block_kwargs)
+
+    assert x.device_tensor_layout() == out.device_tensor_layout()
+
+
 def test_gather_table_gathers_exact_rows_on_spyre():
     """Rows gathered on the card, eager and inside a compiled graph, are exactly the table's
     rows. Compared with the table as the card holds it: uploading fp16 rounds to the card's

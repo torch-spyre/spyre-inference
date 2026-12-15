@@ -50,10 +50,11 @@ from vllm.config import CompilationMode, get_current_vllm_config
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention.attention import Attention
 from vllm.utils.math_utils import cdiv, next_power_of_2
-from vllm.v1.attention.backend import AttentionLayer, AttentionType
+from vllm.v1.attention.backend import AttentionLayer
 
 from spyre_inference.custom_ops.utils import convert
 from spyre_inference.v1.attention.backends.spyre_attn import (
+    ENCODER_ATTN_TYPES,
     SpyreAttentionBackend,
     SpyreAttentionImpl,
     SpyreAttentionMetadata,
@@ -992,11 +993,7 @@ def _inline_refusal(layer: Attention) -> str | None:
 
 def install_encoder(layers: Iterable[Attention]) -> EncoderGrid:
     """Bind the traced forward onto eligible encoder layers."""
-    encoder = [
-        layer
-        for layer in layers
-        if layer.attn_type in (AttentionType.ENCODER, AttentionType.ENCODER_ONLY)
-    ]
+    encoder = [layer for layer in layers if layer.attn_type in ENCODER_ATTN_TYPES]
     if not encoder:
         return _encoder_grid
 

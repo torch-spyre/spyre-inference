@@ -96,7 +96,8 @@ _TRANSFORMERS_NER_PROMPTS = [
                 " my purse",
                 GEMMA4_TEXT_BACKBONE_OVERRIDE,
             ),
-            marks=pytest.mark.e2e_smoke,
+            # A cold compile takes about 26 min, close to the 1800 s default.
+            marks=[pytest.mark.e2e_smoke, pytest.mark.timeout(3600)],
         ),
         # Per-layer embeddings and cross-layer KV sharing.
         (

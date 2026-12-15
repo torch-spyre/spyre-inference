@@ -60,9 +60,9 @@ _RUN_SCRIPT = textwrap.dedent(
 )
 
 
-# One run takes 2-4 min. Bounding each run lets a hung child be killed and the
-# cards released before pytest-timeout ends the whole process.
-_RUN_TIMEOUT_S = 600
+# One run takes 2-4 min warm, longer cold on a slow pod. Bounding each run lets a hung
+# child be killed and the cards released before pytest-timeout ends the whole process.
+_RUN_TIMEOUT_S = 1200
 
 # torch-spyre logs this when it cannot compute a cache key and compiles uncached.
 _CACHE_DISABLED_MSG = "Kernel cache disabled"
@@ -126,12 +126,12 @@ def _run(
     finally:
         freed = wait_until_card_free(exclude_pids={os.getpid()}, timeout=60)
     log_text = log_path.read_text()
-    assert not timed_out, (
-        f"{name} run timed out after {_RUN_TIMEOUT_S}s; log tail:\n{log_text[-5000:]}"
-    )
-    assert proc.returncode == 0, (
-        f"{name} run exited with {proc.returncode}; log tail:\n{log_text[-5000:]}"
-    )
+    # vLLM's last traceback only says "see root cause above"; the first one is the child's.
+    first_tb = log_text.find("Traceback (most recent call last)")
+    error = f"first traceback:\n{log_text[first_tb : first_tb + 5000]}\n" if first_tb >= 0 else ""
+    error += f"log tail:\n{log_text[-3000:]}"
+    assert not timed_out, f"{name} run timed out after {_RUN_TIMEOUT_S}s; {error}"
+    assert proc.returncode == 0, f"{name} run exited with {proc.returncode}; {error}"
     assert freed, f"Spyre devices were not released after the {name} run"
     return json.loads(out_path.read_text()), log_text
 

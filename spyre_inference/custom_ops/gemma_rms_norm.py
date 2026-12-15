@@ -50,7 +50,7 @@ class SpyreGemmaRMSNorm(CompileOutermost, GemmaRMSNorm):
         weight = convert(self.weight.detach(), device="cpu").float() + 1.0
         self.spyre_weight = convert(weight.to(self.weight.dtype), device=self.weight.device)
 
-    @maybe_compile(force=True)
+    @maybe_compile
     def forward_oot(
         self,
         x: torch.Tensor,

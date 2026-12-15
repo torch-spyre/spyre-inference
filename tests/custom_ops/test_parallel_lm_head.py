@@ -609,6 +609,7 @@ def _cpu_gather_worker(rank: int, world_size: int, port: int, shards: list) -> N
 
 
 @pytest.mark.parallel_lm_head
+@pytest.mark.slow_compile
 def test_cpu_all_gather_logits_concatenates_the_vocab_shards_in_rank_order():
     import socket
 

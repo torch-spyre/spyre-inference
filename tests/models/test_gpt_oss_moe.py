@@ -201,6 +201,7 @@ def _inputs(tokens, seed):
 
 
 @pytest.mark.parametrize("inter", _INTERS)
+@pytest.mark.slow_compile
 def test_gathered_matches_the_gpt_oss_reference(inter, monkeypatch):
     """One decode token through the gathered region the dispatcher picks for it."""
     from contextlib import nullcontext
@@ -220,6 +221,7 @@ def test_gathered_matches_the_gpt_oss_reference(inter, monkeypatch):
 
 @pytest.mark.parametrize("inter", _INTERS)
 @pytest.mark.parametrize("tokens", [16, 64])
+@pytest.mark.slow_compile
 def test_persistent_matches_the_gpt_oss_reference(inter, tokens, monkeypatch):
     """A prefill-sized batch through the all-expert regions, as ``apply_monolithic`` runs them."""
     from spyre_inference import moe as moe_module
@@ -235,6 +237,7 @@ def test_persistent_matches_the_gpt_oss_reference(inter, tokens, monkeypatch):
 
 
 @pytest.mark.parametrize("inter", [pytest.param(720, id="tp4")])
+@pytest.mark.slow_compile
 def test_traced_dispatch_matches_the_gpt_oss_reference(inter, monkeypatch):
     """Traced into one graph with in-graph producers, as a compiled block runs one stick of
     tokens: the in-graph persistent form, biases included."""

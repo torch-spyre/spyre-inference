@@ -9,13 +9,14 @@ gate do that, and they keep running every e2e test.
 
 | Job | Selection | Runner |
 |-----|-----------|--------|
-| Unit-level shards (`test-smoke-unit-shard-*`) | the smoke marker expression, `--ignore=tests/e2e` | 1 card |
+| Unit-level shards (`test-smoke-unit-shard-*`) | `SMOKE_UNIT_EXPR`: the listed files, their `slow_compile` functions out except the kept rows, `--ignore=tests/e2e` | 1 card |
 | e2e smoke shards (`test-e2e-smoke-shard-*`) | `e2e_smoke and not distributed` | 1 card |
 | e2e smoke TP=2 shards (`test-e2e-smoke-dist-shard-*`) | `e2e_smoke and distributed` | 2 cards |
 | Attention smoke (`test-attention-smoke`) | `attention_smoke` | 1 card |
 
 Selection is opt-in: `tests/e2e/` reaches the tier only through the `e2e_smoke` marker, so a
-new e2e test stays out of it unless someone tags it. The tagged cases keep their other
+new e2e test stays out of it unless someone tags it. The unit-level part is opt-in too (see
+[Unit-level selection](#unit-level-selection)). The tagged cases keep their other
 markers, so they also run in the full smoke and distributed shards under the other tiers;
 the opt-in set is a copy, not a move.
 
@@ -71,6 +72,26 @@ regression on them is caught in `trunk`, not here:
 - the compiled gemma-3-1b decoder (sliding-window attention); its slot went to the gemma-4 MoE case
 
 Admitting one of these follows the swap rule below.
+
+## Unit-level selection
+
+`tests/plugin/spyre_testing_plugin/unit_smoke.py` lists the files the unit-level shards run
+(`UNIT_SMOKE_FILES`, marked `unit_smoke_file` at collection). A new test file stays out of the
+tier until it is listed there. Within a listed file, a function past 20 s in a cold CI run
+carries `@pytest.mark.slow_compile` and leaves the tier; the few slow rows it keeps are named
+in `UNIT_SMOKE_ROWS` (marked `unit_smoke`), one per path: the MoE gathered and persistent
+regions at the TP1 and TP4 widths, one compiled Pixtral and one compiled CLIP budget, and two
+patch-conv shapes. Everything left out still runs in `trunk`.
+
+List a host-only file freely: it costs seconds, and a torch or torch-spyre change can still
+break it. Mark a new slow function `slow_compile` in the same PR that adds it; keeping one of
+its rows follows the admission criteria and the swap rule above.
+
+To see the unit-level selection:
+
+```bash
+pytest -m "unit_smoke_file and (not slow_compile or unit_smoke)" --ignore=tests/e2e --collect-only -q
+```
 
 ## The swap rule
 

@@ -308,6 +308,7 @@ def test_mistral_format_repo_parses_to_a_config_hf_cannot_build_from(tmp_path):
         AutoModel.from_config(hf_config)
 
 
+@pytest.mark.slow_compile
 def test_fix_generic_config_re_resolves_and_forces_hf_weights(tmp_path):
     from transformers import AutoModel, LlamaConfig
 
@@ -336,6 +337,7 @@ def test_fix_generic_config_re_resolves_and_forces_hf_weights(tmp_path):
     assert type(AutoModel.from_config(resolved)).__name__ == "LlamaModel"
 
 
+@pytest.mark.slow_compile
 def test_fix_generic_config_leaves_an_hf_format_repo_alone(tmp_path):
     from transformers import LlamaConfig
 

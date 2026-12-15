@@ -99,7 +99,7 @@ on:
             unit        — all spyre-native tests (per-op + attention +
                           distributed), excludes the heavy upstream-vLLM
                           suites
-            integration — the unit-level smoke tests plus the opt-in
+            integration — the opt-in unit-level smoke tests plus the
                           e2e_smoke and attention_smoke subsets (1- and
                           2-card jobs); the upstream-dependency dispatch's
                           default

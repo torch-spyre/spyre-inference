@@ -34,6 +34,7 @@ from spyre_inference.multimodal.utils import padded_sdpa
 @pytest.mark.parametrize("batch", [1, 3])
 @pytest.mark.parametrize("seq", [50, 64, 729])
 @pytest.mark.parametrize("mode", ["eager", "compile"])
+@pytest.mark.slow_compile
 def test_padded_sdpa_without_mask_matches_cpu_on_spyre(batch, seq, mode):
     """`padded_sdpa(..., None)` on card must equal the same call on CPU.
 

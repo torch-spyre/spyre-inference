@@ -106,6 +106,7 @@ def _fake_metadata(query_lens):
 
 class TestWarmKernelsTracesTheDeclaredSet:
     @pytest.mark.parametrize(("max_model_len", "max_num_seqs", "budget"), _CONFIGS)
+    @pytest.mark.slow_compile
     def test_every_declared_shape_and_nothing_else(
         self, monkeypatch, max_model_len, max_num_seqs, budget
     ):
@@ -166,6 +167,7 @@ class TestWarmKernelsTracesTheDeclaredSet:
         assert seen_groups == encoder_group_shapes(config)
         assert traced == len(seen_groups)
 
+    @pytest.mark.slow_compile
     def test_warmed_against_the_callers_own_output_tensor(self, monkeypatch):
         """Regression: the store's destination layout is part of its cache key.
 
@@ -198,6 +200,7 @@ class TestWarmKernelsTracesTheDeclaredSet:
             "store must be warmed against the caller's output, not a substitute"
         )
 
+    @pytest.mark.slow_compile
     def test_warmed_against_the_callers_own_query_layout(self, monkeypatch):
         """Regression: a fused-QKV projection (``qkv.split(...)``) hands out a strided
         view, and that stride is part of the compiled kernel's cache key under
@@ -235,6 +238,7 @@ class TestWarmKernelsTracesTheDeclaredSet:
 
         assert seen_strides and all(s == query.stride() for s in seen_strides)
 
+    @pytest.mark.slow_compile
     def test_is_idempotent(self, monkeypatch):
         """Every layer calls it; only the first may trace."""
         config = _config(512, 32, 2048)

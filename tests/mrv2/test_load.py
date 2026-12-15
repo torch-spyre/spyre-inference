@@ -407,6 +407,7 @@ def test_generation_tasks_are_read_off_the_bare_model() -> None:
     assert state.model is wrapper
 
 
+@pytest.mark.slow_compile
 def test_load_model_through_upstreams_body() -> None:
     """A real SpyreModelRunnerV2 and upstream's load_model, on a dummy-weight decoder
     kept on the host, in a fresh process for its distributed groups and device shims."""

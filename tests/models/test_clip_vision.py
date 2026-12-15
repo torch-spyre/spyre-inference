@@ -156,6 +156,7 @@ def _cosine(a: torch.Tensor, b: torch.Tensor) -> float:
 
 
 @pytest.mark.parametrize("compiled", [False, True], ids=["eager", "compiled"])
+@pytest.mark.slow_compile
 def test_packed_images_match_upstream_on_spyre(tp_group, compiled):
     """The packed comparison in fp16 on the card, compiled as ``compile_vision_graphs`` does."""
     if not spyre_available():
@@ -433,6 +434,7 @@ def _padded_device_inputs(model, images, token_budget):
 
 
 @pytest.mark.parametrize("pooling_type", ["MEAN"])
+@pytest.mark.slow_compile
 def test_compiled_pipeline_matches_upstream_at_every_budget_on_spyre(tp_group, pooling_type):
     """The compiled graphs at each budget of a three-image step, fed the way the manager
     feeds them; at the smallest one, also against the uncompiled pipeline on the same
@@ -471,6 +473,7 @@ def test_compiled_pipeline_matches_upstream_at_every_budget_on_spyre(tp_group, p
 
 
 @pytest.mark.parametrize(("pooling_type", "num_images"), [("MEAN", 1), ("CLS", 1), ("CLS", 2)])
+@pytest.mark.slow_compile
 def test_layer_zero_reads_the_layout_every_block_returns_on_spyre(
     tp_group, pooling_type, num_images
 ):

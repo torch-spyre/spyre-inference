@@ -280,6 +280,7 @@ def test_loaded_vision_weights_are_reshaped_in_place(tp_group):
     assert not any("spyre_patch_weight" in n or "spyre_merge_weight" in n for n in names)
 
 
+@pytest.mark.slow_compile
 def test_pipeline_matches_upstream_on_spyre(tp_group):
     """Same comparison with the encoder on the card, uncompiled (the eager path)."""
     if not spyre_available():
@@ -297,6 +298,7 @@ def test_pipeline_matches_upstream_on_spyre(tp_group):
 
 
 @pytest.mark.parametrize("token_budget", [32, 64])
+@pytest.mark.slow_compile
 def test_compiled_pipeline_matches_upstream_on_spyre(tp_group, token_budget):
     """The three compiled graphs at one bucket, fed the way the manager feeds them."""
     if not spyre_available():
@@ -374,6 +376,7 @@ def test_listed_budgets_replace_the_default():
     assert _manager(model, (2048, 2560, 3025)).token_budgets == [2048, 2560, 3040]
 
 
+@pytest.mark.slow_compile
 def test_compiled_manager_runs_one_call_per_image_on_spyre(tp_group):
     """Two images through ``SpyreEncoderGraphManager`` at compiled budgets: one budget
     graph per image, and each output still matches upstream."""
@@ -412,6 +415,7 @@ def _padded_device_inputs(model, images, token_budget):
     return {k: convert(v, device="spyre") for k, v in bufs.items()}
 
 
+@pytest.mark.slow_compile
 def test_compiled_graphs_match_eager_on_the_same_inputs_on_spyre(tp_group):
     """The same padded device buffers through the uncompiled and the compiled pipeline."""
     if not spyre_available():
@@ -432,6 +436,7 @@ def test_compiled_graphs_match_eager_on_the_same_inputs_on_spyre(tp_group):
     torch.testing.assert_close(compiled.float(), eager.float(), atol=2e-2, rtol=2e-2)
 
 
+@pytest.mark.slow_compile
 def test_layer_zero_reads_the_layout_every_block_returns_on_spyre(tp_group):
     """Layer 0's input needs the blocks' layout, or every budget compiles the block twice."""
     if not spyre_available():

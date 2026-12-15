@@ -196,6 +196,7 @@ _UPSTREAM_ATTRIBUTES = (
     not hasattr(triton_gate, "check"),
     reason="a V2 VllmConfig needs Triton until the Triton gate lets it past (#1354)",
 )
+@pytest.mark.slow_compile
 def test_initialize_kv_cache_sets_every_upstream_attribute() -> None:
     """A real SpyreModelRunnerV2, in a fresh process for its distributed groups and
     device shims. A layer-free config keeps it off the card."""

@@ -837,6 +837,7 @@ def test_post_load_builds_the_quant_config_before_the_first_traced_call(monkeypa
 @pytest.mark.parametrize(
     "chunks_override", [None, 1, 2], ids=["derived", "single_chunk", "override"]
 )
+@pytest.mark.slow_compile
 def test_gathered_matches_dense_reference(moe_weights, chunks_override):
     """The gathered form matches the dense reference at its derived and override layouts.
 
@@ -966,6 +967,7 @@ def stick_aligned_moe_weights():
 # 3 is the bucket the e2e quality gate decodes at; ``T`` sets the row count each row is copied
 # out of, so 4 does not subsume it.
 @pytest.mark.parametrize("num_tokens", [2, 3, 4])
+@pytest.mark.slow_compile
 def test_gathered_loop_matches_dense_reference(stick_aligned_moe_weights, num_tokens):
     """The per-token driver over a packed batch, against the same dense reference.
 
@@ -1031,6 +1033,7 @@ def test_gathered_loop_matches_dense_reference(stick_aligned_moe_weights, num_to
     [(8, True), (16, True), (24, True), (32, True), (512, True), (512, False)],
     ids=["8", "16", "24", "32", "512", "512-tied"],
 )
+@pytest.mark.slow_compile
 def test_persistent_matches_dense_reference(moe_weights, num_tokens, routing_margin):
     """The all-expert form, in the region sequence ``apply_monolithic`` uses.
 
@@ -1109,6 +1112,7 @@ def _record_expert_loops(monkeypatch):
     return loops
 
 
+@pytest.mark.slow_compile
 def test_traced_persistent_dispatch_matches_dense_reference():
     """Traced into one graph, as a compiled block does for a stick-aligned token bucket.
 
@@ -1177,6 +1181,7 @@ def test_traced_persistent_dispatch_matches_dense_reference():
 
 
 @pytest.mark.parametrize("sticks", [2, 8])
+@pytest.mark.slow_compile
 def test_traced_grouped_dispatch_matches_dense_reference(monkeypatch, sticks):
     """The same traced path for a 128- and a 512-token chunk, four experts per trip on 32 cores.
 

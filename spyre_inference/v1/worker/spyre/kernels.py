@@ -22,6 +22,7 @@ import importlib.util
 import inspect
 import re
 import sys
+import textwrap
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -167,7 +168,12 @@ class HostKernel:
     them, so an upstream signature change can't shift an argument into the wrong slot."""
 
     def __init__(
-        self, name: str, op: Callable[..., Any], kernel_params: list[str], op_params: list[str]
+        self,
+        name: str,
+        op: Callable[..., Any],
+        kernel_params: list[str],
+        op_params: list[str],
+        heuristics: dict[str, Callable[[dict[str, Any]], Any]] | None = None,
     ) -> None:
         if sorted(kernel_params) != sorted(op_params):
             raise RuntimeError(
@@ -178,9 +184,12 @@ class HostKernel:
         self._op = op
         self._kernel_params = kernel_params
         self._op_params = op_params
+        self._heuristics = heuristics or {}
         self._adapt = _ARG_ADAPTERS.get(name)
 
-    def __getitem__(self, grid: tuple[int, ...]) -> Callable[..., None]:
+    def __getitem__(
+        self, grid: tuple[int, ...] | Callable[[dict[str, Any]], tuple[int, ...]]
+    ) -> Callable[..., None]:
         def launch(*args: Any, **kwargs: Any) -> None:
             for option in _LAUNCH_OPTIONS:
                 kwargs.pop(option, None)
@@ -191,9 +200,16 @@ class HostKernel:
             if unknown:
                 raise TypeError(f"{self.name} got unknown arguments {sorted(unknown)}.")
             values.update(kwargs)
+            # As in Triton, a heuristic overrides an explicit keyword.
+            for key, heuristic in self._heuristics.items():
+                values[key] = heuristic(values)
+            missing = [p for p in self._op_params if p not in values]
+            if missing:
+                raise TypeError(f"{self.name} is missing arguments {missing}.")
             if self._adapt is not None:
                 self._adapt(values)
-            self._op(list(grid), *(values[p] for p in self._op_params))
+            launch_grid = grid(values) if callable(grid) else grid
+            self._op(list(launch_grid), *(values[p] for p in self._op_params))
 
         return launch
 
@@ -323,6 +339,41 @@ def kernel_params(kernel: object) -> list[str]:
     return list(inspect.signature(fn).parameters)  # ty: ignore[invalid-argument-type]
 
 
+def kernel_heuristics(kernel: object) -> dict[str, Callable[[dict[str, Any]], Any]]:
+    """``@triton.heuristics`` values; vLLM's placeholder decorator drops them, so they come
+    from the source."""
+    heuristics: dict[str, Callable[[dict[str, Any]], Any]] = {}
+    found = False
+    fn = kernel
+    while hasattr(fn, "fn"):
+        values = getattr(fn, "values", None)
+        if isinstance(values, dict):
+            found = True
+            heuristics.update(values)
+        fn = fn.fn  # ty: ignore[possibly-missing-attribute]
+    if found or not inspect.isfunction(fn):
+        return heuristics
+    tree = ast.parse(textwrap.dedent(inspect.getsource(fn)))
+    # A lambda's source is its assignment, which has no decorators.
+    for decorator in getattr(tree.body[0], "decorator_list", []):
+        target = decorator.func if isinstance(decorator, ast.Call) else decorator
+        name = target.attr if isinstance(target, ast.Attribute) else getattr(target, "id", None)
+        if name != "heuristics":
+            continue
+        values = None
+        if isinstance(decorator, ast.Call):
+            keyword = next((k.value for k in decorator.keywords if k.arg == "values"), None)
+            values = decorator.args[0] if decorator.args else keyword
+        if not isinstance(values, ast.Dict):
+            raise RuntimeError(
+                f"{fn.__qualname__}: can't read its @heuristics values from the source; "
+                "teach kernels.kernel_heuristics the new decorator form."
+            )
+        code = compile(ast.Expression(values), inspect.getfile(fn), "eval")
+        heuristics.update(eval(code, fn.__globals__))
+    return heuristics
+
+
 def op_params(op_name: str) -> list[str]:
     """The csrc op's argument names after the grid (its schema keeps C++'s)."""
     schema = getattr(_host_namespace(), op_name).default._schema
@@ -420,11 +471,13 @@ def bind(force_host: bool = False) -> set[str]:
         module, attr = _module(name), name.rpartition(".")[2]
         if name in _bound or not hasattr(module, attr):  # gone upstream: bind_or_raise names it
             continue
+        kernel = getattr(module, attr)
         stand_ins[name] = HostKernel(
             name,
             getattr(_host_namespace(), op_name),
-            kernel_params(getattr(module, attr)),
+            kernel_params(kernel),
             op_params(op_name),
+            kernel_heuristics(kernel),
         )
     for name, feature in UNSUPPORTED_KERNELS.items():
         module, attr = _module(name), name.rpartition(".")[2]

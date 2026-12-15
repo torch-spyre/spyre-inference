@@ -121,7 +121,7 @@ def test_configure_accepts_a_biased_layer():
 
     layer = _biased_layer()
     configure_spyre_moe_layer(layer, SpyreMoERecipe(*_RECIPE))
-    assert layer.spyre_moe_regions == {}
+    assert layer.spyre_moe_recipe.routing == "full_softmax"
 
 
 class _RoutedExperts(torch.nn.Module):
@@ -254,6 +254,19 @@ def _inputs(tokens, seed, experts=EXPERTS):
     return x, (logits + lift).to(torch.float16)
 
 
+def _compiling_method():
+    """The quant method with its compile state, minus the MoE config its ``__init__`` needs."""
+    from spyre_inference.moe import SpyreUnquantizedFusedMoEMethod
+
+    method = object.__new__(SpyreUnquantizedFusedMoEMethod)
+    method.arm_outer_compile()
+    return method
+
+
+def _regions(method):
+    return {kernel.__name__ for kernel in method.spyre_compiled_kernels}
+
+
 @pytest.mark.parametrize("inter", _INTERS)
 def test_gathered_matches_the_biased_reference(inter, monkeypatch):
     """One decode token through the gathered region the dispatcher picks for it."""
@@ -262,12 +275,11 @@ def test_gathered_matches_the_biased_reference(inter, monkeypatch):
     from spyre_inference import moe as moe_module
 
     layer, p = _prepared(inter, monkeypatch)
-    layer.spyre_moe_regions = {}
     monkeypatch.setattr(moe_module, "_compiler_scopes", lambda: (nullcontext(), nullcontext()))
     x, logits = _inputs(1, seed=inter)
-    method = object.__new__(moe_module.SpyreUnquantizedFusedMoEMethod)
+    method = _compiling_method()
     actual = method.apply_monolithic(layer, x.to("spyre"), logits.to("spyre"))
-    assert set(layer.spyre_moe_regions) == {"gathered"}
+    assert _regions(method) == {"_gathered_region"}
     expected = _reference(x, logits, p["w13"], p["w13_bias"], p["w2"], p["w2_bias"], TOP_K)
     torch.testing.assert_close(actual.cpu().float(), expected, atol=3e-2, rtol=3e-2)
 
@@ -289,7 +301,6 @@ def test_gathered_batch_matches_the_biased_reference(inter, tokens, monkeypatch)
 
     experts = get_elem_in_stick(torch.float16)
     layer, p = _prepared(inter, monkeypatch, experts=experts)
-    layer.spyre_moe_regions = {}
     monkeypatch.setattr(moe_module, "_compiler_scopes", lambda: (nullcontext(), nullcontext()))
     x, logits = _inputs(tokens, seed=tokens + inter, experts=experts)
     x_dev, logits_dev = x.to("spyre"), logits.to("spyre")
@@ -297,9 +308,9 @@ def test_gathered_batch_matches_the_biased_reference(inter, tokens, monkeypatch)
     assert all(
         t.storage_offset() % stick == 0 and t.stride(0) % stick == 0 for t in (x_dev, logits_dev)
     )
-    method = object.__new__(moe_module.SpyreUnquantizedFusedMoEMethod)
+    method = _compiling_method()
     actual = method.apply_monolithic(layer, x_dev, logits_dev)
-    assert set(layer.spyre_moe_regions) == {"gathered_batch"}
+    assert _regions(method) == {"_gathered_tokens_region"}
     expected = _reference(x, logits, p["w13"], p["w13_bias"], p["w2"], p["w2_bias"], TOP_K)
     torch.testing.assert_close(actual.cpu().float(), expected, atol=3e-2, rtol=3e-2)
 
@@ -313,16 +324,13 @@ def test_persistent_matches_the_biased_reference(inter, tokens, recipe, monkeypa
     Top-k routing takes the ``topk_probs`` / ``route_selected`` regions instead of
     ``probs`` / ``route``.
     """
-    from spyre_inference import moe as moe_module
-
     layer, p = _prepared(inter, monkeypatch, recipe=recipe)
-    layer.spyre_moe_regions = {}
     x, logits = _inputs(tokens, seed=tokens)
-    method = object.__new__(moe_module.SpyreUnquantizedFusedMoEMethod)
+    method = _compiling_method()
     actual = method.apply_monolithic(layer, x.to("spyre"), logits.to("spyre"))
-    assert "experts" in layer.spyre_moe_regions
+    assert "_experts_region" in _regions(method)
     if recipe[1] == "topk_softmax":
-        assert "route_selected" in layer.spyre_moe_regions
+        assert "_route_selected_region" in _regions(method)
     expected = _reference(x, logits, p["w13"], p["w13_bias"], p["w2"], p["w2_bias"], TOP_K, *recipe)
     torch.testing.assert_close(actual.cpu().float(), expected, atol=3e-2, rtol=3e-2)
 

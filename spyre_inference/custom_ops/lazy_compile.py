@@ -97,11 +97,6 @@ def maybe_compile(method: F | None = None, *, force: bool = False) -> F:
                     method.__name__,
                     "force is set" if force else "no enclosing graph covers it",
                 )
-                # Only compiled-mode warmup runs the kernel at its serving shapes.
-                if self.spyre_compile_enabled and not self.allow_inference_recompiles:
-                    from spyre_inference.v1.worker import compile_guard
-
-                    compile_guard.watch(method, f"{type(self).__name__}.{method.__name__}")
                 # dynamic=False is mandatory: the Spyre backend rejects SymInt shapes.
                 kernel = torch.compile(
                     method.__get__(self),
@@ -109,6 +104,13 @@ def maybe_compile(method: F | None = None, *, force: bool = False) -> F:
                     fullgraph=True,
                     dynamic=False,
                 )
+                # Only compiled-mode warmup runs the kernel at its serving shapes.
+                if self.spyre_compile_enabled and not self.allow_inference_recompiles:
+                    from spyre_inference.v1.worker import compile_guard, direct_dispatch
+
+                    label = f"{type(self).__name__}.{method.__name__}"
+                    compile_guard.watch(method, label)
+                    kernel = direct_dispatch.wrap(kernel, method, label, owner=self)
                 self.spyre_compiled_kernels[method] = kernel
             return kernel(*args, **kwargs)
 

@@ -44,6 +44,7 @@ from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import (
 )
 
 from spyre_inference import envs
+from spyre_inference.custom_ops.lazy_compile import CompileOutermost, maybe_compile
 
 if TYPE_CHECKING:
     from torch_spyre._C import SpyreTensorLayout
@@ -53,7 +54,6 @@ if TYPE_CHECKING:
 
     class RoutedExperts(_RoutedExperts):
         spyre_moe_recipe: SpyreMoERecipe
-        spyre_moe_regions: dict[str, Any]
         spyre_moe_stick: int
         spyre_moe_chunks: int
         spyre_moe_route_dtype: torch.dtype
@@ -290,7 +290,6 @@ def configure_spyre_moe_layer(layer: _RoutedExperts, recipe: SpyreMoERecipe) -> 
             recipe = replace(recipe, expert_group=1)
     layer = cast("RoutedExperts", layer)
     layer.spyre_moe_recipe = recipe
-    layer.spyre_moe_regions = {}
 
 
 def _topk(values: torch.Tensor, top_k: int) -> tuple[torch.Tensor, torch.Tensor]:
@@ -680,18 +679,6 @@ def _experts(layer: RoutedExperts, x: torch.Tensor, route: torch.Tensor) -> torc
         layer.spyre_moe_recipe.activation,
         layer.spyre_moe_biases,
     )
-
-
-def _region(layer: RoutedExperts, name: str, fn: Any) -> Any:
-    region = layer.spyre_moe_regions.get(name)
-    if region is None:
-        region = torch.compile(fn, backend="inductor", fullgraph=True, dynamic=False)
-        layer.spyre_moe_regions[name] = region
-        # Deferred import: spyre_inference.v1.worker imports this module's package.
-        from spyre_inference.v1.worker import compile_guard
-
-        compile_guard.watch(fn, f"MoE region {name!r}")
-    return region
 
 
 def _reset_named_dims() -> None:
@@ -1095,8 +1082,13 @@ class SpyreMoERunner(MoERunner):
 
 
 @CustomOp.register_oot(name="UnquantizedFusedMoEMethod")
-class SpyreUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
-    """OOT bridge from vLLM's unquantized MoE method to ``SpyreMoERecipe``."""
+class SpyreUnquantizedFusedMoEMethod(CompileOutermost, UnquantizedFusedMoEMethod):
+    """OOT bridge from vLLM's unquantized MoE method to ``SpyreMoERecipe``.
+
+    Outside a block graph the opaque ``moe_forward`` op runs the forms below as their own
+    compiled regions, one method object per layer. They compile even under
+    ``--enforce-eager``: ``for_each_tile`` only runs compiled.
+    """
 
     def __init__(self, moe) -> None:
         super().__init__(moe)
@@ -1118,6 +1110,42 @@ class SpyreUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
         # MoERunner._forward_impl initializes this lazily. Traced, that check becomes a guard
         # which warmup's first call flips, so the first real request would re-trace the block.
         layer._ensure_moe_quant_config_init()
+
+    @maybe_compile(force=True)
+    def _gathered_region(
+        self, layer: RoutedExperts, x: torch.Tensor, router_logits: torch.Tensor
+    ) -> torch.Tensor:
+        return _gathered(layer, x, router_logits)
+
+    @maybe_compile(force=True)
+    def _gathered_tokens_region(
+        self, layer: RoutedExperts, x: torch.Tensor, router_logits: torch.Tensor
+    ) -> torch.Tensor:
+        return _gathered_tokens(layer, x, router_logits)
+
+    @maybe_compile(force=True)
+    def _probs_region(self, router_logits: torch.Tensor, reduce_dtype: torch.dtype) -> torch.Tensor:
+        return _probs(router_logits, reduce_dtype)
+
+    @maybe_compile(force=True)
+    def _topk_probs_region(self, router_logits: torch.Tensor, top_k: int) -> torch.Tensor:
+        return _topk_probs(router_logits, top_k)
+
+    @maybe_compile(force=True)
+    def _route_region(self, layer: RoutedExperts, probs: torch.Tensor) -> torch.Tensor:
+        return _route(layer, probs)
+
+    @maybe_compile(force=True)
+    def _route_selected_region(
+        self, layer: RoutedExperts, topk_probs: torch.Tensor
+    ) -> torch.Tensor:
+        return _route_selected(layer, topk_probs)
+
+    @maybe_compile(force=True)
+    def _experts_region(
+        self, layer: RoutedExperts, x: torch.Tensor, route: torch.Tensor
+    ) -> torch.Tensor:
+        return _experts(layer, x, route)
 
     def apply_monolithic(
         self,
@@ -1158,19 +1186,19 @@ class SpyreUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
         ):
             with moe_scope:
                 if tokens == 1:
-                    return _region(layer, "gathered", _gathered)(layer, x, router_logits)
-                return _region(layer, "gathered_batch", _gathered_tokens)(layer, x, router_logits)
+                    return self._gathered_region(layer, x, router_logits)
+                return self._gathered_tokens_region(layer, x, router_logits)
         with moe_scope:
             recipe = layer.spyre_moe_recipe
             if recipe.routing == "full_softmax":
-                probs = _region(layer, "probs", _probs)(router_logits, layer.spyre_moe_route_dtype)
-                route = _region(layer, "route", _route)(layer, probs)
+                probs = self._probs_region(router_logits, layer.spyre_moe_route_dtype)
+                route = self._route_region(layer, probs)
             else:
-                topk_probs = _region(layer, "topk_probs", _topk_probs)(router_logits, layer.top_k)
-                route = _region(layer, "route_selected", _route_selected)(layer, topk_probs)
+                topk_probs = self._topk_probs_region(router_logits, layer.top_k)
+                route = self._route_selected_region(layer, topk_probs)
             _name_persistent_dims(x, layer.spyre_moe_gate, layer.spyre_moe_up, layer.spyre_moe_down)
             try:
                 with persistent_scope:
-                    return _region(layer, "experts", _experts)(layer, x, route)
+                    return self._experts_region(layer, x, route)
             finally:
                 _reset_named_dims()

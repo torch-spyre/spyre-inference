@@ -24,7 +24,7 @@ from vllm.model_executor.layers.attention.attention import Attention
 from vllm.model_executor.models.utils import PPMissingLayer
 
 from spyre_inference import envs
-from spyre_inference.v1.worker import compile_guard
+from spyre_inference.v1.worker import compile_guard, direct_dispatch
 
 logger = init_logger(__name__)
 
@@ -129,7 +129,9 @@ def compile_blocks(block_lists: list[nn.ModuleList]) -> int:
             # granularity shares a single artifact -- so this collapses to one
             # registration per block *class*, which is the right granularity for
             # the message too.
-            compile_guard.watch(block, f"{type(block).__name__} (transformer block)")
+            label = f"{type(block).__name__} (transformer block)"
+            compile_guard.watch(block, label)
+            direct_dispatch.install_module(block, label)
             num_blocks += 1
     return num_blocks
 

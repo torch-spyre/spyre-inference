@@ -208,12 +208,12 @@ def test_gathered_matches_the_gpt_oss_reference(inter, monkeypatch):
     from spyre_inference import moe as moe_module
 
     layer, p = _prepared(inter, monkeypatch)
-    layer.spyre_moe_regions = {}
     monkeypatch.setattr(moe_module, "_compiler_scopes", lambda: (nullcontext(), nullcontext()))
     x, logits = _inputs(1, seed=inter)
     method = object.__new__(moe_module.SpyreUnquantizedFusedMoEMethod)
+    method.arm_outer_compile()
     actual = method.apply_monolithic(layer, x.to("spyre"), logits.to("spyre"))
-    assert set(layer.spyre_moe_regions) == {"gathered"}
+    assert {kernel.__name__ for kernel in method.spyre_compiled_kernels} == {"_gathered_region"}
     expected = _reference(x, logits, p["w13"], p["w13_bias"], p["w2"], p["w2_bias"], TOP_K)
     torch.testing.assert_close(actual.cpu().float(), expected, atol=3e-2, rtol=3e-2)
 
@@ -225,11 +225,11 @@ def test_persistent_matches_the_gpt_oss_reference(inter, tokens, monkeypatch):
     from spyre_inference import moe as moe_module
 
     layer, p = _prepared(inter, monkeypatch)
-    layer.spyre_moe_regions = {}
     x, logits = _inputs(tokens, seed=tokens)
     method = object.__new__(moe_module.SpyreUnquantizedFusedMoEMethod)
+    method.arm_outer_compile()
     actual = method.apply_monolithic(layer, x.to("spyre"), logits.to("spyre"))
-    assert "experts" in layer.spyre_moe_regions
+    assert "_experts_region" in {kernel.__name__ for kernel in method.spyre_compiled_kernels}
     expected = _reference(x, logits, p["w13"], p["w13_bias"], p["w2"], p["w2_bias"], TOP_K)
     torch.testing.assert_close(actual.cpu().float(), expected, atol=3e-2, rtol=3e-2)
 

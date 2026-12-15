@@ -31,7 +31,12 @@ from spyre_testing_plugin.pytest_plugin import spyre_available
 
 from spyre_inference.distributed.spyre_communicator import SpyreCommunicator
 
-requires_spyre = pytest.mark.skipif(not spyre_available(), reason="needs a Spyre device")
+
+def _require_spyre() -> None:
+    # Checked at test time, never at import: spyre_available() opens the device
+    # and holds it, and the subprocess-engine tests must run on an unopened card.
+    if not spyre_available():
+        pytest.skip("needs a Spyre device")
 
 
 class _FakeGroup:
@@ -92,8 +97,8 @@ def test_all_reduce_cpu_tensor_delegates_to_base(monkeypatch):
     assert torch.equal(out, torch.ones(2, 4))
 
 
-@requires_spyre
 def test_all_reduce_device_tensor_uses_the_functional_collective(monkeypatch):
+    _require_spyre()
     comm = _comm(2, group_name="tp")
     calls = {}
 
@@ -113,8 +118,8 @@ def test_all_reduce_device_tensor_uses_the_functional_collective(monkeypatch):
     assert torch.equal(out.cpu(), torch.full((2, 64), 1007.0, dtype=torch.float16))
 
 
-@requires_spyre
 def test_all_reduce_device_tensor_without_group_name_falls_back_to_base(monkeypatch):
+    _require_spyre()
     comm = _comm(2)
     assert comm._group_name is None
 
@@ -143,9 +148,9 @@ def test_all_gather_cpu_tensor_uses_base_gather_into_tensor(monkeypatch):
     assert torch.equal(out[:, 4:], x + 10.0)
 
 
-@requires_spyre
 @pytest.mark.parametrize("dim", [0, -1])
 def test_all_gather_eager_aligned_dim_gathers_without_padding(monkeypatch, dim):
+    _require_spyre()
     comm = _comm(2, group_name="tp")
     gathered = []
 
@@ -170,8 +175,8 @@ def test_all_gather_eager_aligned_dim_gathers_without_padding(monkeypatch, dim):
     assert torch.equal(second, torch.full((64, 64), 2.0, dtype=torch.float16))
 
 
-@requires_spyre
 def test_all_gather_eager_aligned_non_contiguous_input_is_made_contiguous(monkeypatch):
+    _require_spyre()
     comm = _comm(2, group_name="tp")
     gathered = []
 
@@ -187,8 +192,8 @@ def test_all_gather_eager_aligned_non_contiguous_input_is_made_contiguous(monkey
     assert gathered[0].is_contiguous()
 
 
-@requires_spyre
 def test_all_gather_eager_unaligned_dim_pads_gathers_and_strips(monkeypatch):
+    _require_spyre()
     comm = _comm(2, group_name="tp")
     gathered = []
 
@@ -209,8 +214,8 @@ def test_all_gather_eager_unaligned_dim_pads_gathers_and_strips(monkeypatch):
     assert torch.equal(second, torch.full((2, 65), 2.0, dtype=torch.float16))
 
 
-@requires_spyre
 def test_all_gather_compiled_rejects_shard_numel_off_stick(monkeypatch):
+    _require_spyre()
     comm = _comm(2, group_name="tp")
     monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
     monkeypatch.setattr(
@@ -222,12 +227,12 @@ def test_all_gather_compiled_rejects_shard_numel_off_stick(monkeypatch):
         comm.all_gather(torch.ones(2, 65, dtype=torch.float16, device="spyre"), dim=-1)
 
 
-@requires_spyre
 @pytest.mark.parametrize(
     ("shape", "dim"),
     [((2, 64), -1), ((2, 64), 1), ((64, 2), 0)],
 )
 def test_all_gather_compiled_folds_ranks_onto_dim(monkeypatch, shape, dim):
+    _require_spyre()
     comm = _comm(2, group_name="tp")
     monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
     calls = {}

@@ -72,6 +72,13 @@ RPM_PATH="${ARTIFACTORY_RPM_PATH:-${ARTIFACTORY_RPM_REPO:-}}"
 : "${BASE_URL:?set ARTIFACTORY_BASE_URL or ARTIFACTORY_URL}"
 : "${RPM_PATH:?set ARTIFACTORY_RPM_PATH or ARTIFACTORY_RPM_REPO}"
 LOCATION="${BASE_URL%/}/artifactory/${RPM_PATH}"
+# Refuse a non-https location before the token is attached: a cleartext base
+# would send the long-lived token in the clear, and --proto/--proto-redir below
+# pin every redirect hop.
+case "$LOCATION" in
+    https:*) ;;
+    *) echo "ARTIFACTORY base URL must use https, refusing to send the token" >&2; exit 1 ;;
+esac
 RESOLVER="${REPO_ROOT}/.github/scripts/resolve_rpms.py"
 
 ARCH="$(arch)"
@@ -114,8 +121,11 @@ else
             continue
         fi
         echo "download ${filename}"
-        curl -fsSL -H "Authorization: Bearer ${ARTIFACTORY_TOKEN}" \
-            -o "${CACHE}/${filename}.part" "${LOCATION}/${relpath}"
+        # Token on stdin, not argv: argv is world-readable via /proc on a shared runner.
+        curl -fsSL --proto '=https' --proto-redir '=https' \
+            -o "${CACHE}/${filename}.part" -K - "${LOCATION}/${relpath}" <<CURL_CONFIG
+header = "Authorization: Bearer ${ARTIFACTORY_TOKEN}"
+CURL_CONFIG
         mv "${CACHE}/${filename}.part" "${CACHE}/${filename}"
     done
 

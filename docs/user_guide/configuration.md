@@ -87,6 +87,10 @@ needs chunked MM input, so `--disable-chunked-mm-input` with it fails at startup
 Raising the engine-wide `--mm-processor-kwargs '{"max_soft_tokens": 560}'` instead makes
 every image that size.
 
+Spyre ignores `encoder_cudagraph_max_token_budget`: the default budgets run up to the largest
+image with no cap, because a batch past the largest budget would compile mid-request. To bound
+the budgets, list them in `encoder_cudagraph_token_budgets`.
+
 ## Ministral-3: image budgets
 
 The vision tower compiles two budgets by default, `[2048, 3040]` at 1540 px, and each image

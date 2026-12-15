@@ -14,11 +14,11 @@
 
 """Spreading an image's vision encoder pass over engine steps (SPYRE_VISION_BLOCKS_PER_STEP).
 
-Experimental and off by default. Upstream encodes every scheduled image inside the step that
-prefills it, so the decodes batched with it wait for the whole tower. Instead an in-process
-encoder cache connector, which the platform installs when the env var is on, runs the tower a
-few blocks per step while other requests run, and hands upstream the output as an external
-load.
+On by default for the models that set ``vision_blocks_per_step``; the env var overrides it.
+Upstream encodes every scheduled image inside the step that prefills it, so the decodes batched
+with it wait for the whole tower. Instead an in-process encoder cache connector, which the
+platform installs when slicing is on, runs the tower a few blocks per step while other requests
+run, and hands upstream the output as an external load.
 
 On the scheduler side, ``ensure_cache_available`` starts a pass and defers the request while
 one of its images is mid-pass; upstream defers it in place, so FCFS order holds. Once a pass
@@ -130,6 +130,11 @@ def vision_slicing(vllm_config: VllmConfig) -> VisionSlicing | None:
             mm_config is not None and mm_config.mm_processor_cache_type == "shm"
         ),
         "LoRA": vllm_config.lora_config is not None,
+        # Slicing rejects pre-computed embeddings. Once our connector is installed, vLLM turns
+        # this on itself, so only the user's own flag counts.
+        "--enable-mm-embeds": (
+            mm_config is not None and mm_config.enable_mm_embeds and ec_config is None
+        ),
         # vLLM builds one encoder cache connector per engine.
         "another encoder cache connector": (
             ec_config is not None and ec_config.ec_connector != SpyreVisionSliceConnector.__name__
@@ -144,22 +149,25 @@ def vision_slicing(vllm_config: VllmConfig) -> VisionSlicing | None:
             continue
         if explicit is not None:
             raise ValueError(f"SPYRE_VISION_BLOCKS_PER_STEP does not support {feature}.")
-        # A default must not stop an engine that never asked: vLLM defaults async scheduling on.
+        # A model's default must not stop an engine that never asked for slicing.
         logger.info("Vision encoder slicing is off: it does not support %s.", feature)
         return None
 
     vision_config = getattr(model_config.hf_config, "vision_config", None)
     depth = getattr(vision_config, "num_hidden_layers", None)
     if not isinstance(depth, int):
-        raise ValueError(
-            "SPYRE_VISION_BLOCKS_PER_STEP needs the vision tower's depth, but "
-            f"{model_config.architecture}'s config has no vision_config.num_hidden_layers."
+        message = (
+            f"Vision encoder slicing needs the tower's depth, but {model_config.architecture}'s "
+            "config has no vision_config.num_hidden_layers."
         )
+        if explicit is not None:
+            raise ValueError(message)
+        logger.info(message)
+        return None
     steps = -(-depth // blocks)
     if steps < 2:
         logger.info(
-            "SPYRE_VISION_BLOCKS_PER_STEP=%d covers the whole %d-block tower; images encode "
-            "in one step.",
+            "%d vision blocks per step cover the whole %d-block tower; images encode in one step.",
             blocks,
             depth,
         )

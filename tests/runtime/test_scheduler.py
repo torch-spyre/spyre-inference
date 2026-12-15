@@ -492,7 +492,9 @@ def slicing_config(monkeypatch):
             runner_type="generate",
             is_multimodal_model=True,
             architecture="SlicedVisionModel",
-            multimodal_config=SimpleNamespace(mm_processor_cache_type="lru"),
+            multimodal_config=SimpleNamespace(
+                mm_processor_cache_type="lru", enable_mm_embeds=False
+            ),
             hf_config=SimpleNamespace(vision_config=SimpleNamespace(num_hidden_layers=24)),
         ),
         compilation_config=SimpleNamespace(mode=CompilationMode.STOCK_TORCH_COMPILE),
@@ -516,6 +518,10 @@ _CONFLICTS = pytest.mark.parametrize(
             lambda c: setattr(c.model_config.multimodal_config, "mm_processor_cache_type", "shm"),
         ),
         ("LoRA", lambda c: setattr(c, "lora_config", object())),
+        (
+            "--enable-mm-embeds",
+            lambda c: setattr(c.model_config.multimodal_config, "enable_mm_embeds", True),
+        ),
         (
             "another encoder cache connector",
             lambda c: setattr(c, "ec_transfer_config", SimpleNamespace(ec_connector="Other")),
@@ -561,13 +567,18 @@ def test_vision_slicing_accepts_its_own_connector(slicing_config):
     slicing_config.ec_transfer_config = SimpleNamespace(
         ec_connector=SpyreVisionSliceConnector.__name__
     )
+    # As a consumer, vLLM turned this on after the first run.
+    slicing_config.model_config.multimodal_config.enable_mm_embeds = True
     assert vision_slicing(slicing_config) == VisionSlicing(6, 4, ("image",))
 
 
-def test_vision_slicing_needs_the_tower_depth(slicing_config):
+def test_vision_slicing_needs_the_tower_depth(slicing_config, monkeypatch):
     slicing_config.model_config.hf_config.vision_config = SimpleNamespace()
     with pytest.raises(ValueError, match="num_hidden_layers"):
         vision_slicing(slicing_config)
+    monkeypatch.setattr(envs, "SPYRE_VISION_BLOCKS_PER_STEP", None, raising=False)
+    monkeypatch.setattr(_SlicedVisionModel, "vision_blocks_per_step", 8)
+    assert vision_slicing(slicing_config) is None
 
 
 def test_vision_slicing_is_off_for_an_eager_tower_or_a_one_step_k(slicing_config, monkeypatch):

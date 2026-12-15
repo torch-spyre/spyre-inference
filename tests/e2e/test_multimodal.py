@@ -134,7 +134,9 @@ def test_single_image_prompt_produces_output(monkeypatch):
 
     The same engine first serves a text-only request under
     ``SPYRE_COMPILE_GUARD=error``: it still reaches ``embed_input_ids``, so a late
-    embedding compile is fatal. Sharing the engine saves a second 14B build.
+    embedding compile is fatal. Sharing the engine saves a second 14B build. The image then
+    arrives behind a decode, so it is encoded over steps at the model's default
+    ``SPYRE_VISION_BLOCKS_PER_STEP``.
     """
     # Not `spyre_available()`: it allocates on the card, opening /dev/vfio here, and
     # the `LLM` worker subprocess then cannot ("Device or resource busy").
@@ -146,14 +148,16 @@ def test_single_image_prompt_produces_output(monkeypatch):
     from vllm import SamplingParams
 
     monkeypatch.setenv("SPYRE_COMPILE_GUARD", "error")
-    llm = _llm(enforce_eager=False)
+    monkeypatch.delenv("SPYRE_VISION_BLOCKS_PER_STEP", raising=False)
+    monkeypatch.setenv("SPYRE_MAX_NUM_PARTIAL_PREFILLS", "1")
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+    llm = _llm(enforce_eager=False, max_num_seqs=2)
     params = SamplingParams(max_tokens=MAX_TOKENS, temperature=0.0)
 
     (output,) = llm.chat([_conversation()], params)
     assert output.outputs[0].text.strip(), "empty text-only generation from the multimodal model"
 
-    (output,) = llm.chat([_conversation(_synthetic_image_data_uri())], params)
-    assert output.outputs[0].text.strip(), "empty generation from the multimodal path"
+    _check_sliced_image_behind_decode(llm)
 
 
 @pytest.mark.multimodal
@@ -221,8 +225,21 @@ def test_gemma4_sliced_vision_pass_matches_one_shot(monkeypatch):
     monkeypatch.setenv("SPYRE_VISION_BLOCKS_PER_STEP", "4")
     # One prefill per step, so the text request is decoding by the time the image is scanned.
     monkeypatch.setenv("SPYRE_MAX_NUM_PARTIAL_PREFILLS", "1")
-    # collective_rpc ships the probes below to the engine process with cloudpickle.
     monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+
+    llm = _llm(
+        False, max_num_seqs=2, model=GEMMA4_MODEL, config_format="hf", revision=GEMMA4_REVISION
+    )
+    _check_sliced_image_behind_decode(llm)
+
+
+def _check_sliced_image_behind_decode(llm) -> None:
+    """Send a text request and an image request together, and check the image was encoded
+    over several steps to what one encoder call gives.
+
+    Needs ``max_num_seqs=2``, ``SPYRE_MAX_NUM_PARTIAL_PREFILLS=1`` and
+    ``VLLM_ALLOW_INSECURE_SERIALIZATION=1``, which ``collective_rpc`` needs for the probes.
+    """
     from vllm import SamplingParams
 
     def record_slices(worker):
@@ -251,9 +268,6 @@ def test_gemma4_sliced_vision_pass_matches_one_shot(monkeypatch):
         manager = worker.model_runner.model_state.encoder_runner.cudagraph_manager
         return manager.advances, manager.finished
 
-    llm = _llm(
-        False, max_num_seqs=2, model=GEMMA4_MODEL, config_format="hf", revision=GEMMA4_REVISION
-    )
     llm.collective_rpc(record_slices)
     outputs = llm.chat(
         [_conversation(), _conversation(_synthetic_image_data_uri())],

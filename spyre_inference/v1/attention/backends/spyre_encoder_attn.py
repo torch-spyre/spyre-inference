@@ -62,7 +62,6 @@ from spyre_inference.v1.attention.backends.spyre_attn import (
     SpyrePagedKVCache,
 )
 from spyre_inference.v1.worker import compile_guard
-from spyre_inference import envs
 from spyre_inference.v1.worker.spyre_shape_bucketer import (
     encoder_lane_starts,
     encoder_pack,

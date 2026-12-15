@@ -19,8 +19,8 @@ from vllm.v1.core.sched.request_queue import FCFSRequestQueue
 from vllm.v1.core.sched.scheduler import Scheduler
 
 from spyre_inference import envs
-from spyre_inference.v1.worker.spyre_shape_bucketer import encoder_pack, encoder_shape_tables
 from spyre_inference.v1.core.vision_slices import SpyreVisionSliceConnector
+from spyre_inference.v1.worker.spyre_shape_bucketer import encoder_pack, encoder_shape_tables
 
 
 class TorchSpyreScheduler(Scheduler):
@@ -71,7 +71,11 @@ class TorchSpyreScheduler(Scheduler):
         step on the packed rectangle. Only for a fresh FCFS step: running requests
         (chunked prefills) and other orderings keep upstream's admission.
         """
-        if not self._pack_rectangles or self.running or not isinstance(self.waiting, FCFSRequestQueue):
+        if (
+            not self._pack_rectangles
+            or self.running
+            or not isinstance(self.waiting, FCFSRequestQueue)
+        ):
             return None
         lens: list[int] = []
         for request in self.waiting:

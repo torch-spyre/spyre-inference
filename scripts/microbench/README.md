@@ -32,6 +32,8 @@ profiler-only columns (`device_time_memory_us`, `memory_share_pct`,
 `--threads` defaults to 1 under profiler (device time is thread-insensitive, so
 fewer threads means less host jitter) and 8 under wall, where host work is inside
 the measured interval; the applied value is recorded in the `threads` column.
+`SPYRE_NUM_CPUS` stays inherited, so the CP-SAT layout solver plans with the same
+CPU budget as serving; its worker count is recorded in `compile_cpus`.
 
 `granite33_8b_e2e_ref.json` reproduces the shapes of one specific end-to-end run,
 as a reference point for checking the harness against it. It declares the shapes
@@ -255,6 +257,25 @@ so it accumulates across a sweep; affected rows get
   fragmentation cascade.
 - A failed allocation strands memory for the rest of the process and degrades
   later rows' timings, so re-run affected shapes in a fresh process.
+
+## KV pool size
+
+`num_blocks` changes the compiled plan, not just the memory footprint. The page loop
+indexes the whole cache tensor, and the cost model charges such a gather for the whole
+pool (torch-spyre#5221, reported on the decode kernel), the likely reason one kernel
+can get a different core split at a different pool size. In one prefill A/B, a PV `batched_matmul` ran on
+32 cores at 2941 blocks but on 1 core at the 14232 blocks a granite TP4 server
+allocates, which turned a 25% gain into a 4.6x slowdown.
+
+Measure at the pool the server allocates per card: the `KV cache size: N tokens` line in
+its log divided by the block size, set with `--num-blocks` or in the config. Recent
+servers allocated these (they shift with the runtime and the model's footprint):
+
+| model | TP | blocks per card (block size 128) |
+|---|---|---|
+| granite-3.3-8b-instruct | 1 | 2941 |
+| granite-3.3-8b-instruct | 4 | 14232 |
+| gemma-4-26B-A4B | 4 | 10142 |
 
 ## Attribution
 

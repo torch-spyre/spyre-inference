@@ -132,8 +132,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "SPYRE_MOE_PREP_THREADS": lambda: int(os.getenv("SPYRE_MOE_PREP_THREADS", "0")),
     # Forked processes compiling the warm-up buckets' graphs side by side; "0" (default)
     # compiles them in order. Capped at this rank's torch thread count. Each one takes about
-    # 1 GB of host memory (torch-spyre's measurement). At tensor parallel size > 1 it also
-    # sets ENABLE_LX_CONTEXT_SWITCHING=0 unless that is set (torch-spyre/torch-spyre#6563).
+    # 1 GB of host memory (torch-spyre's measurement).
     "SPYRE_PARALLEL_WARMUP_PRECOMPILE": lambda: int(
         os.getenv("SPYRE_PARALLEL_WARMUP_PRECOMPILE", "0")
     ),

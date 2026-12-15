@@ -23,7 +23,6 @@ buckets, and this module owns the pool, its guards and the accounting.
 
 from __future__ import annotations
 
-import os
 import time
 from collections.abc import Callable
 from typing import Any
@@ -34,30 +33,6 @@ from vllm.logger import init_logger
 from spyre_inference import envs
 
 logger = init_logger(__name__)
-
-# torch-spyre reads it when its Inductor config loads, in each worker.
-LX_CONTEXT_SWITCHING_ENV = "ENABLE_LX_CONTEXT_SWITCHING"
-
-
-def keep_collectives_out_of_lx(tensor_parallel_size: int) -> None:
-    """At TP > 1 with the workers on, turn torch-spyre's LX context switching off.
-
-    With it on, the LX planner may keep an all-reduce input in LX, and the wrapper a
-    forked worker caches then calls the collective on a buffer it never allocated
-    (torch-spyre/torch-spyre#6563). Called before the workers start, so each of them
-    reads the value. An explicit value still wins.
-    """
-    if envs.SPYRE_PARALLEL_WARMUP_PRECOMPILE <= 0 or tensor_parallel_size <= 1:
-        return
-    if LX_CONTEXT_SWITCHING_ENV in os.environ:
-        return
-    os.environ[LX_CONTEXT_SWITCHING_ENV] = "0"
-    logger.info(
-        "SPYRE_PARALLEL_WARMUP_PRECOMPILE at tensor parallel size %d: setting %s=0 "
-        "(torch-spyre/torch-spyre#6563).",
-        tensor_parallel_size,
-        LX_CONTEXT_SWITCHING_ENV,
-    )
 
 
 def _tp_ranks() -> tuple[int, int] | None:
@@ -154,4 +129,6 @@ def precompile_in_workers(
             time_limited,
             pool.submitted,
         )
-    return SecondPassCheck(expected=pool.ok)
+    # Warn only on graphs the normal pass compiles: its FX cache hits can be fewer than
+    # the workers' compiles with nothing lost.
+    return SecondPassCheck()

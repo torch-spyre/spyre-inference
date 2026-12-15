@@ -19,7 +19,6 @@ The V2 runner's pool pass itself is tested in tests/mrv2/test_warmup.py."""
 from __future__ import annotations
 
 import contextlib
-import os
 import sys
 import types
 
@@ -60,7 +59,7 @@ def _runner(monkeypatch, *, cold, workers="3", time_limited=0, failed=0):
         pool.failed = failed
         pool.time_limited = time_limited
 
-    def second_pass_check(expected):
+    def second_pass_check(expected=None):
         check = types.SimpleNamespace(expected=expected, finished=False)
         check.finish = lambda: setattr(check, "finished", True)
         checks.append(check)
@@ -153,7 +152,7 @@ def test_workers_that_fail_are_reported(monkeypatch, caplog):
         runner.warming_up_model()
 
     assert any("4 of 4 graphs failed in the workers" in r.message for r in caplog.records)
-    assert checks[0].expected == 0
+    assert checks[0].expected is None
 
 
 def test_solves_that_stop_at_the_time_limit_are_reported(monkeypatch, caplog):
@@ -162,29 +161,6 @@ def test_solves_that_stop_at_the_time_limit_are_reported(monkeypatch, caplog):
         runner.warming_up_model()
 
     assert any("2 of 4 graphs stopped LX planning" in r.message for r in caplog.records)
-
-
-@pytest.mark.parametrize(
-    ("workers", "tp", "preset", "expected"),
-    [
-        ("3", 2, None, "0"),  # the workers at TP > 1: context switching off
-        ("3", 1, None, None),  # one rank: unchanged
-        ("0", 4, None, None),  # workers off: unchanged
-        ("3", 4, "1", "1"),  # an explicit value wins
-    ],
-)
-def test_lx_context_switching_is_off_only_for_the_workers_at_tp(
-    monkeypatch, workers, tp, preset, expected
-):
-    monkeypatch.setenv("SPYRE_PARALLEL_WARMUP_PRECOMPILE", workers)
-    if preset is None:
-        monkeypatch.delenv("ENABLE_LX_CONTEXT_SWITCHING", raising=False)
-    else:
-        monkeypatch.setenv("ENABLE_LX_CONTEXT_SWITCHING", preset)
-    envs.clear_env_cache()
-    parallel_precompile.keep_collectives_out_of_lx(tp)
-
-    assert os.environ.get("ENABLE_LX_CONTEXT_SWITCHING") == expected
 
 
 def _tp(monkeypatch, *, rank, world):

@@ -59,8 +59,7 @@ class _StripAuthOnCrossHostRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         new = super().redirect_request(req, fp, code, msg, headers, newurl)
         if new is not None and (
-            urllib.parse.urlsplit(newurl).scheme != "https"
-            or _host(req.full_url) != _host(newurl)
+            urllib.parse.urlsplit(newurl).scheme != "https" or _host(req.full_url) != _host(newurl)
         ):
             new.remove_header("Authorization")
         return new

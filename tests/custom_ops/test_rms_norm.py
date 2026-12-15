@@ -306,11 +306,11 @@ def test_a_gemma_norm_under_a_quantized_parent_raises(activation_norms):
     "dtype",
     [torch.float16, torch.float32],
 )
-def test_gemma_rmsnorm_eager_support_is_fp32_only(default_vllm_config, dtype, use_residual):
-    """Eager (uncompiled) ``forward_native`` lowers in fp32 but not in fp16.
+def test_gemma_rmsnorm_eager_support(default_vllm_config, dtype, use_residual):
+    """Eager (uncompiled) ``forward_native`` lowers in both dtypes (torch-spyre#5495).
 
     Calls the undecorated upstream method so ``maybe_compile`` cannot compile it,
-    which is the one path ``force=True`` denies the layer.
+    which is the path ``--enforce-eager`` takes outside a block graph.
     """
     from vllm.model_executor.layers.layernorm import GemmaRMSNorm
 

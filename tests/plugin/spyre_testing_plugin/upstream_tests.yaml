@@ -69,9 +69,11 @@ tests:
           mode: mandatory_pass
           tags: [transformers, upstream, uses_subprocess]
           params:
-            override:
-              use_v2_model_runner:
-                - false
+            allow:
+              # The XLM-R classifier catches a doubled RoBERTa position offset; BERT
+              # embedding is covered compiled by tests/e2e/test_compile.py.
+              arch:
+                - TransformersForSequenceClassification
       block_list:
         - test: "test_quantization"
         - test: "test_embed_loading"

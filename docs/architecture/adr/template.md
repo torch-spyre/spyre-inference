@@ -1,6 +1,6 @@
 # NNNN. Short noun phrase
 
-Status: Proposed
+Status: Accepted
 
 ## Context
 

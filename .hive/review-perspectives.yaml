@@ -97,7 +97,7 @@ perspectives:
       architectural, and it is a real choice that will be revisited) but adds no record and
       doesn't say in its body why it needs none: name the decision it makes. Third, a record
       the PR adds or edits that it doesn't need (the change is on AGENTS.md's never list,
-      the PR adds a second record, or it should update a Proposed record it follows up), or
+      the PR adds a second record, or it should update the record of the work it follows up), or
       that describes implementation instead of a decision: file, class or function names
       that aren't the contract, follow-ups, test inventories, version numbers, or sentences
       a rewrite of the code would make false. Also flag an Accepted record whose Decision

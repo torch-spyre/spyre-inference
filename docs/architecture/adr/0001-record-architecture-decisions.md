@@ -37,6 +37,5 @@ enablement, perf work, bumps) need none, and a log that records them turns into 
 
 Records 0002 to 0009 were written after the fact, from the code at
 [`a7f244d`](https://github.com/torch-spyre/spyre-inference/tree/a7f244d92985052900cf7a1556dcf90071855887) and the
-pull requests each one cites, so their context is reconstructed, not remembered. They are marked Accepted because the
-team made each decision in the pull requests they cite. Record 0007 started as the host-sampling record proposed in
-[#1487](https://github.com/torch-spyre/spyre-inference/pull/1487).
+pull requests each one cites, so their context is reconstructed, not remembered. Record 0007 started as the
+host-sampling record proposed in [#1487](https://github.com/torch-spyre/spyre-inference/pull/1487).

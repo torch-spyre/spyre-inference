@@ -13,7 +13,8 @@ Forward-looking designs that are still being argued are RFCs in `docs/architectu
 - Files are `NNNN-short-title.md`, numbered in order. Numbers are never reused.
 - A record is never deleted or rewritten once accepted. To change a decision, write a new record and mark the old one
   `Superseded by [NNNN](NNNN-....md)`.
-- Status is `Proposed`, `Accepted`, `Deprecated` or `Superseded by NNNN`.
+- Status is `Accepted`, `Deprecated` or `Superseded by NNNN`. A record is proposed by the pull request that adds it,
+  and accepted by merging it, so every record on `main` starts as `Accepted`.
 - Write in full sentences, as a note to a future developer. About one page at most: the decision and why, not how it
   is implemented.
 

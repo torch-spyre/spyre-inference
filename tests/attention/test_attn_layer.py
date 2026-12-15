@@ -60,8 +60,16 @@ def _bound_layer(device: str = "cpu") -> SimpleNamespace:
 
 def _capture_op(seen: list[dict]):
     def op(query, key, value, output, layer_name, **kwargs):
-        seen.append({"query": query, "key": key, "value": value, "output": output,
-                     "layer_name": layer_name, "kwargs": kwargs})
+        seen.append(
+            {
+                "query": query,
+                "key": key,
+                "value": value,
+                "output": output,
+                "layer_name": layer_name,
+                "kwargs": kwargs,
+            }
+        )
 
     return op
 
@@ -169,8 +177,9 @@ def test_traced_forward_orders_the_kv_write_before_the_attention_op():
     holder.slots = torch.tensor([1, 2, 3])
 
     seen: list[dict] = []
-    with patch.object(torch.ops.vllm, "unified_attention_with_output",
-                      _capture_op(seen), create=True):
+    with patch.object(
+        torch.ops.vllm, "unified_attention_with_output", _capture_op(seen), create=True
+    ):
         _forward(layer)(torch.ones(3, 8), torch.ones(3, 4), torch.ones(3, 4))
 
     key, value = seen[0]["key"], seen[0]["value"]
@@ -186,8 +195,9 @@ def test_traced_forward_without_slots_passes_no_dependency():
     attn_layer.install([layer])
 
     seen: list[dict] = []
-    with patch.object(torch.ops.vllm, "unified_attention_with_output",
-                      _capture_op(seen), create=True):
+    with patch.object(
+        torch.ops.vllm, "unified_attention_with_output", _capture_op(seen), create=True
+    ):
         _forward(layer)(torch.ones(3, 8), torch.ones(3, 4), torch.ones(3, 4))
 
     layer.impl.do_kv_cache_update.assert_not_called()
@@ -200,8 +210,9 @@ def test_traced_forward_without_key_and_value_writes_nothing():
     holder.slots = torch.zeros(3, dtype=torch.int64)
 
     seen: list[dict] = []
-    with patch.object(torch.ops.vllm, "unified_attention_with_output",
-                      _capture_op(seen), create=True):
+    with patch.object(
+        torch.ops.vllm, "unified_attention_with_output", _capture_op(seen), create=True
+    ):
         _forward(layer)(torch.ones(3, 8), None, None)
 
     layer.impl.do_kv_cache_update.assert_not_called()

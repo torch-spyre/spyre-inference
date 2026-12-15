@@ -195,6 +195,16 @@ class _SpyreModelWrapper:
         kwargs_converted = convert_tensor_tree(
             kwargs, device=self._spyre_device, dtype=torch.int64, predicate=is_integer
         )
+        embeds, buf = kwargs_converted.get("inputs_embeds"), self._inputs_embeds_buffer
+        if (
+            isinstance(embeds, torch.Tensor)
+            and buf is not None
+            and embeds.shape[0] < buf.shape[0]
+            and embeds.data_ptr() == buf.data_ptr()
+        ):
+            # Copy a slice of the buffer: it keeps the full buffer's layout, so without the copy
+            # layer 0 would compile a separate graph from the other layers.
+            kwargs_converted["inputs_embeds"] = embeds.clone()
 
         # The Llama-4 scale cache keys on `positions` identity, blind to an in-place rewrite.
         reset_llama4_scale_cache()

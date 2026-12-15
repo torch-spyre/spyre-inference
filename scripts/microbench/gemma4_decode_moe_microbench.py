@@ -13,7 +13,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Measure the compiled Gemma 4 decode MoE path at power-of-two batch sizes."""
+"""Measure the compiled Gemma 4 decode MoE path at power-of-two batch sizes.
+
+Batches go through ``apply_monolithic``, so each size runs the region serving dispatches it to.
+"""
 
 from __future__ import annotations
 
@@ -83,6 +86,7 @@ def _device_layer(seed: int) -> tuple[SimpleNamespace, dict[str, torch.Tensor]]:
         spyre_moe_regions={},
         top_k=TOP_K,
         spyre_moe_chunks=chunks,
+        spyre_moe_biases=None,
     )
     layer.spyre_moe_chunk_scale, layer.spyre_moe_chunk_offsets = _chunk_entry_constants(chunks)
     return layer, {"gate": gate, "up": up, "down": down}
@@ -166,10 +170,9 @@ def _run_batch(
     weights: dict[str, torch.Tensor],
     args: argparse.Namespace,
 ) -> dict[str, Any]:
-    from torch_spyre._inductor import config as spyre_config
     from torch_spyre.ops.fallbacks import FallbackWarning
 
-    from spyre_inference.moe import _gathered_tokens
+    from spyre_inference.moe import SpyreUnquantizedFusedMoEMethod
 
     generator = torch.Generator().manual_seed(args.seed + batch_size)
     x = torch.randn(batch_size, HIDDEN, dtype=DTYPE, generator=generator).mul_(0.05)
@@ -177,12 +180,10 @@ def _run_batch(
     x_device, logits_device = x.to("spyre"), router_logits.to("spyre")
     device_args = (layer, x_device, logits_device)
     expected = _dense_reference(x, router_logits, weights)
-    region = torch.compile(_gathered_tokens, backend="inductor", fullgraph=True, dynamic=False)
+    method = object.__new__(SpyreUnquantizedFusedMoEMethod)
+    region = method.apply_monolithic
 
-    with (
-        spyre_config.patch({"frontend_pool_allocation": True}),
-        warnings.catch_warnings(record=True) as caught,
-    ):
+    with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always", FallbackWarning)
         compile_start = time.perf_counter()
         actual = region(*device_args)

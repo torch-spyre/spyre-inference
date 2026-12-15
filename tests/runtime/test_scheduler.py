@@ -507,7 +507,7 @@ def test_vision_slicing_spreads_the_tower_over_ceil_depth_by_k_steps(slicing_con
     assert vision_slicing(slicing_config) == VisionSlicing(6, 4, ("image",))
 
 
-@pytest.mark.parametrize(
+_CONFLICTS = pytest.mark.parametrize(
     ("feature", "turn_on"),
     [
         ("async scheduling", lambda c: setattr(c.scheduler_config, "async_scheduling", True)),
@@ -526,10 +526,48 @@ def test_vision_slicing_spreads_the_tower_over_ceil_depth_by_k_steps(slicing_con
         ),
     ],
 )
+
+
+@_CONFLICTS
 def test_vision_slicing_refuses_features_that_break_the_plan(slicing_config, feature, turn_on):
     turn_on(slicing_config)
     with pytest.raises(ValueError, match=feature):
         vision_slicing(slicing_config)
+
+
+@_CONFLICTS
+def test_a_models_default_k_turns_off_instead_of_refusing(
+    slicing_config, monkeypatch, feature, turn_on
+):
+    """vLLM turns async scheduling on by default: an engine that never asked must still start."""
+    monkeypatch.setattr(envs, "SPYRE_VISION_BLOCKS_PER_STEP", None, raising=False)
+    monkeypatch.setattr(_SlicedVisionModel, "vision_blocks_per_step", 8)
+    turn_on(slicing_config)
+    assert vision_slicing(slicing_config) is None
+
+
+def test_unset_k_takes_the_models_default(slicing_config, monkeypatch):
+    monkeypatch.setattr(envs, "SPYRE_VISION_BLOCKS_PER_STEP", None, raising=False)
+    assert vision_slicing(slicing_config) is None
+    monkeypatch.setattr(_SlicedVisionModel, "vision_blocks_per_step", 8)
+    assert vision_slicing(slicing_config) == VisionSlicing(8, 3, ("image",))
+    monkeypatch.setattr(envs, "SPYRE_VISION_BLOCKS_PER_STEP", 0, raising=False)
+    assert vision_slicing(slicing_config) is None
+    monkeypatch.setattr(envs, "SPYRE_VISION_BLOCKS_PER_STEP", 6, raising=False)
+    assert vision_slicing(slicing_config) == VisionSlicing(6, 4, ("image",))
+
+
+def test_benchmarked_defaults():
+    from spyre_inference.models.gemma4_mm import SpyreGemma4ForConditionalGeneration
+    from spyre_inference.models.granite4_vision import (
+        SpyreGranite4VisionForConditionalGeneration,
+    )
+    from spyre_inference.models.pixtral import SpyrePixtralForConditionalGeneration
+
+    assert SpyreGemma4ForConditionalGeneration.vision_blocks_per_step == 8
+    assert SpyrePixtralForConditionalGeneration.vision_blocks_per_step == 10
+    assert SpyreGranite4VisionForConditionalGeneration.vision_blocks_per_step == 7
+    assert SpyreVisionEncoderMixin.vision_blocks_per_step == 0
 
 
 def test_vision_slicing_accepts_its_own_connector(slicing_config):

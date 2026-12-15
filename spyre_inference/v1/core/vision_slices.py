@@ -99,10 +99,10 @@ def vision_slicing(vllm_config: VllmConfig) -> VisionSlicing | None:
     from spyre_inference.models import spyre_model_cls
     from spyre_inference.models._vision_encoder import SpyreVisionEncoderMixin
 
-    blocks = envs.SPYRE_VISION_BLOCKS_PER_STEP
+    explicit = envs.SPYRE_VISION_BLOCKS_PER_STEP
     model_config = vllm_config.model_config
     if (
-        blocks <= 0
+        explicit == 0
         or model_config.runner_type != "generate"
         or not model_config.is_multimodal_model
     ):
@@ -110,8 +110,14 @@ def vision_slicing(vllm_config: VllmConfig) -> VisionSlicing | None:
     model_cls = spyre_model_cls(model_config.architecture)
     if model_cls is None or not issubclass(model_cls, SpyreVisionEncoderMixin):
         return None
+    blocks = model_cls.vision_blocks_per_step if explicit is None else explicit
+    if blocks <= 0:
+        return None
     if vllm_config.compilation_config.mode is CompilationMode.NONE:
-        logger.warning("SPYRE_VISION_BLOCKS_PER_STEP is ignored: the vision tower is not compiled.")
+        if explicit is not None:
+            logger.warning(
+                "SPYRE_VISION_BLOCKS_PER_STEP is ignored: the vision tower is not compiled."
+            )
         return None
 
     mm_config = model_config.multimodal_config
@@ -134,8 +140,14 @@ def vision_slicing(vllm_config: VllmConfig) -> VisionSlicing | None:
         ),
     }
     for feature, present in conflicts.items():
-        if present:
+        if not present:
+            continue
+        if explicit is not None:
             raise ValueError(f"SPYRE_VISION_BLOCKS_PER_STEP does not support {feature}.")
+        # The model's default must not stop an engine that never asked for slicing
+        # (vLLM turns async scheduling on by default).
+        logger.info("Vision encoder slicing is off: it does not support %s.", feature)
+        return None
 
     vision_config = getattr(model_config.hf_config, "vision_config", None)
     depth = getattr(vision_config, "num_hidden_layers", None)

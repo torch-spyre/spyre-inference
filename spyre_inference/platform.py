@@ -950,8 +950,8 @@ class TorchSpyrePlatform(CpuPlatform):
                     rejected = f"{modality}_embeds" in item
                 if rejected:
                     raise VLLMValidationError(
-                        f"With SPYRE_VISION_BLOCKS_PER_STEP set, an {modality} must come as "
-                        "raw input, not as pre-computed embeddings.",
+                        f"With vision encoder slicing on (SPYRE_VISION_BLOCKS_PER_STEP), an "
+                        f"{modality} must come as raw input, not as pre-computed embeddings.",
                         parameter=modality,
                     )
 

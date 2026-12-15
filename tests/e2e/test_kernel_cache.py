@@ -60,8 +60,8 @@ _RUN_SCRIPT = textwrap.dedent(
 )
 
 
-# One run takes 2-4 min warm, longer cold on a slow pod. Bounding each run lets a hung
-# child be killed and the cards released before pytest-timeout ends the whole process.
+# One run takes 2-4 min. Bounding each run lets a hung child be killed and the
+# cards released before pytest-timeout ends the whole process.
 _RUN_TIMEOUT_S = 1200
 
 # torch-spyre logs this when it cannot compute a cache key and compiles uncached.
@@ -126,7 +126,7 @@ def _run(
     finally:
         freed = wait_until_card_free(exclude_pids={os.getpid()}, timeout=60)
     log_text = log_path.read_text()
-    # vLLM's last traceback only says "see root cause above"; the first one is the child's.
+    # vLLM's last traceback only says "see root cause above"; the first one is the cause.
     first_tb = log_text.find("Traceback (most recent call last)")
     error = f"first traceback:\n{log_text[first_tb : first_tb + 5000]}\n" if first_tb >= 0 else ""
     error += f"log tail:\n{log_text[-3000:]}"

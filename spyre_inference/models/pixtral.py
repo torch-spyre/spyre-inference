@@ -160,7 +160,7 @@ class SpyrePixtralForConditionalGeneration(
     # One image per call, so attention needs a [P] key-pad row, not a dense [P, P] image mask.
     vision_max_items_per_call = 1
     vision_pixels_key = "images"
-    vision_blocks_per_step = 10
+    vision_blocks_per_step = 8
 
     # --- construction ---
 

@@ -29,9 +29,10 @@ _CHECKOUT = re.compile(
     r"^(?P<indent>\s*)repository:\s*[\"']?torch-spyre/torch-spyre[\"']?\s*(#.*)?$"
 )
 _CHECKOUT_REF = re.compile(r"^\s*ref:\s*[\"']?(?P<ref>[^\s\"'#]+)")
-# 5 ingest installs and fetches, 5 uses: of torch-spyre actions, 2 actions/checkout of
-# torch-spyre; a lower count means the scan stopped matching.
-_KNOWN_SITES = 12
+# The ingest installs and the mark_retried.py fetch; a lower count means the scan stopped
+# matching. uses: refs and checkouts have no floor, so either form of reaching torch-spyre's
+# actions (by reference, or a pinned checkout plus a local uses: ./...) passes.
+_KNOWN_INGEST_SITES = 5
 
 
 def _checkout_ref(lines, start, indent):
@@ -52,14 +53,16 @@ def _refs():
         for lineno, line in enumerate(lines, 1):
             site = f"{path.relative_to(_GITHUB)}:{lineno}"
             for m in _REF.finditer(line):
-                yield site, m["install"] or m["raw"] or m["uses"]
+                yield site, m["install"] or m["raw"] or m["uses"], not m["uses"]
             if m := _CHECKOUT.match(line):
-                yield site, _checkout_ref(lines, lineno, m["indent"])
+                yield site, _checkout_ref(lines, lineno, m["indent"]), False
 
 
 def test_torch_spyre_refs_are_pinned_to_one_full_commit_sha():
-    refs = list(_refs())
-    assert len(refs) >= _KNOWN_SITES, f"found only {refs}"
+    found = list(_refs())
+    refs = [(site, rev) for site, rev, _ in found]
+    ingest = [site for site, _, is_ingest in found if is_ingest]
+    assert len(ingest) >= _KNOWN_INGEST_SITES, f"found only {ingest}"
     floating = [(site, rev) for site, rev in refs if not re.fullmatch(r"[0-9a-f]{40}", rev)]
     assert not floating, f"pin these to a full 40-hex commit SHA: {floating}"
     assert len({rev for _, rev in refs}) == 1, f"pin every site to the same rev: {refs}"

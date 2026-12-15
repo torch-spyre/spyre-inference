@@ -63,6 +63,7 @@ ENCODER_SEQ_ALIGNMENT = 64
 # the smallest body and only step up when the batch does not. One constant: the
 # platform reads it from here, so the cap and the tier ladder cannot drift.
 POOLING_FAST_BODY_ROWS = 2048
+SMALLEST_ENCODER_BODY_ROWS = 128
 
 
 def pooling_default_max_num_seqs(max_model_len: int) -> int:
@@ -303,7 +304,8 @@ def encoder_body_budgets(
     fast body exists to avoid. A short model still packs inside the fast body.
     When the result is within ``POOLING_FAST_BODY_ROWS`` there is one body, which
     is what every pooling model at 512 context already runs. ``small_bodies`` adds
-    bodies doubling from the aligned model length below it.
+    bodies doubling from ``SMALLEST_ENCODER_BODY_ROWS``, or from the aligned model
+    length when that is smaller, below it.
 
     Past that, a single body of ``max_model_len`` rows is what makes bge-reranker-v2-m3
     miss the rectangle at long context. vLLM raises ``max_num_batched_tokens`` to the
@@ -326,7 +328,7 @@ def encoder_body_budgets(
         if not small_bodies:
             return (full,)
         small: list[int] = []
-        size = longest
+        size = min(longest, SMALLEST_ENCODER_BODY_ROWS)
         while size < full:
             small.append(size)
             size *= 2

@@ -174,6 +174,7 @@ def test_small_bodies_pad_to_the_smallest_body_with_a_rectangle(
             num_reqs=len(lens), num_tokens=sum(lens), uniform_token_count=None, num_active_loras=0
         ).num_tokens
 
+    assert pad([40]) == 128
     assert pad([300, 300]) == 1024
     assert pad([300, 300, 300]) == 2048
     # A step the runner did not announce falls back to the largest body.

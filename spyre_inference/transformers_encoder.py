@@ -31,6 +31,8 @@ from vllm.model_executor.models.transformers import (
     TransformersForSequenceClassification,
 )
 
+from spyre_inference.models.roberta import roberta_position_delta
+
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
@@ -82,10 +84,8 @@ class _SpyreTransformersEncoderMixin:
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__(vllm_config=vllm_config, prefix=prefix)  # ty: ignore[unknown-argument]
-        # The Spyre model runner already applies the RoBERTa position offset on the host
-        # (roberta_position_delta = padding_idx + 1). Disable LegacyMixin's second offset
-        # to avoid double-shifting position IDs (pos + 4 instead of pos + 2).
-        self.is_roberta = False
+        # Keep LegacyMixin's RoBERTa offset only where the runner doesn't add it on the host.
+        self.is_roberta = self.is_roberta and roberta_position_delta(self.config) == 0
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         result = super().load_weights(weights)

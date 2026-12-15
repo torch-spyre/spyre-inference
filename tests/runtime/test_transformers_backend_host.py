@@ -497,7 +497,7 @@ def test_patch_encoder_gather_noop_without_buffer():
     assert all("forward" not in m.__dict__ for m in model.modules())
 
 
-def _positions_reaching_hf(cls, model_type, pad_token_id, positions):
+def _positions_reaching_hf(cls, model_type, pad_token_id, positions, architectures=None):
     """Run ``cls.forward`` with a stand-in HF model; return what it got as ``position_ids``."""
     from types import SimpleNamespace
     from unittest.mock import patch
@@ -520,7 +520,9 @@ def _positions_reaching_hf(cls, model_type, pad_token_id, positions):
     # Only Base's heavy setup is replaced; LegacyMixin.__init__ and both forwards run for real.
     def base_init(self, *, vllm_config, prefix=""):
         nn.Module.__init__(self)
-        self.text_config = SimpleNamespace(model_type=model_type, pad_token_id=pad_token_id)
+        self.config = self.text_config = SimpleNamespace(
+            model_type=model_type, pad_token_id=pad_token_id, architectures=architectures
+        )
         self.hf_to_vllm_mapper = WeightsMapper()
         self.pp_group = SimpleNamespace(is_first_rank=True, is_last_rank=True)
         self.model = hf_model
@@ -545,20 +547,35 @@ def _positions_reaching_hf(cls, model_type, pad_token_id, positions):
     ["SpyreTransformersEmbeddingModel", "SpyreTransformersForSequenceClassification"],
 )
 @pytest.mark.parametrize(
-    ("model_type", "pad_token_id"), [("xlm-roberta", 1), ("roberta", 1), ("bert", 0)]
+    ("model_type", "pad_token_id", "architectures"),
+    [
+        ("xlm-roberta", 1, ["XLMRobertaModel"]),
+        ("roberta", 1, ["RobertaModel"]),
+        ("bert", 0, ["BertModel"]),
+        # The runner doesn't recognise it, so upstream's offset must stay.
+        ("roberta", 1, None),
+    ],
 )
-def test_spyre_encoder_wrappers_do_not_shift_runner_positions(
-    wrapper_name, model_type, pad_token_id
+def test_spyre_encoder_wrappers_offset_roberta_positions_once(
+    wrapper_name, model_type, pad_token_id, architectures
 ):
-    """The runner already offsets RoBERTa positions by padding_idx + 1; HF must get them as is."""
-    from spyre_inference import transformers_encoder
+    """HF gets RoBERTa positions offset by padding_idx + 1 exactly once, runner or upstream."""
+    from types import SimpleNamespace
 
-    delta = pad_token_id + 1 if "roberta" in model_type else 0
-    positions = torch.arange(5) + delta
+    from spyre_inference import transformers_encoder
+    from spyre_inference.models.roberta import roberta_position_delta
+
+    config = SimpleNamespace(architectures=architectures, pad_token_id=pad_token_id)
+    runner_delta = roberta_position_delta(config)
+    expected = torch.arange(5) + (pad_token_id + 1 if "roberta" in model_type else 0)
     got = _positions_reaching_hf(
-        getattr(transformers_encoder, wrapper_name), model_type, pad_token_id, positions
+        getattr(transformers_encoder, wrapper_name),
+        model_type,
+        pad_token_id,
+        torch.arange(5) + runner_delta,
+        architectures,
     )
-    assert torch.equal(got, positions)
+    assert torch.equal(got, expected)
 
 
 @pytest.mark.parametrize(("model_type", "shift"), [("xlm-roberta", 2), ("bert", 0)])

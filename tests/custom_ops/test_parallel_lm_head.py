@@ -43,6 +43,7 @@ def reference_lm_head(
 @pytest.mark.parametrize("num_tokens", [1, 7, 64])
 @pytest.mark.parametrize("vocab_size", [64, 128, 49216, 51200])
 @pytest.mark.parametrize("embedding_dim", [64, 128])
+@pytest.mark.unit_smoke(rows=["128-128-1"])
 def test_spyre_parallel_lm_head_matches_reference(tp_group, num_tokens, vocab_size, embedding_dim):
     """SpyreUnquantizedLMHeadMethod.apply output matches a plain F.linear reference.
 
@@ -274,6 +275,7 @@ def test_non_aligned_weight_is_padded(tp_group):
 
 @pytest.mark.parallel_lm_head
 @pytest.mark.padding_workaround
+@pytest.mark.unit_smoke
 def test_padded_matmul_and_unpad_slice_run_on_device(spyre_or_cpu_device):
     """The transposed matmul and the un-pad slice run on-device eagerly.
 
@@ -609,7 +611,6 @@ def _cpu_gather_worker(rank: int, world_size: int, port: int, shards: list) -> N
 
 
 @pytest.mark.parallel_lm_head
-@pytest.mark.slow_compile
 def test_cpu_all_gather_logits_concatenates_the_vocab_shards_in_rank_order():
     import socket
 
@@ -961,6 +962,7 @@ def test_fp8_lm_head_apply_rejects_bias(tp_group):
 @pytest.mark.fp8
 @pytest.mark.parametrize("num_tokens", [1, 4, 7])
 @pytest.mark.parametrize("vocab_size", [49216, 51200])
+@pytest.mark.unit_smoke(rows=["49216-1"])
 def test_fp8_lm_head_apply_matches_reference(tp_group, num_tokens, vocab_size):
     """SpyreFp8LMHeadMethod.apply matches F.linear on the weight the checkpoint encodes.
 

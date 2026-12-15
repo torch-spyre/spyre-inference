@@ -43,7 +43,6 @@ def _model_config(model, **kwargs):
 
 
 @pytest.mark.parametrize("limits", [None, {"image": 0}, {"video": 0}])
-@pytest.mark.slow_compile
 def test_glimmer_checkpoint_serves_text_only(glimmer_dir, limits):
     """vLLM defaults an unnamed modality to 999, which would keep the tower."""
     mc = _model_config(glimmer_dir, limit_mm_per_prompt=limits)
@@ -103,7 +102,6 @@ def test_a_config_load_failure_leaves_engine_args_to_model_config(monkeypatch, g
     assert vars(engine_args) == before
 
 
-@pytest.mark.slow_compile
 def test_final_norm_is_built_in_the_model_dtype(tmp_path):
     """vLLM 0.34 builds the final norm in float32, whose weight fails the logits-row gather
     at warmup on Spyre. Built for real, in a fresh process for its distributed groups."""

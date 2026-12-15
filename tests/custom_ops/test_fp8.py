@@ -76,6 +76,7 @@ def test_quantize_applies_scale_before_clamp():
 
 
 @pytest.mark.fp8
+@pytest.mark.unit_smoke
 def test_spyre_fp8_roundtrip_smoke():
     """FP8 quantize->dequantize runs end-to-end on Spyre with no silent fallback."""
     if not spyre_available():
@@ -105,7 +106,6 @@ def test_spyre_fp8_roundtrip_smoke():
 
 
 @pytest.mark.fp8
-@pytest.mark.slow_compile
 def test_guard_free_quantize_matches_upstream():
     """``_quantize_with_scale`` is bit-identical to ``spyre.quantize_fp8_with_scale`` for
     per-token ``[rows, 1]`` and per-tensor ``[1]`` scales, and keeps a padded zero row zero."""

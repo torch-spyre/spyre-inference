@@ -9,14 +9,14 @@ gate do that, and they keep running every e2e test.
 
 | Job | Selection | Runner |
 |-----|-----------|--------|
-| Unit-level shards (`test-smoke-unit-shard-*`) | `SMOKE_UNIT_EXPR`: the listed files, their `slow_compile` functions out except the kept rows, `--ignore=tests/e2e` | 1 card |
+| Unit-level shards (`test-smoke-unit-shard-*`) | `unit_smoke` (`SMOKE_UNIT_EXPR`), `--ignore=tests/e2e` | 1 card |
 | e2e smoke shards (`test-e2e-smoke-shard-*`) | `e2e_smoke and not distributed` | 1 card |
 | e2e smoke TP=2 shards (`test-e2e-smoke-dist-shard-*`) | `e2e_smoke and distributed` | 2 cards |
 | Attention smoke (`test-attention-smoke`) | `attention_smoke` | 1 card |
 
-Selection is opt-in: `tests/e2e/` reaches the tier only through the `e2e_smoke` marker, so a
-new e2e test stays out of it unless someone tags it. The unit-level part is opt-in too (see
-[Unit-level selection](#unit-level-selection)). The tagged cases keep their other
+Selection is opt-in throughout: `tests/e2e/` reaches the tier only through the `e2e_smoke`
+marker, the rest of `tests/` only through `unit_smoke`, and decoder attention only through
+`attention_smoke`. A new test stays out unless someone tags it. The tagged cases keep their other
 markers, so they also run in the full smoke and distributed shards under the other tiers;
 the opt-in set is a copy, not a move.
 
@@ -24,6 +24,7 @@ To see exactly what a torch-spyre PR pays for:
 
 ```bash
 pytest -m e2e_smoke --collect-only -q
+pytest -m unit_smoke --ignore=tests/e2e --collect-only -q
 make tests TEST_TYPE=integration   # the whole tier, unsharded
 ```
 
@@ -75,23 +76,15 @@ Admitting one of these follows the swap rule below.
 
 ## Unit-level selection
 
-`tests/plugin/spyre_testing_plugin/unit_smoke.py` lists the files the unit-level shards run
-(`UNIT_SMOKE_FILES`, marked `unit_smoke_file` at collection). A new test file stays out of the
-tier until it is listed there. Within a listed file, a function past 20 s in a cold CI run
-carries `@pytest.mark.slow_compile` and leaves the tier; the few slow rows it keeps are named
-in `UNIT_SMOKE_ROWS` (marked `unit_smoke`), one per path: the MoE gathered and persistent
-regions at the TP1 and TP4 widths, one compiled Pixtral and one compiled CLIP budget, and two
-patch-conv shapes. Everything left out still runs in `trunk`.
+`unit_smoke` holds one cheap on-card row per torch-spyre path: a lowering, layout, kernel or
+runtime path (matmul, FP8 `_scaled_mm`, norms, rotary, conv, the MoE regions, compiled vision
+graphs, pooling, host-to-device upload). Host-only tests stay out: they run in every other
+tier. On a parametrized function, `@pytest.mark.unit_smoke(rows=["<id>", ...])` tags only the
+named rows; a run selecting `unit_smoke` fails collection if a name matches no row.
 
-List a host-only file freely: it costs seconds, and a torch or torch-spyre change can still
-break it. Mark a new slow function `slow_compile` in the same PR that adds it; keeping one of
-its rows follows the admission criteria and the swap rule above.
-
-To see the unit-level selection:
-
-```bash
-pytest -m "unit_smoke_file and (not slow_compile or unit_smoke)" --ignore=tests/e2e --collect-only -q
-```
+The admission criteria above apply, scaled down: a distinct path, the cheapest row that reaches
+it, and stable. Keep the set within about 15 minutes cold over the unit-level shards. When a
+torch-spyre regression slips through to `trunk`, tag the cheapest row that would have caught it.
 
 ## The swap rule
 

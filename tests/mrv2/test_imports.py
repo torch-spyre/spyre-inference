@@ -39,7 +39,6 @@ def test_module_imports_against_pinned_vllm(module_name: str) -> None:
     importlib.import_module(module_name)
 
 
-@pytest.mark.slow_compile
 def test_importing_the_package_has_no_side_effects() -> None:
     """Runs in a fresh interpreter: within this process, some other test
     module (e.g. test_worker.py) has already imported spyre/ by collection

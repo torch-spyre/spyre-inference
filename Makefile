@@ -6,7 +6,7 @@ SHELL := /bin/bash
 # are literal, first-class values -- there is no alias-resolution layer:
 #   unit        — all spyre-native tests (per-op + attention + distributed);
 #                 excludes the heavy upstream-vLLM suites
-#   integration — the opt-in unit-level smoke tests (tests/e2e excluded) plus the
+#   integration — the opt-in unit_smoke tests (tests/e2e excluded) plus the
 #                 opt-in e2e_smoke and attention_smoke subsets (TEST_TYPE=smoke
 #                 by itself is rejected below)
 #   regression  — everything
@@ -91,9 +91,8 @@ endif
 # `tests` target routes it to perf-tests. This keeps perf on the SAME
 # `make tests TEST_TYPE=...` entry point as the sibling repos (torch-spyre,
 # hf-adapters), so CI drives every suite through one knob.
-# The integration tier's unit-level selection: opt-in files, minus their slow functions
-# except the kept rows (tests/plugin/spyre_testing_plugin/unit_smoke.py).
-SMOKE_UNIT_EXPR := unit_smoke_file and (not slow_compile or unit_smoke) and not (distributed or distributed_tp4 or upstream or attention or probe or model_quality)
+# The integration tier's unit-level selection: opt-in, like e2e_smoke (docs/contributing/integration-tier.md).
+SMOKE_UNIT_EXPR := unit_smoke and not (distributed or distributed_tp4 or upstream or probe or model_quality)
 
 ifneq ($(MARK_OVERRIDE),)
 MARK_EXPR := -m "$(MARK_OVERRIDE)"
@@ -214,7 +213,7 @@ test-smoke-shard-%:
 	$(MAKE) test-smoke-shard SMOKE_SHARD_ID=$* JUNIT_XML=$(JUNIT_XML)
 
 # The integration tier's unit-level jobs: SMOKE_UNIT_EXPR, tests/e2e excluded.
-SMOKE_UNIT_SHARDS ?= 8
+SMOKE_UNIT_SHARDS ?= 3
 SMOKE_UNIT_SHARD_ID ?= 0
 test-smoke-unit-shard: ## Run one unit-level smoke shard, tests/e2e excluded (SMOKE_UNIT_SHARDS=N SMOKE_UNIT_SHARD_ID=i).
 	$(MAKE) run-one MARK_OVERRIDE='$(SMOKE_UNIT_EXPR)' \

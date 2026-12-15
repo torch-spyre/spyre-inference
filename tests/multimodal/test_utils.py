@@ -34,7 +34,7 @@ from spyre_inference.multimodal.utils import padded_sdpa
 @pytest.mark.parametrize("batch", [1, 3])
 @pytest.mark.parametrize("seq", [50, 64, 729])
 @pytest.mark.parametrize("mode", ["eager", "compile"])
-@pytest.mark.slow_compile
+@pytest.mark.unit_smoke(rows=["compile-64-1"])
 def test_padded_sdpa_without_mask_matches_cpu_on_spyre(batch, seq, mode):
     """`padded_sdpa(..., None)` on card must equal the same call on CPU.
 
@@ -144,6 +144,7 @@ def test_rope_rotate_matmul_matches_rotation_formula(head_dim):
 
 @pytest.mark.rotary
 @pytest.mark.parametrize("num_patches", [64, 121])
+@pytest.mark.unit_smoke(rows=["64"])
 def test_rope_rotate_matmul_matches_cpu_on_spyre(num_patches):
     """On card, the 4-D @ 2-D rotation must equal CPU: the shape family of torch-spyre#4155,
     which once returned confident garbage with no warning."""

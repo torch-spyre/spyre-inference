@@ -1003,7 +1003,6 @@ def test_engine_args_caps_an_unset_max_num_seqs(
     assert vllm_config.scheduler_config.max_num_seqs == want
 
 
-@pytest.mark.slow_compile
 def test_engine_args_honors_a_user_max_model_len_above_the_derived_cap():
     """``check_max_model_len`` caps only a derived length; a user's 128k passes through."""
     from vllm.engine.arg_utils import EngineArgs

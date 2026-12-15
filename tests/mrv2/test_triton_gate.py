@@ -94,7 +94,6 @@ _WITH_TRITON_CPU = pytest.mark.parametrize(
 @_WITH_TRITON_CPU
 @pytest.mark.parametrize("cuda_visible_devices", [None, ""])
 @pytest.mark.parametrize("first", _FIRST_IMPORTS)
-@pytest.mark.slow_compile
 def test_v2_on_host_kernels_stays_triton_free(
     first: str, cuda_visible_devices: str | None, _env: str
 ) -> None:
@@ -115,7 +114,6 @@ def test_v2_on_triton_binds_real_triton_when_triton_cpu_is_installed(first: str)
 
 @pytest.mark.skipif(_HAS_TRITON_CPU, reason="triton-cpu is installed")
 @pytest.mark.parametrize("first", _FIRST_IMPORTS)
-@pytest.mark.slow_compile
 def test_v2_on_triton_keeps_the_placeholder_without_triton_cpu(first: str) -> None:
     assert _probe(_FIRST_IMPORTS[first], **_V2_ON_TRITON) == [
         "False",
@@ -146,14 +144,12 @@ _V2_WORKER = ["spyre_inference.v1.worker.spyre.worker.SpyreWorkerV2"]
 
 
 @pytest.mark.parametrize("machine", ["ppc64le", "s390x", "x86_64"])
-@pytest.mark.slow_compile
 def test_v2_on_host_kernels_builds_without_triton(machine: str) -> None:
     out = _run(_V2_CONFIG_WITHOUT_TRITON.format(machine=machine))
     assert out[-1:] == _V2_WORKER
 
 
 @pytest.mark.parametrize("machine", ["ppc64le", "x86_64"])
-@pytest.mark.slow_compile
 def test_v2_on_triton_refuses_without_triton_cpu(machine: str) -> None:
     out = _run(
         _V2_CONFIG_WITHOUT_TRITON.format(machine=machine),

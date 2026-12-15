@@ -171,7 +171,6 @@ def test_swapped_cross_attention_matches_stock(tp_group, bsz):
 
 
 @pytest.mark.parametrize("bsz", [1, 2])
-@pytest.mark.slow_compile
 def test_swapped_attention_matches_cpu_on_spyre(tp_group, bsz):
     if not spyre_available():
         pytest.skip("Spyre device not available")
@@ -188,7 +187,6 @@ def test_swapped_attention_matches_cpu_on_spyre(tp_group, bsz):
 
 
 @pytest.mark.parametrize("bsz", [1, 2])
-@pytest.mark.slow_compile
 def test_swapped_cross_attention_matches_cpu_on_spyre(tp_group, bsz):
     if not spyre_available():
         pytest.skip("Spyre device not available")

@@ -255,7 +255,7 @@ def _inputs(tokens, seed, experts=EXPERTS):
 
 
 @pytest.mark.parametrize("inter", _INTERS)
-@pytest.mark.slow_compile
+@pytest.mark.unit_smoke(rows=["tp4"])
 def test_gathered_matches_the_biased_reference(inter, monkeypatch):
     """One decode token through the gathered region the dispatcher picks for it."""
     from contextlib import nullcontext
@@ -275,7 +275,6 @@ def test_gathered_matches_the_biased_reference(inter, monkeypatch):
 
 @pytest.mark.parametrize("inter", _INTERS)
 @pytest.mark.parametrize("tokens", [2, 8])
-@pytest.mark.slow_compile
 def test_gathered_batch_matches_the_biased_reference(inter, tokens, monkeypatch):
     """A stick-addressable batch of 2-8 tokens through the gathered_batch region.
 
@@ -309,7 +308,7 @@ def test_gathered_batch_matches_the_biased_reference(inter, tokens, monkeypatch)
 @pytest.mark.parametrize("inter", _INTERS)
 @pytest.mark.parametrize("tokens", [16, 64])
 @pytest.mark.parametrize("recipe", _RECIPES)
-@pytest.mark.slow_compile
+@pytest.mark.unit_smoke(rows=["silu-full-16-tp4"])
 def test_persistent_matches_the_biased_reference(inter, tokens, recipe, monkeypatch):
     """A prefill-sized batch through the all-expert regions, as ``apply_monolithic`` runs them.
 
@@ -332,7 +331,7 @@ def test_persistent_matches_the_biased_reference(inter, tokens, recipe, monkeypa
 
 @pytest.mark.parametrize("inter", [pytest.param(2880, id="tp1"), pytest.param(720, id="tp4")])
 @pytest.mark.parametrize("recipe", _RECIPES)
-@pytest.mark.slow_compile
+@pytest.mark.unit_smoke(rows=["silu-topk-tp4"])
 def test_traced_dispatch_matches_the_biased_reference(inter, recipe, monkeypatch):
     """Traced into one graph with in-graph producers, as a compiled block runs one stick of
     tokens: the in-graph persistent form, biases included.

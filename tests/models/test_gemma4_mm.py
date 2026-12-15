@@ -568,6 +568,7 @@ def test_ple_lookup_sees_image_tokens_as_token_zero(has_image):
 
 
 @pytest.mark.parametrize("num_tokens", [33, 64, 2048])
+@pytest.mark.unit_smoke(rows=["33"])
 def test_ids_outside_mask_on_spyre(num_tokens):
     """The PLE image-token mask on the card, as ``vision_embed_text`` calls it: an unaligned,
     a stick-aligned and a serving-bucket length, and a second mask through the same kernels."""
@@ -1107,7 +1108,6 @@ def test_padding_on_device_weights_matches_padding_on_host():
     assert checked, "no parameters compared -- the layer walk found nothing"
 
 
-@pytest.mark.slow_compile
 def test_pipeline_matches_stock_on_spyre():
     """Same comparison with the encoder on the card, uncompiled (the eager path)."""
     if not spyre_available():
@@ -1123,7 +1123,7 @@ def test_pipeline_matches_stock_on_spyre():
         assert _cosine(got, want) > 0.99
 
 
-@pytest.mark.slow_compile
+@pytest.mark.unit_smoke
 def test_compiled_pipeline_matches_stock_on_spyre():
     """The compiled graphs at one budget, fed as the manager feeds them, then the host tail."""
     if not spyre_available():
@@ -1157,7 +1157,6 @@ def test_compiled_pipeline_matches_stock_on_spyre():
         assert _cosine(got, want) > 0.99
 
 
-@pytest.mark.slow_compile
 def test_layer_zero_reads_the_layout_every_block_returns_on_spyre():
     """Layer 0 reads vision_embed's output, the others a block's. In two layouts the block's
     layout guard fails at layer 1, and every budget compiles the block twice."""

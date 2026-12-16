@@ -564,6 +564,14 @@ def test_unset_k_takes_the_models_default(slicing_config, monkeypatch):
     assert vision_slicing(slicing_config) == VisionSlicing(6, 4, ("image",))
 
 
+def test_an_empty_k_counts_as_unset(monkeypatch):
+    monkeypatch.setenv("SPYRE_VISION_BLOCKS_PER_STEP", "")
+    assert envs.SPYRE_VISION_BLOCKS_PER_STEP is None
+    envs.clear_env_cache()
+    monkeypatch.setenv("SPYRE_VISION_BLOCKS_PER_STEP", "0")
+    assert envs.SPYRE_VISION_BLOCKS_PER_STEP == 0
+
+
 def test_vision_slicing_accepts_its_own_connector(slicing_config):
     """The platform's hook can run again on a config it already installed it in."""
     slicing_config.ec_transfer_config = SimpleNamespace(

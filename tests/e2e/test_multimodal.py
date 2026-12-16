@@ -19,12 +19,18 @@ No upstream VLM generation test runs on Spyre (see the test_pixtral.py entry in
 no meaningful reference string, so this only asserts the path runs and decodes text.
 """
 
+import importlib.util
 import io
+import pathlib
 import sys
 
 import pytest
-import torch
 from spyre_testing_plugin.pytest_plugin import spyre_device_count
+
+_helpers_path = pathlib.Path(__file__).parent / "_helpers.py"
+_spec = importlib.util.spec_from_file_location("_e2e_helpers", _helpers_path)
+_helpers = importlib.util.module_from_spec(_spec)  # type: ignore[arg-type]
+_spec.loader.exec_module(_helpers)  # type: ignore[union-attr]
 
 # Pixtral vision encoder + multimodal projector + Ministral-3 text decoder.
 # The 14B is what this branch was brought up against — no smaller stand-in.
@@ -157,7 +163,9 @@ def test_single_image_prompt_produces_output(monkeypatch):
     (output,) = llm.chat([_conversation()], params)
     assert output.outputs[0].text.strip(), "empty text-only generation from the multimodal model"
 
-    _check_sliced_image_behind_decode(llm)
+    _helpers.check_sliced_image_behind_decode(
+        llm, _conversation(), _conversation(_synthetic_image_data_uri()), MAX_TOKENS
+    )
 
 
 @pytest.mark.multimodal
@@ -230,59 +238,9 @@ def test_gemma4_sliced_vision_pass_matches_one_shot(monkeypatch):
     llm = _llm(
         False, max_num_seqs=2, model=GEMMA4_MODEL, config_format="hf", revision=GEMMA4_REVISION
     )
-    _check_sliced_image_behind_decode(llm)
-
-
-def _check_sliced_image_behind_decode(llm) -> None:
-    """Send a text request and an image request together, and check the image was encoded
-    over several steps to what one encoder call gives.
-
-    Needs ``max_num_seqs=2``, ``SPYRE_MAX_NUM_PARTIAL_PREFILLS=1`` and
-    ``VLLM_ALLOW_INSECURE_SERIALIZATION=1``, which ``collective_rpc`` needs for the probes.
-    """
-    from vllm import SamplingParams
-
-    def record_slices(worker):
-        manager = worker.model_runner.model_state.encoder_runner.cudagraph_manager
-        manager.advances, manager.finished = 0, []
-        run_slices, finish_item = manager.run_slices, manager.finish_item
-
-        def recording_run(slices, device):
-            manager.advances += sum(n is not None for n in slices.run.values())
-            return run_slices(slices, device)
-
-        def recording_finish(state, mm_kwargs):
-            output = finish_item(state, mm_kwargs)
-            (one_shot,) = manager.execute(mm_kwargs)
-            # Compared here: tensors come back from collective_rpc as strings.
-            try:
-                torch.testing.assert_close(output.cpu(), one_shot.cpu())
-                manager.finished.append(None)
-            except AssertionError as mismatch:
-                manager.finished.append(str(mismatch))
-            return output
-
-        manager.run_slices, manager.finish_item = recording_run, recording_finish
-
-    def recorded_slices(worker):
-        manager = worker.model_runner.model_state.encoder_runner.cudagraph_manager
-        return manager.advances, manager.finished
-
-    llm.collective_rpc(record_slices)
-    outputs = llm.chat(
-        [_conversation(), _conversation(_synthetic_image_data_uri())],
-        [
-            # Long enough to keep decoding until the image's pass finishes.
-            SamplingParams(max_tokens=64, temperature=0.0),
-            SamplingParams(max_tokens=MAX_TOKENS, temperature=0.0),
-        ],
+    _helpers.check_sliced_image_behind_decode(
+        llm, _conversation(), _conversation(_synthetic_image_data_uri()), MAX_TOKENS
     )
-
-    assert all(o.outputs[0].text.strip() for o in outputs), "empty generation"
-    ((advances, finished),) = llm.collective_rpc(recorded_slices)
-    assert advances > 0, "the image was encoded in one step, not sliced"
-    (mismatch,) = finished
-    assert mismatch is None, mismatch
 
 
 @pytest.mark.multimodal

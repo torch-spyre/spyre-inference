@@ -147,9 +147,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # running, so an image's encoder pass spreads over several steps instead of stalling
     # every running decode for its whole length. The image's prefill waits until its pass
     # completes. Unset (default): 10 for Gemma 4, 8 for Ministral, 7 for Granite Vision, off
-    # otherwise. "0" encodes each image in one step. Compiled vision towers only.
+    # otherwise; an empty value counts as unset. "0" encodes each image in one step. Compiled
+    # vision towers only.
     "SPYRE_VISION_BLOCKS_PER_STEP": lambda: (
-        int(value) if (value := os.getenv("SPYRE_VISION_BLOCKS_PER_STEP")) is not None else None
+        int(value) if (value := os.getenv("SPYRE_VISION_BLOCKS_PER_STEP")) else None
     ),
 }
 # --8<-- [end:env-vars-definition]

@@ -111,12 +111,13 @@ def vision_slicing(vllm_config: VllmConfig) -> VisionSlicing | None:
     if model_cls is None or not issubclass(model_cls, SpyreVisionEncoderMixin):
         return None
     blocks = model_cls.vision_blocks_per_step if explicit is None else explicit
+    if blocks <= 0:
+        return None
     mm_config = model_config.multimodal_config
-    # A limit of 0 for every modality leaves a placeholder in place of the tower.
-    if blocks <= 0 or (
-        mm_config is not None
-        and not any(mm_config.get_limit_per_prompt(m) for m in model_cls.vision_modalities)
+    if mm_config is not None and not any(
+        mm_config.get_limit_per_prompt(m) for m in model_cls.vision_modalities
     ):
+        logger.info("Vision encoder slicing is off: a limit of 0 images leaves no vision tower.")
         return None
     if vllm_config.compilation_config.mode is CompilationMode.NONE:
         if explicit is not None:
@@ -148,26 +149,23 @@ def vision_slicing(vllm_config: VllmConfig) -> VisionSlicing | None:
             not in (None, EncoderCacheManager)
         ),
     }
-    for feature, present in conflicts.items():
-        if not present:
-            continue
-        if explicit is not None:
-            raise ValueError(f"SPYRE_VISION_BLOCKS_PER_STEP does not support {feature}.")
-        # A model's default must not stop an engine that never asked for slicing.
-        logger.info("Vision encoder slicing is off: it does not support %s.", feature)
-        return None
-
+    reason = next((f"does not support {f}" for f, present in conflicts.items() if present), None)
     vision_config = getattr(model_config.hf_config, "vision_config", None)
     depth = getattr(vision_config, "num_hidden_layers", None)
-    if not isinstance(depth, int):
-        message = (
-            f"Vision encoder slicing needs the tower's depth, but {model_config.architecture}'s "
-            "config has no vision_config.num_hidden_layers."
+    if reason is None and not isinstance(depth, int):
+        reason = (
+            f"needs the tower's depth, but {model_config.architecture}'s config has no "
+            "vision_config.num_hidden_layers"
         )
+    if reason is not None:
         if explicit is not None:
-            raise ValueError(message)
-        logger.info(message)
+            raise ValueError(
+                f"SPYRE_VISION_BLOCKS_PER_STEP={explicit}: vision encoder slicing {reason}."
+            )
+        # A model's default must not stop an engine that never asked for slicing.
+        logger.info("Vision encoder slicing is off: it %s.", reason)
         return None
+    assert isinstance(depth, int)
     steps = -(-depth // blocks)
     if steps < 2:
         logger.info(

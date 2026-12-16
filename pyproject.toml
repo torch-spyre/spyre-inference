@@ -162,7 +162,7 @@ PYTORCH_VERSION = "2.14.1"
 
 [tool.uv.extra-build-variables.torch-spyre]
 # Must equal [tool.spyre-rpms] bundle: a change makes uv rebuild a cached torch-spyre wheel against the new RPMs.
-SPYRE_RPM_BUNDLE = "main_snap_2026_12_12_13"
+SPYRE_RPM_BUNDLE = "main_snap_2026_12_15_22"
 
 # vLLM and torch-spyre must be pulled from github to be built from source
 # NB: torch-spyre can only be compiled where `sendnn` is available
@@ -171,7 +171,7 @@ vllm = [
   # Built from source with VLLM_TARGET_DEVICE=empty (no C kernels).
   { git = "https://github.com/vllm-project/vllm", rev = "v0.34.0" },
 ]
-torch-spyre = { git = "https://github.com/torch-spyre/torch-spyre", rev = "766238115948a74dbd4f87764f6f1261306b1cd7" }
+torch-spyre = { git = "https://github.com/torch-spyre/torch-spyre", rev = "2c2175002605d962ac6b6441c55f44f5a8dbacb5" }
 torch = [
   # Power has no prebuilt wheels on the pytorch-cpu index; build from source at the
   # tag matching the runtime pin. Everything else keeps the fast CPU-wheel path.
@@ -258,7 +258,7 @@ provides-extras = ["gdown", "scipy"]
 # spyre-rpms.lock is generated from this; after editing, re-run
 # `python3 scripts/lock_spyre_rpms.py`. Bump SPYRE_RPM_BUNDLE above with `bundle`.
 [tool.spyre-rpms]
-bundle = "main_snap_2026_12_12_13"
+bundle = "main_snap_2026_12_15_22"
 packages = [
   "ibm-aiu-toolbox-e2e",
   "ibm-deeptools",
@@ -385,6 +385,7 @@ markers = [
     "encoder_attention: encoder-attention subset (tests/attention/test_spyre_encoder_attn.py); also marked attention, split into its own CI job",
     "attention_smoke: small representative decoder-attention subset (also marked attention); its own 1-card job carries attention coverage into the integration tier, which the full attention suite is excluded from",
     "e2e_smoke: small representative e2e subset (tests/e2e/); its own integration-only jobs carry e2e coverage into the integration tier, which the full e2e suite is excluded from; admission: see docs/contributing/integration-tier.md",
+    "unit_smoke: opt-in unit-level subset for the integration tier, one cheap on-card row per torch-spyre path; `unit_smoke(rows=[...])` tags only the named parametrize rows; admission: see docs/contributing/integration-tier.md",
     "probe: torch-spyre backend probes (tests/probes/); run in their own CI job, excluded from integration",
     "uses_subprocess: tests that spawn a subprocess engine; the plugin runs them first, before the main process initializes the Spyre device",
     "model_quality: product-model output gates vs cached HF references (tests/e2e/test_model_quality.py, the long-context encoder rerank case, the batched CLIP cases and the speculative-decoding checks); compiles models from 125M encoders up to 31B decoders, runs in its own CI job",

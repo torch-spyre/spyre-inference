@@ -70,7 +70,6 @@ def test_mrv2_pooling_output_fences_on_the_placeholders(monkeypatch: pytest.Monk
     assert fences
 
 
-@pytest.mark.spyre_device
 @pytest.mark.usefixtures("shims")
 def test_placeholder_event_wait_synchronizes_spyre(monkeypatch: pytest.MonkeyPatch) -> None:
     """Not through AsyncPoolingOutput: its non_blocking Spyre-to-host copy needs a pinned
@@ -91,7 +90,6 @@ def test_placeholder_event_wait_synchronizes_spyre(monkeypatch: pytest.MonkeyPat
     assert torch.equal(on_device.cpu(), host * 2)
 
 
-@pytest.mark.subprocess_isolated
 def test_fence_skips_the_sync_before_the_runtime_starts() -> None:
     """A placeholder wait before init_device must not start torch-spyre's runtime."""
     script = textwrap.dedent("""

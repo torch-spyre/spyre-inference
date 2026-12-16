@@ -101,9 +101,8 @@ def repair_head_dim_access(config: Any) -> None:
                 setattr(text_config, global_attr, values.pop())
 
 
-# The supported way to run a checkpoint that carries a vision tower as text-only: it skips
-# the tower's weights and warmup entirely. Applied by default to a checkpoint with no
-# tower; pass it as `hf_overrides` to opt a vision checkpoint in.
+# Loads the decoder alone, without the multimodal wrapper. Applied by default to a
+# checkpoint with no tower; the e2e tests pin it for vision checkpoints too.
 GEMMA4_TEXT_BACKBONE_OVERRIDE = {"architectures": ["Gemma4ForCausalLM"]}
 
 

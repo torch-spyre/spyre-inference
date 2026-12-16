@@ -121,7 +121,7 @@ jobs:
           # The v2 schema and write path live in torch-spyre's extensions/ so all three
           # product repos share ONE definition of run_id and test_case_id.
           uv pip install \
-            "git+https://github.com/torch-spyre/torch-spyre@main#subdirectory=extensions/clickhouse-ingest"
+            "git+https://github.com/torch-spyre/torch-spyre@b7f5b4596e5fad7063a3c21f14b8964a0055aac2#subdirectory=extensions/clickhouse-ingest"
 
       - name: Install gh CLI
         env:
@@ -225,7 +225,7 @@ jobs:
 
       - name: Ingest XML into shared v2 ClickHouse tables (x86_64)
         if: steps.group-by-arch.outputs.has_x86_64 == 'true'
-        uses: torch-spyre/torch-spyre/.github/actions/ingest-xml-to-clickhouse@e4ff7fe8e86232291d5d57e3099f5dc4b49c0726 # main pinned 2026-11-22
+        uses: torch-spyre/torch-spyre/.github/actions/ingest-xml-to-clickhouse@b7f5b4596e5fad7063a3c21f14b8964a0055aac2 # main pinned 2026-12-15
         with:
           # Already holds the ingest library, so the action skips a second install.
           venv: .venv-ingest
@@ -257,7 +257,7 @@ jobs:
 
       - name: Ingest XML into shared v2 ClickHouse tables (ppc64le)
         if: steps.group-by-arch.outputs.has_ppc64le == 'true'
-        uses: torch-spyre/torch-spyre/.github/actions/ingest-xml-to-clickhouse@e4ff7fe8e86232291d5d57e3099f5dc4b49c0726 # main pinned 2026-11-22
+        uses: torch-spyre/torch-spyre/.github/actions/ingest-xml-to-clickhouse@b7f5b4596e5fad7063a3c21f14b8964a0055aac2 # main pinned 2026-12-15
         with:
           venv: .venv-ingest
           xml-dir: xml_by_arch/ppc64le
@@ -283,7 +283,7 @@ jobs:
 
       - name: Ingest XML into shared v2 ClickHouse tables (s390x)
         if: steps.group-by-arch.outputs.has_s390x == 'true'
-        uses: torch-spyre/torch-spyre/.github/actions/ingest-xml-to-clickhouse@e4ff7fe8e86232291d5d57e3099f5dc4b49c0726 # main pinned 2026-11-22
+        uses: torch-spyre/torch-spyre/.github/actions/ingest-xml-to-clickhouse@b7f5b4596e5fad7063a3c21f14b8964a0055aac2 # main pinned 2026-12-15
         with:
           venv: .venv-ingest
           xml-dir: xml_by_arch/s390x

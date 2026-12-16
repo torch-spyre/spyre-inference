@@ -594,6 +594,8 @@ def _positions_reaching_hf(cls, model_type, pad_token_id, positions, architectur
     )
     from vllm.model_executor.models.utils import WeightsMapper
 
+    from spyre_inference.transformers_backend import _SpyreTransformersMixin
+
     seen = {}
 
     def hf_model(**kwargs):
@@ -616,10 +618,16 @@ def _positions_reaching_hf(cls, model_type, pad_token_id, positions, architectur
     def pooling_init(self, *, vllm_config, prefix=""):
         super(VllmModelForPooling, self).__init__(vllm_config=vllm_config, prefix=prefix)
 
+    # vllm_config is None here; the Spyre mixin's own __init__ needs a real one.
+    def spyre_mixin_init(self, *, vllm_config, prefix=""):
+        self._max_position = 32
+        super(_SpyreTransformersMixin, self).__init__(vllm_config=vllm_config, prefix=prefix)
+
     with (
         patch.object(Base, "__init__", base_init),
         patch.object(EmbeddingMixin, "__init__", pooling_init),
         patch.object(SequenceClassificationMixin, "__init__", pooling_init),
+        patch.object(_SpyreTransformersMixin, "__init__", spyre_mixin_init),
     ):
         model = cls(vllm_config=None)
     model.forward(input_ids=torch.tensor([5, 6, 7, 8, 9]), positions=positions)
@@ -671,3 +679,72 @@ def test_upstream_legacy_mixin_shifts_roberta_positions_again(model_type, shift)
     positions = torch.arange(5) + shift
     got = _positions_reaching_hf(TransformersEmbeddingModel, model_type, pad_token_id, positions)
     assert torch.equal(got, positions + shift)
+
+
+def test_encoder_load_weights_patches_rope_per_backbone(monkeypatch):
+    """The pooling/classifier classes share the decoder's RoPE replacement: a RoPE
+    backbone must come out with a _SpyreRotaryEmbedding (llama, qwen2, mistral); an
+    absolute-position backbone (bert) must keep HF's position path without error."""
+    from transformers import BertConfig, BertModel, LlamaConfig, LlamaModel
+    from transformers.models.llama import modeling_llama
+
+    from spyre_inference import transformers_encoder
+    from spyre_inference.transformers_backend import _SpyreRotaryEmbedding
+
+    # Each _patch_rope wraps the modeling module's apply_rotary_pos_emb in place; restore
+    # it at teardown like _patch_rope_on does, since the wrap is never lifted.
+    monkeypatch.setattr(modeling_llama, "apply_rotary_pos_emb", modeling_llama.apply_rotary_pos_emb)
+
+    # Stub only the upstream loader; the Spyre mixins' load_weights chain runs for real.
+    monkeypatch.setattr(
+        transformers_encoder.TransformersEmbeddingModel,
+        "load_weights",
+        lambda self, weights: set(),
+    )
+
+    # __new__ skips the heavy __init__; nn.Module's bookkeeping still has to exist.
+    import torch.nn as nn
+
+    def bare_instance():
+        instance = transformers_encoder.SpyreTransformersEmbeddingModel.__new__(
+            transformers_encoder.SpyreTransformersEmbeddingModel
+        )
+        nn.Module.__init__(instance)
+        return instance
+
+    llama_cfg = LlamaConfig(
+        hidden_size=32,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        num_hidden_layers=1,
+        intermediate_size=64,
+        vocab_size=100,
+        head_dim=8,
+        max_position_embeddings=64,
+    )
+    bert_cfg = BertConfig(
+        hidden_size=16,
+        num_attention_heads=2,
+        num_hidden_layers=1,
+        intermediate_size=32,
+        vocab_size=100,
+        max_position_embeddings=64,
+    )
+
+    llama = bare_instance()
+    llama.model = LlamaModel(llama_cfg)
+    llama._max_position = 64
+    llama.load_weights([])
+
+    assert isinstance(llama.model.rotary_emb, _SpyreRotaryEmbedding)
+    assert getattr(modeling_llama.apply_rotary_pos_emb, "_spyre_patched", False)
+
+    bert = bare_instance()
+    bert.model = BertModel(bert_cfg)
+    bert._max_position = 64
+    bert.load_weights([])  # must not raise: no rotary_emb to find
+
+    assert not hasattr(bert.model, "rotary_emb")
+    assert "rotary_emb" not in dict(bert.model.named_modules())
+    # The encoder gather patch still runs on a ropeless backbone.
+    assert bert.model.embeddings.forward.__name__ == "_patched_forward"

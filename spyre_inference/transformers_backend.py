@@ -258,6 +258,15 @@ class _SpyreTransformersMixin:
         inner = self.model.model if hasattr(self.model, "model") else self.model
         backbone = cast(nn.Module, getattr(inner, "language_model", inner))
         cfg = getattr(backbone, "config", self.model.config)
+        try:
+            rope_source = backbone.get_submodule("rotary_emb")
+        except AttributeError:
+            # Absolute-position backbones (BERT, RoBERTa, XLM-R) have no rope to
+            # replace; their HF position path stays as it is.
+            logger.debug(
+                "%s has no rotary_emb; skipping the RoPE replacement.", type(backbone).__name__
+            )
+            return
         if (factor := _partial_rotary_factor(cfg)) < 1:
             raise ValueError(
                 f"Partial rotary embeddings (partial_rotary_factor={factor}) are not "
@@ -267,7 +276,6 @@ class _SpyreTransformersMixin:
         # head_dim is already stick-aligned (the platform pads it, and the weight pass
         # pads Q/K interleaved to match), so the rotation only needs the pre-pad
         # frequencies identity-padded back out to the widened width.
-        rope_source = backbone.get_submodule("rotary_emb")
         orig_head_dim = original_head_dim(cfg)
         padded_head_dim = None
         if orig_head_dim is not None:

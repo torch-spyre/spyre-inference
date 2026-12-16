@@ -70,7 +70,9 @@ _ADAPTED_ARCHS: dict[str, str] = {
 # Every arch vLLM resolves to these classes (Llama, Qwen2, ... by default) gets the
 # Spyre adaptation for its class. Keyed by class name, because many architectures share
 # the backend's classes; the MoE variants are unsupported. The decoder gets the RoPE
-# replacement, the pooling/classifier classes the encoder embedding/position patch.
+# replacement; the pooling/classifier classes also get it (LlamaModel and friends are
+# RoPE backbones, and _patch_rope no-ops on ropeless encoders) plus the encoder
+# embedding/position patches.
 _TRANSFORMERS_BACKEND = {
     "TransformersForCausalLM": (
         "spyre_inference.transformers_backend:SpyreTransformersForCausalLM"

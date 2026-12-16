@@ -30,8 +30,6 @@ from spyre_inference.v1.worker.spyre import triton_gate
 
 @pytest.fixture(scope="session")
 def _base_config() -> VllmConfig:
-    """Session-scoped, so the first VllmConfig()'s lazy imports stay out of the
-    tests/mrv2 per-test budget."""
     return VllmConfig()
 
 

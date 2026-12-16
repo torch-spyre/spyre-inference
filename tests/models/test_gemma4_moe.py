@@ -541,6 +541,57 @@ def _apply(layer, tokens):
     return method.apply_monolithic(layer, torch.zeros(tokens, HIDDEN), torch.zeros(tokens, EXPERTS))
 
 
+def _opaque_warm_model(monkeypatch, stick):
+    """A model with one MoE layer whose ``apply_monolithic`` records the token counts it saw."""
+    import sys
+
+    from spyre_inference import moe as moe_module
+
+    calls = []
+    layer = torch.nn.Module()
+    layer.spyre_moe_regions = {}
+    layer.spyre_moe_gate = torch.zeros(1, dtype=torch.float16)
+    layer.hidden_size, layer.global_num_experts = HIDDEN, EXPERTS
+    layer.quant_method = SimpleNamespace(
+        apply_monolithic=lambda layer, x, logits: calls.append((x.shape, logits.shape))
+    )
+    model = torch.nn.Module()
+    model.dense = torch.nn.Module()
+    model.experts = layer
+    monkeypatch.setitem(sys.modules, "torch_spyre", SimpleNamespace())
+    monkeypatch.setitem(
+        sys.modules, "torch_spyre._C", SimpleNamespace(get_elem_in_stick=lambda dtype: stick)
+    )
+    compiled = []
+    monkeypatch.setattr(
+        moe_module.torch, "compile", lambda fn, **kwargs: compiled.append(kwargs) or fn
+    )
+    return model, calls, compiled
+
+
+def test_warming_the_opaque_regions_runs_the_experts_for_the_off_stick_sizes(monkeypatch):
+    """Sizes that are a multiple of the stick trace into the block graph and need nothing."""
+    from spyre_inference.moe import warm_opaque_regions
+
+    model, calls, compiled = _opaque_warm_model(monkeypatch, stick=16)
+    warm_opaque_regions(model, [1, 4, 16, 512], torch.device("cpu"))
+
+    assert calls == [((1, HIDDEN), (1, EXPERTS)), ((4, HIDDEN), (4, EXPERTS))]
+    # Both inputs pass through one compiled identity, so they carry a compiled layout.
+    assert compiled == [{"backend": "inductor", "fullgraph": True, "dynamic": False}]
+
+
+def test_warming_the_opaque_regions_is_a_no_op_without_them(monkeypatch):
+    from spyre_inference.moe import warm_opaque_regions
+
+    model, calls, compiled = _opaque_warm_model(monkeypatch, stick=1)
+    warm_opaque_regions(model, [1, 4, 16], torch.device("cpu"))
+    assert calls == [] and compiled == []  # every size is stick-aligned
+
+    warm_opaque_regions(torch.nn.Module(), [1, 4, 16], torch.device("cpu"))
+    assert calls == []  # a dense model has no MoE layer
+
+
 def test_single_token_dispatches_to_the_gathered_form(monkeypatch):
     """One token takes the gathered region, whose combine is the only legal layout there."""
     calls, resets = _dispatch_recorder(monkeypatch)
@@ -1272,6 +1323,10 @@ def test_moe_chunk_derivation_takes_the_fewest_chunks_that_fill_the_most_cores()
     # Fewer cores or a larger top_k need fewer chunks; more would only stack entries per core.
     assert _derive_moe_chunks(2816, 8, 64, 16) == 2
     assert _derive_moe_chunks(2816, 16, 64, 32) == 2
+    # One core cannot be spread over, so no split pays.
+    assert _derive_moe_chunks(2816, 8, 64, 1) == 1
+    # 64 cores: 11 chunks give 88 entries over 44 cores, more than 4 chunks' 32.
+    assert _derive_moe_chunks(2816, 8, 64, 64) == 11
 
 
 def test_moe_chunk_override_is_read_and_shape_validated(monkeypatch):
@@ -1286,6 +1341,24 @@ def test_moe_chunk_override_is_read_and_shape_validated(monkeypatch):
     envs.clear_env_cache()
     with pytest.raises(ValueError, match=r"SPYRE_MOE_CHUNKS=3 requires hidden size 2816"):
         _derive_moe_chunks(2816, 8, 64, 32, envs.SPYRE_MOE_CHUNKS)
+
+
+@pytest.mark.parametrize(
+    ("args", "match"),
+    [
+        ((0, 8, 64, 32), "positive dimensions"),
+        ((2816, 0, 64, 32), "positive dimensions"),
+        ((2816, 8, 0, 32), "positive dimensions"),
+        ((2816, 8, 64, 0), "at least one core"),
+        ((2816, 8, 64, 32, 0), "SPYRE_MOE_CHUNKS must be positive"),
+    ],
+    ids=["hidden", "top_k", "stick", "max_cores", "override"],
+)
+def test_moe_chunk_derivation_rejects_non_positive_inputs(args, match):
+    from spyre_inference.moe import _derive_moe_chunks
+
+    with pytest.raises(ValueError, match=match):
+        _derive_moe_chunks(*args)
 
 
 @pytest.mark.parametrize("hidden", [HIDDEN - 1], ids=["not_stick_aligned"])

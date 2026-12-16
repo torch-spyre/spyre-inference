@@ -6,7 +6,7 @@ SHELL := /bin/bash
 # are literal, first-class values -- there is no alias-resolution layer:
 #   unit        — all spyre-native tests (per-op + attention + distributed);
 #                 excludes the heavy upstream-vLLM suites
-#   integration — the unit-level smoke tests (tests/e2e excluded) plus the
+#   integration — the opt-in unit_smoke tests (tests/e2e excluded) plus the
 #                 opt-in e2e_smoke and attention_smoke subsets (TEST_TYPE=smoke
 #                 by itself is rejected below)
 #   regression  — everything
@@ -91,6 +91,9 @@ endif
 # `tests` target routes it to perf-tests. This keeps perf on the SAME
 # `make tests TEST_TYPE=...` entry point as the sibling repos (torch-spyre,
 # hf-adapters), so CI drives every suite through one knob.
+# The integration tier's unit-level selection: opt-in, like e2e_smoke (docs/contributing/integration-tier.md).
+SMOKE_UNIT_EXPR := unit_smoke and not (distributed or distributed_tp4 or upstream or probe or model_quality)
+
 ifneq ($(MARK_OVERRIDE),)
 MARK_EXPR := -m "$(MARK_OVERRIDE)"
 else ifeq ($(TEST_TYPE),regression)
@@ -103,7 +106,7 @@ else ifeq ($(TEST_TYPE),perf)
 MARK_EXPR :=
 else ifeq ($(TEST_TYPE),integration)
 # Unit-level part only: tests/e2e enters integration via e2e_smoke (see tests-integration).
-MARK_EXPR := -m "not (distributed or distributed_tp4 or upstream or attention or probe or model_quality)"
+MARK_EXPR := -m "$(SMOKE_UNIT_EXPR)"
 E2E_IGNORE_ARG := --ignore=tests/e2e
 else ifeq ($(TEST_TYPE),unit)
 # model_quality is scheduled regression/trunk only (_test_matrix.yaml), so it stays
@@ -209,11 +212,11 @@ test-smoke-shard: ## Run one smoke shard (SMOKE_SHARDS=N SMOKE_SHARD_ID=i).
 test-smoke-shard-%:
 	$(MAKE) test-smoke-shard SMOKE_SHARD_ID=$* JUNIT_XML=$(JUNIT_XML)
 
-# The integration tier's unit-level jobs: the smoke expression without tests/e2e.
-SMOKE_UNIT_SHARDS ?= 8
+# The integration tier's unit-level jobs: SMOKE_UNIT_EXPR, tests/e2e excluded.
+SMOKE_UNIT_SHARDS ?= 3
 SMOKE_UNIT_SHARD_ID ?= 0
 test-smoke-unit-shard: ## Run one unit-level smoke shard, tests/e2e excluded (SMOKE_UNIT_SHARDS=N SMOKE_UNIT_SHARD_ID=i).
-	$(MAKE) run-one MARK_OVERRIDE='not (distributed or distributed_tp4 or upstream or attention or probe or model_quality)' \
+	$(MAKE) run-one MARK_OVERRIDE='$(SMOKE_UNIT_EXPR)' \
 	  PYTEST_ARGS='$(PYTEST_ARGS) --ignore=tests/e2e --smoke-unit-shards=$(SMOKE_UNIT_SHARDS) --smoke-unit-shard-id=$(SMOKE_UNIT_SHARD_ID)' \
 	  JUNIT_XML=$(JUNIT_XML)
 
@@ -235,7 +238,7 @@ test-e2e-smoke-shard: ## Run one 1-card e2e_smoke shard (E2E_SMOKE_SHARDS=N E2E_
 test-e2e-smoke-shard-%:
 	$(MAKE) test-e2e-smoke-shard E2E_SMOKE_SHARD_ID=$* JUNIT_XML=$(JUNIT_XML)
 
-E2E_SMOKE_DIST_SHARDS ?= 2
+E2E_SMOKE_DIST_SHARDS ?= 1
 E2E_SMOKE_DIST_SHARD_ID ?= 0
 test-e2e-smoke-dist-shard: ## Run one 2-card e2e_smoke shard (E2E_SMOKE_DIST_SHARDS=N E2E_SMOKE_DIST_SHARD_ID=i). Needs 2 cards.
 	$(MAKE) run-one MARK_OVERRIDE='e2e_smoke and distributed and not distributed_tp4' \

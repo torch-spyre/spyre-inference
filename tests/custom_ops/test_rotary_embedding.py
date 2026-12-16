@@ -148,6 +148,7 @@ def test_split_free_rotation_matches_reference_cpu(default_vllm_config, flatten)
 @pytest.mark.parametrize("head_size", HEAD_SIZES)
 @pytest.mark.parametrize("num_q_heads,num_kv_heads", [(4, 4), (8, 2)])
 @pytest.mark.parametrize("flatten", [True, False])
+@pytest.mark.unit_smoke(rows=["False-4-4-128"])
 def test_rotary_forward_oot_on_spyre(
     default_vllm_config,
     head_size,
@@ -197,6 +198,7 @@ def test_rotary_forward_oot_on_spyre(
 @pytest.mark.rotary
 @pytest.mark.parametrize("head_size", HEAD_SIZES)
 @pytest.mark.parametrize("flatten", [True, False])
+@pytest.mark.unit_smoke(rows=["True-128"])
 def test_llama3_rotary_forward_oot_on_spyre(default_vllm_config, head_size, flatten):
     """Llama3 (scaled) rotation runs on Spyre and matches forward_native across head_size
     and 2D/3D layouts, confirming the 2x2 cache inherits llama3 frequency scaling via the
@@ -528,6 +530,7 @@ def test_gemma4_rotation_math_matches_reference_cpu(default_vllm_config, head_si
 @pytest.mark.rotary
 @pytest.mark.parametrize("head_size", GEMMA4_HEAD_SIZES)
 @pytest.mark.parametrize("flatten", [True, False])
+@pytest.mark.unit_smoke(rows=["False-256"])
 def test_gemma4_rotary_forward_oot_on_spyre(default_vllm_config, head_size, flatten):
     """Proportional RoPE runs on Spyre and matches forward_native across head_size and
     2D/3D layouts, inheriting the partial-rotary identity padding via the MRO (the real

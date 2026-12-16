@@ -2170,9 +2170,20 @@ regression on them is caught in <code>trunk</code>, not here:</p>
 <ul>
 <li>whole-model compile granularity (<code>test_whole_model_granularity</code>); block discovery and
   the granularity switch are covered on host by <code>tests/runtime/test_compile_granularity.py</code></li>
-<li>FP8 KV cache at TP1 (<code>test_fp8_kv_cache_tracks_the_fp16_cache</code>); the TP2 row is in</li>
+<li>FP8 KV cache at TP1 (<code>test_fp8_kv_cache_tracks_the_fp16_cache</code>); the TP2 run is in, as the
+  last leg of <code>test_tp2_compiled_llm_generate_matches_tp1[micro-g3.3]</code></li>
 <li>logprobs independent of KV-bucket padding (<code>test_logprobs_do_not_depend_on_the_padded_blocks</code>)</li>
 <li>the compiled gemma-3-1b decoder (sliding-window attention); its slot went to the gemma-4 MoE case</li>
+</ul>
+<p>A later audit removed these duplicates. Each still runs in <code>trunk</code>:</p>
+<ul>
+<li>eager TP2 (<code>test_tp2_llm_generate_matches_tp1</code>); compiled is the serving default, and
+  <code>test_tp2_compiled_llm_generate_matches_tp1[micro-g3.3]</code> checks the same TP1-vs-TP2 match</li>
+<li>the TP2 kernel cache (<code>test_kernel_cache[tp2-shared]</code>); <code>[tp1-shared]</code> checks the same
+  cache, and TP2 only adds the per-rank key</li>
+<li>the compiled micro-g3.3 decoder (<code>test_basic_llm_inference[micro-g3.3]</code>); the TP1 leg of
+  <code>test_tp2_compiled_llm_generate_matches_tp1[micro-g3.3]</code> checks its greedy output, and the
+  <code>[micro-g3.3-fp8]</code> row compiles the same model</li>
 </ul>
 <p>Admitting one of these follows the swap rule below.</p>
 <h2 id="unit-level-selection">Unit-level selection<a class="headerlink" href="#unit-level-selection" title="Permanent link">&para;</a></h2>

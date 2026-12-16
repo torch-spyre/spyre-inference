@@ -1323,6 +1323,10 @@ def test_moe_chunk_derivation_takes_the_fewest_chunks_that_fill_the_most_cores()
     # Fewer cores or a larger top_k need fewer chunks; more would only stack entries per core.
     assert _derive_moe_chunks(2816, 8, 64, 16) == 2
     assert _derive_moe_chunks(2816, 16, 64, 32) == 2
+    # One core cannot be spread over, so no split pays.
+    assert _derive_moe_chunks(2816, 8, 64, 1) == 1
+    # 64 cores: 11 chunks give 88 entries over 44 cores, more than 4 chunks' 32.
+    assert _derive_moe_chunks(2816, 8, 64, 64) == 11
 
 
 def test_moe_chunk_override_is_read_and_shape_validated(monkeypatch):
@@ -1337,6 +1341,24 @@ def test_moe_chunk_override_is_read_and_shape_validated(monkeypatch):
     envs.clear_env_cache()
     with pytest.raises(ValueError, match=r"SPYRE_MOE_CHUNKS=3 requires hidden size 2816"):
         _derive_moe_chunks(2816, 8, 64, 32, envs.SPYRE_MOE_CHUNKS)
+
+
+@pytest.mark.parametrize(
+    ("args", "match"),
+    [
+        ((0, 8, 64, 32), "positive dimensions"),
+        ((2816, 0, 64, 32), "positive dimensions"),
+        ((2816, 8, 0, 32), "positive dimensions"),
+        ((2816, 8, 64, 0), "at least one core"),
+        ((2816, 8, 64, 32, 0), "SPYRE_MOE_CHUNKS must be positive"),
+    ],
+    ids=["hidden", "top_k", "stick", "max_cores", "override"],
+)
+def test_moe_chunk_derivation_rejects_non_positive_inputs(args, match):
+    from spyre_inference.moe import _derive_moe_chunks
+
+    with pytest.raises(ValueError, match=match):
+        _derive_moe_chunks(*args)
 
 
 @pytest.mark.parametrize("hidden", [HIDDEN - 1], ids=["not_stick_aligned"])

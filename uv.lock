@@ -283,7 +283,7 @@ wheels = [
 
 [[package]]
 name = "anthropic"
-version = "2.21.0"
+version = "2.22.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "anyio" },
@@ -295,9 +295,9 @@ dependencies = [
     { name = "sniffio" },
     { name = "typing-extensions" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/94/4d/63250f0ed6aba89f294a62e4a3eca4ee34f62084df32ee28a00b205bebbb/anthropic-2.21.0.tar.gz", hash = "sha256:13c152a918a0e6fb42a0561fa47864634e1a27c5e0a35edcc8de14bba2379f1a", size = 2380705, upload-time = "2026-12-14T20:12:57.645Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/e6/44/5c48d9632b65c716ad35d096a079766c2a3729cb5021f6cfdcc0276ae2c5/anthropic-2.22.0.tar.gz", hash = "sha256:333df25d6a10e8aae62fd132ebe2571b2eba141cd13d451c588e2743d60031c4", size = 2409311, upload-time = "2026-12-16T16:43:00.985Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/58/26/ec5a102f16b570b997202f4089c94316a1b72efe0c03761d53c344a95b20/anthropic-2.21.0-py3-none-any.whl", hash = "sha256:dff2d185e8cf2bf31088b2ab5b40db4273ddb4df69b411e48dfd691efd50ca80", size = 3148563, upload-time = "2026-12-14T20:12:56.18Z" },
+    { url = "https://files.pythonhosted.org/packages/4c/05/20169d4d7813040299754fe2a63bbbf6f99c00507a4fd9dfb804738d80a6/anthropic-2.22.0-py3-none-any.whl", hash = "sha256:0c32bd48c16284937c6965780c13ae0a4116e87c68edb91fe95aad726135d062", size = 3191347, upload-time = "2026-12-16T16:42:59.399Z" },
 ]
 
 [[package]]
@@ -2048,14 +2048,14 @@ wheels = [
 
 [[package]]
 name = "markdown-it-py"
-version = "4.3.0"
+version = "4.4.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "mdurl" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/16/fc/cee2c45553c9a9bf77d8b0c391560c556d7ed756b1f0bb35eb5d48db09ea/markdown_it_py-4.3.0.tar.gz", hash = "sha256:91a58fa5b72c71a40cf7177250fd767480d7a2bb3ac426ccfb76fb90305fdaaa", size = 242701, upload-time = "2026-11-10T16:18:30.467Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/d6/42/7307c420a8571c10f5a10ecc9f5cccbb433093f4ba69e03f32efb09e05e6/markdown_it_py-4.4.0.tar.gz", hash = "sha256:fd3818d620986c906b06e15cd8d2013a55fe58c948ce1fe6f2ebf926145a0503", size = 266697, upload-time = "2026-12-16T14:30:19.294Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/c9/31/5f0ac2f1a1c67423c995c731a11cd4ad05d081a2be969d74f868bdb9cc70/markdown_it_py-4.3.0-py3-none-any.whl", hash = "sha256:7aa1511a46c39138de78d9eba92ce47e63124d8003fc98b3a351909e04239efa", size = 96951, upload-time = "2026-11-10T16:18:28.975Z" },
+    { url = "https://files.pythonhosted.org/packages/18/9e/fe8e0e95757f448e97099819bdfcd0efeea28b85abb4944c13fa9165fe16/markdown_it_py-4.4.0-py3-none-any.whl", hash = "sha256:54aabf22be5c222fb6267aa11bed4c616658c7cee1ba0dc9bd87a1e3258395ad", size = 100181, upload-time = "2026-12-16T14:30:17.97Z" },
 ]
 
 [[package]]
@@ -4987,21 +4987,21 @@ wheels = [
 
 [[package]]
 name = "smg-grpc-proto"
-version = "0.6.0"
+version = "0.7.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "grpcio" },
     { name = "protobuf", version = "6.33.6", source = { registry = "https://pypi.org/simple" }, marker = "platform_machine != 'ppc64le' and platform_machine != 's390x'" },
     { name = "protobuf", version = "7.36.1", source = { registry = "https://pypi.org/simple" }, marker = "platform_machine == 'ppc64le' or platform_machine == 's390x'" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/cc/bf/0a65c52dfc48a6dd54bee1dd78abe0618b8273ceb4b936de59c178431fd2/smg_grpc_proto-0.6.0.tar.gz", hash = "sha256:b904d466e790564a6daf03ecf54d5c33a67f80dc5d7eb580d215ad38cf198270", size = 41625, upload-time = "2026-12-14T14:24:07.957Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/04/e3/32b08ecca99de7ece6dfabb4f35cfab0519aff69d8d43fa8ac27c8667fec/smg_grpc_proto-0.7.0.tar.gz", hash = "sha256:ae0023dc25ffa4612315f0349cd7dade2739d1608338be14cdadca3402f9089b", size = 41979, upload-time = "2026-12-16T15:55:16.266Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/3f/0a/d7fae5befc8480f8196d4386efe7de0f0cf97c22d456e5727dd7f4075ebb/smg_grpc_proto-0.6.0-py3-none-any.whl", hash = "sha256:dd16efbf53c8bd2fd018a4d4f9b5bcab7cec9d72d464a6de31fa3abb3f292dc4", size = 123846, upload-time = "2026-12-14T14:24:06.748Z" },
+    { url = "https://files.pythonhosted.org/packages/70/37/2e2fbfbeaeef71fc299043b63418d0e8bca5c7c25db67c116e1db23928fb/smg_grpc_proto-0.7.0-py3-none-any.whl", hash = "sha256:d81c20167d5138d98cf8cc6fc179b117c5d61668a9fcb5e83e0e2abea03d3279", size = 125022, upload-time = "2026-12-16T15:55:15.328Z" },
 ]
 
 [[package]]
 name = "smg-grpc-servicer"
-version = "0.17.0"
+version = "0.18.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "grpcio" },
@@ -5013,9 +5013,9 @@ dependencies = [
     { name = "protobuf", version = "7.36.1", source = { registry = "https://pypi.org/simple" }, marker = "platform_machine == 'ppc64le' or platform_machine == 's390x'" },
     { name = "smg-grpc-proto" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/2a/b6/49826ad66c7e40e954c77e010ab0a8a13dd8f09fc5aeeaa2d555164366fb/smg_grpc_servicer-0.17.0.tar.gz", hash = "sha256:ae622aa4bcc46350f0984bd2e308aaaaab81fb754379be58c30a5f463b63cdb1", size = 1030857, upload-time = "2026-12-14T14:34:35.463Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/ae/ab/dc6564dfbbf1995c67f8209edcce5dd620e25156fecaf0c965539ae18214/smg_grpc_servicer-0.18.0.tar.gz", hash = "sha256:c31299a26cce399ff7101080bb13a332618adfb752c804b760ca0ef947e7b90e", size = 1046547, upload-time = "2026-12-16T16:54:54.225Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/9e/94/cf359fcd28c0f90b1e7d29577de12c8ba454e64fc1e7e9aaea9dec095195/smg_grpc_servicer-0.17.0-py3-none-any.whl", hash = "sha256:40b210ec5a17dcf4d7be3a3ad374f9ecf2cf135f9ddf79761c9fcae8cc147cf9", size = 546572, upload-time = "2026-12-14T14:34:34.028Z" },
+    { url = "https://files.pythonhosted.org/packages/3d/be/0d795bfbc8b3e8199172b2a0e5004076225b0328b25e59d28de63bf99465/smg_grpc_servicer-0.18.0-py3-none-any.whl", hash = "sha256:2009357fa2385b166868dd15b8e0c42e4a211a607d0ad7bf0f2b3e90be5bf7f3", size = 551772, upload-time = "2026-12-16T16:54:52.574Z" },
 ]
 
 [package.optional-dependencies]
@@ -5063,7 +5063,7 @@ triton-cpu = [
 requires-dist = [
     { name = "torch", marker = "platform_machine != 'ppc64le'", specifier = "==2.14.1", index = "https://download.pytorch.org/whl/cpu" },
     { name = "torch", marker = "platform_machine == 'ppc64le'", git = "https://github.com/pytorch/pytorch?tag=v2.14.1" },
-    { name = "torch-spyre", extras = ["cpsat"], git = "https://github.com/torch-spyre/torch-spyre?rev=2c2175002605d962ac6b6441c55f44f5a8dbacb5" },
+    { name = "torch-spyre", extras = ["cpsat"], git = "https://github.com/torch-spyre/torch-spyre?rev=18bcf25365e971b38c48802700f1f3f3218723c4" },
     { name = "torchvision", marker = "platform_machine != 'ppc64le' and platform_machine != 's390x'", specifier = "==0.29.1", index = "https://download.pytorch.org/whl/cpu" },
     { name = "torchvision", marker = "platform_machine == 'ppc64le' or platform_machine == 's390x'", git = "https://github.com/pytorch/vision?tag=v0.29.1" },
     { name = "vllm", extras = ["grpc"], git = "https://github.com/vllm-project/vllm?rev=v0.34.0" },
@@ -5402,8 +5402,8 @@ wheels = [
 
 [[package]]
 name = "torch-spyre"
-version = "0.6.0.dev953+master.g2c217500"
-source = { git = "https://github.com/torch-spyre/torch-spyre?rev=2c2175002605d962ac6b6441c55f44f5a8dbacb5#2c2175002605d962ac6b6441c55f44f5a8dbacb5" }
+version = "0.6.0.dev963+master.g18bcf253"
+source = { git = "https://github.com/torch-spyre/torch-spyre?rev=18bcf25365e971b38c48802700f1f3f3218723c4#18bcf25365e971b38c48802700f1f3f3218723c4" }
 dependencies = [
     { name = "numpy", version = "2.3.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.13'" },
     { name = "numpy", version = "2.5.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.13'" },

@@ -1,0 +1,42 @@
+name: Test plugin
+
+# CPU-only tests of the test plugin's own code (tests/plugin/tests), apart from the product
+# suite on Spyre runners. Only pytest and pyyaml are installed: the tests import the plugin
+# from source and never load torch or vLLM.
+on:
+  pull_request:
+    paths:
+      - 'tests/plugin/**'
+      - 'Makefile'
+      - '.github/workflows/_test_matrix.yaml'
+      - '.github/workflows/test_plugin.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'tests/plugin/**'
+      - 'Makefile'
+      - '.github/workflows/_test_matrix.yaml'
+      - '.github/workflows/test_plugin.yml'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  test-plugin:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          python-version: "3.12"
+
+      - name: Run the plugin tests
+        env:
+          PYTHONPATH: tests/plugin
+        run: uv run --no-project --with pytest --with pyyaml python -m pytest -c tests/plugin/pyproject.toml tests/plugin/tests

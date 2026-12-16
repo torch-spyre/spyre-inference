@@ -17,7 +17,7 @@ EncoderOnlyModelState).
 
 Dispatches through an EncoderPlan (rectangular grid vs. ragged rows)
 instead of upstream's non-causal metadata path directly. Plan selection and
-grid expansion are V1's own functions, shared rather than copied.
+grid expansion are shared functions (spyre_encoder_attn.py, encoder_grid.py).
 
 MRV2 calls prepare_attn before prepare_inputs, so the plan is built first.
 """
@@ -100,12 +100,8 @@ class SpyreEncoderOnlyModelState(SpyreModelStateMixin, EncoderOnlyModelState):
     ) -> Generator[None]:
         """Warmup only: plan every step inside as ``rect``, a declared ``(extent, width)``
         rectangle, or as ragged, whatever the dummy batch's own shape."""
-        if rect is not None:
-            # Warmup must not trace a rectangle serving never takes.
-            if self.supports_mm_inputs:
-                raise ValueError("multimodal encoders run packed until #1242")
-            if rect not in self._rectangles:
-                raise ValueError(f"{rect} is not a declared (extent, width): {self._rectangles}")
+        if rect is not None and rect not in self._rectangles:
+            raise ValueError(f"{rect} is not a declared (extent, width): {self._rectangles}")
         previous = self._forced_rect, self._force_ragged
         self._forced_rect, self._force_ragged = rect, ragged
         try:
@@ -164,11 +160,9 @@ class SpyreEncoderOnlyModelState(SpyreModelStateMixin, EncoderOnlyModelState):
                 raise RuntimeError(f"forced {self._forced_rect} needs {body} rows, got {rows}")
         # A rectangle is its body. A 2048 or 4096 step on an 8K model still has one;
         # offering the whole ladder would lay a short grid over a longer buffer.
-        # Multimodal stays packed until #1242: its body arrives as inputs_embeds,
-        # which prepare_inputs never sees.
         rectangles = (
             []
-            if self._force_ragged or self.supports_mm_inputs
+            if self._force_ragged
             else [(length, batch) for length, batch in self._rectangles if length * batch == rows]
         )
         attn_plan = plan_encoder_step(
@@ -187,6 +181,31 @@ class SpyreEncoderOnlyModelState(SpyreModelStateMixin, EncoderOnlyModelState):
         self._set_plan(plan, input_batch)
         return attn_metadata
 
+    def prepare_inputs_embeds(
+        self,
+        scheduled_encoder_inputs: dict[str, list[int]],
+        input_batch: InputBatch,
+        req_states: RequestState,
+    ) -> torch.Tensor:
+        embeds = super().prepare_inputs_embeds(scheduled_encoder_inputs, input_batch, req_states)
+        if self._planned_batch is not input_batch or self.encoder_plan is None:
+            return embeds
+        grid = self.encoder_plan.grid
+        if grid is None:
+            return embeds
+        _, grid_embeds, _ = expand_body_to_grid(
+            None,
+            embeds,
+            input_batch.positions,
+            grid,
+            pad_token_id=self._pad_token_id,
+            position_offset=self._position_offset,
+        )
+        assert grid_embeds is not None
+        # The gather returns an inference tensor; the blocks were traced on the buffer.
+        embeds.copy_(grid_embeds)
+        return embeds
+
     def prepare_inputs(
         self, input_batch: InputBatch, req_states: RequestState
     ) -> dict[str, torch.Tensor | None]:
@@ -200,7 +219,7 @@ class SpyreEncoderOnlyModelState(SpyreModelStateMixin, EncoderOnlyModelState):
 
         grid = self.encoder_plan.grid if self.encoder_plan is not None else None
         # A model that masks multimodal rows after embedding (CLIP, models/clip.py)
-        # needs its mask in the same row layout as the embeddings, as in V1.
+        # needs its mask in the same row layout as the embeddings.
         align_token_mask = getattr(self.model, "spyre_align_token_mask", None)
         if align_token_mask is not None:
             align_token_mask(input_batch.num_tokens if grid is None else sum(grid[2]), grid)

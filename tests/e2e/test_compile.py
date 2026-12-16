@@ -18,9 +18,6 @@ from __future__ import annotations
 
 import json
 import math
-import os
-import subprocess
-import sys
 from pathlib import Path
 
 import pytest
@@ -35,8 +32,18 @@ from spyre_inference.models.gemma4 import GEMMA4_TEXT_BACKBONE_OVERRIDE
 pytestmark = pytest.mark.uses_subprocess
 
 _POOLING_MODEL = "ibm-granite/granite-embedding-125m-english"
+_TRANSFORMERS_ENCODER_MODEL = "ibm-granite/granite-embedding-278m-multilingual"
 _POOLING_REFS = Path(__file__).parent.parent / "data" / "encoder_embed_refs.json"
 _COSINE_MIN = 0.99
+# RoBERTa-family models (incl. XLM-R) read their position embedding at pos + 2. A second
+# +2 (the double offset) still scores 0.992-0.998 on these prompts, so the bar has to sit
+# above that.
+_TRANSFORMERS_COSINE_MIN = 0.999
+_TRANSFORMERS_NER_MODEL = "dslim/bert-base-NER"
+_TRANSFORMERS_NER_PROMPTS = [
+    "My name is Wolfgang and I live in Berlin",
+    "George Washington went to Washington",
+]
 
 
 @pytest.mark.parametrize(
@@ -89,7 +96,8 @@ _COSINE_MIN = 0.99
                 " my purse",
                 GEMMA4_TEXT_BACKBONE_OVERRIDE,
             ),
-            marks=pytest.mark.e2e_smoke,
+            # Its cold compile runs close to the 1800 s default timeout.
+            marks=[pytest.mark.e2e_smoke, pytest.mark.timeout(3600)],
         ),
         # Per-layer embeddings and cross-layer KV sharing.
         (
@@ -199,56 +207,81 @@ def test_compile_guard_with_prompt_logprobs(monkeypatch: pytest.MonkeyPatch) -> 
     )
 
 
-def test_v1_runner_fallback() -> None:
-    """SPYRE_MODEL_RUNNER=v1 still serves a small greedy decoder, until V1 is removed (#1245).
+@pytest.mark.e2e_smoke
+def test_transformers_backend_encoder_compile(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Compiled ``model_impl="transformers"`` encoder embedding matches cached HF refs.
 
-    In a fresh interpreter: register() pins vLLM's runner flag at vLLM import, which this
-    process has long since done."""
-    node = f"{__file__}::test_v1_runner_child"
-    result = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "pytest",
-            node,
-            "-q",
-            "-p",
-            "no:cacheprovider",
-            "-m",
-            "not upstream",
-        ],
-        env={**os.environ, "SPYRE_MODEL_RUNNER": "v1", "_SPYRE_V1_CHILD": "1"},
-        capture_output=True,
-        text=True,
+    ``SpyreTransformersEmbeddingModel`` is compiled per transformer block (the
+    default ``SPYRE_COMPILE_GRANULARITY``). Verifies that the XLM-RoBERTa gather-free
+    embedding patch and the single RoBERTa position offset survive compilation.
+    """
+    from vllm import LLM
+
+    refs = json.loads(_POOLING_REFS.read_text())[_TRANSFORMERS_ENCODER_MODEL]
+    prompts = refs["prompts"]
+    monkeypatch.setenv("VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS", "36000")
+
+    engine = LLM(
+        model=_TRANSFORMERS_ENCODER_MODEL,
+        runner="pooling",
+        model_impl="transformers",
+        enforce_eager=False,
+        max_model_len=64,
+        max_num_seqs=2,
     )
-    assert result.returncode == 0, result.stdout[-4000:] + result.stderr[-2000:]
-    # A skipped or deselected child also exits 0.
-    assert "1 passed" in result.stdout, result.stdout[-4000:]
+    outputs = engine.embed(prompts)
+    assert len(outputs) == len(prompts)
+    for out, ref_emb in zip(outputs, refs["embeddings"]):
+        emb = out.outputs.embedding
+        assert len(emb) == len(ref_emb)
+        assert all(math.isfinite(x) for x in emb)
+        sim = F.cosine_similarity(
+            torch.tensor(emb, dtype=torch.float32),
+            torch.tensor(ref_emb, dtype=torch.float32),
+            dim=0,
+        ).item()
+        assert sim >= _TRANSFORMERS_COSINE_MIN, f"cosine {sim:.5f} < {_TRANSFORMERS_COSINE_MIN}"
 
 
-@pytest.mark.skipif(os.environ.get("_SPYRE_V1_CHILD") != "1", reason="run by the V1 test above")
-def test_v1_runner_child(monkeypatch: pytest.MonkeyPatch) -> None:
-    from vllm.config import VllmConfig
+def test_transformers_backend_token_classify_compile(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Compiled ``model_impl="transformers"`` BERT NER matches HF on every token's label.
 
-    from spyre_inference.platform import TorchSpyrePlatform
+    Covers ``SpyreTransformersForSequenceClassification`` (BERT, no position offset) on the
+    ``token_classify`` task, where upstream's ``ClassifierWithReshape`` returns
+    ``[tokens, 1, labels]``.
+    """
+    from transformers import AutoModelForTokenClassification, AutoTokenizer
+    from vllm import LLM
 
-    # Checked from the platform hook's result, not the env, so a silent V2 run fails.
-    seen = []
-    hook = TorchSpyrePlatform.check_and_update_config.__func__
+    tok = AutoTokenizer.from_pretrained(_TRANSFORMERS_NER_MODEL)
+    hf = AutoModelForTokenClassification.from_pretrained(
+        _TRANSFORMERS_NER_MODEL, dtype=torch.float32
+    ).eval()
+    with torch.inference_mode():
+        refs = [
+            hf(**tok(p, return_tensors="pt")).logits[0].softmax(-1)
+            for p in _TRANSFORMERS_NER_PROMPTS
+        ]
 
-    def record(cls, vllm_config: VllmConfig) -> None:
-        hook(cls, vllm_config)
-        seen.append(vllm_config.parallel_config.worker_cls)
-
-    monkeypatch.setattr(TorchSpyrePlatform, "check_and_update_config", classmethod(record))
-    monkeypatch.setenv("SPYRE_COMPILE_GUARD", "error")
-    _assert_compiled_output(
-        "ibm-ai-platform/micro-g3.3-8b-instruct-1b",
-        "1, 2, 3, 4, 5, 6,",
-        " 7, 8, 9, 10, 11",
-        monkeypatch,
+    monkeypatch.setenv("VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS", "36000")
+    engine = LLM(
+        model=_TRANSFORMERS_NER_MODEL,
+        runner="pooling",
+        model_impl="transformers",
+        enforce_eager=False,
+        max_model_len=128,
+        max_num_seqs=1,
     )
-    assert seen and set(seen) == {"spyre_inference.v1.worker.spyre_worker.TorchSpyreWorker"}
+    assert engine.llm_engine.model_config.using_transformers_backend()
+    outputs = engine.encode(_TRANSFORMERS_NER_PROMPTS, pooling_task="token_classify")
+    assert len(outputs) == len(_TRANSFORMERS_NER_PROMPTS)
+    for prompt, out, ref in zip(_TRANSFORMERS_NER_PROMPTS, outputs, refs):
+        got = torch.as_tensor(out.outputs.data).float().reshape(ref.shape)
+        assert torch.isfinite(got).all()
+        assert torch.equal(got.argmax(-1), ref.argmax(-1)), (
+            f"{prompt!r}: labels {got.argmax(-1).tolist()} vs HF {ref.argmax(-1).tolist()}"
+        )
+        assert (got - ref).abs().max().item() < 1e-2, f"{prompt!r}: scores drifted from HF"
 
 
 def _assert_compiled_output(

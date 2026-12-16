@@ -52,15 +52,17 @@ class _StripAuthOnCrossHostRedirect(urllib.request.HTTPRedirectHandler):
     """Drop the Artifactory bearer token when a redirect leaves the origin host.
 
     The stdlib default replays every request header, including Authorization,
-    onto the redirect target. A redirect to another host (a misconfigured
-    reverse proxy, or one injected by a network attacker) would then hand the
-    ARTIFACTORY_TOKEN to that host. requests strips credentials across hosts;
-    urllib does not, so we do it here.
+    onto the redirect target. A redirect to another host, or a same-host
+    downgrade to a non-https scheme (a downgrading proxy, or one injected by a
+    network attacker), would then hand the ARTIFACTORY_TOKEN to it. requests
+    strips credentials across hosts; urllib does not, so we do it here.
     """
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         new = super().redirect_request(req, fp, code, msg, headers, newurl)
-        if new is not None and _host(req.full_url) != _host(newurl):
+        if new is not None and (
+            urllib.parse.urlsplit(newurl).scheme != "https" or _host(req.full_url) != _host(newurl)
+        ):
             new.remove_header("Authorization")
         return new
 

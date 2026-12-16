@@ -29,7 +29,6 @@
 #                       ranks and tp_plan="auto". More than the host's cards is an ERROR
 #   --check             check the environment, print findings and the plan, run nothing
 #   --accept-warnings   benchmark despite WARN findings (the user has reviewed them)
-#   --allow-profiler    downgrade a profiler build from ERROR to WARN
 #   --recompiles        TORCH_LOGS=recompiles on the vLLM arms; count post-warmup recompiles
 #   --out DIR           output dir (default $HOME/gemma4-benchmark/<timestamp>)
 # Exit: 0 ok; 1 ERROR findings; 2 usage/runtime problem; 3 WARN findings not accepted;
@@ -50,7 +49,6 @@ ITL=0
 TP=1
 CHECK_ONLY=0
 ACCEPT_WARNINGS=0
-ALLOW_PROFILER=0
 RECOMPILES=0
 OUT=""
 ARGS=("$@")
@@ -74,7 +72,6 @@ while [[ $# -gt 0 ]]; do
     --tp) TP=$2; shift 2 ;;
     --check) CHECK_ONLY=1; shift ;;
     --accept-warnings) ACCEPT_WARNINGS=1; shift ;;
-    --allow-profiler) ALLOW_PROFILER=1; shift ;;
     --recompiles) RECOMPILES=1; shift ;;
     --out) OUT=$2; shift 2 ;;
     -h|--help) sed -n '2,36p' "$0"; exit 0 ;;
@@ -152,10 +149,8 @@ trap 'rm -rf "$STAGE"' EXIT
 # what the benchmark itself imports.
 check() {  # check <label> <python> <arms,comma-separated>
   local label=$1 python=$2 arms=$3
-  local extra=()
-  [[ "$ALLOW_PROFILER" = 0 ]] || extra=(--allow-profiler)
   (cd "$STAGE" && "$python" -I -B "$SKILL_DIR/scripts/check_env.py" --out "$STAGE/env_$label.json" \
-    --arms "$arms" --model "$MODEL" --main-ref "$MAIN_REF" "${extra[@]+"${extra[@]}"}") > "$STAGE/check_$label.log" 2>&1
+    --arms "$arms" --model "$MODEL" --main-ref "$MAIN_REF") > "$STAGE/check_$label.log" 2>&1
   [[ -s "$STAGE/env_$label.json" ]] || { echo "!! $label: check_env.py failed:"; tail -5 "$STAGE/check_$label.log"; return 1; }
 }
 jq_py() {  # jq_py <code> [args...]

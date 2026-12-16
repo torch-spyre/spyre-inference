@@ -28,9 +28,9 @@ from vllm.v1.pool.metadata import PoolingStates
 
 from spyre_inference.v1.pool import warmup
 from spyre_inference.v1.pool.spyre_pooler import SpyreCLSPool, SpyreLastPool
+from spyre_inference.v1.worker.spyre.model_wrapper import _SpyreModelWrapper
 from spyre_inference.v1.worker.spyre.pool import pooling_runner
 from spyre_inference.v1.worker.spyre.pool.pooling_runner import SpyrePoolingRunner
-from spyre_inference.v1.worker.spyre_model_runner import _SpyreModelWrapper
 
 _HIDDEN = 4
 
@@ -219,7 +219,6 @@ def test_dummy_run_on_the_host_defers_to_upstream(monkeypatch) -> None:
     assert seen == [("cpu", "embed")]
 
 
-@pytest.mark.spyre_device
 def test_grid_cls_on_spyre_matches_the_host() -> None:
     """The device path: a CPU body is moved to Spyre, then CLS reads the grid there."""
     if not spyre_available():

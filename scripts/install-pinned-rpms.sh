@@ -24,7 +24,7 @@ Usage: $0 [options]
   -h, --help          show this message
 
 Environment:
-  ARTIFACTORY_TOKEN                            required
+  ARTIFACTORY_TOKEN                            required to download (not when --prefix already matches)
   ARTIFACTORY_BASE_URL | ARTIFACTORY_URL       required
   ARTIFACTORY_RPM_PATH | ARTIFACTORY_RPM_REPO  required
   SPYRE_LIBS                                   default for --prefix
@@ -87,7 +87,6 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-: "${ARTIFACTORY_TOKEN:?set ARTIFACTORY_TOKEN (the same secret populate-rpm-cache.yaml uses)}"
 BASE_URL="${ARTIFACTORY_BASE_URL:-${ARTIFACTORY_URL:-}}"
 RPM_PATH="${ARTIFACTORY_RPM_PATH:-${ARTIFACTORY_RPM_REPO:-}}"
 : "${BASE_URL:?set ARTIFACTORY_BASE_URL or ARTIFACTORY_URL}"
@@ -130,6 +129,8 @@ else
         echo "remove it yourself, or pass --prefix pointing somewhere else" >&2
         exit 1
     fi
+
+: "${ARTIFACTORY_TOKEN:?set ARTIFACTORY_TOKEN (the same secret populate-rpm-cache.yaml uses)}"
 
     # The lock names commits, not filenames: [overrides.<arch>] wildcards the
     # build number, so resolving needs the same Artifactory query CI uses.
@@ -249,7 +250,7 @@ if [[ $REBUILD -eq 1 ]]; then
         source "${PREFIX}/env.sh"
         export SEN_COMMON_HEADERS="${SENTIENT_BASE_INSTALL_DIR}/runtime/include"
         uv cache clean torch-spyre
-        uv sync --group dev --reinstall-package torch-spyre
+        uv sync --frozen --group dev --reinstall-package torch-spyre
     )
 fi
 
@@ -273,6 +274,6 @@ with an undefined flex::/senlib:: symbol. Re-run with --rebuild, or:
   source ${PREFIX}/env.sh
   export SEN_COMMON_HEADERS="\${SENTIENT_BASE_INSTALL_DIR}/runtime/include"
   uv cache clean torch-spyre
-  uv sync --group dev --reinstall-package torch-spyre
+  uv sync --frozen --group dev --reinstall-package torch-spyre
 EOF
 fi

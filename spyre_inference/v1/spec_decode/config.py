@@ -12,28 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import functools
-
 import torch
 
 MAX_DFLASH_BATCH_SIZE = 4
-_SPYRE_V1_FEATURES = {"xpress speculative decoding", "mixed sliding/full dflash drafts"}
-
-
-def allow_xpress_on_v1() -> None:
-    """Allow XPress and mixed draft attention through Spyre's V1 proposer."""
-    from vllm.config.vllm import VllmConfig
-
-    original = VllmConfig._get_v1_model_runner_unsupported_features
-    if getattr(original, "_spyre_patched", False):
-        return
-
-    @functools.wraps(original)
-    def without_spyre_features(self) -> list[str]:
-        return [f for f in original(self) if f not in _SPYRE_V1_FEATURES]
-
-    without_spyre_features._spyre_patched = True
-    VllmConfig._get_v1_model_runner_unsupported_features = without_spyre_features  # ty: ignore[invalid-assignment]
+# method="dflash" runs the speculator the draft declares (DFlash2 and LiLiCorr subclass
+# DFlash's config), so this list, not the method check, is what refuses them.
+SUPPORTED_DRAFTS = frozenset({"DFlashDraftModel", "Qwen3XPressModel", "DFlashQwen3XPressModel"})
 
 
 def normalize_speculative_config(engine_args) -> None:
@@ -48,29 +32,24 @@ def normalize_speculative_config(engine_args) -> None:
             method = "dflash"
     if method != "dflash":
         return
-    # Set before VllmConfig picks async scheduling, which this flag disables on V1.
-    engine_args.speculative_config = spec | {
-        "method": "dflash",
-        "disable_padded_drafter_batch": True,
-    }
+    engine_args.speculative_config = spec | {"method": "dflash"}
     if engine_args.enable_prefix_caching is None:
         engine_args.enable_prefix_caching = False
 
 
 def validate_dflash_config(config) -> None:
     spec = config.speculative_config
-    if spec is None or not spec.use_dflash():
+    if spec is None or spec.method != "dflash":
         return
     draft = spec.draft_model_config.hf_config
     architecture = spec.draft_model_config.architecture
-    supported_drafts = {"DFlashDraftModel", "Qwen3XPressModel", "DFlashQwen3XPressModel"}
-    if architecture not in supported_drafts:
+    if architecture not in SUPPORTED_DRAFTS:
         raise ValueError(
             f"Unsupported Spyre DFlash/XPress draft architecture: {architecture}. "
-            f"Supported architectures: {', '.join(sorted(supported_drafts))}"
+            f"Supported architectures: {', '.join(sorted(SUPPORTED_DRAFTS))}"
         )
     target = config.model_config.hf_text_config
-    if spec.max_model_len is None and spec.draft_shares_target_positions():
+    if spec.max_model_len is None and spec.speculator_config.max_model_len is None:
         # The platform's default length cap must not stop drafts inside the target context.
         spec.draft_model_config.max_model_len = config.model_config.max_model_len
     parallel = config.parallel_config
@@ -163,4 +142,3 @@ def validate_dflash_config(config) -> None:
         "sample_from_anchor", False
     ):
         raise ValueError("Spyre XPress requires a fixed anchor in slot zero")
-    spec.disable_padded_drafter_batch = True

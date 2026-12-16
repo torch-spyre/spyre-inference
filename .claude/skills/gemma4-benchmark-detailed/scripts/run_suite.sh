@@ -10,7 +10,7 @@
 #   --itl-tps LIST   TP sizes of the ITL workload (default "1"; "" skips the workload)
 #   --out DIR        suite dir (default $HOME/gemma4-benchmark/suite_<timestamp>)
 #   Every other option (--env-script, --python, --hf-python, --arms, --main-ref, --repeat,
-#   --check, --accept-warnings, --allow-profiler, --recompiles, --model) goes to each run.
+#   --check, --accept-warnings, --recompiles, --model) goes to each run.
 # Exit: 0 ok; 1/2/3 as run_1102.sh (nothing started, or the suite stopped there); 4 some arm
 #       failed.
 set -uo pipefail
@@ -34,7 +34,7 @@ while [[ $# -gt 0 ]]; do
     --out) OUT=$2; shift 2 ;;
     --itl|--tp) die "$1 is set per workload: use --ttft-tps and --itl-tps" ;;
     --check) CHECK_ONLY=1; shift ;;
-    --accept-warnings|--allow-profiler|--recompiles) PASS+=("$1"); shift ;;
+    --accept-warnings|--recompiles) PASS+=("$1"); shift ;;
     -h|--help) sed -n '2,15p' "$0"; exit 0 ;;
     *) [[ $# -ge 2 ]] || die "$1 needs a value"
        PASS+=("$1" "$2"); shift 2 ;;

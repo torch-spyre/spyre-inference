@@ -81,6 +81,9 @@ runtime path (matmul, FP8 `_scaled_mm`, norms, rotary, conv, the MoE regions, co
 graphs, pooling, host-to-device upload). Host-only tests stay out: they run in every other
 tier. On a parametrized function, `@pytest.mark.unit_smoke(rows=["<id>", ...])` tags only the
 named rows; a run selecting `unit_smoke` fails collection if a name matches no row.
+`SMOKE_UNIT_EXPR` excludes the markers of rows that need other hardware or run in jobs of
+their own (`distributed`, `upstream`, `probe`, ...), but not `attention`: a tagged row always
+runs, and overlap with `attention_smoke` is for review to catch.
 
 The admission criteria above apply, scaled down: a distinct path, the cheapest row that reaches
 it, and stable. Keep the set within about 15 minutes cold over the unit-level shards. When a

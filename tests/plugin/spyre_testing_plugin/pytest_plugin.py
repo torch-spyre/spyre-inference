@@ -574,6 +574,9 @@ def pytest_configure(config):
 
     load_general_plugins()
 
+    # spyre.batched_matmul has no CPU kernel, and CPU tests run the attention kernels.
+    torch.library.register_kernel("spyre::batched_matmul", "cpu", torch.matmul)
+
     _clamp_torch_threads()
 
     # Register sharding for its own trylast pytest_collection_modifyitems, which must

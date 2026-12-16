@@ -129,6 +129,8 @@ UNSUPPORTED_KERNELS: dict[str, str] = {
     # A sharded draft logits cache (row_mapping set) only exists with batch sharding.
     "gpu.spec_decode.draft_logits._assign_rows_kernel": "batch-sharded sampling",
     "gpu.spec_decode.draft_logits._stale_drafts_kernel": "batch-sharded sampling",
+    # Launched only on CUDA; update_requests refuses CoW block copies anyway.
+    "utils._copy_runs_kernel": "prefix-cache copy-on-write block copies (#1240)",
     "gpu.sample.watermark._repeated_context_mask_kernel": (
         "watermarking on a device tensor (upstream runs host tensors in torch)"
     ),
@@ -146,6 +148,14 @@ UNSUPPORTED_KERNELS: dict[str, str] = {
     "gpu.spec_decode.acceptance_estimator._predict_kernel": "adaptive draft verification",
     "gpu.spec_decode.adaptive_verification._assign_draft_token_budget_kernel": (
         "adaptive draft verification"
+    ),
+    # Spyre's DFlash path does not launch upstream's grouped-convolution cache or
+    # selector walk (kept in scan only because the DSpine speculator imports it).
+    "gpu.spec_decode.dflash2.speculator._cache_draft_logits_kernel": (
+        "upstream's DFlash2/DSpine speculator"
+    ),
+    "gpu.spec_decode.dflash2.speculator._selector_walk_kernel": (
+        "upstream's DFlash2/DSpine speculator"
     ),
     # XPress's Triton Jacobi loop: the Spyre XPress model refines with its own head.
     "gpu.spec_decode.xpress.kernels._xpress_latent_kernel": "upstream's XPress Jacobi loop",

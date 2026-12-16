@@ -140,6 +140,16 @@ def _warm_pooling(runner: "SpyreModelRunnerV2", hidden_states: torch.Tensor) -> 
         warm_pooler_row_widths(pooler, packed, rectangles, runner.max_num_reqs)
 
 
+@contextmanager
+def _max_model_len_at_least(runner: "SpyreModelRunnerV2", num_tokens: int):
+    previous = runner.max_model_len
+    runner.max_model_len = max(previous, num_tokens)
+    try:
+        yield
+    finally:
+        runner.max_model_len = previous
+
+
 def _warm_encoder_inline_paths(runner: "SpyreModelRunnerV2", bodies: set[int]) -> None:
     """One block graph per rectangle of a warmed body, plus the opaque-attention one.
 
@@ -151,9 +161,12 @@ def _warm_encoder_inline_paths(runner: "SpyreModelRunnerV2", bodies: set[int]) -
         return
     tables = encoder_shape_tables(runner.vllm_config)
     for extent, width in sorted(tables.rectangles, reverse=True):
-        if extent * width in bodies:
-            with forced_plan(rect=(extent, width)):
-                _dummy_run(runner, extent * width, skip_attn=False)
+        body = extent * width
+        if body in bodies:
+            # A serving step pads up to the body, past num_reqs * max_model_len, which
+            # _dummy_run clamps to (CLIP text: 77 tokens, a 128x1 rectangle).
+            with forced_plan(rect=(extent, width)), _max_model_len_at_least(runner, body):
+                _dummy_run(runner, body, skip_attn=False)
     for body, groups in tables.tier_groups:
         if groups and body in bodies:
             with forced_plan(ragged=True):

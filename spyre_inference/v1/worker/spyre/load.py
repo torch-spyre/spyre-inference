@@ -103,7 +103,9 @@ class _SpyreModelLoaderWrapper:
         install_pad_loaders(self._loader, model_config)
         with prepare_moe_layers_on_threads():
             model = self._loader.load_model(vllm_config=vllm_config, model_config=model_config)
-        check_spyre_model(model, get_model_architecture(model_config)[1])
+        architecture = get_model_architecture(model_config)[1]
+        if architecture not in model_config.model_class_overrides:
+            check_spyre_model(model, architecture)
         fix_padded_model(model, model_config)
         # Before any trace: resolved lazily inside the block graph, the scales become a
         # guard on their unset value and the first real prefill recompiles the block.

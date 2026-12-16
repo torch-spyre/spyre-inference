@@ -354,6 +354,86 @@ def test_fix_generic_config_leaves_an_hf_format_repo_alone(tmp_path):
     assert vllm_config.load_config.load_format == "auto"
 
 
+def _patch_rope_on(model, monkeypatch):
+    from types import SimpleNamespace
+
+    from spyre_inference.transformers_backend import _SpyreTransformersMixin
+
+    modeling = __import__(type(model).__module__, fromlist=["apply_rotary_pos_emb"])
+    monkeypatch.setattr(modeling, "apply_rotary_pos_emb", modeling.apply_rotary_pos_emb)
+    owner = SimpleNamespace(model=model, _max_position=32)
+    _SpyreTransformersMixin._patch_rope(owner)  # ty: ignore[invalid-argument-type]
+    return modeling
+
+
+def test_patch_rope_finds_qwen2_rotary_embedding(monkeypatch):
+    """Qwen2 takes the Transformers backend by default since vLLM 0.35."""
+    from transformers import Qwen2Config
+    from transformers.models.qwen2.modeling_qwen2 import Qwen2Model
+
+    from spyre_inference.transformers_backend import _SpyreRotaryEmbedding
+
+    cfg = Qwen2Config(
+        vocab_size=64,
+        hidden_size=128,
+        intermediate_size=256,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+    )
+    model = Qwen2Model(cfg)
+    modeling = _patch_rope_on(model, monkeypatch)
+
+    assert isinstance(model.rotary_emb, _SpyreRotaryEmbedding)
+    assert getattr(modeling.apply_rotary_pos_emb, "_spyre_patched", False)
+
+
+def test_patch_rope_refuses_partial_rotary(monkeypatch):
+    from transformers import Phi3Config
+    from transformers.models.phi3.modeling_phi3 import Phi3Model
+
+    cfg = Phi3Config(
+        vocab_size=64,
+        hidden_size=128,
+        intermediate_size=256,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        partial_rotary_factor=0.75,
+        pad_token_id=0,
+    )
+    with pytest.raises(ValueError, match="partial_rotary_factor"):
+        _patch_rope_on(Phi3Model(cfg), monkeypatch)
+
+
+def test_default_transformers_archs_map_to_the_spyre_classes():
+    from vllm.model_executor.models.registry import _VLLM_MODELS
+
+    from spyre_inference.models import spyre_models
+
+    expected = {
+        "TransformersForCausalLM": (
+            "spyre_inference.transformers_backend:SpyreTransformersForCausalLM"
+        ),
+        "TransformersEmbeddingModel": (
+            "spyre_inference.transformers_encoder:SpyreTransformersEmbeddingModel"
+        ),
+        "TransformersForSequenceClassification": (
+            "spyre_inference.transformers_encoder:SpyreTransformersForSequenceClassification"
+        ),
+    }
+    models = spyre_models()
+    for arch, (module, cls_name) in _VLLM_MODELS.items():
+        if module != "transformers":
+            continue
+        if cls_name in expected:
+            assert models[arch] == expected[cls_name], arch
+        else:
+            # The MoE, MTP and multimodal classes are unsupported.
+            assert arch not in models
+    assert "Qwen2MoeForCausalLM" not in models
+
+
 def test_patch_encoder_gather_wraps_module_forward():
     pytest.importorskip("transformers")
     import torch.nn as nn
@@ -531,6 +611,7 @@ def _positions_reaching_hf(cls, model_type, pad_token_id, positions, architectur
         self.model = hf_model
         self.attention_instances = {}
         self._output_aux_hidden_states_kwargs = {}
+        self._aux_hidden_states = []
 
     def pooling_init(self, *, vllm_config, prefix=""):
         super(VllmModelForPooling, self).__init__(vllm_config=vllm_config, prefix=prefix)

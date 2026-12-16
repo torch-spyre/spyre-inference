@@ -205,13 +205,16 @@ def _set_attn(monkeypatch, groups, causal):
         get_draft_kv_cache_layer_names=lambda: ["d.0", "d.1", "d.2", "d.3"],
         get_draft_attn_causal=lambda: causal,
     )
-    s.set_attn(None, None, SimpleNamespace(block_sizes=[128]), None, None)
+    s.set_attn(None, "kv-config", None, None, None, [128])
     return calls
 
 
 def test_set_attn_splits_the_draft_groups_after_upstream_builds_them(monkeypatch):
     calls = _set_attn(monkeypatch, [[_attn_group("d.0", "d.1", "d.2", "d.3")]], [False] * 4)
-    assert calls == ["upstream", ("split", ("draft-config", torch.device("cpu"), [128]))]
+    assert calls == [
+        "upstream",
+        ("split", ("kv-config", "draft-config", torch.device("cpu"), [128])),
+    ]
 
 
 def test_each_draft_group_gets_its_own_layers_causality(monkeypatch):

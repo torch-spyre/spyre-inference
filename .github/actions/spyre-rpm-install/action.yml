@@ -27,7 +27,7 @@ runs:
       if: steps.rpm-cache.outputs.cache-hit != 'true' && steps.rpm-cache-retry.outputs.cache-hit != 'true'
       shell: bash
       run: |
-        echo "::error::RPM cache miss for spyre-rpms-x86_64-${{ hashFiles('spyre-rpms.lock') }}. Trigger the populate-rpm-cache workflow to populate it."
+        echo "::error::RPM cache miss for spyre-rpms-x86_64-${{ hashFiles('spyre-rpms.lock') }} after two restore attempts. If the log shows 'Failed to restore' warnings, the entry exists but the restore aborted on the runner; otherwise trigger the populate-rpm-cache workflow to populate it."
         exit 1
 
     - name: Extract RPMs

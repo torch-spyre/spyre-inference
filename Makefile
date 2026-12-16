@@ -228,7 +228,7 @@ test-smoke-unit-shard-%:
 test-e2e-smoke: ## Run the whole e2e_smoke subset in one process (TP=2 cases skip on a 1-card host).
 	$(MAKE) run-one MARK_OVERRIDE='e2e_smoke and not distributed_tp4' JUNIT_XML=$(JUNIT_XML)
 
-E2E_SMOKE_SHARDS ?= 3
+E2E_SMOKE_SHARDS ?= 4
 E2E_SMOKE_SHARD_ID ?= 0
 test-e2e-smoke-shard: ## Run one 1-card e2e_smoke shard (E2E_SMOKE_SHARDS=N E2E_SMOKE_SHARD_ID=i).
 	$(MAKE) run-one MARK_OVERRIDE='e2e_smoke and not (distributed or distributed_tp4)' \

@@ -91,6 +91,7 @@ jobs:
         uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
         with:
           repository: torch-spyre/torch-spyre
+          ref: b7f5b4596e5fad7063a3c21f14b8964a0055aac2 # main pinned 2026-12-15
           sparse-checkout: |
             .github/actions
           sparse-checkout-cone-mode: false
@@ -126,7 +127,7 @@ jobs:
 
       - name: Ingest hardware-failure diagnostics into ClickHouse
         id: ingest
-        uses: torch-spyre/torch-spyre/.github/actions/ingest-hw-diagnostics-to-clickhouse@e4ff7fe8e86232291d5d57e3099f5dc4b49c0726 # main pinned 2026-11-22
+        uses: torch-spyre/torch-spyre/.github/actions/ingest-hw-diagnostics-to-clickhouse@b7f5b4596e5fad7063a3c21f14b8964a0055aac2 # main pinned 2026-12-15
         with:
           gha-run-id: ${{ env.TRIGGERING_RUN_ID }}
           workflow-name: ${{ env.TRIGGERING_WORKFLOW }}

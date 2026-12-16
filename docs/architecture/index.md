@@ -46,6 +46,8 @@ are built by the plugin itself, as `spyre_inference._C` (see
 
 ## Custom Op Replacement
 
+Why: [ADR 0003](adr/0003-smallest-plug-points.md).
+
 Most layers that require Spyre-specific handling are replaced via vLLM's
 `@ClassName.register_oot()` decorator (a few, like `SiluAndMul`, need no replacement and
 run upstream in the compiled graph). Most replacements are pure class swaps that run
@@ -106,6 +108,8 @@ compiled kernels, and materializes fused K/V views before cache writes (see
 [Attention Backend](#attention-backend)).
 
 ## Model adaptations
+
+Why: [ADR 0003](adr/0003-smallest-plug-points.md).
 
 Some models need more than a swapped-out layer: a different transport for an input, a buffer
 that has to follow `.to("spyre")`, an expert dispatch Spyre can lower. Those live in
@@ -261,6 +265,8 @@ persistent form. Down's output slices are concatenated, not summed.
 
 ## Compilation Granularity
 
+Why: [ADR 0006](adr/0006-compiled-by-default-one-graph-per-block.md).
+
 Under `CompilationMode.STOCK_TORCH_COMPILE`, `compile_for_spyre` compiles each entry of
 the model's block `ModuleList` in place via `block.compile(backend="inductor",
 fullgraph=True, dynamic=False)`. In place matters: rebinding the list entry to the
@@ -411,6 +417,8 @@ Constraints the layout follows:
 - Tensor parallelism only; `mm_encoder_tp_mode="data"` is rejected.
 
 ## Attention Backend
+
+Why: [ADR 0009](adr/0009-one-pytorch-native-paged-attention-backend.md).
 
 `SpyreAttentionBackend` is the decoder attention backend. It implements paged attention
 using pure PyTorch operations (no custom CUDA kernels). The KV cache holds two dense
@@ -654,6 +662,8 @@ the `finfo.min / 2` mask fill and the single attendable key a batch-pad lane get
 
 ## Encoder / embedding models: compile shape axes
 
+Why: [ADR 0004](adr/0004-every-compiled-shape-known-at-startup.md).
+
 The body always runs at `R` rows. Attention adds one rectangle per declared length on the
 rectangular path and one `(width, extent)` pair per group on the ragged one (a *group* being
 the requests that share one padded extent, attended together in one call). With
@@ -680,6 +690,8 @@ attention kernels.
 </figure>
 
 ## Device Placement Strategy
+
+Why: [ADR 0007](adr/0007-runner-on-host-model-on-spyre.md).
 
 `SpyreModelRunnerV2` (`v1/worker/spyre/model_runner.py`) subclasses Model Runner V2's
 `GPUModelRunner` (`vllm/v1/worker/gpu/model_runner.py`) on `device=cpu`: every MRV2 buffer,
@@ -730,6 +742,8 @@ on Spyre. KV-cache writes and any separate write-back copy stay on-device. RoPE'
 rotation-cache gather and the embedding gather also run on-device.
 
 ## Host-side sampling
+
+Why: [ADR 0008](adr/0008-host-side-sampling-in-native-kernels.md).
 
 `SpyreLogitsProcessor` hands the sampler CPU logits, so every sampling step runs on the
 host, serially between device forwards, through MRV2's own sampler. Its Triton kernels
@@ -790,6 +804,8 @@ launches one Spyre program per op. Because the fusers key on class names, the OO
 (`SpyreTPAwareRMSNorm`, `SpyreTPAwareGemmaRMSNorm`) too.
 
 ## Distributed (TP)
+
+Why: [ADR 0010](adr/0010-tensor-parallelism-only-lowered-collectives.md).
 
 `TorchSpyrePlatform.get_device_communicator_cls` returns `SpyreCommunicator`, a
 `DeviceCommunicatorBase` override in

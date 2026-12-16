@@ -38,10 +38,7 @@ from transformers import AutoConfig
 from transformers.configuration_utils import PretrainedConfig
 from transformers.modeling_utils import PreTrainedModel
 from vllm.logger import init_logger
-from vllm.model_executor.models.transformers import (
-    TransformersEmbeddingModel,
-    TransformersForCausalLM,
-)
+from vllm.model_executor.models.transformers import TransformersForCausalLM
 
 from spyre_inference.custom_ops.head_pad import original_head_dim
 
@@ -320,11 +317,6 @@ class SpyreTransformersForCausalLM(_SpyreTransformersMixin, TransformersForCausa
     pass
 
 
-class SpyreTransformersEmbeddingModel(_SpyreTransformersMixin, TransformersEmbeddingModel):
-    pass
-
-
 # using_transformers_backend() compares _ModelInfo.architecture, which is model_cls.__name__,
 # against upstream's class name, so the subclasses have to keep answering to it.
 SpyreTransformersForCausalLM.__name__ = "TransformersForCausalLM"
-SpyreTransformersEmbeddingModel.__name__ = "TransformersEmbeddingModel"

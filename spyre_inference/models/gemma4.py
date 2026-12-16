@@ -34,6 +34,7 @@ from vllm.model_executor.models.gemma4 import (
 )
 
 from spyre_inference.custom_ops.lazy_compile import CompileOutermost, maybe_compile
+from spyre_inference.custom_ops.rms_norm import rms_norms_in_activation_dtype
 from spyre_inference.models._prelaunch import disable_modalities
 from spyre_inference.models._retype import retype
 from spyre_inference.moe import SpyreMoERecipe, configure_spyre_moe_layer
@@ -91,9 +92,8 @@ def repair_head_dim_access(config: Any) -> None:
                 setattr(text_config, global_attr, values.pop())
 
 
-# The supported way to run a checkpoint that carries a vision tower as text-only: it skips
-# the tower's weights and warmup entirely. Applied by default to a checkpoint with no
-# tower; pass it as `hf_overrides` to opt a vision checkpoint in.
+# Loads the decoder alone, without the multimodal wrapper. Applied by default to a
+# checkpoint with no tower; the e2e tests pin it for vision checkpoints too.
 GEMMA4_TEXT_BACKBONE_OVERRIDE = {"architectures": ["Gemma4ForCausalLM"]}
 
 
@@ -283,7 +283,9 @@ class SpyreGemma4ForCausalLM(Gemma4ForCausalLM):
     """Gemma-4 on Spyre with Spyre MoE expert dispatch."""
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
-        super().__init__(vllm_config=vllm_config, prefix=prefix)
+        # Measured as close to an fp32 reference with 2-byte norms, which shorten start-up.
+        with rms_norms_in_activation_dtype():
+            super().__init__(vllm_config=vllm_config, prefix=prefix)
         decoder = self.model.self_decoder
         if decoder.embed_tokens_per_layer is not None:
             retype(decoder, SpyreGemma4SelfDecoderLayers).arm_outer_compile()

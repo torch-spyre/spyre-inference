@@ -15,8 +15,9 @@
 """Model-specific Spyre adaptations, per architecture.
 
 Every architecture ``spyre_models()`` names is replaced by a subclass that lives
-in the matching module here (the Transformers backend's lives in
-``spyre_inference.transformers_backend``); ``_``-prefixed modules hold machinery shared
+in the matching module here (the Transformers backend's live in
+``spyre_inference.transformers_backend`` and ``spyre_inference.transformers_encoder``);
+``_``-prefixed modules hold machinery shared
 between them. Registration is lazy: nothing is imported until vLLM resolves the
 architecture, so an architecture this deployment never serves costs nothing.
 """
@@ -66,11 +67,20 @@ _ADAPTED_ARCHS: dict[str, str] = {
     ),
 }
 
-# Every arch vLLM resolves to these (Llama, Qwen2, ... by default) gets the Spyre RoPE.
-# The MoE variants are unsupported.
+# Every arch vLLM resolves to these classes (Llama, Qwen2, ... by default) gets the
+# Spyre adaptation for its class. Keyed by class name, because many architectures share
+# the backend's classes; the MoE variants are unsupported. The decoder gets the RoPE
+# replacement, the pooling/classifier classes the encoder embedding/position patch.
 _TRANSFORMERS_BACKEND = {
-    cls: f"spyre_inference.transformers_backend:Spyre{cls}"
-    for cls in ("TransformersForCausalLM", "TransformersEmbeddingModel")
+    "TransformersForCausalLM": (
+        "spyre_inference.transformers_backend:SpyreTransformersForCausalLM"
+    ),
+    "TransformersEmbeddingModel": (
+        "spyre_inference.transformers_encoder:SpyreTransformersEmbeddingModel"
+    ),
+    "TransformersForSequenceClassification": (
+        "spyre_inference.transformers_encoder:SpyreTransformersForSequenceClassification"
+    ),
 }
 
 

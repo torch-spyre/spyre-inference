@@ -192,7 +192,6 @@ _UPSTREAM_ATTRIBUTES = (
 )
 
 
-@pytest.mark.subprocess_isolated
 @pytest.mark.skipif(
     not hasattr(triton_gate, "check"),
     reason="a V2 VllmConfig needs Triton until the Triton gate lets it past (#1354)",
@@ -249,7 +248,6 @@ def test_initialize_kv_cache_sets_every_upstream_attribute() -> None:
     assert result.stdout.split("\n")[-2] == "[]", result.stdout
 
 
-@pytest.mark.spyre_device
 def test_pages_allocate_on_spyre(monkeypatch) -> None:
     if not spyre_available():
         pytest.skip("Spyre device not available")

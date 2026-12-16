@@ -412,7 +412,9 @@ def test_default_transformers_archs_map_to_the_spyre_classes():
     from spyre_inference.models import spyre_models
 
     expected = {
-        "TransformersForCausalLM": "spyre_inference.transformers_backend:SpyreTransformersForCausalLM",
+        "TransformersForCausalLM": (
+            "spyre_inference.transformers_backend:SpyreTransformersForCausalLM"
+        ),
         "TransformersEmbeddingModel": (
             "spyre_inference.transformers_encoder:SpyreTransformersEmbeddingModel"
         ),

@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Shared helpers for distributed e2e tests."""
+"""Shared helpers for e2e tests."""
 
 from __future__ import annotations
 
@@ -60,3 +60,59 @@ def generate(
     # Outside the finally, where a generate failure would mask this check's own.
     assert freed, "Spyre devices were not released after LLM shutdown"
     return result
+
+
+def check_sliced_image_behind_decode(
+    llm, text_conversation: list, image_conversation: list, max_tokens: int
+) -> None:
+    """Send a text request and an image request together, and check the image was encoded
+    over several steps to what one encoder call gives.
+
+    Needs ``max_num_seqs=2``, ``SPYRE_MAX_NUM_PARTIAL_PREFILLS=1`` and
+    ``VLLM_ALLOW_INSECURE_SERIALIZATION=1``, which ``collective_rpc`` needs for the probes.
+    """
+    from vllm import SamplingParams
+
+    def record_slices(worker):
+        manager = worker.model_runner.model_state.encoder_runner.cudagraph_manager
+        manager.advances, manager.finished = 0, []
+        run_slices, finish_item = manager.run_slices, manager.finish_item
+
+        def recording_run(slices, device):
+            manager.advances += sum(n is not None for n in slices.run.values())
+            return run_slices(slices, device)
+
+        def recording_finish(state, mm_kwargs):
+            import torch
+
+            output = finish_item(state, mm_kwargs)
+            (one_shot,) = manager.execute(mm_kwargs)
+            # Compared here: tensors come back from collective_rpc as strings.
+            try:
+                torch.testing.assert_close(output.cpu(), one_shot.cpu())
+                manager.finished.append(None)
+            except AssertionError as mismatch:
+                manager.finished.append(str(mismatch))
+            return output
+
+        manager.run_slices, manager.finish_item = recording_run, recording_finish
+
+    def recorded_slices(worker):
+        manager = worker.model_runner.model_state.encoder_runner.cudagraph_manager
+        return manager.advances, manager.finished
+
+    llm.collective_rpc(record_slices)
+    outputs = llm.chat(
+        [text_conversation, image_conversation],
+        [
+            # Long enough to keep decoding until the image's pass finishes.
+            SamplingParams(max_tokens=64, temperature=0.0),
+            SamplingParams(max_tokens=max_tokens, temperature=0.0),
+        ],
+    )
+
+    assert all(o.outputs[0].text.strip() for o in outputs), "empty generation"
+    ((advances, finished),) = llm.collective_rpc(recorded_slices)
+    assert advances > 0, "the image was encoded in one step, not sliced"
+    (mismatch,) = finished
+    assert mismatch is None, mismatch

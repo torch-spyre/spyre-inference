@@ -53,6 +53,7 @@ def test_layout_and_dynamic_uploads_do_not_wait(extra, monkeypatch):
     ],
     ids=lambda v: str(v).removeprefix("torch."),
 )
+@pytest.mark.unit_smoke(rows=["dynamic-int32"])
 def test_upload_ignores_source_rewrite_after_enqueue(entry, dtype):
     """A caller rewriting its buffer while the upload is queued must not reach the card."""
     if not spyre_available():

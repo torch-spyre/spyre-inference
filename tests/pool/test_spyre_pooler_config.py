@@ -249,6 +249,7 @@ def test_spyre_classifier_linear_matches_nn_linear_on_cpu():
     torch.testing.assert_close(wrapped_ner(x_ner), ner_ref, atol=1e-5, rtol=1e-5)
 
 
+@pytest.mark.unit_smoke
 def test_spyre_classifier_linear_cls_warmup_shape_compiles_on_spyre():
     """B=1, H=1024 + bias stays on Spyre through dense and out_proj."""
     if not spyre_available():

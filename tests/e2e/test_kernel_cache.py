@@ -147,7 +147,7 @@ _TP2 = [
     "tp",
     [
         pytest.param(1, id="tp1-shared", marks=pytest.mark.e2e_smoke),
-        pytest.param(2, id="tp2-shared", marks=[*_TP2, pytest.mark.e2e_smoke]),
+        pytest.param(2, id="tp2-shared", marks=_TP2),
     ],
 )
 def test_kernel_cache(tmp_path: Path, tp: int) -> None:

@@ -114,6 +114,7 @@ def vision_slicing(vllm_config: VllmConfig) -> VisionSlicing | None:
     if blocks <= 0:
         return None
     mm_config = model_config.multimodal_config
+    # Not an error even with an explicit K: a text-only run of a vision model has nothing to slice.
     if mm_config is not None and not any(
         mm_config.get_limit_per_prompt(m) for m in model_cls.vision_modalities
     ):

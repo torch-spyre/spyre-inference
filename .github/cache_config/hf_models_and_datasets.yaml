@@ -38,8 +38,10 @@ public_models:
   - repo: ibm-granite/granite-embedding-278m-multilingual
     revision: a9cb5338491faf32b73dd17b714a31821c021bbf
   # Upstream test_pooling's classifier and the Transformers-backend NER compile test;
-  # unpinned because both load the default revision.
-  - vllm-project/xlm-roberta-base-language-detection
+  # unpinned because both load the default revision. Listed under vllm/ (the hub
+  # renamed the vllm-project org; the old id 307-redirects, which the offline
+  # cache lookup keyed on the requested repo id never sees).
+  - vllm/xlm-roberta-base-language-detection
   - dslim/bert-base-NER
   - repo: intfloat/multilingual-e5-large
     revision: 3d7cfbdacd47fdda877c5cd8a79fbcc4f2a574f3
@@ -82,3 +84,9 @@ public_models:
   - repo: joerunde/gemma-4-moe-nano
     revision: 0838545005645c02abbc8b7184add582760d8501
   - qwrt/Swedish0.1M
+  # Upstream Transformers test_backend / test_common allow-lists and the TP probe
+  # suite (tests/probes/); both load the default revision, so keep them unpinned.
+  # Qwen/Qwen3-0.6B is also the ModelConfig used across the attention, MRV2 and
+  # runtime test suites.
+  - facebook/opt-125m
+  - Qwen/Qwen3-0.6B

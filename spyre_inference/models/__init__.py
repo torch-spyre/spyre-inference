@@ -15,8 +15,9 @@
 """Model-specific Spyre adaptations, per architecture.
 
 Every architecture ``spyre_models()`` names is replaced by a subclass that lives
-in the matching module here (the Transformers backend's lives in
-``spyre_inference.transformers_backend``); ``_``-prefixed modules hold machinery shared
+in the matching module here (the Transformers backend's live in
+``spyre_inference.transformers_backend`` and ``spyre_inference.transformers_encoder``);
+``_``-prefixed modules hold machinery shared
 between them. Registration is lazy: nothing is imported until vLLM resolves the
 architecture, so an architecture this deployment never serves costs nothing.
 """
@@ -55,11 +56,11 @@ _ADAPTED_ARCHS: dict[str, str] = {
         "spyre_inference.models.granite4_vision:SpyreGranite4VisionForConditionalGeneration"
     ),
     "Ministral3ForCausalLM": "spyre_inference.models.mistral:SpyreMistralForCausalLM",
-    "MistralForCausalLM": "spyre_inference.models.mistral:SpyreMistralForCausalLM",
     "MuseGlimmerForCausalLM": "spyre_inference.models.muse_glimmer:SpyreMuseGlimmerForCausalLM",
     "MuseGlimmerForConditionalGeneration": (
         "spyre_inference.models.muse_glimmer:SpyreMuseGlimmerForCausalLM"
     ),
+    "MistralForCausalLM": "spyre_inference.models.mistral:SpyreMistralForCausalLM",
     # Mistral-format Pixtral checkpoints, e.g. Ministral-3 with config_format="mistral".
     "PixtralForConditionalGeneration": (
         "spyre_inference.models.pixtral:SpyrePixtralForConditionalGeneration"
@@ -67,6 +68,12 @@ _ADAPTED_ARCHS: dict[str, str] = {
     # So that ``model_impl="transformers"`` picks up the Spyre RoPE adaptation.
     "TransformersForCausalLM": (
         "spyre_inference.transformers_backend:SpyreTransformersForCausalLM"
+    ),
+    "TransformersEmbeddingModel": (
+        "spyre_inference.transformers_encoder:SpyreTransformersEmbeddingModel"
+    ),
+    "TransformersForSequenceClassification": (
+        "spyre_inference.transformers_encoder:SpyreTransformersForSequenceClassification"
     ),
 }
 
@@ -167,6 +174,9 @@ def apply_prelaunch_overrides(engine_args: EngineArgs) -> None:
 
     register_models()
     hf_config = load_hf_config(engine_args)
+    if hf_config is not None:
+        # The Spyre vision towers embed patches themselves, so the processor must normalize.
+        engine_args.mm_device_do_normalize = False
     gemma4.force_text_backbone(engine_args, hf_config)
     clip.force_disable_chunked_prefill(engine_args, hf_config)
     muse_glimmer.disable_vision(engine_args, hf_config)

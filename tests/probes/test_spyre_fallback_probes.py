@@ -23,7 +23,10 @@ All device tests run against the real Spyre device when available; otherwise
 they skip silently (the same pattern used by attention/test_spyre_attn.py).
 """
 
+import subprocess
+import sys
 import warnings
+from pathlib import Path
 
 import pytest
 import torch
@@ -965,6 +968,9 @@ def test_spyre_in_graph_slice_of_stacked_page_index(spyre_device):
     torch.testing.assert_close(fn(pages, table).cpu(), expected, atol=0, rtol=0)
 
 
+@pytest.mark.skip(
+    reason="faults the card after a large matmul earlier in the process (torch-spyre#6957)"
+)
 @pytest.mark.xfail(
     strict=True,
     reason=(
@@ -999,6 +1005,9 @@ def test_spyre_in_graph_slice_of_stacked_kv_row_index(spyre_device):
     torch.testing.assert_close(fn(pages, table).cpu(), expected, atol=0, rtol=0)
 
 
+@pytest.mark.skip(
+    reason="faults the card after a large matmul earlier in the process (torch-spyre#6957)"
+)
 @pytest.mark.xfail(
     strict=True,
     reason=(
@@ -1353,3 +1362,23 @@ def test_spyre_module_to_keeps_parameter_objects(spyre_device):
     new = torch.full((8,), 3.0, dtype=torch.float16)
     model.sinks.data.copy_(new.to(spyre_device))
     torch.testing.assert_close(held.cpu(), new)
+
+
+# ---------------------------------------------------------------------------
+# 15. SDSC reuse in a bundle that scatters
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason=(
+        "Reusing one SDSC in a bundle that scatters faults the card (torch-spyre#7169), "
+        "and the fp8 KV store does. On XPASS, drop _without_sdsc_reuse in spyre_attn.py."
+    ),
+)
+def test_spyre_fp8_store_with_sdsc_reuse_faults(spyre_device):
+    probe = Path(__file__).with_name("fp8_store_probe.py")
+    result = subprocess.run(
+        [sys.executable, str(probe)], capture_output=True, text=True, timeout=900
+    )
+    assert result.returncode == 0, result.stdout[-2000:] + result.stderr[-4000:]

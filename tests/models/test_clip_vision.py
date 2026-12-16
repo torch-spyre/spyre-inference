@@ -442,16 +442,15 @@ def test_compiled_pipeline_matches_upstream_at_every_budget_on_spyre(tp_group, p
     if not spyre_available():
         pytest.skip("Spyre device not available")
 
-    from vllm.v1.worker.encoder_cudagraph import EncoderCudaGraphManager
-
     from spyre_inference.custom_ops.utils import convert
+    from spyre_inference.v1.worker.spyre_encoder_graph import SpyreEncoderGraphManager
 
     config = _tower_config()
     images = _pixels(3)
     model = _spyre_model(config, pooling_type).to("spyre")
     model.max_items_per_step = 3
     tokens = sum(model.vision_item_tokens({"pixel_values": images}))
-    budgets = EncoderCudaGraphManager._generate_budgets(
+    budgets = SpyreEncoderGraphManager._generate_budgets(
         *model.get_encoder_cudagraph_budget_range(None)
     )
     budgets = [b for b in budgets if b >= tokens]
@@ -469,3 +468,30 @@ def test_compiled_pipeline_matches_upstream_at_every_budget_on_spyre(tp_group, p
         if budget == budgets[0]:
             assert _cosine(out, eager) > 0.9999
             torch.testing.assert_close(out.float(), eager.float(), atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.parametrize(("pooling_type", "num_images"), [("MEAN", 1), ("CLS", 1), ("CLS", 2)])
+def test_layer_zero_reads_the_layout_every_block_returns_on_spyre(
+    tp_group, pooling_type, num_images
+):
+    """Layer 0 reads vision_embed's output, the others a block's. In two layouts the block's
+    layout guard fails at layer 1, and every budget compiles the block twice."""
+    if not spyre_available():
+        pytest.skip("Spyre device not available")
+
+    from spyre_inference.v1.worker.spyre_encoder_graph import SpyreEncoderGraphManager
+
+    images = _pixels(num_images)
+    model = _spyre_model(_tower_config(num_layers=1), pooling_type).to("spyre")
+    model.max_items_per_step = num_images
+    tokens = sum(model.vision_item_tokens({"pixel_values": images}))
+    budgets = SpyreEncoderGraphManager._generate_budgets(
+        *model.get_encoder_cudagraph_budget_range(None)
+    )
+    budget = next(b for b in budgets if b >= tokens)
+    with torch.inference_mode():
+        model.compile_vision_graphs()
+        x, block_kwargs = model._spyre_vision_embed(_padded_device_inputs(model, images, budget))
+        out = model.vision_call_block(model.vision_blocks()[0], x, block_kwargs)
+
+    assert x.device_tensor_layout() == out.device_tensor_layout()

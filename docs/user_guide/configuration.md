@@ -36,19 +36,22 @@ Every Gemma-4 repository carries a `vision_config`, so `google/gemma-4-31B`,
 `Gemma4ForConditionalGeneration` and build a vision tower — weights to load and graphs to
 warm up that a text-only workload never runs.
 
-To use one of those repositories for text only, pin its decoder architecture:
+To use one of those repositories for text only, pass vLLM's `--language-model-only`
+(`language_model_only=True` offline). It sets every modality limit to 0, so the tower is
+neither built nor warmed up:
 
 ```python
 llm = LLM(
     model="google/gemma-4-26B-A4B",
-    hf_overrides={"architectures": ["Gemma4ForCausalLM"]},
+    language_model_only=True,
     tensor_parallel_size=2,
 )
 ```
 
-That is also the configuration the tensor-parallel and compile e2e tests run these
-checkpoints under. A repository with no vision tower gets the override by default, so
-this is only needed for the multimodal ones.
+The tensor-parallel and compile e2e tests instead pin the decoder architecture,
+`hf_overrides={"architectures": ["Gemma4ForCausalLM"]}`, which loads the decoder alone
+without the multimodal wrapper. A repository with no vision tower gets that override by
+default.
 
 ## Gemma-4: per-request image sizes
 
@@ -57,24 +60,67 @@ at: `max_soft_tokens` from `--mm-processor-kwargs`, default 280. A request can a
 larger size (560 or 1120) in its own `mm_processor_kwargs`: offline through `LLM.chat` or
 `LLM.generate`, and online only when the server runs with `--trust-request-mm-kwargs`.
 
+By default one budget is compiled, the largest image's (`[320]` at 280), and smaller images pad
+up to it. `encoder_cudagraph_token_budgets` replaces that list, so more budgets trade warmup time
+for less padding when serving. Square images come out at 256 tokens (about a quarter of photos);
+to give them their own budget, at one more encoder compile at warmup:
+
+```bash
+vllm serve google/gemma-4-26B-A4B-it \
+  -cc '{"encoder_cudagraph_token_budgets": [256, 280]}'
+```
+
 Each larger size needs its own budget, compiled at warmup, so they are opt-in through
 `encoder_cudagraph_token_budgets`. To serve requests up to 1120:
 
 ```bash
 vllm serve google/gemma-4-26B-A4B-it --tensor-parallel-size 4 \
   --trust-request-mm-kwargs \
-  -cc '{"encoder_cudagraph_token_budgets": [64, 128, 256, 280, 576, 1152]}'
+  -cc '{"encoder_cudagraph_token_budgets": [280, 576, 1152]}'
 ```
 
-The list replaces the default budgets, so keep the small ones in it: 64 to 280 cover the
-engine's own 280, 576 covers 560 and 1152 covers 1120. Each budget is rounded up to a whole
-patch group. An image larger than the largest entry, as listed, is rejected with a 400
-(`VLLMValidationError` offline) rather than compiled mid-request, and the encoder cache is
-raised to hold one at that size. An entry above `max_num_batched_tokens` (512 unless
-`--max-num-batched-tokens` sets it) needs chunked MM input, so `--disable-chunked-mm-input`
-with it fails at startup.
+The list replaces the default, one budget for the largest image (`[320]` at 280), so keep that
+in it: 280 covers the engine's own 280, 576 covers 560 and 1152 covers 1120. A request asking
+for a smaller size (70 or 140) pads up to 320, for most images about 5x (70) or 2.5x (140) the
+encoder work, unless 64 and 128 are listed too. Each budget is rounded up to a whole patch group.
+An image larger than the largest entry, as listed, is rejected with a 400 (`VLLMValidationError`
+offline) rather than compiled mid-request, and the encoder cache is raised to hold one at that
+size. An entry above `max_num_batched_tokens` (512 unless `--max-num-batched-tokens` sets it)
+needs chunked MM input, so `--disable-chunked-mm-input` with it fails at startup.
 Raising the engine-wide `--mm-processor-kwargs '{"max_soft_tokens": 560}'` instead makes
 every image that size.
+
+Spyre ignores `encoder_cudagraph_max_token_budget`: the default budgets run up to the largest
+image with no cap, because a batch past the largest budget would compile mid-request. To bound
+the budgets, list them in `encoder_cudagraph_token_budgets`.
+
+## Ministral-3: image budgets
+
+The vision tower compiles two budgets by default, `[2048, 3040]` at 1540 px, and each image
+pads up to the next one, so images under 2048 tokens pad up to 2048: a 256-token image then
+runs the whole tower at 8x its patches, and attention costs grow faster than that. To serve
+small images, list smaller budgets:
+
+```bash
+vllm serve mistralai/Ministral-3-14B-Instruct-2512 --tensor-parallel-size 4 \
+  -cc '{"encoder_cudagraph_token_budgets": [256, 512, 1024, 2048, 3040]}'
+```
+
+The list must reach the largest image (3040 at 1540 px), or startup fails rather than compile
+mid-request.
+
+## Default batch size
+
+An unset `--max-num-seqs` is vLLM's own default capped at 32, which gives 32 for every entry
+point (`LLM`, `vllm serve`, `LLMEngine.from_engine_args`). `--performance-mode throughput`
+does not double it. A pooling model instead defaults to the sequences at `--max-model-len`
+that its body holds, at least 4.
+
+The cap keeps decode on the shared-slot kernels described below, which run every batch of up
+to 32 sequences (64 for most layer groups) in one kernel. Larger batches run per-bucket
+kernels that are far slower per step: granite-4.2-8b at TP1 ran its decode steps about ten
+times slower above 64 running sequences than at 38. Pass a larger `--max-num-seqs` only after
+measuring it on your model.
 
 ## Decoder compile buckets
 
@@ -158,8 +204,8 @@ vllm serve ibm-granite/granite-embedding-125m-english \
 Bucketing trades warmup time for per-request padding. A request is padded up to the next
 bucket on each axis and the padding is masked out, so buckets far above your real shapes
 waste compute, while buckets that hug your workload cut that waste but add graphs to
-compile at warmup. Full-attention layers have no KV-length buckets (see below); their query and
-num-sequences buckets each add recorded variants, so keep those lists short.
+compile at warmup. Full-attention layers have no KV-length buckets (see below); their query
+buckets each add recorded variants, so keep that list short.
 
 **Decoder body (packed token count).** Override the defaults with `compile_sizes`; the
 platform clamps `--max-num-batched-tokens` to the largest entry. A decode-heavy run at
@@ -189,7 +235,7 @@ prefills don't pad up to the larger one:
 ```bash
 vllm serve google/gemma-4-26B-A4B -tp 4 --max-model-len 32768 \
     --max-num-batched-tokens 1024 \
-    --limit-mm-per-prompt '{"image": 0, "video": 0, "audio": 0}'
+    --language-model-only
 ```
 
 Warmup takes longer, and for prompts under a few thousand tokens it gains little; decode
@@ -197,18 +243,17 @@ can get slightly slower. At a long `--max-model-len`, a 2048-token bucket can pu
 largest attention variants past torch-spyre's 60 s backend compile limit at warmup, so
 they are left to compile on first use (torch-spyre#5250 makes that limit configurable).
 
-**Attention (query length and batch size).** Set the buckets as comma-separated lists.
-Each is clamped to its limit: entries above `--max-num-batched-tokens` (query) or
-`--max-num-seqs` (num-sequences) are dropped, and the limit is appended if missing, so every
+**Attention (query length).** Set the query buckets as a comma-separated list. Entries
+above `--max-num-batched-tokens` are dropped, and that limit is appended if missing, so every
 schedulable length keeps a bucket.
 
 ```bash
 export SPYRE_ATTN_QUERY_BUCKETS=1,512         # 1 = decode; 512 = prefill chunk
-export SPYRE_ATTN_NUM_SEQS_BUCKETS=1,4,8      # default: powers of two up to --max-num-seqs
 ```
 
-Warmup records one per-sequence kernel per query bucket and one batched-decode kernel per
-num-sequences bucket.
+Warmup records one per-sequence kernel per query bucket. Batched decode's num-sequences
+buckets are not configurable: they are powers of two up to `--max-num-seqs`, and only the
+batches the shared-slot kernels below do not run get a kernel per bucket.
 
 ### One per-sequence kernel for every page count
 
@@ -217,20 +262,27 @@ does not take) do not bucket the KV length. Warmup compiles one kernel per query
 sequence length up to `--max-model-len`.
 
 Prefill sequences are padded to a multiple of 8 pages, so the prefill kernel can read 8 pages
-per loop step at every sequence length. When `--max-model-len` is too short for that, prefill
-keeps its own page count, but covers at least two pages. Decode sequences keep their own page
+per loop step at every sequence length. A query wider than 1024 elements (`num_heads *
+head_size`, after the tensor-parallel split) reads one page per loop step, so its prefill
+sequences keep their own page count, as they do when `--max-model-len` is too short for 8
+pages. Either way, prefill covers at least two pages. Decode sequences keep their own page
 count.
 
 The page tables and mask stacks are copied to the device with torch-spyre's
 `tensor.to("spyre", dynamic=...)`. For this, the plugin sets torch-spyre's
 `MIN_RESERVED_DIM_SIZE` to 1 and raises its `MAX_BUCKETS` cap to at least
-`--max-model-len / block_size` rounded up to a multiple of 8, whether or not you export them.
+`--max-model-len / block_size`, rounded up to a multiple of 8 when prefill reads 8 pages per
+loop step, whether or not you export them.
 
 A `--max-model-len` of one page has no page range: every sequence runs that one page.
 
-Sliding-window layers have no page range. Each sequence pads to the power of two at or above
-its page count, capped at the pages its window touches, with one kernel per (page count,
-query) bucket pair.
+A sliding-window layer reads only the pages its window touches, so its page range ends there
+instead of at `--max-model-len`: at `ceil(window / block_size) + 1` pages for decode, and at
+`ceil((window + max_num_batched_tokens - 1) / block_size) + 1` for prefill. The extra page is
+the one a window straddles when it does not start on a page boundary. For example, gemma-4's
+1024-token window at block size 128 and 512-token batches gives 9 pages for decode and 13 for
+prefill. Prefill keeps its own page count there, at least two pages, rather than a multiple
+of 8.
 
 The batched decode kernel takes its chunk count at run time in the same way, and under the
 same conditions. The kernel reads the KV cache one *chunk* per loop step: the next
@@ -240,8 +292,8 @@ and if its longest sequence has 256 pages, the batch runs 64 chunks. Shorter seq
 masked past their own length. The same kernel runs a batch that fits in one chunk, so warmup
 compiles one batched kernel per num-sequences bucket. A num-sequences bucket whose
 `--max-model-len` fits in one chunk, or any bucket under the conditions above, pads every
-batch to the page count of `--max-model-len` instead. A sliding-window layer pads its
-batches to their power-of-two page count, capped at the pages a one-token window touches.
+batch to the page count of `--max-model-len` instead. A sliding-window layer uses the decode
+end of its page range here in place of `--max-model-len`.
 
 #### One batched decode kernel for every batch size
 
@@ -274,8 +326,9 @@ is. A batch that needs more chunks than the cap runs as several calls, whether o
 to that, since no call can split a sequence. `0` or below turns the cap off, so the range
 reaches what every sequence at `--max-model-len` needs and a batch never splits.
 
-Batches of more than 64 sequences keep their per-bucket kernels, and sliding-window layers keep
-their KV buckets. These kernels need the same torch-spyre as the dynamic chunk count above.
+Batches of more than 64 sequences keep their per-bucket kernels. On a sliding-window layer, each
+sequence counts only the pages a one-token window touches, which shortens the range. These
+kernels need the same torch-spyre as the dynamic chunk count above.
 
 ## KV cache size
 
@@ -339,8 +392,8 @@ compiles them once, as an fp16 cache does.
 The plugin runs vLLM's Model Runner V2 (MRV2), its only model runner: the V1 runner was
 removed (#1245), and `SPYRE_MODEL_RUNNER=v1` is refused at startup. MRV2's Triton
 kernels are replaced by host kernels built into the plugin (`SPYRE_MRV2_KERNELS=host`), so
-no Triton install is needed on any architecture. The plugin pins
-`VLLM_USE_V2_MODEL_RUNNER=1`, so don't set it yourself.
+no Triton install is needed on any architecture. That includes Power and Z, where vLLM's
+own CPU platform would pick its standalone CPU runner instead.
 
 Differences from the removed V1 runner:
 
@@ -349,6 +402,31 @@ Differences from the removed V1 runner:
 - These are refused at startup: speculative decoding other than DFlash/XPress,
   batch-sharded sampling, `cudagraph_mm_encoder`, prefill context parallelism, and,
   untested on Spyre, HiSparse, watermarking and AuxOutput (e.g. returning routed experts).
+
+## Multithreaded weight loading
+
+The direct-to-device weight loader (`--load-format spyre`) is the default for the models
+it supports; `--load-format safetensors` goes back to vLLM's loader. It takes vLLM's two
+`--model-loader-extra-config` keys to read ahead on a thread pool. The pool is on by
+default; to go back to the serial loop:
+
+```bash
+vllm serve <model> --model-loader-extra-config '{"enable_multithread_load": false}'
+```
+
+| Key | Default | Effect |
+|---|---|---|
+| `enable_multithread_load` | `true` | Convert and transfer tensors on a thread pool. They are still loaded in checkpoint order. |
+| `num_threads` | `8` | Pool size, used only when the pool is enabled. It is capped at the process's torch thread count and at 32, the device's pool-stream count. Each pool thread's host conversion can itself use that many threads. |
+
+Other keys are ignored with a warning. A checkpoint without safetensors files goes to vLLM's
+loader instead, which rejects keys it does not know and reads serially unless
+`enable_multithread_load` is set.
+
+The pool shortens the load most at `--tensor-parallel-size 1`. With tensor parallelism the
+ranks already read side by side, so the gain is smaller, and each rank uses more host
+memory: the pool threads' conversion buffers stay with the process's allocator after the
+load.
 
 ## Offline engine in the calling process
 

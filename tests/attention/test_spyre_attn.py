@@ -25,6 +25,7 @@ from spyre_testing_plugin.attn_helpers import (
     drop_cpu_device_layouts,
     random_block_tables,
     ref_attn,
+    register_attn_layer,
     split_by_chunk,
     use_per_bucket_decode,
     use_python_for_each_tile,
@@ -32,6 +33,7 @@ from spyre_testing_plugin.attn_helpers import (
 )
 from spyre_testing_plugin.pytest_plugin import spyre_available
 from vllm.utils.torch_utils import set_random_seed
+from vllm.v1.attention.backend import AttentionType
 from vllm.v1.kv_cache_interface import AttentionSpec
 
 from spyre_inference import envs
@@ -60,7 +62,7 @@ from spyre_inference.v1.attention.ops.reshape_and_cache import (
     quantize_kv,
     reshape_and_cache_kernel,
 )
-from spyre_inference.v1.attention.spyre_attn_bucketer import SpyreAttnBucketer
+from spyre_inference.v1.attention.spyre_attn_bucketer import MIN_PREFILL_PAGES, SpyreAttnBucketer
 
 pytestmark = pytest.mark.attention
 
@@ -203,7 +205,7 @@ def _run_spyre_attn_test(
     # The bucketer must see this test's block_size, not the fixture default.
     bucketer_config = get_current_vllm_config()
     bucketer_config.cache_config.block_size = block_size
-    buckets = SpyreAttnBucketer(bucketer_config).num_blocks_buckets
+    buckets = SpyreAttnBucketer(bucketer_config).blocks_buckets()
     padded_width = SpyreAttnBucketer._round_up(max_num_blocks_per_seq, buckets)
     if padded_width is not None:
         max_num_blocks_per_seq = max(max_num_blocks_per_seq, padded_width)
@@ -576,6 +578,7 @@ def test_block_size_validation():
             head_size=128,
             dtype=torch.float16,
         )
+        register_attn_layer(vllm_config, "test")
         with pytest.raises(ValueError, match="must be a multiple of 64"):
             SpyreAttentionMetadataBuilder(
                 kv_cache_spec=kv_cache_spec,
@@ -602,6 +605,7 @@ def test_block_size_validation():
             head_size=128,
             dtype=torch.float16,
         )
+        register_attn_layer(vllm_config, "test")
         builder = SpyreAttentionMetadataBuilder(
             kv_cache_spec=kv_cache_spec,
             layer_names=["test"],
@@ -782,6 +786,34 @@ def test_sliding_window_none_equivalence(default_vllm_config):
         "Masks differ when sliding_window >= seq_len. "
         f"Max diff: {(mask_none - mask_swa).abs().max().item()}"
     )
+
+
+def _builder_over(layers: dict[str, dict]) -> SpyreAttentionMetadataBuilder:
+    from vllm.config import get_current_vllm_config
+
+    vllm_config = get_current_vllm_config()
+    vllm_config.model_config.get_num_attention_heads = Mock(return_value=4)
+    vllm_config.cache_config.block_size = 64
+    for name, attrs in layers.items():
+        register_attn_layer(vllm_config, name, **attrs)
+    spec = AttentionSpec(block_size=64, num_kv_heads=4, head_size=64, dtype=torch.float16)
+    return SpyreAttentionMetadataBuilder(spec, list(layers), vllm_config, torch.device("cpu"))
+
+
+def test_builder_reads_window_and_attention_type_from_its_layers(default_vllm_config):
+    """vLLM 0.35 keeps the window and attention type only on the layers, not the spec."""
+    windowed = _builder_over({"a": {"sliding_window": 512}, "b": {"sliding_window": 512}})
+    assert (windowed.sliding_window, windowed._encoder_only) == (512, False)
+    encoder = _builder_over(
+        {"a": {"attn_type": AttentionType.ENCODER_ONLY}, "b": {"attn_type": AttentionType.ENCODER}}
+    )
+    assert (encoder.sliding_window, encoder._encoder_only) == (None, True)
+    mixed = _builder_over({"a": {"attn_type": AttentionType.ENCODER_ONLY}, "b": {}})
+    assert not mixed._encoder_only
+    # Upstream builds one for a mixed group before the window split replaces it.
+    mixed_windows = _builder_over({"a": {"sliding_window": 512}, "b": {}})
+    with pytest.raises(ValueError, match="disagree on sliding_window"):
+        mixed_windows.build(0, MagicMock())
 
 
 def test_sliding_window_boundary_conditions(default_vllm_config):
@@ -1573,14 +1605,19 @@ def test_sliding_window_block_skip_unaffected_by_clamp(default_vllm_config):
     num_blocks = (kv_len + block_size - 1) // block_size
     real_active = list(range(first_active, num_blocks))
     assert metadata.active_block_indices is not None
-    active = metadata.active_block_indices[0]
-    # This case does pad, so assert the padded length first: the tail checks below
-    # are vacuous on an empty tail and would pass a regression to no padding.
-    assert len(active) == num_blocks > len(real_active)
-    # The real prefix is what the clamp could have disturbed; the tail is bucket
-    # padding, which repeats the last real block.
-    assert active[: len(real_active)] == real_active
-    assert set(active[len(real_active) :]) == {real_active[-1]}
+    # Three pages, within the page range, so nothing is padded.
+    assert metadata.active_block_indices[0] == real_active
+
+
+def test_a_one_page_sliding_window_prefill_walks_two_pages(default_vllm_config):
+    """A window's prefill takes the prefill floor too: one page would let its unused slots
+    into the output. The second page repeats the first under a fully masked tile."""
+    torch.set_default_device("cpu")
+    metadata = _padded_mask_metadata([(7, 7)], block_size=64, sliding_window=128)
+
+    assert metadata.active_block_indices == [[0] * MIN_PREFILL_PAGES]
+    padded = metadata.attention_mask_stacks[0][1:]
+    assert torch.equal(padded, torch.full_like(padded, torch.finfo(padded.dtype).min))
 
 
 def test_sliding_window_mask_and_page_rows_share_active_block_order(default_vllm_config):
@@ -1628,7 +1665,7 @@ def _num_blocks_buckets(block_size: int = 64) -> list[int]:
 
     vllm_config = get_current_vllm_config()
     vllm_config.cache_config.block_size = block_size
-    return SpyreAttnBucketer(vllm_config).num_blocks_buckets
+    return SpyreAttnBucketer(vllm_config).blocks_buckets()
 
 
 @pytest.mark.parametrize("kv_len", [65, 256, 300, 1025])
@@ -1805,6 +1842,7 @@ def _fp8_layer(k_scale, v_scale, **attrs):
         num_heads=8, head_size=128, scale=1.0, num_kv_heads=2, kv_cache_dtype="fp8"
     )
     layer._k_scale_float, layer._v_scale_float = k_scale, v_scale
+    layer.kv_sharing_target_layer_name = None
     for name, value in attrs.items():
         setattr(layer, name, value)
     return layer
@@ -2340,6 +2378,102 @@ def test_spyre_attn_one_kernel_serves_every_page_count(
 
 
 @pytest.mark.parametrize(
+    "configure_compilation",
+    [pytest.param("STOCK_TORCH_COMPILE", id="compiled")],
+    indirect=True,
+)
+@pytest.mark.parametrize(
+    "configure_device", [pytest.param("spyre", id="device_spyre")], indirect=True
+)
+def test_spyre_attn_ungrouped_prefill_walks_its_own_page_count(
+    default_vllm_config,
+    monkeypatch,
+    configure_compilation,
+    configure_device,
+):
+    """An ungrouped prefill walks its own page count, floored at two, on one compiled kernel."""
+    from torch._dynamo.eval_frame import _debug_get_cache_entry_list
+    from torch_spyre._inductor import config as ts_config
+
+    walked: set[int] = set()
+    run = SpyreAttentionImpl._run_page_attn
+
+    def recording(self, query, row_table, k_pages, v_pages, index_table, *args):
+        walked.add(index_table.shape[0])
+        return run(self, query, row_table, k_pages, v_pages, index_table, *args)
+
+    monkeypatch.setattr(SpyreAttentionImpl, "_run_page_attn", recording)
+    query_len = 64
+    kernel_code = spyre_attn.page_attn_prefill.__code__
+    # Restores the MIN_RESERVED_DIM_SIZE the bucketer sets. Not monkeypatch: its undo deletes a
+    # config-module entry, hiding it for later tests.
+    with ts_config.patch(min_reserved_dim_size=8):
+        for kv_len in (2048, query_len + 10, 300, 1000):
+            _run_spyre_attn_test(
+                seq_lens=[(query_len, kv_len)],
+                block_size=128,
+                sliding_window=None,
+                configure_compilation=configure_compilation,
+                configure_device=configure_device,
+                # 32 x 128 query heads are too wide for prefill page grouping.
+                num_query_heads=32,
+                num_kv_heads=8,
+            )
+            assert len(_debug_get_cache_entry_list(kernel_code)) == 1, f"recompiled at {kv_len=}"
+    # 16 pages for 2048, the two-page floor for one page, then 3 and 8 pages of their own.
+    assert walked == {16, 2, 3, 8}, walked
+
+
+@pytest.mark.parametrize(
+    "configure_compilation",
+    [pytest.param("STOCK_TORCH_COMPILE", id="compiled")],
+    indirect=True,
+)
+@pytest.mark.parametrize(
+    "configure_device", [pytest.param("spyre", id="device_spyre")], indirect=True
+)
+def test_spyre_attn_one_sliding_window_kernel_serves_every_page_count(
+    default_vllm_config,
+    monkeypatch,
+    configure_compilation,
+    configure_device,
+):
+    """A window's prefill kernel, compiled at the end of its page range as warmup records
+    it, serves every page count the window walks below that, and matches the reference."""
+    from torch._dynamo.eval_frame import _debug_get_cache_entry_list
+    from torch_spyre._inductor import config as ts_config
+    from vllm.config import get_current_vllm_config
+
+    # A 256-token window and 64-token queries span up to 4 of the 128-token pages, which the
+    # first kv_len walks.
+    get_current_vllm_config().scheduler_config.max_num_batched_tokens = 64
+    walked: list[int] = []
+    run = SpyreAttentionImpl._run_page_attn
+
+    def recording(self, query, row_table, k_pages, v_pages, index_table, *args):
+        walked.append(index_table.shape[0])
+        return run(self, query, row_table, k_pages, v_pages, index_table, *args)
+
+    monkeypatch.setattr(SpyreAttentionImpl, "_run_page_attn", recording)
+    kernel_code = spyre_attn.page_attn_prefill.__code__
+    # Restores the MIN_RESERVED_DIM_SIZE the bucketer sets. Not monkeypatch: its undo deletes a
+    # config-module entry, hiding it for later tests.
+    with ts_config.patch(min_reserved_dim_size=8):
+        for kv_len in (419, 2048, 100):
+            _run_spyre_attn_test(
+                seq_lens=[(64, kv_len)],
+                block_size=128,
+                sliding_window=256,
+                configure_compilation=configure_compilation,
+                configure_device=configure_device,
+                num_query_heads=8,
+                num_kv_heads=2,
+            )
+            assert len(_debug_get_cache_entry_list(kernel_code)) == 1, f"recompiled at {kv_len=}"
+    assert walked == [4, 3, 2]
+
+
+@pytest.mark.parametrize(
     ("seq_len", "walked", "num_kv_heads"),
     [((7, 7), [2], 2), ((1, 11), [], 2), ((1, 11), [], 1)],
     ids=["prefill", "decode", "decode_one_kv_head"],
@@ -2532,6 +2666,59 @@ def test_spyre_attn_one_batched_kernel_serves_every_chunk_count(
             assert batched_decode_calls, "the batch fell back to the per-seq loop"
             assert len(_debug_get_cache_entry_list(kernel_code)) == 1, f"recompiled at {seq_lens}"
     assert set(chunk_counts) == {1, 2, 3, 4}, chunk_counts
+
+
+@pytest.mark.parametrize(
+    "configure_compilation",
+    [pytest.param("STOCK_TORCH_COMPILE", id="compiled")],
+    indirect=True,
+)
+@pytest.mark.parametrize(
+    "configure_device", [pytest.param("spyre", id="device_spyre")], indirect=True
+)
+def test_spyre_attn_one_sliding_window_batched_kernel_serves_every_chunk_count(
+    default_vllm_config,
+    monkeypatch,
+    batched_decode_calls,
+    configure_compilation,
+    configure_device,
+):
+    """A window's shared-slot decode kernel, compiled at the end of its chunk range as
+    warmup records it, serves every chunk count below that, and matches the reference."""
+    from torch._dynamo.eval_frame import _debug_get_cache_entry_list
+    from torch_spyre._C import get_reserved_dims
+    from torch_spyre._inductor import config as ts_config
+
+    chunk_counts: list[int] = []
+    run = SpyreAttentionImpl._run_batched_decode
+
+    def recording(self, query_dev, rep_row_ids, k_pages, v_pages, chunk_page_ids, *args):
+        assert get_reserved_dims(chunk_page_ids), "the chunk count is not dynamic"
+        chunk_counts.append(chunk_page_ids.shape[0])
+        return run(self, query_dev, rep_row_ids, k_pages, v_pages, chunk_page_ids, *args)
+
+    monkeypatch.setattr(SpyreAttentionImpl, "_run_batched_decode", recording)
+    _use_batched_decode_kernels(monkeypatch, "shared_slots")
+    # A 1024-token window touches up to 9 of the 128-token pages: 3 chunks at eight
+    # sequences of 3 shared slots each, which the first batch walks.
+    kernel_code = spyre_attn.batched_decode.__code__
+    # Restores the limits the bucketer sets. Not monkeypatch: its undo deletes a
+    # config-module entry, hiding it for later tests.
+    with ts_config.patch(min_reserved_dim_size=8, max_buckets=32):
+        for kv_len in (1100, 2048, 100):
+            batched_decode_calls.clear()
+            _run_spyre_attn_test(
+                seq_lens=[(1, kv_len)] * 8,
+                block_size=128,
+                sliding_window=1024,
+                configure_compilation=configure_compilation,
+                configure_device=configure_device,
+                num_query_heads=8,
+                num_kv_heads=2,
+            )
+            assert batched_decode_calls, "the batch fell back to the per-seq loop"
+            assert len(_debug_get_cache_entry_list(kernel_code)) == 1, f"recompiled at {kv_len=}"
+    assert chunk_counts == [3, 2, 1], chunk_counts
 
 
 @pytest.mark.parametrize(
@@ -3325,6 +3512,7 @@ def test_spyre_attn_warmup_records_a_batched_decode_variant(
     spec = AttentionSpec(
         block_size=block_size, num_kv_heads=num_kv_heads, head_size=head_size, dtype=DTYPE
     )
+    register_attn_layer(vllm_config, "layers.0.self_attn")
     builder = SpyreAttentionMetadataBuilder(
         kv_cache_spec=spec,
         layer_names=["layers.0.self_attn"],

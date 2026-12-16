@@ -9,13 +9,14 @@ gate do that, and they keep running every e2e test.
 
 | Job | Selection | Runner |
 |-----|-----------|--------|
-| Unit-level shards (`test-smoke-unit-shard-*`) | the smoke marker expression, `--ignore=tests/e2e` | 1 card |
+| Unit-level shards (`test-smoke-unit-shard-*`) | `unit_smoke` (`SMOKE_UNIT_EXPR`), `--ignore=tests/e2e` | 1 card |
 | e2e smoke shards (`test-e2e-smoke-shard-*`) | `e2e_smoke and not distributed` | 1 card |
 | e2e smoke TP=2 shards (`test-e2e-smoke-dist-shard-*`) | `e2e_smoke and distributed` | 2 cards |
 | Attention smoke (`test-attention-smoke`) | `attention_smoke` | 1 card |
 
-Selection is opt-in: `tests/e2e/` reaches the tier only through the `e2e_smoke` marker, so a
-new e2e test stays out of it unless someone tags it. The tagged cases keep their other
+Selection is opt-in throughout: `tests/e2e/` reaches the tier only through the `e2e_smoke`
+marker, the rest of `tests/` only through `unit_smoke`, and decoder attention only through
+`attention_smoke`. A new test stays out unless someone tags it. The tagged cases keep their other
 markers, so they also run in the full smoke and distributed shards under the other tiers;
 the opt-in set is a copy, not a move.
 
@@ -23,6 +24,7 @@ To see exactly what a torch-spyre PR pays for:
 
 ```bash
 pytest -m e2e_smoke --collect-only -q
+pytest -m unit_smoke --ignore=tests/e2e --collect-only -q
 make tests TEST_TYPE=integration   # the whole tier, unsharded
 ```
 
@@ -71,6 +73,21 @@ regression on them is caught in `trunk`, not here:
 - the compiled gemma-3-1b decoder (sliding-window attention); its slot went to the gemma-4 MoE case
 
 Admitting one of these follows the swap rule below.
+
+## Unit-level selection
+
+`unit_smoke` holds one cheap on-card row per torch-spyre path: a lowering, layout, kernel or
+runtime path (matmul, FP8 `_scaled_mm`, norms, rotary, conv, the MoE regions, compiled vision
+graphs, pooling, host-to-device upload). Host-only tests stay out: they run in every other
+tier. On a parametrized function, `@pytest.mark.unit_smoke(rows=["<id>", ...])` tags only the
+named rows; a run selecting `unit_smoke` fails collection if a name matches no row.
+`SMOKE_UNIT_EXPR` excludes the markers of rows that need other hardware or run in jobs of
+their own (`distributed`, `upstream`, `probe`, ...), but not `attention`: a tagged row always
+runs, and overlap with `attention_smoke` is for review to catch.
+
+The admission criteria above apply, scaled down: a distinct path, the cheapest row that reaches
+it, and stable. Keep the set within about 15 minutes cold over the unit-level shards. When a
+torch-spyre regression slips through to `trunk`, tag the cheapest row that would have caught it.
 
 ## The swap rule
 

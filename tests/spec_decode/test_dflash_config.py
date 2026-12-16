@@ -18,7 +18,7 @@ import pytest
 import torch
 
 from spyre_inference.v1.spec_decode.config import (
-    MAX_DFLASH_BATCH_SIZE,
+    MAX_DFLASH_BATCH_SIZE_PER_RANK,
     normalize_speculative_config,
     validate_dflash_config,
 )
@@ -103,8 +103,11 @@ def config():
                 max_model_len=2048,
             ),
             num_speculative_tokens=15,
-            max_num_new_slots_for_drafting=15,
+            draft_tensor_parallel_size=1,
+            max_num_new_slots_for_drafting=0,
             draft_sample_method="greedy",
+            rejection_sample_method="standard",
+            use_local_argmax_reduction=False,
         ),
         model_config=NS(
             hf_text_config=target,
@@ -120,7 +123,7 @@ def config():
     )
 
 
-@pytest.mark.parametrize("batch", [1, 2, 3, 4])
+@pytest.mark.parametrize("batch", [1, 2, 3, 4, 8])
 def test_published_contract_is_accepted(config, batch):
     config.scheduler_config.max_num_seqs = batch
     config.scheduler_config.max_num_batched_tokens = 128
@@ -279,7 +282,9 @@ def test_incompatible_checkpoint_or_serving_configuration_fails_early(config, in
     elif invalid == "prefix_cache":
         config.cache_config.enable_prefix_caching = True
     elif invalid == "batch":
-        config.scheduler_config.max_num_seqs = MAX_DFLASH_BATCH_SIZE + 1
+        config.scheduler_config.max_num_seqs = (
+            MAX_DFLASH_BATCH_SIZE_PER_RANK * config.parallel_config.tensor_parallel_size + 1
+        )
     elif invalid == "bf16":
         config.model_config.dtype = torch.bfloat16
     elif invalid == "draft_bf16":
@@ -292,18 +297,101 @@ def test_incompatible_checkpoint_or_serving_configuration_fails_early(config, in
         validate_dflash_config(config)
 
 
-@pytest.mark.parametrize(
-    "batch,budget", [(1, 15), (1, 16), (1, 30), (2, 31), (2, 61), (3, 64), (4, 63), (4, 123)]
-)
+@pytest.mark.parametrize("batch,budget", [(1, 15), (1, 16), (2, 31), (3, 47), (4, 63), (8, 127)])
 def test_draft_batch_requires_enough_token_capacity(config, batch, budget):
     config.scheduler_config.max_num_seqs = batch
     config.scheduler_config.max_num_batched_tokens = budget
-    with pytest.raises(ValueError, match="per-request drafting reservation"):
+    with pytest.raises(ValueError, match="must cover one anchor"):
         validate_dflash_config(config)
 
 
-@pytest.mark.parametrize("batch,budget", [(1, 31), (2, 62), (3, 93), (4, 124)])
-def test_token_budget_includes_the_vllm_drafting_reservation(config, batch, budget):
+@pytest.mark.parametrize("batch,budget", [(1, 17), (2, 32), (3, 48), (4, 64), (8, 128)])
+def test_token_budget_covers_one_verification_block_per_request(config, batch, budget):
     config.scheduler_config.max_num_seqs = batch
     config.scheduler_config.max_num_batched_tokens = budget
     validate_dflash_config(config)
+
+
+@pytest.mark.parametrize(
+    "tp,pp,seqs,match",
+    [
+        (2, 1, 17, "tensor-parallel-size"),
+        (8, 1, 17, "tensor-parallel-size"),
+        (1, 2, 9, "pipeline-parallel-size"),
+        (1, 1, 9, "max-num-seqs"),
+    ],
+)
+def test_parallel_gates_run_before_the_batch_cap(config, tp, pp, seqs, match):
+    config.parallel_config.tensor_parallel_size = tp
+    config.parallel_config.pipeline_parallel_size = pp
+    config.scheduler_config.max_num_seqs = seqs
+    config.scheduler_config.max_num_batched_tokens = 1024
+    with pytest.raises(ValueError, match=match):
+        validate_dflash_config(config)
+
+
+@pytest.mark.parametrize(
+    "tp,seqs,budget,accepted",
+    [
+        (1, 8, 128, True),
+        (1, 9, 128, False),
+        (4, 32, 512, True),
+        (4, 33, 512, False),
+        (1, 8, 127, False),
+        (4, 32, 511, False),
+    ],
+)
+def test_the_batch_cap_and_budget_scale_with_tensor_parallelism(config, tp, seqs, budget, accepted):
+    config.parallel_config.tensor_parallel_size = tp
+    config.speculative_config.draft_tensor_parallel_size = tp
+    config.scheduler_config.max_num_seqs = seqs
+    config.scheduler_config.max_num_batched_tokens = budget
+    if accepted:
+        validate_dflash_config(config)
+    else:
+        with pytest.raises(ValueError):
+            validate_dflash_config(config)
+
+
+def test_the_draft_must_run_at_the_targets_tensor_parallel_size(config):
+    config.parallel_config.tensor_parallel_size = 4
+    config.speculative_config.draft_tensor_parallel_size = 1
+    config.scheduler_config.max_num_seqs = 32
+    config.scheduler_config.max_num_batched_tokens = 512
+    with pytest.raises(
+        ValueError,
+        match="draft at the target tensor parallel size.*leave draft_tensor_parallel_size unset",
+    ):
+        validate_dflash_config(config)
+    config.speculative_config.draft_tensor_parallel_size = 4
+    validate_dflash_config(config)
+
+
+def test_probabilistic_drafting_is_accepted(config):
+    config.speculative_config.draft_sample_method = "probabilistic"
+    validate_dflash_config(config)
+
+
+def test_probabilistic_drafting_needs_the_standard_rejection_ratio_test(config):
+    config.speculative_config.draft_sample_method = "probabilistic"
+    config.speculative_config.rejection_sample_method = "synthetic"
+    with pytest.raises(ValueError, match="ratio test.*rejection_sample_method='standard'"):
+        validate_dflash_config(config)
+
+
+def test_probabilistic_drafting_needs_the_full_draft_logits(config):
+    config.speculative_config.draft_sample_method = "probabilistic"
+    config.speculative_config.use_local_argmax_reduction = True
+    with pytest.raises(ValueError, match="full draft logits"):
+        validate_dflash_config(config)
+
+
+def test_greedy_drafting_keeps_the_platforms_rejection_methods(config):
+    config.speculative_config.rejection_sample_method = "synthetic"
+    validate_dflash_config(config)
+
+
+def test_unknown_draft_sampling_method_is_rejected(config):
+    config.speculative_config.draft_sample_method = "beam"
+    with pytest.raises(ValueError, match="'greedy' or 'probabilistic'"):
+        validate_dflash_config(config)

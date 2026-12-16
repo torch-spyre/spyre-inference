@@ -1246,6 +1246,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#unit-level-selection" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Unit-level selection
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#the-swap-rule" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -1876,6 +1887,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#unit-level-selection" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Unit-level selection
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#the-swap-rule" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2001,6 +2023,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#unit-level-selection" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Unit-level selection
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#the-swap-rule" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2070,7 +2103,7 @@ gate do that, and they keep running every e2e test.</p>
 <tbody>
 <tr>
 <td>Unit-level shards (<code>test-smoke-unit-shard-*</code>)</td>
-<td>the smoke marker expression, <code>--ignore=tests/e2e</code></td>
+<td><code>unit_smoke</code> (<code>SMOKE_UNIT_EXPR</code>), <code>--ignore=tests/e2e</code></td>
 <td>1 card</td>
 </tr>
 <tr>
@@ -2090,13 +2123,15 @@ gate do that, and they keep running every e2e test.</p>
 </tr>
 </tbody>
 </table>
-<p>Selection is opt-in: <code>tests/e2e/</code> reaches the tier only through the <code>e2e_smoke</code> marker, so a
-new e2e test stays out of it unless someone tags it. The tagged cases keep their other
+<p>Selection is opt-in throughout: <code>tests/e2e/</code> reaches the tier only through the <code>e2e_smoke</code>
+marker, the rest of <code>tests/</code> only through <code>unit_smoke</code>, and decoder attention only through
+<code>attention_smoke</code>. A new test stays out unless someone tags it. The tagged cases keep their other
 markers, so they also run in the full smoke and distributed shards under the other tiers;
 the opt-in set is a copy, not a move.</p>
 <p>To see exactly what a torch-spyre PR pays for:</p>
 <div class="language-bash highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a>pytest<span class="w"> </span>-m<span class="w"> </span>e2e_smoke<span class="w"> </span>--collect-only<span class="w"> </span>-q
-</span><span id="__span-0-2"><a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>make<span class="w"> </span>tests<span class="w"> </span><span class="nv">TEST_TYPE</span><span class="o">=</span>integration<span class="w">   </span><span class="c1"># the whole tier, unsharded</span>
+</span><span id="__span-0-2"><a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>pytest<span class="w"> </span>-m<span class="w"> </span>unit_smoke<span class="w"> </span>--ignore<span class="o">=</span>tests/e2e<span class="w"> </span>--collect-only<span class="w"> </span>-q
+</span><span id="__span-0-3"><a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>make<span class="w"> </span>tests<span class="w"> </span><span class="nv">TEST_TYPE</span><span class="o">=</span>integration<span class="w">   </span><span class="c1"># the whole tier, unsharded</span>
 </span></code></pre></div>
 <h2 id="admission-criteria">Admission criteria<a class="headerlink" href="#admission-criteria" title="Permanent link">&para;</a></h2>
 <p>Tag a row with <code>marks=pytest.mark.e2e_smoke</code> (or a whole function with
@@ -2140,6 +2175,18 @@ regression on them is caught in <code>trunk</code>, not here:</p>
 <li>the compiled gemma-3-1b decoder (sliding-window attention); its slot went to the gemma-4 MoE case</li>
 </ul>
 <p>Admitting one of these follows the swap rule below.</p>
+<h2 id="unit-level-selection">Unit-level selection<a class="headerlink" href="#unit-level-selection" title="Permanent link">&para;</a></h2>
+<p><code>unit_smoke</code> holds one cheap on-card row per torch-spyre path: a lowering, layout, kernel or
+runtime path (matmul, FP8 <code>_scaled_mm</code>, norms, rotary, conv, the MoE regions, compiled vision
+graphs, pooling, host-to-device upload). Host-only tests stay out: they run in every other
+tier. On a parametrized function, <code>@pytest.mark.unit_smoke(rows=["&lt;id&gt;", ...])</code> tags only the
+named rows; a run selecting <code>unit_smoke</code> fails collection if a name matches no row.
+<code>SMOKE_UNIT_EXPR</code> excludes the markers of rows that need other hardware or run in jobs of
+their own (<code>distributed</code>, <code>upstream</code>, <code>probe</code>, ...), but not <code>attention</code>: a tagged row always
+runs, and overlap with <code>attention_smoke</code> is for review to catch.</p>
+<p>The admission criteria above apply, scaled down: a distinct path, the cheapest row that reaches
+it, and stable. Keep the set within about 15 minutes cold over the unit-level shards. When a
+torch-spyre regression slips through to <code>trunk</code>, tag the cheapest row that would have caught it.</p>
 <h2 id="the-swap-rule">The swap rule<a class="headerlink" href="#the-swap-rule" title="Permanent link">&para;</a></h2>
 <p>The budget is fixed, so admitting over it means removing something. The PR author proposes
 the swap, comparing the two entries' paths, cost and failure history, and the reviewer

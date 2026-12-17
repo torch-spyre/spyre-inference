@@ -58,7 +58,7 @@ def test_a_rename_nets_out():
 
 
 def test_a_skipped_test_is_not_removed():
-    # Durations omit skipped tests, e.g. trunk-only ones in a regression-tier PR run.
+    # Durations omit skipped tests, e.g. ones a trunk-tier PR run deselects.
     trunk_only = "tests/e2e/test_xpress_batch.py::test_qwen3_xpress_batch_four[defaults]"
     base = _baseline(**{trunk_only: 320.0})
     pr = _pr({**_baseline(), "tests/e2e/test_xpress_batch.py::test_new": 600.0})
@@ -312,7 +312,7 @@ def test_new_legs_are_diffed_against_the_merge_base(monkeypatch):
         ("Smoke e2e (shard 1/1)", "integration"),
     )
     # The base tip gained a shard since the PR forked.
-    tip = _matrix(("Smoke (shard 1/2)", "regression trunk"), ("Smoke (shard 2/2)", "regression"))
+    tip = _matrix(("Smoke (shard 1/2)", "regression trunk"), ("Smoke (shard 2/2)", "trunk"))
     matrices = {"fork": fork, "head": head, "merge": tip}
     r = _fake_build(monkeypatch, {ctr.MATRIX_PATH}, matrices)
     assert r.leg_delta == {"Probes": 1}
@@ -320,7 +320,7 @@ def test_new_legs_are_diffed_against_the_merge_base(monkeypatch):
 
 
 def test_a_pr_that_leaves_the_matrix_alone_adds_no_legs(monkeypatch):
-    tip = _matrix(("Smoke (shard 1/2)", "regression trunk"), ("Smoke (shard 2/2)", "regression"))
+    tip = _matrix(("Smoke (shard 1/2)", "regression trunk"), ("Smoke (shard 2/2)", "trunk"))
     r = _fake_build(monkeypatch, {"tests/x.py"}, {"merge": tip, "head": _matrix()})
     assert r.leg_delta == {} and r.net_s == 0
     assert "unchanged" in ctr.render_summary(r)
@@ -389,9 +389,9 @@ def test_read_json_artifact_survives_garbage(monkeypatch):
 
 def test_a_run_missing_a_legs_junit_is_skipped(monkeypatch):
     # A green run whose second leg never got a runner: no JUnit, so no verdict.
-    tip = _matrix(("Smoke (shard 1/2)", "regression trunk"), ("Smoke (shard 2/2)", "regression"))
+    tip = _matrix(("Smoke (shard 1/2)", "regression trunk"), ("Smoke (shard 2/2)", "trunk"))
     r = _fake_build(monkeypatch, {"tests/x.py"}, {"merge": tip}, legs_with_junit=1)
-    assert isinstance(r, str) and "1 regression legs" in r and "shard 2/2" in r
+    assert isinstance(r, str) and "1 trunk legs" in r and "shard 2/2" in r
 
 
 def test_an_unreadable_artifact_is_skipped(monkeypatch):
@@ -402,7 +402,7 @@ def test_an_unreadable_artifact_is_skipped(monkeypatch):
 
 def test_missing_legs_ignores_other_tiers():
     legs = ctr.matrix_legs(
-        _matrix(("A (shard 1/1)", "regression"), ("Smoke e2e (shard 1/1)", "integration"))
+        _matrix(("A (shard 1/1)", "trunk"), ("Smoke e2e (shard 1/1)", "integration"))
     )
     assert ctr.missing_legs(legs, {}) == ["A (shard 1/1)"]
     assert ctr.missing_legs(legs, {"junit-t0": {}}) == []
@@ -479,7 +479,7 @@ def test_a_new_test_in_a_file_both_sides_changed_is_not_charged():
 def test_slots_decode_with_the_matrix_the_run_executed(monkeypatch):
     # The base tip has since put "Quality" first; slot 0 of this run was still "Smoke".
     ran = _matrix(("Smoke (shard 1/1)", "regression trunk"))
-    tip = _matrix(("Quality (shard 1/1)", "regression trunk"), ("Smoke (shard 1/1)", "regression"))
+    tip = _matrix(("Quality (shard 1/1)", "regression trunk"), ("Smoke (shard 1/1)", "trunk"))
     pr = _pr({**_baseline(), "tests/c.py::test_new": 60.0})
     monkeypatch.setattr(
         ctr,

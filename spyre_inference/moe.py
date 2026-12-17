@@ -69,6 +69,10 @@ if TYPE_CHECKING:
         spyre_moe_route_identity: torch.Tensor
         spyre_moe_token_ids: torch.Tensor
         spyre_moe_expert_ids: torch.Tensor
+        spyre_moe_sparse_chunks: int
+        spyre_moe_sparse_gate: torch.Tensor
+        spyre_moe_sparse_up: torch.Tensor
+        spyre_moe_sparse_down: torch.Tensor
         spyre_moe_impl: str
 
 
@@ -711,7 +715,7 @@ def _sparse(
     graph there is none: an in-graph fp32 softmax cannot be lowered, so routing
     stays in the logits' dtype, as on the current in-graph path.
     """
-    from spyre_inference.sparse_moe import sparse_decode, sparse_prefill
+    from spyre_inference.sparse_moe import sparse_decode_chunked, sparse_prefill
 
     recipe = layer.spyre_moe_recipe
     if recipe.routing == "full_softmax":
@@ -738,26 +742,28 @@ def _sparse(
             float("-inf"),  # ty: ignore[invalid-argument-type]
         )
         score = torch.softmax(masked, dim=-1)
-    fn = sparse_decode if decode else sparse_prefill
-    ids = layer.spyre_moe_expert_ids if decode else layer.spyre_moe_token_ids
-    options = (
-        {}
-        if decode
-        else {
-            "top_k": layer.top_k,
-            "selected_experts": indices,
-            "expert_ids": layer.spyre_moe_expert_ids,
-        }
-    )
-    return fn(
+    if decode:
+        return sparse_decode_chunked(
+            x,
+            score,
+            layer.spyre_moe_sparse_gate,
+            layer.spyre_moe_sparse_up,
+            layer.spyre_moe_sparse_down,
+            layer.spyre_moe_expert_ids,
+            layer.spyre_moe_sparse_chunks,
+            recipe.activation,
+        )
+    return sparse_prefill(
         x,
         score,
         layer.spyre_moe_gate,
         layer.spyre_moe_up,
         layer.spyre_moe_down,
-        ids,
+        layer.spyre_moe_token_ids,
         recipe.activation,
-        **options,
+        top_k=layer.top_k,
+        selected_experts=indices,
+        expert_ids=layer.spyre_moe_expert_ids,
     )
 
 
@@ -1173,6 +1179,16 @@ def _prepare_layer(layer: RoutedExperts) -> None:
             .to("spyre")
         )
         layer.spyre_moe_expert_ids = torch.arange(experts, dtype=torch.int32).to("spyre")
+    if mode == "sparse":
+        from spyre_inference.sparse_moe import sparse_decode_chunk_count
+
+        # Sparse decode gathers each selected expert as hidden slices of the same
+        # pools, so the gather has indices to split across cores.
+        sparse_chunks = sparse_decode_chunk_count(hidden, stick, spyre_config.sencores)
+        layer.spyre_moe_sparse_chunks = sparse_chunks
+        layer.spyre_moe_sparse_gate = _chunk_pool_alias(layer.spyre_moe_gate, sparse_chunks)
+        layer.spyre_moe_sparse_up = _chunk_pool_alias(layer.spyre_moe_up, sparse_chunks)
+        layer.spyre_moe_sparse_down = _down_chunk_pool_alias(layer.spyre_moe_down, sparse_chunks)
     logger.info_once(
         "Spyre: relaid out routed-expert stacks (%d experts, hidden=%d, intermediate=%d%s).",
         experts,

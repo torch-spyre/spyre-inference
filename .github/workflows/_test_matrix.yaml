@@ -271,7 +271,7 @@ jobs:
           sparse-checkout: spyre-rpms.lock
           sparse-checkout-cone-mode: false
 
-      # The same rev as the v2 ingest install, so both use one id formula (test_torch_spyre_pins.py).
+      # Same SHA the v2 ingest steps call, so both use one id formula.
       - name: Checkout the identity library
         uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
         with:
@@ -279,6 +279,7 @@ jobs:
           ref: b7f5b4596e5fad7063a3c21f14b8964a0055aac2 # main pinned 2026-12-15
           path: .torch-spyre-identity
           sparse-checkout: |
+            .github/actions/derive-gha-artifact-id
             .github/scripts/derive_artifact_id.py
             extensions/clickhouse-ingest
           sparse-checkout-cone-mode: false
@@ -311,8 +312,9 @@ jobs:
           echo "installed on top: ${TOKENS}"
           echo "installed=${TOKENS}" >> "$GITHUB_OUTPUT"
 
+      # Local path: a cross-repo uses: downloads through codeload, which times out on these runners.
       - name: Derive and upload the artifact identity
-        uses: torch-spyre/torch-spyre/.github/actions/derive-gha-artifact-id@b7f5b4596e5fad7063a3c21f14b8964a0055aac2 # main pinned 2026-12-15
+        uses: ./.torch-spyre-identity/.github/actions/derive-gha-artifact-id
         with:
           component: spyre-inference
           arch: x86_64

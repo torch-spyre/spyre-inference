@@ -20,9 +20,12 @@ from pathlib import Path
 
 import pytest
 import yaml
-from spyre_testing_plugin.hf_revisions import CACHE_CONFIG, hf_revision
+from spyre_testing_plugin.hf_revisions import CACHE_CONFIG, hf_revision, unpinned_models
 
 _REFS = sorted((Path(__file__).parent / "data").glob("*_refs.json"))
+_GSM8K = sorted(
+    (Path(__file__).parent / "plugin/spyre_testing_plugin/gsm8k_configs").glob("*.yaml")
+)
 
 
 def test_every_cached_model_is_pinned():
@@ -51,3 +54,16 @@ def test_lookup_is_case_insensitive_and_names_the_config():
     assert hf_revision("QWRT/swedish0.1m") == hf_revision("qwrt/Swedish0.1M")
     with pytest.raises(KeyError, match=CACHE_CONFIG.name):
         hf_revision("no-such/model")
+
+
+@pytest.mark.parametrize("config", _GSM8K, ids=[p.name for p in _GSM8K])
+def test_gsm8k_models_are_pinned(config: Path):
+    # The upstream gate serves `model_name` with no revision; the prefetch's refs/main
+    # makes that resolve to the pin, so the model must have one.
+    hf_revision(yaml.safe_load(config.read_text())["model_name"])
+
+
+def test_unpinned_models_flags_only_unpinned_hub_ids(tmp_path: Path):
+    assert unpinned_models({"model": "no-such/model", "dtype": "half"}) == ["no-such/model"]
+    assert unpinned_models({"model_id": "facebook/opt-125m"}) == []
+    assert unpinned_models({"model_name": str(tmp_path)}) == []

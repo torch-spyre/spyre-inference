@@ -32,7 +32,7 @@ _CHECKOUT_REF = re.compile(r"^\s*ref:\s*[\"']?(?P<ref>[^\s\"'#]+)")
 # The ingest installs and the mark_retried.py fetch; a lower count means the scan stopped
 # matching. uses: refs and checkouts have no floor, so either form of reaching torch-spyre's
 # actions (by reference, or a pinned checkout plus a local uses: ./...) passes.
-_KNOWN_INGEST_SITES = 5
+_KNOWN_INGEST_SITES = 4
 
 
 def _checkout_ref(lines, start, indent):

@@ -241,7 +241,9 @@ def test_text_modules_skips_the_tower_of_a_marked_composite():
 
 def test_text_modules_raises_when_a_match_may_belong_to_the_tower():
     model = _UnisolatableComposite()
-    with pytest.raises(NotImplementedError, match=r"attention scales.*language_model.*vision_tower"):
+    with pytest.raises(
+        NotImplementedError, match=r"attention scales.*language_model.*vision_tower"
+    ):
         text_modules(model, _COMPOSITE, _match_linear, "attention scales")
 
 

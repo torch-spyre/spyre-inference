@@ -395,7 +395,9 @@ def test_run_warms_the_sampled_row_gathers_at_every_draft_width(monkeypatch) -> 
     )
     widths = []
     monkeypatch.setattr(
-        warmup, "warm_sample_row_gathers", lambda model, hidden, rows: widths.append(rows)
+        warmup,
+        "warm_sample_row_gathers",
+        lambda model, hidden, rows, greedy=False: widths.append(rows),
     )
     runner = _runner(buckets=(1, 4, 16, 64), max_reqs=4, max_tokens=64)
     runner.num_speculative_steps = 3

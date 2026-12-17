@@ -20,10 +20,8 @@ Coverage:
   3. "Fake TP=2" forward (patched rank/world, all_reduce stubbed) sums
      to the full-vocab `F.embedding` reference — i.e. masking +
      per-rank re-indexing compute the right thing.
-  4. Strict-xfail tripwire on the int64 `tensor >= int_const` Spyre
-     compile failure that motivates the CPU-bounce in
-     SpyreVocabParallelEmbedding.forward. When the tripwire flips to
-     passing, this custom op can likely be deleted.
+  4. The integer ops behind upstream `get_masked_input_and_mask` (int64
+     compare, int32 subtraction) compile on Spyre.
 
 Real TP=2 collective correctness on hardware lives in
 `tests/e2e/test_distributed_tp2.py`.
@@ -81,6 +79,7 @@ def test_tp1_forward_matches_reference(tp_group, num_tokens, vocab_size, embeddi
 @pytest.mark.parametrize("num_tokens", [1, 8, 32])
 @pytest.mark.parametrize("vocab_size", [1024, 32000])
 @pytest.mark.parametrize("embedding_dim", [64, 128])
+@pytest.mark.unit_smoke(rows=["64-32000-32"])
 def test_fake_tp2_forward_matches_reference(
     tp_group, monkeypatch, num_tokens, vocab_size, embedding_dim
 ):
@@ -133,9 +132,10 @@ def test_fake_tp2_forward_matches_reference(
 # --- integer ops behind upstream `get_masked_input_and_mask` ----------------
 #
 # Upstream masks TP shards with `input_ >= org_vocab_start_index` and
-# `input_ - valid_offset` under @torch.compile. The comparison lowers since
-# torch-spyre#3802; the subtraction does not, so SpyreVocabParallelEmbedding
-# keeps its lookup tables until the int32 subtract test below passes.
+# `input_ - valid_offset` under @torch.compile. Both lower now (comparison
+# since torch-spyre#3802, int32 sub since torch-spyre#3610), but the serving
+# path feeds int64 ids and int64 sub still round-trips through fp32 (inexact
+# above 2**24), so SpyreVocabParallelEmbedding keeps its lookup tables.
 
 
 def test_int64_compiled_compare_against_python_int(tp_group) -> None:
@@ -151,18 +151,11 @@ def test_int64_compiled_compare_against_python_int(tp_group) -> None:
     torch.testing.assert_close(out.cpu(), expected)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "Spyre's inductor backend rejects int32 subtraction: `Spyre backend "
-        "does not support: sub on DataFormats.IEEE_INT32`. Upstream "
-        "`get_masked_input_and_mask` also runs `input_ - valid_offset` under "
-        "@torch.compile, so this is a second load-bearing limitation behind "
-        "SpyreVocabParallelEmbedding's lookup-table workaround. When this "
-        "flips to passing, the on-device arithmetic path can be reconsidered."
-    ),
-)
 def test_int32_compiled_subtract_against_python_int(tp_group) -> None:
+    """torch-spyre#3610 lowers int32 sub as `x + (-alpha) * y` on the native int32
+    add and mul (there is no int32 sub intrinsic), which is exact; guards the
+    arithmetic upstream `get_masked_input_and_mask` would need on an int32 id path."""
+
     @torch.compile
     def sub(x, c):
         return x - c
@@ -273,6 +266,41 @@ def test_vocab_table_crosses_to_device_once(tp_group):
 
     assert moved == [(1, embedding_dim)], (
         f"expected only the one-row probe to go through fn, got {moved}"
+    )
+
+
+@pytest.mark.vocab_parallel_embedding
+@pytest.mark.parametrize("num_tokens", [2, 4])
+def test_tp1_compiled_output_has_block_input_layout(tp_group, monkeypatch, num_tokens):
+    """The compiled lookup returns the layout decoder blocks take, so layer 0 shares their graph."""
+    import types
+
+    from torch_spyre._C import get_spyre_tensor_layout
+    from vllm.config import CompilationMode
+    from vllm.model_executor.layers.vocab_parallel_embedding import (
+        VocabParallelEmbedding,
+    )
+
+    from spyre_inference.custom_ops import lazy_compile
+
+    monkeypatch.setattr(
+        lazy_compile,
+        "get_cached_compilation_config",
+        lambda: types.SimpleNamespace(mode=CompilationMode.STOCK_TORCH_COMPILE),
+    )
+    vocab_size, embedding_dim = 1024, 128
+    layer = VocabParallelEmbedding(vocab_size, embedding_dim, params_dtype=torch.float16)
+    layer.weight.data.normal_(std=0.02)
+    layer = layer.to("spyre")
+
+    input_ids = torch.randint(0, vocab_size, (num_tokens,), dtype=torch.int64)
+    actual = layer(input_ids.to("spyre"))
+    standard = torch.zeros(num_tokens, embedding_dim, dtype=torch.float16).to("spyre")
+
+    assert layer.spyre_compiled_kernels, "lookup did not compile"
+    assert get_spyre_tensor_layout(actual) == get_spyre_tensor_layout(standard), (
+        f"lookup returned device_size={list(get_spyre_tensor_layout(actual).device_size)}, "
+        f"blocks take {list(get_spyre_tensor_layout(standard).device_size)}"
     )
 
 

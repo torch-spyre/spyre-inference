@@ -43,6 +43,7 @@ def reference_lm_head(
 @pytest.mark.parametrize("num_tokens", [1, 7, 64])
 @pytest.mark.parametrize("vocab_size", [64, 128, 49216, 51200])
 @pytest.mark.parametrize("embedding_dim", [64, 128])
+@pytest.mark.unit_smoke(rows=["128-128-1"])
 def test_spyre_parallel_lm_head_matches_reference(tp_group, num_tokens, vocab_size, embedding_dim):
     """SpyreUnquantizedLMHeadMethod.apply output matches a plain F.linear reference.
 
@@ -274,6 +275,7 @@ def test_non_aligned_weight_is_padded(tp_group):
 
 @pytest.mark.parallel_lm_head
 @pytest.mark.padding_workaround
+@pytest.mark.unit_smoke
 def test_padded_matmul_and_unpad_slice_run_on_device(spyre_or_cpu_device):
     """The transposed matmul and the un-pad slice run on-device eagerly.
 
@@ -546,11 +548,11 @@ def test_projection_compiles_itself_and_matches_eager(tp_group, monkeypatch, spy
         lambda: types.SimpleNamespace(mode=CompilationMode.STOCK_TORCH_COMPILE),
     )
     compiled_method = SpyreUnquantizedLMHeadMethod()
-    assert compiled_method.spyre_compiled_kernel is None
+    assert not compiled_method.spyre_compiled_kernels
 
     actual = compiled_method.apply(layer, x)
 
-    assert compiled_method.spyre_compiled_kernel is not None, "projection did not compile"
+    assert compiled_method.spyre_compiled_kernels, "projection did not compile"
     assert actual.shape == (rows, vocab_size)
     torch.testing.assert_close(actual.cpu().float(), eager.cpu().float(), atol=1e-2, rtol=1e-2)
 
@@ -583,7 +585,7 @@ def test_projection_stays_eager_inside_an_enclosing_graph(tp_group, monkeypatch)
     out = method.apply(layer, torch.randn(3, 8, dtype=torch.float16))
 
     assert out.shape == (3, 16)
-    assert method.spyre_compiled_kernel is None
+    assert not method.spyre_compiled_kernels
 
 
 def _cpu_gather_worker(rank: int, world_size: int, port: int, shards: list) -> None:
@@ -960,6 +962,7 @@ def test_fp8_lm_head_apply_rejects_bias(tp_group):
 @pytest.mark.fp8
 @pytest.mark.parametrize("num_tokens", [1, 4, 7])
 @pytest.mark.parametrize("vocab_size", [49216, 51200])
+@pytest.mark.unit_smoke(rows=["49216-1"])
 def test_fp8_lm_head_apply_matches_reference(tp_group, num_tokens, vocab_size):
     """SpyreFp8LMHeadMethod.apply matches F.linear on the weight the checkpoint encodes.
 

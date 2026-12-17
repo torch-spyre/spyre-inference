@@ -19,11 +19,18 @@ No upstream VLM generation test runs on Spyre (see the test_pixtral.py entry in
 no meaningful reference string, so this only asserts the path runs and decodes text.
 """
 
+import importlib.util
 import io
+import pathlib
 import sys
 
 import pytest
 from spyre_testing_plugin.pytest_plugin import spyre_device_count
+
+_helpers_path = pathlib.Path(__file__).parent / "_helpers.py"
+_spec = importlib.util.spec_from_file_location("_e2e_helpers", _helpers_path)
+_helpers = importlib.util.module_from_spec(_spec)  # type: ignore[arg-type]
+_spec.loader.exec_module(_helpers)  # type: ignore[union-attr]
 
 # Pixtral vision encoder + multimodal projector + Ministral-3 text decoder.
 # The 14B is what this branch was brought up against — no smaller stand-in.
@@ -133,7 +140,9 @@ def test_single_image_prompt_produces_output(monkeypatch):
 
     The same engine first serves a text-only request under
     ``SPYRE_COMPILE_GUARD=error``: it still reaches ``embed_input_ids``, so a late
-    embedding compile is fatal. Sharing the engine saves a second 14B build.
+    embedding compile is fatal. Sharing the engine saves a second 14B build. The image then
+    arrives behind a decode, so it is encoded over steps at the model's default
+    ``SPYRE_VISION_BLOCKS_PER_STEP``.
     """
     # Not `spyre_available()`: it allocates on the card, opening /dev/vfio here, and
     # the `LLM` worker subprocess then cannot ("Device or resource busy").
@@ -145,26 +154,29 @@ def test_single_image_prompt_produces_output(monkeypatch):
     from vllm import SamplingParams
 
     monkeypatch.setenv("SPYRE_COMPILE_GUARD", "error")
-    llm = _llm(enforce_eager=False)
+    monkeypatch.delenv("SPYRE_VISION_BLOCKS_PER_STEP", raising=False)
+    monkeypatch.setenv("SPYRE_MAX_NUM_PARTIAL_PREFILLS", "1")
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+    llm = _llm(enforce_eager=False, max_num_seqs=2)
     params = SamplingParams(max_tokens=MAX_TOKENS, temperature=0.0)
 
     (output,) = llm.chat([_conversation()], params)
     assert output.outputs[0].text.strip(), "empty text-only generation from the multimodal model"
 
-    (output,) = llm.chat([_conversation(_synthetic_image_data_uri())], params)
-    assert output.outputs[0].text.strip(), "empty generation from the multimodal path"
+    _helpers.check_sliced_image_behind_decode(
+        llm, _conversation(), _conversation(_synthetic_image_data_uri()), MAX_TOKENS
+    )
 
 
 @pytest.mark.multimodal
 @pytest.mark.uses_subprocess
 @pytest.mark.e2e_smoke
 def test_two_image_prompt_produces_output():
-    """Two images make the vision mask non-trivial: the `cu_seqlens`-derived
-    block-diagonal mask must actually block cross-image attention, not collapse to a
-    single full-range block.
+    """Two images per prompt: the encoder runs once per image, and both images' tokens
+    reach the decoder.
 
-    Eager only: the mask is built on CPU either way, so a compiled twin would cost a
-    graph build for no new coverage.
+    Eager only: the compiled one-call-per-image path is covered on the card by
+    `test_compiled_manager_runs_one_call_per_image_on_spyre`.
     """
     if spyre_device_count() == 0:
         pytest.skip("Spyre device not available")
@@ -207,6 +219,33 @@ def test_gemma4_single_image_prompt_produces_output(monkeypatch):
 @pytest.mark.multimodal
 @pytest.mark.gemma4_vision
 @pytest.mark.uses_subprocess
+@pytest.mark.timeout(3600)
+def test_gemma4_sliced_vision_pass_matches_one_shot(monkeypatch):
+    """With SPYRE_VISION_BLOCKS_PER_STEP, an image arriving behind a decode is encoded over
+    several steps, through graphs compiled at warmup, to what one encoder call gives.
+
+    The CPU tests use a fake tower in one process; this checks the plan's trip to the worker
+    and the pass's activations held on the card between steps.
+    """
+    _skip_without_gemma4()
+    monkeypatch.setenv("VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS", "36000")
+    monkeypatch.setenv("SPYRE_COMPILE_GUARD", "error")
+    monkeypatch.setenv("SPYRE_VISION_BLOCKS_PER_STEP", "4")
+    # One prefill per step, so the text request is decoding by the time the image is scanned.
+    monkeypatch.setenv("SPYRE_MAX_NUM_PARTIAL_PREFILLS", "1")
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+
+    llm = _llm(
+        False, max_num_seqs=2, model=GEMMA4_MODEL, config_format="hf", revision=GEMMA4_REVISION
+    )
+    _helpers.check_sliced_image_behind_decode(
+        llm, _conversation(), _conversation(_synthetic_image_data_uri()), MAX_TOKENS
+    )
+
+
+@pytest.mark.multimodal
+@pytest.mark.gemma4_vision
+@pytest.mark.uses_subprocess
 # Cold cache: ~30min of decoder warmup, then six vision budgets compile at ~5min each.
 @pytest.mark.timeout(7200)
 def test_gemma4_request_max_soft_tokens_replays_warmed_budgets(monkeypatch):
@@ -222,8 +261,15 @@ def test_gemma4_request_max_soft_tokens_replays_warmed_budgets(monkeypatch):
     monkeypatch.setenv("SPYRE_MAX_NUM_PARTIAL_PREFILLS", "2")
     from vllm import SamplingParams
 
+    def encoder_graph_manager(worker):
+        runner = worker.model_runner
+        if hasattr(runner, "encoder_cudagraph_manager"):
+            return runner.encoder_cudagraph_manager
+        # The V2 runner keeps it on the model state's encoder runner.
+        return runner.model_state.encoder_runner.cudagraph_manager
+
     def record_encoder_calls(worker):
-        manager = worker.model_runner.encoder_cudagraph_manager
+        manager = encoder_graph_manager(worker)
         manager.calls = []
         execute = manager._execute_local
 
@@ -235,7 +281,7 @@ def test_gemma4_request_max_soft_tokens_replays_warmed_budgets(monkeypatch):
         return manager.graph_hits, manager.graph_misses
 
     def encoder_calls(worker):
-        manager = worker.model_runner.encoder_cudagraph_manager
+        manager = encoder_graph_manager(worker)
         return manager.calls, manager._pack_tokens, manager.graph_hits, manager.graph_misses
 
     llm = _llm(

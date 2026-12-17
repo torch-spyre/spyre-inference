@@ -46,14 +46,15 @@ from typing import ClassVar, cast
 
 import torch
 import torch.nn.functional as F
-from vllm.config import get_current_vllm_config
+from vllm.config import CompilationMode, get_current_vllm_config
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention.attention import Attention
 from vllm.utils.math_utils import cdiv, next_power_of_2
-from vllm.v1.attention.backend import AttentionLayer, AttentionType
+from vllm.v1.attention.backend import AttentionLayer
 
 from spyre_inference.custom_ops.utils import convert
 from spyre_inference.v1.attention.backends.spyre_attn import (
+    ENCODER_ATTN_TYPES,
     SpyreAttentionBackend,
     SpyreAttentionImpl,
     SpyreAttentionMetadata,
@@ -569,6 +570,12 @@ class SpyreEncoderAttentionImpl(SpyreAttentionImpl):
         # the sinks (openai_privacy_filter passes them), so this is the only guard.
         if self._sinks_source is not None:
             raise NotImplementedError("Spyre encoder attention does not support attention sinks")
+        # `== STOCK`, not `!= NONE`: a CompilationConfig that never went through the
+        # platform hook leaves mode unset (Python None), which `!= NONE` would wrongly
+        # treat as compiled. The platform resolves compiled runs to STOCK, which is also
+        # what the `default_vllm_config` test fixture ends up with.
+        mode = get_current_vllm_config().compilation_config.mode
+        self._compile_attn = mode == CompilationMode.STOCK_TORCH_COMPILE
         if self._compile_attn:
             self._rect_fn = _encoder_rect_compiled
             self._rect_out_fn = _encoder_rect_out_compiled
@@ -986,11 +993,7 @@ def _inline_refusal(layer: Attention) -> str | None:
 
 def install_encoder(layers: Iterable[Attention]) -> EncoderGrid:
     """Bind the traced forward onto eligible encoder layers."""
-    encoder = [
-        layer
-        for layer in layers
-        if layer.attn_type in (AttentionType.ENCODER, AttentionType.ENCODER_ONLY)
-    ]
+    encoder = [layer for layer in layers if layer.attn_type in ENCODER_ATTN_TYPES]
     if not encoder:
         return _encoder_grid
 

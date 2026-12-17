@@ -1,25 +1,29 @@
 name: Install locked Spyre RPMs
 description: >
-  Finds the RPMs for the current spyre-rpms.lock on the shared NFS mount, or
-  in the GHA cache when the mount has none, extracts them into user-space via
-  rpm2cpio, and wires LD_LIBRARY_PATH.
+  Reads the RPMs for the current spyre-rpms.lock from the shared NFS mount, or
+  on a miss restores them from the GHA cache and publishes them to the mount
+  for later jobs, then extracts them into user-space via rpm2cpio and wires
+  LD_LIBRARY_PATH.
 
 runs:
   using: composite
   steps:
-    # populate-rpm-cache publishes each lock's RPMs here. GHA cache downloads
-    # stall on some pods and abort at the Azure SDK's fixed 100s read timeout.
+    # GHA cache downloads stall on some pods and abort at the Azure SDK's fixed
+    # 100s read timeout, so the mount is the primary source. populate-rpm-cache
+    # writes the same path; keep the two in sync.
     - name: Find RPMs on NFS
       id: rpm-nfs
       shell: bash
       env:
-        NFS_RPMS: /storage-1/spyre-inference/.cache/spyre-rpms/x86_64/${{ hashFiles('spyre-rpms.lock') }}
+        NFS_RPMS: /storage-1/spyre-inference/.cache/spyre-rpms/x86_64
+        KEY: ${{ hashFiles('spyre-rpms.lock') }}
       run: |
-        if [[ -d "$NFS_RPMS" ]]; then
-          echo "Using RPMs from ${NFS_RPMS}"
-          echo "dir=${NFS_RPMS}" >> "$GITHUB_OUTPUT"
+        dir="$(python3 -I .github/scripts/nfs_rpm_cache.py lookup --root "$NFS_RPMS" --key "$KEY")"
+        if [[ -n "$dir" ]]; then
+          echo "Using RPMs from ${dir}"
+          echo "dir=${dir}" >> "$GITHUB_OUTPUT"
         else
-          echo "No RPMs at ${NFS_RPMS}; falling back to the GHA cache"
+          echo "No RPMs at ${NFS_RPMS}/${KEY}; falling back to the GHA cache"
         fi
 
     - name: Restore RPM cache
@@ -30,12 +34,31 @@ runs:
         path: /tmp/spyre-rpms
         key: spyre-rpms-x86_64-${{ hashFiles('spyre-rpms.lock') }}
 
-    - name: Fail on RPM cache miss
+    # actions/cache/restore can report a miss when the entry exists but the
+    # download aborts or times out on the runner; retry once before failing.
+    - name: Retry RPM cache restore on miss
+      id: rpm-cache-retry
       if: steps.rpm-nfs.outputs.dir == '' && steps.rpm-cache.outputs.cache-hit != 'true'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: /tmp/spyre-rpms
+        key: spyre-rpms-x86_64-${{ hashFiles('spyre-rpms.lock') }}
+
+    - name: Fail on RPM cache miss
+      if: steps.rpm-nfs.outputs.dir == '' && steps.rpm-cache.outputs.cache-hit != 'true' && steps.rpm-cache-retry.outputs.cache-hit != 'true'
       shell: bash
       run: |
-        echo "::error::RPM cache miss for spyre-rpms-x86_64-${{ hashFiles('spyre-rpms.lock') }}. Trigger the populate-rpm-cache workflow to populate it."
+        echo "::error::RPM cache miss for spyre-rpms-x86_64-${{ hashFiles('spyre-rpms.lock') }}: not on NFS, and two GHA cache restores failed. If the log shows 'Failed to restore' warnings, the entry exists but the restore aborted on the runner; otherwise trigger the populate-rpm-cache workflow to populate it."
         exit 1
+
+    # Pull-through: the next job on any pod reads this lock from NFS.
+    - name: Publish RPMs to NFS
+      if: steps.rpm-nfs.outputs.dir == ''
+      shell: bash
+      env:
+        NFS_RPMS: /storage-1/spyre-inference/.cache/spyre-rpms/x86_64
+        KEY: ${{ hashFiles('spyre-rpms.lock') }}
+      run: python3 -I .github/scripts/nfs_rpm_cache.py publish --root "$NFS_RPMS" --key "$KEY" --src /tmp/spyre-rpms
 
     - name: Extract RPMs
       shell: bash
@@ -63,6 +86,8 @@ runs:
             rpm2cpio "$rpm" | (cd "$SPYRE_LIBS" && cpio -idm 2>/dev/null)
           done
         done < <(python3 .github/scripts/resolve_rpms.py names)
+        # Otherwise senlib reads its boot sequence and configs from the image's /opt/ibm/spyre.
+        python3 -I .github/scripts/relocate_spyre_libs.py "$SPYRE_LIBS"
         NEW_PATHS=$(find "$SPYRE_LIBS/opt/ibm/spyre" -maxdepth 2 -type d -name "lib" | sort | tr '\n' ':' | sed 's/:$//')
         echo "LD_LIBRARY_PATH=${NEW_PATHS}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}" >> "$GITHUB_ENV"
         # Point SENTIENT_BASE_INSTALL_DIR at our extracted RPMs and clear the

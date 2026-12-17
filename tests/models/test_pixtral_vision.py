@@ -153,11 +153,11 @@ def test_pipeline_matches_upstream(tp_group, num_images):
 
 
 def test_padding_does_not_leak_into_images(tp_group):
-    """Bucket padding must not change any image's embedding: padding slots have their own
-    segment, and each offset block is padded separately."""
+    """Bucket padding must not change the image's embedding: padding keys are masked, and each
+    offset block is padded separately."""
     args = _args(num_layers=1)
     model = _spyre_model(args)
-    images = _images()
+    images = _images()[:1]
     values = model.prepare_encoder_cudagraph_replay_buffers({"images": images}, 0, 0).values
     config = model.get_encoder_cudagraph_config()
 
@@ -171,6 +171,14 @@ def test_padding_does_not_leak_into_images(tp_group):
         tight, loose = run(128), run(256)
     n = sum(t.shape[0] for t in model.embed_multimodal(images=images))
     torch.testing.assert_close(tight[:n], loose[:n], atol=1e-3, rtol=1e-3)
+
+
+def test_encoder_call_carries_one_image(tp_group):
+    """The key-pad mask has no same-image term, so a packed call must never reach it."""
+    model = _spyre_model(_args(num_layers=1))
+    assert model.vision_max_items_per_call == 1
+    with pytest.raises(ValueError, match="one image per encoder call"):
+        model.vision_inputs({"images": _images()})
 
 
 def test_offset_major_merge_matches_upstream_merger(tp_group):
@@ -289,6 +297,7 @@ def test_pipeline_matches_upstream_on_spyre(tp_group):
 
 
 @pytest.mark.parametrize("token_budget", [32, 64])
+@pytest.mark.unit_smoke(rows=["32"])
 def test_compiled_pipeline_matches_upstream_on_spyre(tp_group, token_budget):
     """The three compiled graphs at one bucket, fed the way the manager feeds them."""
     if not spyre_available():
@@ -297,7 +306,7 @@ def test_compiled_pipeline_matches_upstream_on_spyre(tp_group, token_budget):
     from spyre_inference.custom_ops.utils import convert
 
     args = _args()
-    images = _images()
+    images = _images()[:1]
     model = _spyre_model(args).to("spyre")
     model.compile_vision_graphs()
     values = model.prepare_encoder_cudagraph_replay_buffers({"images": images}, 0, 0).values
@@ -319,6 +328,78 @@ def test_compiled_pipeline_matches_upstream_on_spyre(tp_group, token_budget):
     assert _cosine(actual, expected) > 0.995
 
 
+def _manager(model, budgets=(), max_model_len=4096, device="cpu"):
+    from spyre_inference.v1.worker.spyre_encoder_graph import SpyreEncoderGraphManager
+
+    vllm_config = SimpleNamespace(
+        compilation_config=SimpleNamespace(
+            encoder_cudagraph_token_budgets=list(budgets),
+            encoder_cudagraph_max_token_budget=5120,
+            encoder_cudagraph_max_vision_items_per_batch=0,
+            encoder_cudagraph_max_frames_per_batch=None,
+        ),
+        model_config=SimpleNamespace(
+            max_model_len=max_model_len,
+            multimodal_config=SimpleNamespace(
+                get_limit_per_prompt=lambda modality: 0 if modality == "video" else 2,
+                mm_encoder_tp_mode="weights",
+            ),
+        ),
+        parallel_config=SimpleNamespace(tensor_parallel_size=1),
+    )
+    return SpyreEncoderGraphManager(vllm_config, torch.device(device), torch.float16, model)
+
+
+@pytest.mark.parametrize(
+    ("max_tokens", "max_model_len", "expected"),
+    [
+        # Ministral-3's largest image, 1540 px: 55 x 55 tokens.
+        (3025, 32768, [2048, 3040]),
+        (3025, 2048, [2048]),
+        (1000, 32768, [1008]),
+    ],
+)
+def test_default_budgets_start_at_the_floor(max_tokens, max_model_len, expected):
+    model = _spyre_model(_args(num_layers=1))
+    model.max_tokens_per_item = max_tokens
+    manager = _manager(model, max_model_len=max_model_len)
+    assert manager.token_budgets == expected
+    assert manager.max_batch_size == 1
+
+
+def test_listed_budgets_replace_the_default():
+    model = _spyre_model(_args(num_layers=1))
+    model.max_tokens_per_item = 3025
+    small = [256, 512, 1024]
+    assert _manager(model, (*small, 2048, 3025)).token_budgets == [*small, 2048, 3040]
+    assert _manager(model, (2048, 2560, 3025)).token_budgets == [2048, 2560, 3040]
+
+
+def test_compiled_manager_runs_one_call_per_image_on_spyre(tp_group):
+    """Two images through ``SpyreEncoderGraphManager`` at compiled budgets: one budget
+    graph per image, and each output still matches upstream."""
+    if not spyre_available():
+        pytest.skip("Spyre device not available")
+
+    args = _args()
+    images = _images()
+    model = _spyre_model(args).to("spyre")
+    model.compile_vision_graphs()
+    model.max_tokens_per_item = max(model.vision_item_tokens({"images": images}))
+    manager = _manager(model, device="spyre")
+    assert manager.max_batch_size == 1
+
+    with torch.inference_mode():
+        expected = _reference(args, images)
+        manager.capture(graph_pool=None)
+        actual = manager.execute({"images": images})
+
+    assert manager.graph_hits == len(images) and manager.graph_misses == 0
+    assert [t.shape for t in actual] == [t.shape for t in expected]
+    for got, want in zip(actual, expected, strict=True):
+        assert _cosine(got, want) > 0.995
+
+
 def _padded_device_inputs(model, images, token_budget):
     from spyre_inference.custom_ops.utils import convert
 
@@ -338,7 +419,7 @@ def test_compiled_graphs_match_eager_on_the_same_inputs_on_spyre(tp_group):
         pytest.skip("Spyre device not available")
 
     args = _args()
-    images = _images()
+    images = _images()[:1]
     model = _spyre_model(args).to("spyre")
     inputs = _padded_device_inputs(model, images, token_budget=64)
     tokens = sum(model.vision_item_tokens({"images": images}))
@@ -352,6 +433,22 @@ def test_compiled_graphs_match_eager_on_the_same_inputs_on_spyre(tp_group):
     torch.testing.assert_close(compiled.float(), eager.float(), atol=2e-2, rtol=2e-2)
 
 
+def test_layer_zero_reads_the_layout_every_block_returns_on_spyre(tp_group):
+    """Layer 0's input needs the blocks' layout, or every budget compiles the block twice."""
+    if not spyre_available():
+        pytest.skip("Spyre device not available")
+
+    images = _images()[:1]
+    model = _spyre_model(_args(num_layers=1)).to("spyre")
+    with torch.inference_mode():
+        model.compile_vision_graphs()
+        x, block_kwargs = model._spyre_vision_embed(_padded_device_inputs(model, images, 64))
+        out = model.vision_call_block(model.vision_blocks()[0], x, block_kwargs)
+
+    assert x.device_tensor_layout() == out.device_tensor_layout()
+
+
+@pytest.mark.unit_smoke
 def test_gather_table_gathers_exact_rows_on_spyre():
     """Rows gathered on the card, eager and inside a compiled graph, are exactly the table's
     rows. Compared with the table as the card holds it: uploading fp16 rounds to the card's

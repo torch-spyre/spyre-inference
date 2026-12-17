@@ -69,7 +69,7 @@ jobs:
       NFS_RPMS: /storage-1/spyre-inference/.cache/spyre-rpms/x86_64
 
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
 
       # For workflow_dispatch events relayed from fork PRs: overwrite the
       # checked-out (main branch) lock file with the PR's version. Only
@@ -94,8 +94,10 @@ jobs:
 
       - name: Check RPMs on NFS
         id: rpm-nfs
+        env:
+          KEY: ${{ hashFiles('spyre-rpms.lock') }}
         run: |
-          if [[ -d "${NFS_RPMS}/${{ hashFiles('spyre-rpms.lock') }}" ]]; then
+          if [[ -n "$(python3 -I .github/scripts/nfs_rpm_cache.py lookup --root "$NFS_RPMS" --key "$KEY")" ]]; then
             echo "hit=true" >> "$GITHUB_OUTPUT"
           fi
 
@@ -127,8 +129,10 @@ jobs:
             [[ -z "$relpath" ]] && continue
             fn="$(basename "$relpath")"
             echo "Downloading ${fn} ..."
-            curl -fSL -H "Authorization: Bearer ${ARTIFACTORY_TOKEN}" \
-              -o "${DEST}/${fn}" "${BASE}/${relpath}"
+            # Token on stdin, not argv: argv is world-readable via /proc on a shared runner.
+            curl -fSL -K - -o "${DEST}/${fn}" "${BASE}/${relpath}" <<CURL_CONFIG
+          header = "Authorization: Bearer ${ARTIFACTORY_TOKEN}"
+          CURL_CONFIG
           done < /tmp/rpm-relpaths.txt
 
       - name: Save RPM cache
@@ -138,19 +142,8 @@ jobs:
           path: /tmp/spyre-rpms
           key: spyre-rpms-x86_64-${{ hashFiles('spyre-rpms.lock') }}
 
-      # Readers treat the directory's existence as completeness, so it is staged
-      # alongside and renamed into place.
       - name: Publish RPMs to NFS
         if: steps.rpm-nfs.outputs.hit != 'true'
         env:
           KEY: ${{ hashFiles('spyre-rpms.lock') }}
-        run: |
-          set -euo pipefail
-          mkdir -p "$NFS_RPMS"
-          tmp="$(mktemp -d "${NFS_RPMS}/.${KEY}.XXXXXX")"
-          trap 'rm -rf "$tmp"' EXIT
-          cp /tmp/spyre-rpms/*.rpm "$tmp/"
-          chmod 0755 "$tmp"
-          mv -T "$tmp" "${NFS_RPMS}/${KEY}" || echo "${KEY} was published concurrently; keeping that copy"
-          # Keep the newest locks; each is one bundle's RPMs.
-          ls -1dt "${NFS_RPMS}"/[0-9a-f]*/ | tail -n +21 | xargs -r rm -rf
+        run: python3 -I .github/scripts/nfs_rpm_cache.py publish --root "$NFS_RPMS" --key "$KEY" --src /tmp/spyre-rpms

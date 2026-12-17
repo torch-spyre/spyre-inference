@@ -452,8 +452,9 @@ def fix_padded_rope(model, hf_config, model_config=None) -> None:
     a reference rope at the original head_dim (reusing vLLM's rope-scaling dispatch
     for correct Llama3/YaRN frequencies) and swap its narrower cos_sin_cache in.
     ``SpyreRotaryEmbedding._get_rotation_cache`` then derives the real rotations
-    from it and zero-pads the trailing dims (harmless — the matching x pair dims
-    are zero from weight padding). A tower's RoPE keeps its own frequencies.
+    from it and zero-pads the trailing dims (harmless for a full rotary — the matching
+    x pair dims are zero from weight padding; a partial rotary raises there, and the
+    platform refuses to pad its head_dim). A tower's RoPE keeps its own frequencies.
     """
     if not head_padding_active(hf_config):
         return

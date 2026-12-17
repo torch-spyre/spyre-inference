@@ -83,7 +83,7 @@ import yaml
 from _pytest.mark.expression import IDENT_PREFIX, Expression
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
-from spyre_testing_plugin import sharding
+from spyre_testing_plugin import probe_guard, sharding, unit_smoke
 from spyre_testing_plugin.models import (
     AllowEntry,
     BlockEntry,
@@ -574,12 +574,17 @@ def pytest_configure(config):
 
     load_general_plugins()
 
+    # spyre.batched_matmul has no CPU kernel, and CPU tests run the attention kernels.
+    torch.library.register_kernel("spyre::batched_matmul", "cpu", torch.matmul)
+
     _clamp_torch_threads()
 
     # Register sharding for its own trylast pytest_collection_modifyitems, which must
     # land after pytest's -m deselection. Registered here (not via the plugin's -p
     # entry) and before the upstream return so it applies to `not upstream` shard jobs.
     config.pluginmanager.register(sharding, "spyre-sharding")
+    config.pluginmanager.register(probe_guard, "spyre-probe-guard")
+    config.pluginmanager.register(unit_smoke, "spyre-unit-smoke")
 
     config._upstream_tests_base = None
     if not _upstream_requested(config):
@@ -781,8 +786,6 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
 
             if allow_entry.mode == "xfail":
                 item.add_marker(pytest.mark.xfail(strict=False))
-            elif allow_entry.mode == "xfail_strict":
-                item.add_marker(pytest.mark.xfail(strict=True))
 
             # Store tolerances on item for fixture access
             if allow_entry.tolerances:

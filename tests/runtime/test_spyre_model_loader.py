@@ -850,7 +850,6 @@ def test_tp_sharded_reads_take_this_ranks_slice(tmp_path, monkeypatch, host_only
     assert all(param.tp_rank == 1 for param in params.values())
 
 
-@pytest.mark.spyre_device
 @pytest.mark.parametrize(
     "extra_config", [{}, {"enable_multithread_load": False}], ids=["default", "serial"]
 )
@@ -905,7 +904,6 @@ def _card_read(tmp_path, stack, name, tensor, index=None):
     return loader_mod._CardRead(f_spyre, f_cpu, name, torch.float16, index)
 
 
-@pytest.mark.spyre_device
 @pytest.mark.parametrize(
     ("name", "tensor", "index"),
     [
@@ -944,7 +942,6 @@ def test_card_read_alloc_matches_the_safetensors_hook(tmp_path, name, tensor, in
         assert torch.allclose(pooled.cpu().double(), expected.double(), atol=1e-3, rtol=1e-3)
 
 
-@pytest.mark.spyre_device
 @pytest.mark.parametrize(
     ("name", "tensor"),
     [

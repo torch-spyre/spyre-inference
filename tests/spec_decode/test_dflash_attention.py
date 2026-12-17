@@ -29,7 +29,7 @@ from spyre_inference.v1.worker.kv_cache_setup import split_attn_groups_by_window
 @pytest.mark.parametrize("draft_window", [1024, 2048])
 def test_gemma4_draft_kv_group_preserves_windows_and_head_shapes(draft_window):
     config = SimpleNamespace(
-        speculative_config=SimpleNamespace(use_dflash=lambda: True),
+        speculative_config=SimpleNamespace(method="dflash"),
         scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=True),
         model_config=SimpleNamespace(max_model_len=4096),
         parallel_config=SimpleNamespace(decode_context_parallel_size=1),
@@ -90,14 +90,17 @@ def test_qwen3_mixed_draft_groups_preserve_target_full_attention():
     # The target runner sees all layers; the proposer rebuilds only the draft groups.
     for names in (list(specs), [name for name in specs if name.startswith("draft.")]):
         attn_groups = [[AttentionGroup(SpyreAttentionBackend, names, merged, 0)]]
-        split_attn_groups_by_window(attn_groups, layers)
+        assert split_attn_groups_by_window(attn_groups, layers) == attn_groups[0]
         assert len(attn_groups[0]) == 2
         for group in attn_groups[0]:
             assert group.kv_cache_group_id == 0
+            assert group.kv_cache_spec is merged
+            assert len({layers[name].sliding_window for name in group.layer_names}) == 1
             for name in group.layer_names:
-                assert group.kv_cache_spec.sliding_window == layers[name].sliding_window
-                assert group.kv_cache_spec.num_kv_heads == specs[name].num_kv_heads
-                assert group.kv_cache_spec.head_size == specs[name].head_size
+                assert (merged.num_kv_heads, merged.head_size) == (
+                    specs[name].num_kv_heads,
+                    specs[name].head_size,
+                )
 
 
 @pytest.mark.parametrize("rows", [1, 16, 64])

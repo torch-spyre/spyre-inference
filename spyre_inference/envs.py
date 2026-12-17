@@ -33,7 +33,6 @@ if TYPE_CHECKING:
     SPYRE_COMPILE_GUARD: str = "warn"
     SPYRE_ATTN_PROFILING: bool = False
     SPYRE_ATTN_QUERY_BUCKETS: str | None = None
-    SPYRE_ATTN_NUM_SEQS_BUCKETS: str | None = None
     SPYRE_ATTN_MAX_CORES: int = 0
     SPYRE_JAGGED_DECODE: bool = True
     SPYRE_ATTN_SHARED_SLOT_MAX_CHUNKS: int = 32
@@ -47,8 +46,9 @@ if TYPE_CHECKING:
     SPYRE_MOE_CHUNKS: int | None = None
     SPYRE_MOE_PREP_THREADS: int = 0
     SPYRE_NUM_CPUS: int = 0
+    SPYRE_PARALLEL_WARMUP_PRECOMPILE: int = 0
     SPYRE_UPDATE_THREAD_CONFIG: bool = True
-    SPYRE_VISION_BLOCKS_PER_STEP: int = 0
+    SPYRE_VISION_BLOCKS_PER_STEP: int | None = None
 
 _cache: dict[str, Any] = {}
 
@@ -86,9 +86,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Comma-separated query_len buckets to record, unset uses the default buckets
     # [1] + multiples of min(512, max_num_batched_tokens) up to max_num_batched_tokens.
     "SPYRE_ATTN_QUERY_BUCKETS": lambda: os.getenv("SPYRE_ATTN_QUERY_BUCKETS"),
-    # Comma-separated num_seqs buckets for the batched decode kernel, unset uses the
-    # default buckets of powers of two from 1 up to max_num_seqs.
-    "SPYRE_ATTN_NUM_SEQS_BUCKETS": lambda: os.getenv("SPYRE_ATTN_NUM_SEQS_BUCKETS"),
     # Core cap for the attention compile only, leaving the rest of the model on all 32.
     # "0" (default) lets the LX path pick its own cap and leaves the others uncapped.
     "SPYRE_ATTN_MAX_CORES": lambda: int(os.getenv("SPYRE_ATTN_MAX_CORES", "0")),
@@ -147,6 +144,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # device at the same time during load. "0" (default) uses min(8, torch threads), this
     # worker's share of the CPU budget, at most 16; "1" prepares one layer after another.
     "SPYRE_MOE_PREP_THREADS": lambda: int(os.getenv("SPYRE_MOE_PREP_THREADS", "0")),
+    # Forked processes compiling the warm-up buckets' graphs side by side; "0" (default)
+    # compiles them in order. Capped at this rank's torch thread count. Each one takes about
+    # 1 GB of host memory (torch-spyre's measurement).
+    "SPYRE_PARALLEL_WARMUP_PRECOMPILE": lambda: int(
+        os.getenv("SPYRE_PARALLEL_WARMUP_PRECOMPILE", "0")
+    ),
     # CPU budget used to size thread pools. "0" (default) auto-detects the budget
     # (cgroup CPU quota, then physical core count).
     "SPYRE_NUM_CPUS": lambda: int(os.getenv("SPYRE_NUM_CPUS", "0")),
@@ -154,12 +157,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # friends) to the detected budget to avoid thread oversubscription in
     # CPU-limited containers. Set to "0" to leave them untouched and only warn.
     "SPYRE_UPDATE_THREAD_CONFIG": lambda: bool(int(os.getenv("SPYRE_UPDATE_THREAD_CONFIG", "1"))),
-    # Experimental. Vision encoder blocks run per engine step while other requests are
+    # Vision encoder blocks run per engine step while other requests are
     # running, so an image's encoder pass spreads over several steps instead of stalling
     # every running decode for its whole length. The image's prefill waits until its pass
-    # completes. "0" (default) encodes each image in one step. Compiled vision towers
-    # (SpyreVisionEncoderMixin) only.
-    "SPYRE_VISION_BLOCKS_PER_STEP": lambda: int(os.getenv("SPYRE_VISION_BLOCKS_PER_STEP", "0")),
+    # completes. Unset (default): 10 for Gemma 4, 8 for Ministral, 7 for Granite Vision, off
+    # otherwise; an empty value counts as unset. "0" encodes each image in one step. Compiled
+    # vision towers only.
+    "SPYRE_VISION_BLOCKS_PER_STEP": lambda: (
+        int(value) if (value := os.getenv("SPYRE_VISION_BLOCKS_PER_STEP")) else None
+    ),
 }
 # --8<-- [end:env-vars-definition]
 

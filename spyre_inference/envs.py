@@ -44,6 +44,7 @@ if TYPE_CHECKING:
     SPYRE_MOE_CHUNKS: int | None = None
     SPYRE_MOE_PREP_THREADS: int = 0
     SPYRE_MOE_IMPL: str = "current"
+    SPYRE_MOE_SPARSE_MIN_TOKENS: int = 4608
     SPYRE_NUM_CPUS: int = 0
     SPYRE_PARALLEL_WARMUP_PRECOMPILE: int = 0
     SPYRE_UPDATE_THREAD_CONFIG: bool = True
@@ -132,6 +133,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # worker's share of the CPU budget, at most 16; "1" prepares one layer after another.
     "SPYRE_MOE_PREP_THREADS": lambda: int(os.getenv("SPYRE_MOE_PREP_THREADS", "0")),
     "SPYRE_MOE_IMPL": lambda: os.getenv("SPYRE_MOE_IMPL", "current"),
+    # Smallest prefill chunk SPYRE_MOE_IMPL=sparse/sparse_prefill routes through the
+    # RFC 48 sparse experts. Every expert runs at least one tile at a fixed cost per
+    # tile, so smaller chunks are faster on the current path. Gemma 4 26B-A4B layer 0
+    # (TP1, real router): current/sparse 124/151 ms at 4096 tokens, 267/155 ms at 6144.
+    "SPYRE_MOE_SPARSE_MIN_TOKENS": lambda: int(os.getenv("SPYRE_MOE_SPARSE_MIN_TOKENS", "4608")),
     # Forked processes compiling the warm-up buckets' graphs side by side; "0" (default)
     # compiles them in order. Capped at this rank's torch thread count. Each one takes about
     # 1 GB of host memory (torch-spyre's measurement).

@@ -49,14 +49,11 @@ _TRANSFORMERS_NER_PROMPTS = [
 @pytest.mark.parametrize(
     "model_ref_output",
     [
-        pytest.param(
-            (
-                "ibm-ai-platform/micro-g3.3-8b-instruct-1b",
-                "1, 2, 3, 4, 5, 6,",
-                " 7, 8, 9, 10, 11",
-                None,
-            ),
-            marks=pytest.mark.e2e_smoke,
+        (
+            "ibm-ai-platform/micro-g3.3-8b-instruct-1b",
+            "1, 2, 3, 4, 5, 6,",
+            " 7, 8, 9, 10, 11",
+            None,
         ),
         # FP8 checkpoint of the same model: QFP8WT weights and FP8 linears traced into the
         # block graph.
@@ -96,7 +93,8 @@ _TRANSFORMERS_NER_PROMPTS = [
                 " my purse",
                 GEMMA4_TEXT_BACKBONE_OVERRIDE,
             ),
-            marks=pytest.mark.e2e_smoke,
+            # Its cold compile runs close to the 1800 s default timeout.
+            marks=[pytest.mark.e2e_smoke, pytest.mark.timeout(3600)],
         ),
         # Per-layer embeddings and cross-layer KV sharing.
         (

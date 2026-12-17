@@ -297,6 +297,7 @@ def test_pipeline_matches_upstream_on_spyre(tp_group):
 
 
 @pytest.mark.parametrize("token_budget", [32, 64])
+@pytest.mark.unit_smoke(rows=["32"])
 def test_compiled_pipeline_matches_upstream_on_spyre(tp_group, token_budget):
     """The three compiled graphs at one bucket, fed the way the manager feeds them."""
     if not spyre_available():
@@ -447,6 +448,7 @@ def test_layer_zero_reads_the_layout_every_block_returns_on_spyre(tp_group):
     assert x.device_tensor_layout() == out.device_tensor_layout()
 
 
+@pytest.mark.unit_smoke
 def test_gather_table_gathers_exact_rows_on_spyre():
     """Rows gathered on the card, eager and inside a compiled graph, are exactly the table's
     rows. Compared with the table as the card holds it: uploading fp16 rounds to the card's

@@ -51,3 +51,7 @@ Makefile @torch-spyre/spyre-inference-default-codeowners @HarikrishnanBalagopal 
 
 # Hive agent prompts and data, read live by the hive from main
 .hive/ @torch-spyre/spyre-inference-default-codeowners @joerunde
+
+# vLLM benchmarks. The Power (ppc64le) rule must stay below: CODEOWNERS is last-match-wins.
+vllm-benchmarks/ @torch-spyre/spyre-inference-default-codeowners @torstenwilms @dmholtz @Sai-Sampath-Bethu
+vllm-benchmarks/benchmarks/spyre/power_use_case/ @torch-spyre/spyre-inference-default-codeowners @torstenwilms @dmholtz @Sai-Sampath-Bethu @San-Nguyen

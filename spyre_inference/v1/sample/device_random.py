@@ -134,14 +134,17 @@ def eligible(runner: "SpyreModelRunnerV2", input_batch: Any, grammar_output: Any
     if sampler.get_logprobs_dims(idx) is not None:
         return False
     temperature = states.temperature.np[idx]
-    top_k, top_p = states.top_k.np[idx], states.top_p.np[idx]
     if np.any(temperature == 0.0) or np.any(states.min_p.np[idx] != 0.0):
         return False
+    # Top-k and top-p stay on the host: their device graph (sort, gather, mask) does not
+    # compile on torch-spyre yet (``Cannot resolve target for 'index_expr'`` in
+    # split_multi_ops; top-k wants #5846 and #5854, top-p the device sort of #5854).
+    if np.any(states.top_k.np[idx] != states.vocab_size) or np.any(states.top_p.np[idx] != 1.0):
+        return False
     # ``needs_logits_processing`` is also set by penalties, logit bias, bad words and the
-    # thinking budget. Temperature, top-k and top-p are what this path applies itself, so
-    # a row that needs processing for any other reason is one that differs from this.
-    own = (temperature != 1.0) | (top_k != states.vocab_size) | (top_p != 1.0)
-    return bool(np.array_equal(needs_processing[idx], own))
+    # thinking budget. Temperature is what this path applies itself, so a row that needs
+    # processing for any other reason is one that differs from this.
+    return bool(np.array_equal(needs_processing[idx], temperature != 1.0))
 
 
 def _logits_processor(runner: "SpyreModelRunnerV2") -> "SpyreLogitsProcessor":
@@ -185,10 +188,7 @@ def sample_batch(
     seeds = states.seeds.np[idx].tolist()
     positions = input_batch.positions[input_batch.logits_indices].tolist()
     temperature = torch.from_numpy(states.temperature.np[idx].copy())
-    top_k = torch.from_numpy(states.top_k.np[idx].astype(np.int64))
-    top_p = torch.from_numpy(states.top_p.np[idx].copy())
-    has_top_k = bool(np.any(top_k.numpy() != states.vocab_size))
-    has_top_p = bool(np.any(top_p.numpy() != 1.0))
+    name = selected_draw()
 
     with activated():
         logits = runner.model_state.compute_sample_logits(hidden_states[input_batch.logits_indices])
@@ -197,11 +197,13 @@ def sample_batch(
         logits,
         _pad_mask(runner, logits),
         temperature,
-        row_uniforms(seeds, positions),
-        top_k if has_top_k else None,
-        top_p if has_top_p else None,
+        # One draw reads the host uniforms, the other the keys: build only what is read.
+        row_uniforms(seeds, positions) if name == "inverse_cdf" else None,
+        None,
+        None,
         compile_kernel=processor.spyre_compile_enabled,
-        keys=row_keys(seeds, positions) if selected_draw() == "gumbel" else None,
+        draw=name,
+        keys=row_keys(seeds, positions) if name == "gumbel" else None,
     )
     # The same call Sampler.__call__ makes: a request still in chunked prefill samples nothing.
     num_sampled, num_rejected = get_num_sampled_and_rejected(
@@ -329,6 +331,19 @@ def inverse_cdf_token_ids(
     return _inverse_cdf(values, uniform)
 
 
+# Whether the float32 argmax first rewrites every NaN as a positive one (three more passes
+# over [B, V]). The scores here come from device ops, which make positive NaNs only, and
+# the topk ranks those first anyway, so the pass can be skipped; off by default until
+# measured on the card (torch-spyre #5901, ``spyre::argmax(nan_first=False)``).
+_NAN_FIRST = True
+
+
+def _argmax(scores: torch.Tensor) -> torch.Tensor:
+    if _NAN_FIRST or scores.device.type != "spyre":
+        return torch.argmax(scores, dim=-1)
+    return torch.ops.spyre.argmax(scores, -1, False, torch.int64, nan_first=False)
+
+
 def gumbel_max_token_ids(
     logits: torch.Tensor,
     pad_mask: torch.Tensor,
@@ -348,7 +363,7 @@ def gumbel_max_token_ids(
     # -log1p(-u), not -log(u): on the device float32 log near 1 is off by about
     # 2**-24, which is 0 at the largest uniform and would make that token win.
     gumbel = -torch.log(-torch.log1p(-uniform))
-    return torch.argmax(values + gumbel, dim=-1)
+    return _argmax(values + gumbel)
 
 
 _DRAW_FNS: dict[str, Callable[..., torch.Tensor]] = {
@@ -370,7 +385,7 @@ def sample(
     logits: torch.Tensor,
     pad_mask: torch.Tensor,
     temperature: torch.Tensor,
-    uniform: torch.Tensor,
+    uniform: torch.Tensor | None,
     top_k: torch.Tensor | None,
     top_p: torch.Tensor | None,
     *,
@@ -391,8 +406,9 @@ def sample(
     temperature = temperature.to(device=device, dtype=torch.float32)
     k_max = 0
     if top_k is not None:
-        top_k = top_k.to(device=device)
+        # On the host: a max over the device tensor falls back to the CPU.
         k_max = int(top_k.max())
+        top_k = top_k.to(device=device)
     if top_p is not None:
         top_p = top_p.to(device=device, dtype=torch.float32)
     name = selected_draw(draw)
@@ -401,6 +417,8 @@ def sample(
         if keys is None:
             raise ValueError("the gumbel draw needs keys from row_keys")
         return fn(logits, pad_mask, temperature, keys.to(device=device), top_k, k_max, top_p)
+    if uniform is None:
+        raise ValueError("the inverse_cdf draw needs host uniforms from row_uniforms")
     uniform = uniform.to(device=device, dtype=torch.float32)
     return fn(logits, pad_mask, temperature, uniform, top_k, k_max, top_p)
 

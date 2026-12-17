@@ -124,13 +124,15 @@ def _draw(logits, uniform, temperature, top_k=None, top_p=None, org=VOCAB):
 def test_plain_temperature_batch_is_eligible() -> None:
     assert dr.eligible(_runner(), _batch(), None)
     assert dr.eligible(_runner(temperature=1.0, needs=False), _batch(), None)
-    assert dr.eligible(_runner(top_k=8, top_p=0.9), _batch(), None)
 
 
 def test_anything_else_stays_on_the_host() -> None:
     assert not dr.eligible(_runner(ready=False), _batch(), None)
     assert not dr.eligible(_runner(temperature=0.0), _batch(), None)  # greedy rows
     assert not dr.eligible(_runner(min_p=0.1), _batch(), None)
+    # top-k and top-p do not compile on torch-spyre yet
+    assert not dr.eligible(_runner(top_k=8), _batch(), None)
+    assert not dr.eligible(_runner(top_p=0.9), _batch(), None)
     assert not dr.eligible(_runner(tp=2), _batch(), None)
     assert not dr.eligible(_runner(), _batch(structured=True), None)
     assert not dr.eligible(_runner(), _batch(), object())  # grammar bitmask
@@ -307,3 +309,40 @@ def test_unknown_draw_is_rejected() -> None:
         assert "gumbel" in str(exc)
     else:
         raise AssertionError("expected ValueError")
+
+
+def test_inverse_cdf_needs_uniforms_and_gumbel_does_not(monkeypatch) -> None:
+    monkeypatch.setattr(dr, "_stateless_uniform", _fake_uniform)
+    logits = torch.randn(2, VOCAB).half()
+    mask = dr.padding_mask(VOCAB, VOCAB, logits.device)
+    keys = torch.tensor([1, 2])
+    ids = dr.sample(
+        logits,
+        mask,
+        torch.ones(2),
+        None,
+        None,
+        None,
+        compile_kernel=False,
+        draw="gumbel",
+        keys=keys,
+    )
+    assert ids.shape == (2,)
+    try:
+        dr.sample(
+            logits, mask, torch.ones(2), None, None, None, compile_kernel=False, draw="inverse_cdf"
+        )
+    except ValueError as exc:
+        assert "uniform" in str(exc)
+    else:
+        raise AssertionError("expected ValueError")
+
+
+def test_argmax_skips_the_nan_pass_only_on_the_card() -> None:
+    scores = torch.tensor([[0.0, 3.0, 1.0]])
+    assert int(dr._argmax(scores)) == 1
+    dr._NAN_FIRST = False
+    try:
+        assert int(dr._argmax(scores)) == 1  # a CPU tensor still takes torch.argmax
+    finally:
+        dr._NAN_FIRST = True

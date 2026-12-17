@@ -71,8 +71,9 @@ on:
         required: false
         type: string
         default: ''
+      # Not the ingest: that stays on the repo-wide reviewed rev (#1541).
       engine_ref:
-        description: torch-spyre ref that provides spyre-bench and the ingest package
+        description: torch-spyre ref that provides spyre-bench
         required: false
         type: string
         default: main
@@ -163,7 +164,7 @@ jobs:
           python3 -m venv .bench-venv
           ./.bench-venv/bin/pip install -q \
             "spyre-bench[jsonschema] @ git+https://github.com/torch-spyre/torch-spyre@${ENGINE_REF}#subdirectory=extensions/spyre-bench" \
-            "spyre-clickhouse-ingest @ git+https://github.com/torch-spyre/torch-spyre@${ENGINE_REF}#subdirectory=extensions/clickhouse-ingest"
+            "spyre-clickhouse-ingest @ git+https://github.com/torch-spyre/torch-spyre@b7f5b4596e5fad7063a3c21f14b8964a0055aac2#subdirectory=extensions/clickhouse-ingest"
           echo "${PWD}/.bench-venv/bin" >> "$GITHUB_PATH"
 
       - name: Validate the catalog and the stored ids
@@ -299,7 +300,7 @@ jobs:
           python3 -m venv "${GITHUB_WORKSPACE}/.bench-venv"
           "${GITHUB_WORKSPACE}/.bench-venv/bin/pip" install -q \
             "spyre-bench[jsonschema] @ git+https://github.com/torch-spyre/torch-spyre@${ENGINE_REF}#subdirectory=extensions/spyre-bench" \
-            "spyre-clickhouse-ingest @ git+https://github.com/torch-spyre/torch-spyre@${ENGINE_REF}#subdirectory=extensions/clickhouse-ingest"
+            "spyre-clickhouse-ingest @ git+https://github.com/torch-spyre/torch-spyre@b7f5b4596e5fad7063a3c21f14b8964a0055aac2#subdirectory=extensions/clickhouse-ingest"
 
       - name: Run the case
         id: bench

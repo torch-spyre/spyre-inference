@@ -97,9 +97,27 @@ SUITES = [
 ]
 
 
-def parse_makefile() -> dict[str, dict]:
-    with open(os.path.join(_REPO_ROOT, "Makefile")) as f:
-        text = f.read()
+def _resolve_make_var(text: str, name: str) -> str | None:
+    """Return the value of a simple `NAME := value` / `NAME ?= value` assignment."""
+    m = re.search(rf"^{re.escape(name)}\s*(?::=|\?=|:=)\s*(.*?)\s*$", text, re.MULTILINE)
+    return m.group(1) if m else None
+
+
+def _resolve_expr(text: str, expr: str) -> str:
+    """Resolve a capture that is exactly one `$(VAR)` reference to that variable's value."""
+    m = re.fullmatch(r"\$\(([A-Za-z_][A-Za-z0-9_]*)\)", expr.strip())
+    if not m:
+        return expr
+    value = _resolve_make_var(text, m.group(1))
+    if value is None:
+        raise SystemExit(f"Makefile: marker expression references $({m.group(1)}), which is not defined")
+    return value
+
+
+def parse_makefile(text: str | None = None) -> dict[str, dict]:
+    if text is None:
+        with open(os.path.join(_REPO_ROOT, "Makefile")) as f:
+            text = f.read()
     out = {}
     for suite in SUITES:
         name = suite["makefile_name"]
@@ -116,7 +134,7 @@ def parse_makefile() -> dict[str, dict]:
         ignores = re.findall(r"--ignore=\S+", recipe.group(0)) if recipe else []
         out[suite["key"]] = {
             "current": int(count.group(1)),
-            "expr": expr.group(1),
+            "expr": _resolve_expr(text, expr.group(1)),
             "collect_args": [a.rstrip("'") for a in ignores],
         }
     return out

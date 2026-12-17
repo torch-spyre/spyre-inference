@@ -85,14 +85,10 @@ _MOE_COMPILER_CONFIG = {"frontend_pool_allocation": True}
 # goes from 244 to 210 ms and compiles about 3x faster. The cost is that the kernel keeps
 # its pool while loaded; a model has few sparse MoE kernels.
 _SPARSE_COMPILER_CONFIG = {"frontend_pool_allocation": False}
-# And, where torch-spyre has them: no K-split of the expert matmuls inside the loop (the
-# cost model's K-split for gate/up costs ~0.45 ms per expert tile, 210 -> 124 ms at 8192
-# tokens; decode is unaffected), and the down projection reading its expert slice
-# straight from the weight instead of a per-trip copy (124 -> 113 ms).
-_SPARSE_LOOP_COMPILER_CONFIG = {
-    "cost_model_matmul_division_in_loops": "no_k_split",
-    "nested_tile_read_elision": True,
-}
+# And, where torch-spyre has it: the down projection reading its expert slice straight
+# from the weight instead of a per-trip copy (122 -> 113 ms at 8192 tokens). The split of
+# the expert matmuls is a spyre_hint in the loop body (sparse_moe._token_split_hint).
+_SPARSE_LOOP_COMPILER_CONFIG = {"nested_tile_read_elision": True}
 
 
 def _sparse_compiler_config() -> dict:

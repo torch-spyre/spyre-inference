@@ -56,13 +56,14 @@ _cache: dict[str, Any] = {}
 
 # --8<-- [start:env-vars-definition]
 def _default_sparse_min_tokens() -> int:
-    """2560 tokens where torch-spyre can keep the expert matmuls from splitting K inside
-    the loop (spyre_inference.moe._SPARSE_LOOP_COMPILER_CONFIG), 4608 where it cannot."""
+    """2560 tokens on the torch-spyre the sparse path is tuned for (it has
+    nested_tile_read_elision and the fix that lets sparse_moe._token_split_hint keep
+    the expert matmuls from splitting K), 4608 elsewhere."""
     try:
         from torch_spyre._inductor import config as spyre_config
     except ImportError:
         return 4608
-    return 2560 if hasattr(spyre_config, "cost_model_matmul_division_in_loops") else 4608
+    return 2560 if hasattr(spyre_config, "nested_tile_read_elision") else 4608
 
 
 environment_variables: dict[str, Callable[[], Any]] = {
@@ -152,8 +153,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Smallest prefill chunk SPYRE_MOE_IMPL=sparse/sparse_prefill routes through the
     # RFC 48 sparse experts. Every expert runs at least one tile at a fixed cost per
     # tile, so smaller chunks are faster on the current path. Gemma 4 26B-A4B layer 0
-    # (TP1, real router), current/sparse ms: without torch-spyre's in-loop K-split fix
-    # 124/151 at 4096 tokens and 267/155 at 6144; with it 61/67 at 2048, 74/66 at 2560.
+    # (TP1, real router), current/sparse ms: with K-split expert matmuls 124/151 at 4096
+    # tokens and 267/155 at 6144; with the token-split hint 61/67 at 2048, 74/66 at 2560.
     "SPYRE_MOE_SPARSE_MIN_TOKENS": lambda: int(
         os.getenv("SPYRE_MOE_SPARSE_MIN_TOKENS") or _default_sparse_min_tokens()
     ),

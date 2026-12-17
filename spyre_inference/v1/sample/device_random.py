@@ -111,10 +111,11 @@ def eligible(runner: "SpyreModelRunnerV2", input_batch: Any, grammar_output: Any
     temperature = states.temperature.np[idx]
     if np.any(temperature == 0.0) or np.any(states.min_p.np[idx] != 0.0):
         return False
-    # Top-k and top-p stay on the host: their device graph (sort, gather, mask) does not
-    # compile on torch-spyre yet (``Cannot resolve target for 'index_expr'`` in
-    # split_multi_ops; top-k wants #5846 and #5854, top-p the device sort of #5854).
-    # TODO: draw them on the card once that compiles.
+    # Top-k and top-p stay on the host. Their device graph needs a gather along the last
+    # dim (torch-spyre#4327, open): the k-th value for top-k, the sort index for top-p, and
+    # ``drop_rank[:, -1] = False`` raises ``Cannot resolve target for 'index_expr'``.
+    # TODO: top-k with one k for every row can slice the k-th value instead of gathering it
+    # (``topk(values, k).values[:, k - 1 : k]``); top-p waits on torch-spyre/RFCs#52.
     if np.any(states.top_k.np[idx] != states.vocab_size) or np.any(states.top_p.np[idx] != 1.0):
         return False
     # ``needs_logits_processing`` is also set by penalties, logit bias, bad words and the
@@ -163,15 +164,23 @@ def sample_batch(
     idx = input_batch.idx_mapping_np
     seeds = states.seeds.np[idx].tolist()
     positions = input_batch.positions[input_batch.logits_indices].tolist()
-    temperature = torch.from_numpy(states.temperature.np[idx].copy())
+    temperature = states.temperature.np[idx].copy()
+    rows = len(seeds)
 
     with activated():
         logits = runner.model_state.compute_sample_logits(hidden_states[input_batch.logits_indices])
+    # The wrapper leaves the logits at their warmed row bucket while the draw is active, so
+    # the kernel only ever sees bucket widths. A kernel per live row count would recompile
+    # whenever the batch size changed. The extra rows draw from seed 0 and are dropped.
+    extra = logits.shape[0] - rows
+    if extra > 0:
+        seeds, positions = seeds + [0] * extra, positions + [0] * extra
+        temperature = np.concatenate([temperature, np.ones(extra, dtype=temperature.dtype)])
     processor = _logits_processor(runner)
     token_ids = sample(
         logits,
         _pad_mask(runner, logits),
-        temperature,
+        torch.from_numpy(temperature),
         row_keys(seeds, positions),
         compile_kernel=processor.spyre_compile_enabled,
     )
@@ -184,7 +193,7 @@ def sample_batch(
         runner.req_states.prefill_len.gpu,
     )
     output = SamplerOutput(
-        sampled_token_ids=convert(token_ids, device="cpu").to(torch.int64).reshape(-1, 1),
+        sampled_token_ids=convert(token_ids, device="cpu").to(torch.int64)[:rows].reshape(-1, 1),
         logprobs_tensors=None,
         num_nans=None,
         num_sampled=num_sampled,

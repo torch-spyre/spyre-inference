@@ -263,7 +263,12 @@ class _SpyreModelWrapper:
         logits = self._model.compute_logits(hidden_states, *args, **kwargs)
 
         if padded_rows != num_rows and logits is not None:
-            logits = logits[:num_rows]
+            # The device random draw takes the bucket-sized rows and drops the extras
+            # itself, so its kernel sees only warmed row counts.
+            from spyre_inference.v1.sample import device_random
+
+            if not device_random.sampling_active():
+                logits = logits[:num_rows]
         return logits
 
     def embed_multimodal(self, **kwargs):

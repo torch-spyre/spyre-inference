@@ -21,8 +21,11 @@ Two draws, selected by ``SPYRE_DEVICE_RANDOM_DRAW``:
   This is route 1 from torch-spyre #5851. The same ``u`` is the same token
   in any row. It needs device ``cumsum`` (#5853).
 * ``gumbel`` — ``argmax(masked_logits / T + gumbel)``. The noise is
-  ``-log(-log U)`` from ``torch.rand`` on the score device, not the
-  on-device Threefry generator.
+  ``-log(-log1p(-U))`` with ``U`` from torch-spyre's stateless Threefry
+  generator (``stateless_uniform``, torch-spyre #6916 and #7233), keyed per
+  row by a seed and an offset. A seeded request's row is the same whatever
+  else is in the batch, and its offset is its output-token count, so a
+  chunked-prefill step that is discarded redraws the same noise.
 
 Only the ``[B]`` token ids are copied back. Both draws need the fp16 upcast
 (#5856). Top-k reads ``topk`` values (#5846, and #5854 when k > 128). Top-p
@@ -33,7 +36,7 @@ Penalties, masks, logprobs, logits processors and structured outputs stay on
 the host path. A batch that is not all-random stays there too.
 """
 
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 
@@ -91,6 +94,32 @@ def row_uniforms(rows: int, generators: dict[int, torch.Generator]) -> torch.Ten
     for index, generator in generators.items():
         uniform[index] = torch.rand((), generator=generator)
     return uniform
+
+
+def row_keys(
+    rows: int, generators: dict[int, torch.Generator], offsets: Sequence[int]
+) -> torch.Tensor:
+    """Host Threefry keys for ``stateless_uniform``, one row per request.
+
+    A seeded row uses its generator's seed and ``offsets[row]`` (its output-token
+    count), so its noise depends on neither the batch position nor the batch.
+    An unseeded row takes a fresh seed from the process generator each step, as
+    the host sampler's shared generator does. The result is an int32 host tensor;
+    the caller moves it to the card, and a new seed or offset does not recompile.
+    """
+    from torch_spyre.ops import stateless_rng_keys
+
+    seeds = torch.randint(0, 2**62, (rows,)).tolist()
+    for index, generator in generators.items():
+        seeds[index] = generator.initial_seed()
+    return stateless_rng_keys(seeds=seeds, offsets=[int(o) for o in offsets])
+
+
+def _stateless_uniform(keys: torch.Tensor, cols: int) -> torch.Tensor:
+    """``[rows, cols]`` float32 uniforms in (0, 1). A seam so CPU tests can stub it."""
+    from torch_spyre.ops import stateless_uniform
+
+    return stateless_uniform(keys, cols)
 
 
 def padding_mask(padded_vocab: int, org_vocab_size: int, device: torch.device) -> torch.Tensor:
@@ -167,19 +196,21 @@ def gumbel_max_token_ids(
     logits: torch.Tensor,
     pad_mask: torch.Tensor,
     temperature: torch.Tensor,
+    keys: torch.Tensor,
     top_k: torch.Tensor | None,
     k_max: int,
     top_p: torch.Tensor | None,
 ) -> torch.Tensor:
     """``argmax(masked_logits / T + gumbel)``. ``pad_mask`` is ``[V]``.
 
-    ``U`` is drawn on the score device, one value per score. This does not
-    read the host uniform used by ``inverse_cdf_token_ids``.
+    ``keys`` are ``row_keys`` on the card. ``U`` is one value per score from the
+    stateless Threefry generator, not the host uniform of ``inverse_cdf_token_ids``.
     """
     values = _masked_logits(logits, pad_mask, temperature, top_k, k_max, top_p)
-    # torch.rand on the score device, not the on-device Threefry generator.
-    uniform = torch.rand(values.shape, device=values.device, dtype=torch.float32)
-    gumbel = -torch.log(-torch.log(uniform))
+    uniform = _stateless_uniform(keys, values.shape[-1])
+    # -log1p(-u), not -log(u): on the device float32 log near 1 is off by about
+    # 2**-24, which is 0 at the largest uniform and would make that token win.
+    gumbel = -torch.log(-torch.log1p(-uniform))
     return torch.argmax(values + gumbel, dim=-1)
 
 
@@ -208,6 +239,7 @@ def sample(
     *,
     compile_kernel: bool,
     draw: str | None = None,
+    keys: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Move the per-row vectors across, then run the selected draw.
 
@@ -215,6 +247,8 @@ def sample(
     Top-p does too. Those graphs are not registered with the compile guard:
     the k is only known when a request arrives. Warmup compiles the
     temperature-only graph at each row width, for the draw selected at startup.
+    ``keys`` (host, from ``row_keys``) are required for ``gumbel``; ``uniform``
+    is read only by ``inverse_cdf``.
     """
     device = logits.device
     temperature = temperature.to(device=device, dtype=torch.float32)
@@ -227,7 +261,9 @@ def sample(
     name = selected_draw(draw)
     fn = _kernel(compile_kernel, name)
     if name == "gumbel":
-        return fn(logits, pad_mask, temperature, top_k, k_max, top_p)
+        if keys is None:
+            raise ValueError("the gumbel draw needs keys from row_keys")
+        return fn(logits, pad_mask, temperature, keys.to(device=device), top_k, k_max, top_p)
     uniform = uniform.to(device=device, dtype=torch.float32)
     return fn(logits, pad_mask, temperature, uniform, top_k, k_max, top_p)
 

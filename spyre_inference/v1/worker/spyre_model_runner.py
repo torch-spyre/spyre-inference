@@ -919,7 +919,15 @@ class TorchSpyreModelRunner(GPUModelRunner):
         """Draw inside the generator-rewind ``try``, then copy the ids only."""
         meta = self.input_batch.sampling_metadata
         assert meta is not None and meta.temperature is not None
-        uniform = device_random.row_uniforms(logits.shape[0], meta.generators)
+        rows = logits.shape[0]
+        uniform = device_random.row_uniforms(rows, meta.generators)
+        keys = None
+        if device_random.selected_draw() == "gumbel":
+            batch = self.input_batch
+            # Output tokens so far: the offset keeps each step's noise apart, and a
+            # discarded chunked-prefill step (no token appended) redraws the same.
+            offsets = batch.num_tokens_no_spec[:rows] - batch.num_prompt_tokens[:rows]
+            keys = device_random.row_keys(rows, meta.generators, offsets)
         processor = self._spyre_logits_processor()
         token_ids = device_random.sample(
             logits,
@@ -929,6 +937,7 @@ class TorchSpyreModelRunner(GPUModelRunner):
             meta.top_k,
             meta.top_p,
             compile_kernel=processor.spyre_compile_enabled,
+            keys=keys,
         )
         return device_random.sampler_output(convert(token_ids, device="cpu"))
 
@@ -1162,6 +1171,11 @@ class TorchSpyreModelRunner(GPUModelRunner):
             None,
             None,
             compile_kernel=processor.spyre_compile_enabled,
+            keys=(
+                device_random.row_keys(rows, {}, [0] * rows)
+                if device_random.selected_draw() == "gumbel"
+                else None
+            ),
         )
 
     def _arm_device_random(self) -> None:

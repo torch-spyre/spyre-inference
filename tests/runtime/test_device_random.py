@@ -17,7 +17,8 @@
 The card runs the same functions once cumsum, topk and the fp16 upcast do.
 ``inverse_cdf_token_ids`` is the masked-softmax inverse CDF, so the same
 uniform draws the same id. ``gumbel_max_token_ids`` is argmax of the masked
-scores plus Gumbel noise. Neither is the host Gumbel token.
+scores plus Gumbel noise from the stateless Threefry RNG (stubbed here with
+a per-row seeded CPU generator). Neither is the host Gumbel token.
 """
 
 import torch
@@ -190,36 +191,57 @@ def test_sampling_context_restores() -> None:
     assert not dr.sampling_active()
 
 
-def _gumbel_reference(values: torch.Tensor) -> torch.Tensor:
-    uniform = torch.rand(values.shape, device=values.device, dtype=torch.float32)
-    return torch.argmax(values + (-torch.log(-torch.log(uniform))), dim=-1)
+def _fake_uniform(keys: torch.Tensor, cols: int) -> torch.Tensor:
+    """CPU stand-in for ``stateless_uniform``: keys here is a ``[rows]`` int seed."""
+    out = torch.empty(keys.shape[0], cols)
+    for row, seed in enumerate(keys.tolist()):
+        out[row] = torch.rand(cols, generator=torch.Generator().manual_seed(seed))
+    return out.clamp(1e-7, 1 - 2**-24)
 
 
-def test_gumbel_max_matches_argmax_of_scores_plus_gumbel() -> None:
+def _gumbel_reference(values: torch.Tensor, keys: torch.Tensor) -> torch.Tensor:
+    uniform = _fake_uniform(keys, values.shape[-1])
+    return torch.argmax(values + (-torch.log(-torch.log1p(-uniform))), dim=-1)
+
+
+def test_gumbel_max_matches_argmax_of_scores_plus_gumbel(monkeypatch) -> None:
+    monkeypatch.setattr(dr, "_stateless_uniform", _fake_uniform)
     torch.manual_seed(0)
     logits = torch.randn(4, VOCAB).half()
     temperature = torch.tensor([0.7, 1.0, 1.3, 0.5])
+    keys = torch.tensor([3, 4, 5, 6])
     mask = dr.padding_mask(VOCAB, VOCAB, logits.device)
-    torch.manual_seed(4)
-    got = dr.gumbel_max_token_ids(logits, mask, temperature, None, 0, None)
-    torch.manual_seed(4)
+    got = dr.gumbel_max_token_ids(logits, mask, temperature, keys, None, 0, None)
     values = logits.masked_fill(mask, float("-inf")).float() / temperature.unsqueeze(1)
-    assert torch.equal(got, _gumbel_reference(values))
+    assert torch.equal(got, _gumbel_reference(values, keys))
 
 
-def test_gumbel_max_skips_the_host_uniform() -> None:
+def test_gumbel_row_depends_only_on_its_key(monkeypatch) -> None:
+    monkeypatch.setattr(dr, "_stateless_uniform", _fake_uniform)
     torch.manual_seed(1)
+    row = torch.randn(1, VOCAB).half()
+    logits = torch.cat([torch.randn(2, VOCAB).half(), row])
+    mask = dr.padding_mask(VOCAB, VOCAB, logits.device)
+    alone = dr.gumbel_max_token_ids(row, mask, torch.ones(1), torch.tensor([9]), None, 0, None)
+    batch = dr.gumbel_max_token_ids(
+        logits, mask, torch.ones(3), torch.tensor([1, 2, 9]), None, 0, None
+    )
+    assert torch.equal(alone, batch[2:])
+
+
+def test_sample_gumbel_needs_keys_and_inverse_cdf_does_not() -> None:
     logits = torch.randn(2, VOCAB).half()
     temperature = torch.ones(2)
     mask = dr.padding_mask(VOCAB, VOCAB, logits.device)
     uniform = torch.tensor([0.1, 0.9])
-    torch.manual_seed(8)
-    direct = dr.gumbel_max_token_ids(logits, mask, temperature, None, 0, None)
-    torch.manual_seed(8)
-    via_sample = dr.sample(
-        logits, mask, temperature, uniform, None, None, compile_kernel=False, draw="gumbel"
-    )
-    assert torch.equal(direct, via_sample)
+    try:
+        dr.sample(
+            logits, mask, temperature, uniform, None, None, compile_kernel=False, draw="gumbel"
+        )
+    except ValueError as exc:
+        assert "keys" in str(exc)
+    else:
+        raise AssertionError("expected ValueError")
     inverse = dr.sample(
         logits, mask, temperature, uniform, None, None, compile_kernel=False, draw="inverse_cdf"
     )
@@ -227,7 +249,8 @@ def test_gumbel_max_skips_the_host_uniform() -> None:
     assert torch.equal(inverse, alone)
 
 
-def test_gumbel_max_never_picks_a_masked_token() -> None:
+def test_gumbel_max_never_picks_a_masked_token(monkeypatch) -> None:
+    monkeypatch.setattr(dr, "_stateless_uniform", _fake_uniform)
     logits = torch.full((6, PADDED), -1.0).half()
     logits[:, VOCAB:] = 100
     logits[:, 3] = 4
@@ -235,8 +258,8 @@ def test_gumbel_max_never_picks_a_masked_token() -> None:
     mask = dr.padding_mask(PADDED, VOCAB, logits.device)
     top_k = torch.ones(6, dtype=torch.long)
     for seed in range(5):
-        torch.manual_seed(seed)
-        got = dr.gumbel_max_token_ids(logits, mask, temperature, top_k, 1, None)
+        keys = torch.arange(6) + 10 * seed
+        got = dr.gumbel_max_token_ids(logits, mask, temperature, keys, top_k, 1, None)
         assert torch.equal(got, torch.full((6,), 3))
 
 

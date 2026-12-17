@@ -145,7 +145,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "SPYRE_DEVICE_RANDOM": lambda: os.getenv("SPYRE_DEVICE_RANDOM", "0") == "1",
     # Which draw ``SPYRE_DEVICE_RANDOM`` runs:
     #  - "inverse_cdf" (default): one host uniform, then cumsum of the softmax (#5853)
-    #  - "gumbel": argmax of the masked scores plus Gumbel noise drawn on the device
+    #  - "gumbel": argmax of the masked scores plus Gumbel noise from torch-spyre's
+    #    stateless Threefry RNG (#6916, #7233), keyed per row by seed and output offset
     "SPYRE_DEVICE_RANDOM_DRAW": lambda: os.getenv("SPYRE_DEVICE_RANDOM_DRAW", "inverse_cdf"),
     # Maximum number of sequences allowed to prefill in the same batch. "1" (default)
     # serialises prefills, so a batch spends the whole token budget on one prompt

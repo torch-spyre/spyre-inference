@@ -79,9 +79,10 @@ else
 COVERAGE_ENV :=
 endif
 
-# Map TEST_TYPE to a pytest -m marker expression. regression -> no filter
-# (all tests) plus --upstream, since upstream tests are opt-in and an empty
-# marker expression no longer selects them.
+# Map TEST_TYPE to a pytest -m marker expression. trunk -> no filter (all
+# tests) plus --upstream, since upstream tests are opt-in and an empty
+# marker expression no longer selects them; regression -> only the
+# regression_extra subset (the tests-regression target adds the integration combos).
 # MARK_OVERRIDE bypasses TEST_TYPE entirely for callers that
 # need a marker expression finer than the 3 coarse tiers (e.g. CI splitting
 # the "regression"-only upstream suites into separate parallel jobs) -- set

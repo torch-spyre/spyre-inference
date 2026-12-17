@@ -66,6 +66,10 @@ FP8_DECODER_MODELS = {
     "ibm-granite/granite-3.3-8b-instruct-FP8": "ibm-granite/granite-3.3-8b-instruct",
     "ibm-granite/granite-4.1-8b-fp8": "ibm-granite/granite-4.1-8b",
 }
+_REGRESSION_EXTRA_MISSING = (
+    set(REGRESSION_EXTRA_MODELS) - set(DECODER_MODELS) - set(FP8_DECODER_MODELS)
+)
+assert not _REGRESSION_EXTRA_MISSING, f"{_REGRESSION_EXTRA_MISSING} no longer parametrize rows"
 FP8_REVISIONS = {
     "ibm-granite/granite-3.3-8b-instruct-FP8": "4b5990b8d402a75febe0086abbf1e490af494e3d",
     "ibm-granite/granite-4.1-8b-fp8": "070021b3608433b6107a00733d561c9779b9937e",

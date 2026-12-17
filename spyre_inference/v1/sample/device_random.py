@@ -38,7 +38,7 @@ the host path. A batch that is not all-random stays there too.
 from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 import torch
@@ -116,6 +116,8 @@ def eligible(runner: "SpyreModelRunnerV2", input_batch: Any, grammar_output: Any
     ):
         return False
     sampler = runner.sampler
+    if sampler is None:
+        return False
     # Trace replay overwrites the sampled ids, and a sampling mask and the NaN count are
     # computed from the full logits: none of them exist on this path.
     if (
@@ -177,6 +179,7 @@ def sample_batch(
 
     from spyre_inference.custom_ops.utils import convert
 
+    assert runner.sampler is not None
     states = runner.sampler.sampling_states
     idx = input_batch.idx_mapping_np
     seeds = states.seeds.np[idx].tolist()
@@ -226,7 +229,7 @@ def warm(runner: "SpyreModelRunnerV2", hidden_states: torch.Tensor) -> bool:
     torch-spyre without the stateless RNG (#6916, #7233) or device cumsum (#5853).
     """
     try:
-        wrapper = runner.model
+        wrapper = cast(Any, runner.model)
         with activated():
             logits = wrapper.compute_logits(hidden_states)
         if not isinstance(logits, torch.Tensor) or logits.device.type == "cpu":

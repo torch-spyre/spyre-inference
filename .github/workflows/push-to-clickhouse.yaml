@@ -109,7 +109,6 @@ jobs:
           path: .torch-spyre
           sparse-checkout: |
             .github/actions/ingest-xml-to-clickhouse
-            extensions/clickhouse-ingest
           sparse-checkout-cone-mode: false
 
       - name: Install uv
@@ -241,7 +240,6 @@ jobs:
         with:
           # Already holds the ingest library, so the action skips a second install.
           venv: .venv-ingest
-          torch-spyre-dir: .torch-spyre
           xml-dir: xml_by_arch/x86_64
           workflow: ${{ env.TRIGGERING_WORKFLOW }}
           branch: ${{ env.TRIGGERING_BRANCH }}
@@ -273,7 +271,6 @@ jobs:
         uses: ./.torch-spyre/.github/actions/ingest-xml-to-clickhouse
         with:
           venv: .venv-ingest
-          torch-spyre-dir: .torch-spyre
           xml-dir: xml_by_arch/ppc64le
           workflow: ${{ env.TRIGGERING_WORKFLOW }}
           branch: ${{ env.TRIGGERING_BRANCH }}
@@ -300,7 +297,6 @@ jobs:
         uses: ./.torch-spyre/.github/actions/ingest-xml-to-clickhouse
         with:
           venv: .venv-ingest
-          torch-spyre-dir: .torch-spyre
           xml-dir: xml_by_arch/s390x
           workflow: ${{ env.TRIGGERING_WORKFLOW }}
           branch: ${{ env.TRIGGERING_BRANCH }}

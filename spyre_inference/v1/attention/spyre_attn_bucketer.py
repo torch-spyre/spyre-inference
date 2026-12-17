@@ -205,6 +205,10 @@ class SpyreAttnBatchedDecodeBucket:
     # A shared-slot kernel: num_seqs is its output row count, blocks_per_chunk its block slots,
     # and it serves every batch of up to num_seqs sequences.
     shared_slots: bool = False
+    # The padded query width of a multi-query (spec-verify) variant; 1 for every
+    # decode variant. Part of the recorder's realized key so the two families'
+    # kernels never collide.
+    query_len: int = 1
 
 
 class BatchedDecodePlan(NamedTuple):
@@ -412,6 +416,7 @@ class SpyreAttnBucketer:
         sliding_window: int | None = None,
         kv_row: tuple[int, int] | None = None,
         kv_pages: int | None = None,
+        verify_query_len: int | None = None,
     ) -> None:
         """``kv_row`` is the layer group's per-card ``(num_kv_heads, head_size)`` and
         ``kv_pages`` the KV cache's page count, if known, from which ``shared_block_slots``
@@ -468,6 +473,19 @@ class SpyreAttnBucketer:
             )
         self._prefill_blocks_buckets: list[int] = [prefill_pages]
         self._decode_blocks_buckets: list[int] = [decode_pages]
+
+        # The query bucket a spec-decode verify block pads to, from the engine's
+        # speculative config; None without spec decode. The batched verify path only
+        # ever dispatches at this width, so only it gets variants. The width must be
+        # a bucket of its own: the default ladder's step can sit far above K+1, and
+        # padding every verify block to the ladder's next rung would multiply the
+        # band and the walk by the ratio. Appended when missing, as an
+        # SPYRE_ATTN_QUERY_BUCKETS override's missing entries are.
+        if verify_query_len and verify_query_len not in self._query_buckets:
+            self._query_buckets = sorted({*self._query_buckets, verify_query_len})
+        self._verify_query_bucket = (
+            self._round_up(verify_query_len, self._query_buckets) if verify_query_len else None
+        )
 
         # With a page range, the per-sequence kernels take the page count at run time
         # instead of padding to the bucket.
@@ -528,6 +546,16 @@ class SpyreAttnBucketer:
                 self._page_range, [n for n in self._num_seqs_buckets if n > served]
             )
 
+        # The verify family takes the plain kernel at every num_seqs bucket —
+        # including those the shared-slot kernels serve for decode — so it needs its
+        # own dynamic chunk ranges there: without one a bucket pads every call's
+        # walk and band to the single blocks bucket, the whole declared page count.
+        self._verify_chunk_ranges: dict[int, DynamicRange] = {}
+        if self._verify_query_bucket is not None and self._page_range is not None:
+            self._verify_chunk_ranges = _declared_chunk_ranges(
+                self._page_range, self._num_seqs_buckets
+            )
+
         logger.info(
             "SpyreAttnBucketer: %d query buckets [%d..%d], at most %d pages for decode, %d "
             "for prefill",
@@ -550,6 +578,11 @@ class SpyreAttnBucketer:
     @property
     def num_seqs_buckets(self) -> list[int]:
         return self._num_seqs_buckets
+
+    @property
+    def verify_query_bucket(self) -> int | None:
+        """The query bucket a spec-decode verify block pads to, None without spec decode."""
+        return self._verify_query_bucket
 
     def find_query_bucket(self, query_len: int) -> int | None:
         return self._round_up(query_len, self._query_buckets)
@@ -593,7 +626,7 @@ class SpyreAttnBucketer:
         return self._round_up(num_blocks, self.batched_blocks_buckets(num_seqs_bucket))
 
     def batched_decode_plan(
-        self, num_seqs_bucket: int, num_blocks: int
+        self, num_seqs_bucket: int, num_blocks: int, *, verify: bool = False
     ) -> BatchedDecodePlan | None:
         """How to run a batched decode call whose longest sequence has ``num_blocks`` pages.
 
@@ -602,12 +635,15 @@ class SpyreAttnBucketer:
         - Otherwise it runs the bucket's dynamic kernel with just enough chunks for
           ``num_blocks``, and at least ``chunk_range["min"]``.
 
-        Returns None if no num_blocks bucket holds ``num_blocks``.
+        ``verify`` picks the verify family's own chunk ranges, which cover every
+        num_seqs bucket. Returns None if no num_blocks bucket holds ``num_blocks``.
         """
         b_blocks = self.find_batched_blocks_bucket(num_blocks, num_seqs_bucket)
         if b_blocks is None:
             return None
-        chunk_range = self._chunk_ranges.get(num_seqs_bucket)
+        chunk_range = (self._verify_chunk_ranges if verify else self._chunk_ranges).get(
+            num_seqs_bucket
+        )
         if chunk_range is None:
             return BatchedDecodePlan(
                 b_blocks, *batched_decode_chunking(num_seqs_bucket, b_blocks), None
@@ -823,3 +859,38 @@ class SpyreAttnBucketer:
                 shared_slots=True,
             )
         ]
+
+    def verify_variants(self) -> list[SpyreAttnBatchedDecodeBucket]:
+        """Every plain-family batched variant at the verify width, largest first.
+
+        All num_seqs buckets, including those the shared-slot kernels serve for decode:
+        the verify path always takes the plain family (its band mask and row tables do
+        not fit the shared-slot layout), and its variants key on the query width, so
+        they cannot collide with decode's. With a chunk range, the kernel recorded at
+        the largest blocks bucket runs every smaller chunk count too. Empty without
+        spec decode.
+        """
+        width = self._verify_query_bucket
+        if width is None:
+            return []
+        pairs = [
+            (nb, num_seqs)
+            for num_seqs in self._num_seqs_buckets
+            for nb in self.batched_blocks_buckets(num_seqs)
+        ]
+        out: list[SpyreAttnBatchedDecodeBucket] = []
+        for num_blocks, num_seqs in sorted(pairs, reverse=True):
+            plan = self.batched_decode_plan(num_seqs, num_blocks, verify=True)
+            if plan is None:
+                continue
+            out.append(
+                SpyreAttnBatchedDecodeBucket(
+                    num_seqs=num_seqs,
+                    num_blocks=plan.num_blocks,
+                    blocks_per_chunk=plan.blocks_per_chunk,
+                    num_chunks=plan.num_chunks,
+                    dynamic_chunks=plan.chunk_range is not None,
+                    query_len=width,
+                )
+            )
+        return out

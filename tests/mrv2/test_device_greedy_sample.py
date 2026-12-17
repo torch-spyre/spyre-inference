@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""MRV2 device greedy: the ``sample`` hook, the runner override and warmup arming."""
+"""MRV2 device greedy: the ``sample`` hook and the runner override."""
 
 from types import SimpleNamespace
 
@@ -27,13 +27,12 @@ from spyre_inference.v1.worker.spyre.model_runner import SpyreModelRunnerV2
 def _step():
     seen: dict = {}
 
-    def compute_logits(hidden_states):
+    def compute_greedy_ids(hidden_states):
         seen["hidden_states"] = hidden_states
-        seen["active"] = dg.sampling_active()
         return torch.tensor([3, 11, 0])
 
     runner = SimpleNamespace(
-        model_state=SimpleNamespace(compute_sample_logits=compute_logits),
+        model=SimpleNamespace(compute_greedy_ids=compute_greedy_ids),
         req_states=SimpleNamespace(prefill_len=SimpleNamespace(gpu=torch.tensor([4, 4, 4]))),
     )
     input_batch = SimpleNamespace(
@@ -62,7 +61,6 @@ def test_sample_returns_the_ids_in_the_shape_the_sampler_does(
     output, num_sampled, num_rejected = dg.sample(runner, hidden_states, input_batch)
 
     assert torch.equal(seen["hidden_states"], hidden_states[input_batch.logits_indices])
-    assert seen["active"] and not dg.sampling_active()
     assert output.sampled_token_ids.dtype == torch.int64
     assert output.sampled_token_ids.shape == (3, 1)
     assert output.sampled_token_ids.flatten().tolist() == [3, 11, 0]

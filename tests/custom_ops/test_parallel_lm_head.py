@@ -625,6 +625,7 @@ def test_cpu_all_gather_logits_concatenates_the_vocab_shards_in_rank_order():
 
 
 def _tp_greedy_worker(rank: int, world_size: int, port: int, logits: torch.Tensor, vocab: int):
+    import functools
     from types import SimpleNamespace
 
     import torch.distributed as dist
@@ -632,7 +633,6 @@ def _tp_greedy_worker(rank: int, world_size: int, port: int, logits: torch.Tenso
     from vllm.distributed.parallel_state import GroupCoordinator
 
     from spyre_inference.custom_ops.logits_processor import SpyreLogitsProcessor
-    from spyre_inference.v1.sample import device_greedy
 
     dist.init_process_group(
         "gloo", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=world_size
@@ -654,7 +654,10 @@ def _tp_greedy_worker(rank: int, world_size: int, port: int, logits: torch.Tenso
         ),
         quant_method=SimpleNamespace(apply=lambda layer, x, bias=None: shard),
     )
-    processor = SimpleNamespace(head_dtype=None, _shard_max=device_greedy.shard_max)
+    processor = SimpleNamespace(head_dtype=None, org_vocab_size=vocab)
+    processor._shard_argmax = functools.partial(
+        SpyreLogitsProcessor._shard_argmax.__wrapped__, processor
+    )
     hidden = torch.zeros(logits.shape[0], 8, dtype=torch.float16)
 
     ids = SpyreLogitsProcessor._tp_greedy_ids(processor, lm_head, hidden, None)
@@ -682,6 +685,120 @@ def test_tp_greedy_ids_match_the_argmax_over_the_gathered_vocab(world_size: int)
         port = s.getsockname()[1]
 
     mp.spawn(_tp_greedy_worker, args=(world_size, port, logits, vocab), nprocs=world_size)
+
+
+def _greedy_processor(vocab: int, scale: float = 1.0):
+    from vllm.model_executor.layers.logits_processor import LogitsProcessor
+
+    from spyre_inference.custom_ops.logits_processor import SpyreLogitsProcessor
+
+    processor = LogitsProcessor(vocab_size=vocab, org_vocab_size=vocab, scale=scale)
+    assert isinstance(processor, SpyreLogitsProcessor)
+    return processor
+
+
+def _greedy_cases(vocab: int, padded: int) -> torch.Tensor:
+    """fp16 rows for the device argmax: random, ties, NaN, all -inf, a winning pad column."""
+    torch.manual_seed(0)
+    logits = torch.randn(8, padded, dtype=torch.float16)
+    logits[1, 3] = logits[1, vocab - 2] = 20  # tie: the lower id
+    logits[2, 100] = float("nan")  # NaN beats a larger value
+    logits[2, 5] = 30
+    logits[3, 7] = logits[3, vocab // 2] = float("nan")  # two NaN: the first
+    logits[4] = float("-inf")  # every logit -inf: id 0
+    logits[5, vocab + 3] = 50  # a pad column never wins
+    logits[6, :vocab] = 0  # every real logit tied
+    logits[7, vocab - 1] = float("inf")
+    return logits
+
+
+@pytest.mark.parallel_lm_head
+@pytest.mark.parametrize("compiled", [False, True])
+def test_device_argmax_matches_cpu(tp_group, spyre_or_cpu_device, compiled):
+    """``_argmax`` on the card, eager and as its own graph, matches CPU ``torch.argmax``."""
+    import functools
+
+    from vllm.platforms import current_platform
+
+    from spyre_inference.custom_ops.logits_processor import SpyreLogitsProcessor
+
+    vocab, padded = 1000, 1024
+    logits = _greedy_cases(vocab, padded)
+    processor = _greedy_processor(vocab)
+    argmax = functools.partial(SpyreLogitsProcessor._argmax.__wrapped__, processor)
+    if compiled:
+        argmax = torch.compile(
+            argmax, backend=current_platform.simple_compile_backend, fullgraph=True, dynamic=False
+        )
+
+    got = argmax(logits.to(spyre_or_cpu_device)).cpu()
+
+    assert got.tolist() == logits[:, :vocab].float().argmax(dim=-1).tolist()
+
+
+@pytest.mark.parallel_lm_head
+@pytest.mark.parametrize("compiled", [False, True])
+@pytest.mark.parametrize("num_real", [512, 488])  # a full shard, and a shard ending in pad
+def test_device_shard_argmax_matches_cpu(tp_group, spyre_or_cpu_device, compiled, num_real):
+    """``_shard_argmax`` on the card: the shard's ``torch.argmax`` and its max, NaN when the
+    row has one, over the real columns only."""
+    import functools
+
+    from vllm.platforms import current_platform
+
+    from spyre_inference.custom_ops.logits_processor import SpyreLogitsProcessor
+
+    shard = _greedy_cases(num_real, 576)
+    processor = _greedy_processor(1000)
+    shard_argmax = functools.partial(SpyreLogitsProcessor._shard_argmax.__wrapped__, processor)
+    if compiled:
+        shard_argmax = torch.compile(
+            shard_argmax,
+            backend=current_platform.simple_compile_backend,
+            fullgraph=True,
+            dynamic=False,
+        )
+
+    values, ids = shard_argmax(shard.to(spyre_or_cpu_device), num_real)
+
+    real = shard[:, :num_real].float()
+    assert ids.cpu().tolist() == real.argmax(dim=-1).tolist()
+    nan = real.isnan()
+    expected = torch.where(
+        nan.any(dim=-1), float("nan"), real.masked_fill(nan, float("-inf")).amax(dim=-1)
+    )
+    torch.testing.assert_close(values.cpu().float(), expected, equal_nan=True, atol=0, rtol=0)
+
+
+@pytest.mark.parallel_lm_head
+@pytest.mark.parametrize("scale", [1.0, 0.5])
+def test_greedy_token_ids_match_the_argmax_of_the_logits(tp_group, spyre_or_cpu_device, scale):
+    """The ids ``greedy_token_ids`` takes on the card are the argmax of what ``forward``
+    returns for the same head and rows, at every scale ``greedy_supported`` admits."""
+    from types import SimpleNamespace
+
+    vocab, embedding_dim = 1000, 256
+
+    class FakeLMHead:
+        def __init__(self, weight):
+            self.weight = weight
+            self.tp_size = 1
+            self.shard_indices = SimpleNamespace(num_org_vocab_padding=0, org_vocab_start_index=0)
+            self.quant_method = SimpleNamespace(
+                apply=lambda layer, x, bias=None: F.linear(x, layer.weight, bias)
+            )
+
+    torch.manual_seed(7)
+    head = FakeLMHead((torch.randn(vocab, embedding_dim) * 0.05).half().to(spyre_or_cpu_device))
+    hidden = (torch.randn(6, embedding_dim) * 0.05).half().to(spyre_or_cpu_device)
+    processor = _greedy_processor(vocab, scale)
+    assert processor.greedy_supported()
+
+    ids = processor.greedy_token_ids(head, hidden)
+    logits = processor(head, hidden, embedding_bias=None)
+
+    assert ids.device.type == "cpu"
+    assert ids.tolist() == logits.cpu().float().argmax(dim=-1).tolist()
 
 
 @pytest.fixture

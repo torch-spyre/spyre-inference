@@ -14,17 +14,19 @@
 
 """Device greedy argmax, checked on CPU against ``torch.argmax``.
 
-The card path is the same function; torch-spyre #5901 runs ``argmax`` on the
-device with PyTorch tie and NaN rules. Eligibility is checked
-against fakes shaped like the MRV2 sampler state.
+The card runs the same functions; torch-spyre #5901 gives its ``argmax`` PyTorch's tie
+and NaN rules, and ``tests/custom_ops/test_parallel_lm_head.py`` runs them on the card.
+Eligibility is checked against fakes shaped like the MRV2 sampler state.
 """
 
+from functools import partial
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 import torch
 
+from spyre_inference.custom_ops.logits_processor import SpyreLogitsProcessor
 from spyre_inference.v1.sample import device_greedy as dg
 
 VOCAB = 128
@@ -37,7 +39,6 @@ def _runner(
     temperature: tuple[float, ...] = (0.0, 0.0, 0.0),
     ready: bool = True,
     tp: int = 1,
-    pp: int = 1,
     speculator: object | None = None,
     batch_sharder: object | None = None,
     needs_processing: tuple[int, ...] = (),
@@ -61,9 +62,7 @@ def _runner(
         sampler.needs_logits_processing = needs
     return SimpleNamespace(
         device_greedy_ready=ready,
-        vllm_config=SimpleNamespace(
-            parallel_config=SimpleNamespace(tensor_parallel_size=tp, pipeline_parallel_size=pp)
-        ),
+        vllm_config=SimpleNamespace(parallel_config=SimpleNamespace(tensor_parallel_size=tp)),
         speculator=speculator,
         batch_sharder=batch_sharder,
         sampler=sampler,
@@ -114,7 +113,6 @@ def test_tensor_parallel_single_row_stays_on_the_host(tp: int) -> None:
 @pytest.mark.parametrize(
     "runner_kwargs",
     [
-        {"pp": 2},
         {"speculator": object()},
         {"batch_sharder": object()},
     ],
@@ -148,27 +146,44 @@ def test_a_sampler_without_the_processing_flag_fails_closed() -> None:
     assert not dg.eligible(_runner(has_needs_attr=False), _batch(), None)
 
 
+_PROCESSOR = SimpleNamespace(org_vocab_size=VOCAB)
+argmax = partial(SpyreLogitsProcessor._argmax.__wrapped__, _PROCESSOR)
+shard_argmax = partial(SpyreLogitsProcessor._shard_argmax.__wrapped__, _PROCESSOR)
+
+
 def test_argmax_matches_cpu_including_ties_and_nan() -> None:
     torch.manual_seed(0)
     logits = torch.randn(4, VOCAB).half()
-    assert torch.equal(dg.greedy_token_ids(logits, VOCAB), logits.argmax(dim=-1))
+    assert torch.equal(argmax(logits), logits.argmax(dim=-1))
 
     logits = logits.clone()
     logits[0, 3] = logits[0].max() + 1
     logits[0, 90] = logits[0, 3]
-    assert dg.greedy_token_ids(logits, VOCAB)[0] == 3
+    assert argmax(logits)[0] == 3
 
     logits = torch.randn(2, VOCAB).half()
     logits[1, 11] = float("nan")
-    assert dg.greedy_token_ids(logits, VOCAB)[1] == 11
+    logits[1, 40] = float("nan")
+    assert argmax(logits)[1] == 11
 
 
 def test_padding_columns_cannot_win() -> None:
     logits = torch.randn(2, PADDED).half()
     logits[0, VOCAB + 4] = 100
-    got = dg.greedy_token_ids(logits, VOCAB)
+    got = argmax(logits)
     assert got[0] == logits[0, :VOCAB].argmax()
     assert int(got.max()) < VOCAB
+
+
+def test_shard_argmax_flags_nan_in_the_value() -> None:
+    logits = torch.randn(3, PADDED).half()
+    logits[0, 7] = float("nan")
+    logits[1, VOCAB + 1] = float("nan")  # padding: not this shard's real columns
+    logits[2] = float("-inf")
+    values, ids = shard_argmax(logits, VOCAB)
+    assert values[0].isnan() and ids[0] == 7
+    assert values[1] == logits[1, :VOCAB].max() and ids[1] == logits[1, :VOCAB].argmax()
+    assert values[2] == float("-inf") and ids[2] == 0
 
 
 def _tp_ids(logits: torch.Tensor, tp: int, failed_rank: int | None = None) -> torch.Tensor:
@@ -178,7 +193,7 @@ def _tp_ids(logits: torch.Tensor, tp: int, failed_rank: int | None = None) -> to
     gathered = []
     for rank in range(tp):
         start = rank * per_rank
-        num_real = max(0, min(VOCAB, start + per_rank) - start)
+        num_real = min(VOCAB, start + per_rank) - start
         shard = logits[:, start : start + per_rank]
 
         def local(shard=shard, num_real=num_real, rank=rank):
@@ -186,7 +201,7 @@ def _tp_ids(logits: torch.Tensor, tp: int, failed_rank: int | None = None) -> to
                 raise RuntimeError("DL16_TO_FP32")
             if num_real <= 0:
                 return torch.full((rows,), float("-inf")), torch.zeros(rows, dtype=torch.int64)
-            return dg.shard_max(shard, num_real)
+            return shard_argmax(shard, num_real)
 
         gathered.append(dg.pack_shard(local, start, rows))
     return dg.combine_shards(gathered, rows)
@@ -235,55 +250,55 @@ def test_tp_failure_on_one_rank_fails_every_rank() -> None:
         _tp_ids(logits, tp=2, failed_rank=1)
 
 
-def _head(logits: torch.Tensor, ids: object = None, error: bool = False):
-    """compute_logits as the logits processor answers it: ids under ``activated()``."""
+@pytest.mark.parametrize(
+    ("scale", "soft_cap", "logits_as_input", "supported"),
+    [
+        (1.0, None, False, True),
+        (0.5, None, False, True),
+        (1.0 / 16, None, False, True),
+        (1.0 / 6, None, False, False),  # the fp16 multiply rounds
+        (2.0, None, False, False),  # can overflow
+        (0.0, None, False, False),
+        (1.0, 30.0, False, False),  # tanh saturates and ties
+        (1.0, None, True, False),
+    ],
+)
+def test_greedy_supported_only_when_forward_keeps_every_order(
+    scale: float, soft_cap: float | None, logits_as_input: bool, supported: bool
+) -> None:
+    processor = SimpleNamespace(scale=scale, soft_cap=soft_cap, logits_as_input=logits_as_input)
+    assert SpyreLogitsProcessor.greedy_supported(processor) is supported
 
-    def compute_logits(hidden: torch.Tensor):
-        if dg.sampling_active():
-            if error:
-                raise RuntimeError("DL16_TO_FP32")
-            return logits.argmax(-1) if ids is None else ids
-        return logits
 
-    return compute_logits
+class _Processor(SpyreLogitsProcessor):
+    """A processor built without the vLLM config context, for ``model_supported``."""
 
+    def __init__(self, supported: bool) -> None:
+        self.supported = supported
 
-def test_warm_and_check_accepts_ids_that_match_the_host_argmax() -> None:
-    logits = torch.randn(4, VOCAB).half()
-    assert dg.warm_and_check(_head(logits), torch.zeros(4, 2))
+    def greedy_supported(self) -> bool:
+        return self.supported
 
 
-def test_warm_and_check_runs_on_distinct_rows() -> None:
-    """The dummy batch repeats one token; each checked row needs its own argmax."""
-    seen = []
-    head = torch.randn(2, VOCAB)
+def _model(name: str = "LlamaForCausalLM", supported: bool = True, **attrs) -> object:
+    attrs.setdefault("lm_head", object())
+    attrs.setdefault("logits_processor", _Processor(supported))
+    return type(name, (), attrs)()
 
-    def compute_logits(hidden: torch.Tensor) -> torch.Tensor:
-        seen.append(hidden)
-        logits = hidden @ head
-        return logits.argmax(-1) if dg.sampling_active() else logits
 
-    assert dg.warm_and_check(compute_logits, torch.zeros(4, 2))
-    assert not torch.equal(seen[0][0], seen[0][1])
-    assert seen[0] is seen[1]
+def test_model_supported_for_listed_architectures() -> None:
+    assert dg.model_supported(_model())
+    assert dg.model_supported(_model("SpyreGemma4ForCausalLM"))
 
 
 @pytest.mark.parametrize(
-    "head_kwargs",
+    "model",
     [
-        {"ids": torch.tensor([0, 1, 2, 3])},  # differs from the host argmax
-        {"error": True},  # torch-spyre without the device argmax or the id copy
-        {"ids": torch.zeros(4, VOCAB)},  # soft-cap or TP: full logits come back
+        _model("SomeOtherForCausalLM"),  # compute_logits may do more than the processor
+        _model(supported=False),
+        _model(lm_head=None),
+        _model(logits_processor=SimpleNamespace(greedy_supported=lambda: True)),
     ],
 )
-def test_warm_and_check_keeps_the_host_sampler(head_kwargs: dict) -> None:
-    logits = torch.randn(4, VOCAB).half()
-    logits[:, 0:4] = -100.0
-    assert not dg.warm_and_check(_head(logits, **head_kwargs), torch.zeros(4, 2))
-
-
-def test_sampling_context_restores() -> None:
-    assert not dg.sampling_active()
-    with dg.activated():
-        assert dg.sampling_active()
-    assert not dg.sampling_active()
+def test_model_supported_fails_closed(model: object) -> None:
+    assert not dg.model_supported(model)

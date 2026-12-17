@@ -14,25 +14,21 @@
 
 """Greedy sampling on the Spyre card, for the MRV2 runner.
 
-``torch.argmax(logits, dim=-1)`` over the fp16 ``[B, V]`` logits, then only the
-``[B]`` token ids are copied to the host. Needs torch-spyre #5901 (device argmax
-matching CPU ``torch.argmax``: lowest index on a tie, NaN's index when a row has
-NaN) and #6848 (the host copy of the small index tensor).
+``torch.argmax`` over the fp16 ``[B, V]`` logits on the card, then only the ``[B]``
+token ids are copied to the host. Needs torch-spyre #5901 (device argmax matching CPU
+``torch.argmax``: lowest index on a tie, NaN's index when a row has NaN) and #6848 (the
+host copy of the small index tensor); the pinned torch-spyre has both.
 
-With tensor parallel each card holds a vocab shard: it takes the max over its own
-columns, and only the ``[B]`` values and ids cross cards, gathered on the host, where
-``combine_shards`` picks the winner as ``torch.argmax`` over the full vocab would.
-A single-row step keeps the host path there (``TP_MIN_ROWS``).
+With tensor parallel each card takes the argmax over its own vocab shard, and only each
+row's value and id cross cards, gathered on the host, where ``combine_shards`` picks the
+winner as ``torch.argmax`` over the full vocab would. A single-row step keeps the host
+path there (``TP_MIN_ROWS``).
 
-A step takes this path only when every request is greedy and nothing else reads or
-edits the logits: penalties, logit bias, bad words, logprobs, structured output,
-speculative decoding and pipeline parallel all keep the host ``Sampler``.
-Top-k, top-p and min-p never remove the argmax, so they do not block it.
+Which models take this path is fixed at load by ``model_supported``; which steps take it,
+by ``eligible``: every request greedy, and nothing else reading or editing the logits.
 """
 
-from collections.abc import Callable, Generator
-from contextlib import contextmanager
-from contextvars import ContextVar
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -44,82 +40,46 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
-_active: ContextVar[bool] = ContextVar("spyre_device_greedy", default=False)
-
-# With tensor parallel the shard maxima meet in a host all_gather, a CPU sync point between
-# the ranks on every step. At one row that costs more than the full-logits gather it
-# replaces (granite-3.3-8b, TP2: 2.3 ms per step slower), so such steps keep the host path.
+# The shard maxima meet in a host all_gather, a CPU sync point between the ranks on every
+# step; with one row that costs more than the full-logits gather it replaces.
 TP_MIN_ROWS = 2
 
-
-def sampling_active() -> bool:
-    return _active.get()
-
-
-@contextmanager
-def activated() -> Generator[None]:
-    token = _active.set(True)
-    try:
-        yield
-    finally:
-        _active.reset(token)
-
-
-def warm_and_check(
-    compute_logits: Callable[[torch.Tensor], torch.Tensor], hidden_states: torch.Tensor
-) -> bool:
-    """Compile the device argmax for one row width and check it against the host path.
-
-    Runs on random rows shaped like ``hidden_states``: the dummy batch repeats one token,
-    so its rows share one argmax and a mixed-up or dropped row would not show.
-
-    False keeps the host sampler: the logits processor returned full logits (soft-cap,
-    a non-positive scale), the device op raised (a torch-spyre without #5901 or
-    #6848), or the ids differ from the host argmax. With tensor parallel the ranks
-    agree on the answer: one rank on the device path and another on the host would
-    wait on different collectives.
-    """
-    return agree_across_tp(_check(compute_logits, hidden_states))
+# Causal LMs whose ``compute_logits`` is exactly ``self.logits_processor(self.lm_head, h)``.
+# The device path calls that processor directly, so a model that does anything else in
+# ``compute_logits`` must not be listed. Checked against vLLM 0.34 and the Spyre
+# subclasses, none of which override it.
+PLAIN_COMPUTE_LOGITS = frozenset(
+    {
+        "Gemma3ForCausalLM",
+        "GptOssForCausalLM",
+        "GraniteForCausalLM",
+        "GraniteMoeForCausalLM",
+        "GraniteMoeHybridForCausalLM",
+        "GraniteMoeSharedForCausalLM",
+        "LlamaForCausalLM",
+        "MistralForCausalLM",
+        "MixtralForCausalLM",
+        "Qwen2ForCausalLM",
+        "Qwen3ForCausalLM",
+        "SpyreGemma4ForCausalLM",
+        "SpyreGptOssForCausalLM",
+        "SpyreMistralForCausalLM",
+    }
+)
 
 
-def agree_across_tp(ok: bool) -> bool:
-    """True only when every tensor-parallel rank says True."""
-    if not torch.distributed.is_initialized():
-        return ok
-    from vllm.distributed import get_tp_group
+def model_supported(model: Any) -> bool:
+    """Whether ``model``'s greedy ids can come from the card: a listed architecture whose
+    logits processor keeps the argmax exact (``SpyreLogitsProcessor.greedy_supported``)."""
+    from spyre_inference.custom_ops.logits_processor import SpyreLogitsProcessor
 
-    tp = get_tp_group()
-    if tp.world_size == 1:
-        return ok
-    flag = torch.tensor([int(ok)])
-    torch.distributed.all_reduce(flag, op=torch.distributed.ReduceOp.MIN, group=tp.cpu_group)
-    return bool(flag.item())
-
-
-def _check(
-    compute_logits: Callable[[torch.Tensor], torch.Tensor], hidden_states: torch.Tensor
-) -> bool:
-    try:
-        hidden_states = torch.randn_like(hidden_states)
-        with activated():
-            ids = compute_logits(hidden_states)
-        if not isinstance(ids, torch.Tensor) or ids.ndim != 1:
-            logger.info("Device greedy sampling is not available for this model's logits.")
-            return False
-        expected = compute_logits(hidden_states).float().argmax(dim=-1)
-        if torch.equal(ids.cpu().to(torch.int64), expected.to(torch.int64)):
-            return True
-        logger.warning(
-            "Device greedy sampling disabled: the device argmax differs from the host "
-            "argmax at %d rows.",
-            hidden_states.shape[0],
-        )
-    except Exception:
-        logger.warning(
-            "Device greedy sampling disabled: the device argmax failed in warmup.",
-            exc_info=True,
-        )
-    return False
+    processor = getattr(model, "logits_processor", None)
+    return (
+        type(model).__name__ in PLAIN_COMPUTE_LOGITS
+        and getattr(model, "lm_head", None) is not None
+        and isinstance(processor, SpyreLogitsProcessor)
+        and processor.greedy_supported()
+    )
 
 
 def eligible(runner: "SpyreModelRunnerV2", input_batch: Any, grammar_output: Any) -> bool:
@@ -131,8 +91,7 @@ def eligible(runner: "SpyreModelRunnerV2", input_batch: Any, grammar_output: Any
         return False
     parallel = runner.vllm_config.parallel_config
     if (
-        parallel.pipeline_parallel_size > 1
-        or runner.speculator is not None
+        runner.speculator is not None
         or runner.batch_sharder is not None
         or grammar_output is not None
         or input_batch.has_structured_output_reqs
@@ -169,10 +128,7 @@ def sample(
     from vllm.v1.worker.gpu.input_batch import get_num_sampled_and_rejected
     from vllm.v1.worker.gpu.sample.output import SamplerOutput
 
-    with activated():
-        token_ids = runner.model_state.compute_sample_logits(
-            hidden_states[input_batch.logits_indices]
-        )
+    token_ids = runner.model.compute_greedy_ids(hidden_states[input_batch.logits_indices])
     # The same call Sampler.__call__ makes: a request still in chunked prefill samples nothing.
     num_sampled, num_rejected = get_num_sampled_and_rejected(
         input_batch.seq_lens.new_ones(input_batch.num_reqs),
@@ -189,21 +145,6 @@ def sample(
         num_rejected=num_rejected,
     )
     return output, num_sampled, num_rejected
-
-
-def greedy_token_ids(logits: torch.Tensor, vocab_size: int) -> torch.Tensor:
-    """``[B, V_padded]`` logits to ``[B]`` ids, over the real columns only: the lm_head
-    pad columns are logit 0 and could win. Upstream drops them the same way."""
-    return torch.argmax(logits[:, :vocab_size], dim=-1)
-
-
-def shard_max(logits: torch.Tensor, num_real: int) -> tuple[torch.Tensor, torch.Tensor]:
-    """Each row's max over a vocab shard's real columns and its index in the shard.
-
-    ``torch.max`` returns the first maximal index, as ``torch.argmax`` does.
-    """
-    values, ids = torch.max(logits[:, :num_real], dim=-1)
-    return values, ids
 
 
 def pack_shard(

@@ -26,6 +26,7 @@ from pathlib import Path
 
 import pytest
 import torch
+from spyre_testing_plugin.hf_revisions import hf_revision
 
 MODEL = "ibm-ai-platform/micro-g3.3-8b-instruct-1b-FP8"
 
@@ -35,7 +36,7 @@ def _fp8_head_checkpoint(dst: Path) -> Path:
     from safetensors.torch import load_file, save_file
 
     try:
-        src = Path(snapshot_download(MODEL, local_files_only=True))
+        src = Path(snapshot_download(MODEL, revision=hf_revision(MODEL), local_files_only=True))
     except Exception:
         pytest.skip(f"{MODEL} not in the local HF cache")
 

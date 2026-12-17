@@ -29,7 +29,7 @@ by ``eligible``: every request greedy, and nothing else reading or editing the l
 """
 
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 import torch
@@ -37,6 +37,7 @@ from vllm.logger import init_logger
 
 if TYPE_CHECKING:
     from spyre_inference.v1.worker.spyre.model_runner import SpyreModelRunnerV2
+    from spyre_inference.v1.worker.spyre.model_wrapper import _SpyreModelWrapper
 
 logger = init_logger(__name__)
 
@@ -100,6 +101,8 @@ def eligible(runner: "SpyreModelRunnerV2", input_batch: Any, grammar_output: Any
     ):
         return False
     sampler = runner.sampler
+    if sampler is None:
+        return False
     # Trace replay overwrites the sampled ids, a sampling mask and the NaN count are
     # computed from the full logits: none of them exist on this path.
     if (
@@ -128,7 +131,8 @@ def sample(
     from vllm.v1.worker.gpu.input_batch import get_num_sampled_and_rejected
     from vllm.v1.worker.gpu.sample.output import SamplerOutput
 
-    token_ids = runner.model.compute_greedy_ids(hidden_states[input_batch.logits_indices])
+    model = cast("_SpyreModelWrapper", runner.model)
+    token_ids = model.compute_greedy_ids(hidden_states[input_batch.logits_indices])
     # The same call Sampler.__call__ makes: a request still in chunked prefill samples nothing.
     num_sampled, num_rejected = get_num_sampled_and_rejected(
         input_batch.seq_lens.new_ones(input_batch.num_reqs),

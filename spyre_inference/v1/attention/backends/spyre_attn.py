@@ -54,6 +54,8 @@ from spyre_inference.custom_ops.utils import convert, row_outermost_layout
 from spyre_inference.v1.attention import attn_layer
 from spyre_inference.v1.attention.ops.batched_decode import (
     batched_decode_kernel,
+    pack_multi_query,
+    unpack_multi_query,
 )
 from spyre_inference.v1.attention.ops.layout import (
     INT32_ELEMS_PER_STICK,
@@ -345,6 +347,13 @@ def _scatter_rows_kernel(dst: torch.Tensor, rows: torch.Tensor, src: torch.Tenso
 
 _scatter_rows_compiled = torch.compile(_scatter_rows_kernel, dynamic=False)
 
+# Compiled: eager index_copy_ rejects the int32 rows that convert() uploads, and the
+# pack's permute must stay in-graph. The verify path chains three compiled artifacts
+# (pack / the batched walk / the unpack): the fused single graph trips an assertion
+# inside torch-spyre's compiler (bench_probe_5b), so the chain is the shipping shape.
+_pack_multi_query_compiled = torch.compile(pack_multi_query, dynamic=False, fullgraph=True)
+_unpack_multi_query_compiled = torch.compile(unpack_multi_query, dynamic=False, fullgraph=True)
+
 
 def _without_sdsc_reuse(fn):
     """Compile ``fn`` with one SDSC per op: reusing one in a bundle that scatters faults
@@ -365,6 +374,8 @@ def _without_sdsc_reuse(fn):
 # Warmup's recorder covers these, so a compile afterwards is a coverage gap.
 compile_guard.watch(page_attn_prefill, "page attention prefill kernel")
 compile_guard.watch(batched_decode, "batched decode kernel")
+compile_guard.watch(pack_multi_query, "batched verify pack")
+compile_guard.watch(unpack_multi_query, "batched verify unpack")
 compile_guard.watch(_scatter_rows_kernel, "grouped decode store")
 compile_guard.watch(reshape_and_cache_kernel, "reshape_and_cache kernel")
 
@@ -682,6 +693,35 @@ class SpyreAttentionMetadata(AttentionMetadata):
     slot_onehot_dev: torch.Tensor | None = None
     decode_groups: list[BatchedDecodeGroup] | None = None
 
+    # Batched multi-query verify precomputes: the non-decode remainder of a step when
+    # it is one uniform causal group at the warmed verify width (spec decode's K+1
+    # token blocks). None-valued when the batch is ineligible; callers fall back to
+    # the per-seq loop. The impl dispatches this group after the decode prefix.
+    verify_query_len: int | None = None  # the padded width R the group runs at
+    verify_num_seqs: int | None = None  # real sequences in the group
+    verify_padded_num_seqs: int | None = None
+    verify_blocks_per_chunk: int | None = None
+    verify_chunk_range: DynamicRange | None = None
+    # [entries * R] int32: each entry's R query rows, padded rows repeating the
+    # sequence's last real row. Entry order (slot, seq), as the decode gather's.
+    verify_gather_rows_cpu: torch.Tensor | None = None
+    verify_gather_rows_dev: torch.Tensor | None = None
+    # [padded_batch_blocks, B_seqs] int32, the decode layout: page ids in sequence
+    # order, padding page 0.
+    verify_chunk_page_ids_cpu: torch.Tensor | None = None
+    verify_chunk_page_ids_dev: torch.Tensor | None = None
+    # [padded_batch_blocks, B_seqs, 1, Q, block] additive band: 0 where a query row's
+    # cutoff admits the position, -inf where not. Q = gqa * R, gqa-major over tokens.
+    verify_band_cpu: torch.Tensor | None = None
+    verify_band_dev: torch.Tensor | None = None
+    # [n * R * num_heads] int32: destination rows in dst-as-[rows*H, head] order.
+    verify_scatter_rows_cpu: torch.Tensor | None = None
+    verify_scatter_rows_dev: torch.Tensor | None = None
+    # [B_seqs * R * num_heads] int32: dest (seq, token, head) -> src (seq, kv, gqa,
+    # token); depends only on shapes, cached per bucket on the builder.
+    verify_unpack_rows_cpu: torch.Tensor | None = None
+    verify_unpack_rows_dev: torch.Tensor | None = None
+
     # Which one it is *is* the path selection: one rectangle for the dense path, a list
     # of groups for the ragged one. Imported under TYPE_CHECKING only -- the encoder
     # backend imports from this module, not the other way round.
@@ -789,6 +829,7 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
 
         # record_graphs() enumerates this same instance, so the buckets warmup
         # compiles are exactly the ones build() can round onto.
+        spec_config = vllm_config.speculative_config
         self._attn_bucketer = SpyreAttnBucketer(
             vllm_config,
             declare_pages=not self._encoder_only,
@@ -804,7 +845,16 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
             # Set from the KV cache config before the builders exist. A layer's pages are this
             # many blocks times its kernel blocks per block, so never fewer.
             kv_pages=vllm_config.cache_config.num_gpu_blocks,
+            # Spec verify blocks run one uniform multi-query group per step; the
+            # bucketer warms their width so dispatch never compiles mid-serving.
+            verify_query_len=(
+                spec_config.num_speculative_tokens + 1
+                if spec_config is not None and spec_config.num_speculative_tokens is not None
+                else None
+            ),
         )
+        # The verify unpack's row permutation depends only on shapes; one per bucket.
+        self._verify_unpack_rows_cache: dict[tuple[int, int], torch.Tensor] = {}
 
         self._init_reorder_batch_threshold(reorder_batch_threshold=1)
 
@@ -1360,6 +1410,36 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
                 if envs.SPYRE_JAGGED_DECODE and decode_uniformity < 1.0 and may_split:
                     decode_groups = self._batched_decode_groups(decode_blocks, *rest)
 
+        # Spec-decode verify: the non-decode remainder when it is one uniform causal
+        # group at the warmed width. The impl dispatches it after the decode prefix;
+        # anything else keeps the per-sequence loop. The gate mirrors the recorder's:
+        # uniform at the bucket width, target-side (a draft sets causal_override),
+        # causal, unwindowed. A trailing prefill chunk at exactly this width matches
+        # too and is correct under the same cutoff semantics.
+        verify: dict[str, object] = {}
+        bucket_width = self._attn_bucketer.verify_query_bucket
+        if (
+            not per_seq_only
+            and bucket_width is not None
+            and num_seqs - num_decode_seqs > 0
+            and self.causal_override is None
+            and apply_causal_mask
+            and active_block_indices is None
+            and all(a == bucket_width for a in aligned_query_lens[num_decode_seqs:])
+        ):
+            verify = (
+                self._plan_batched_verify(
+                    list(range(num_decode_seqs, num_seqs)),
+                    bucket_width,
+                    query_lens,
+                    seq_lens,
+                    query_start_loc,
+                    real_num_blocks,
+                    block_table,
+                )
+                or {}
+            )
+
         return SpyreAttentionMetadata(
             num_actual_tokens=common_attn_metadata.num_actual_tokens,
             num_seqs=common_attn_metadata.num_reqs,
@@ -1394,6 +1474,7 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
             shared_slot_seqs=shared_slot_seqs,
             slot_onehot_cpu=slot_onehot_cpu,
             decode_groups=decode_groups,
+            **verify,
         )
 
     def _batched_decode_call_plan(
@@ -1542,6 +1623,131 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
             chunk_page_ids_cpu,
             mask_by_chunk_cpu,
         )
+
+    def _verify_unpack_rows(self, b_seqs: int, width: int) -> torch.Tensor:
+        """Dest (seq, token, head) -> src (seq, kv head, group, token) row map.
+
+        The unpack's permutation depends only on shapes, so one per
+        (num_seqs bucket, verify width) is built once and reused every step.
+        """
+        key = (b_seqs, width)
+        rows = self._verify_unpack_rows_cache.get(key)
+        if rows is None:
+            gqa = self.num_heads // self.num_kv_heads
+            q = gqa * width
+            s_idx, t_idx, h_idx = torch.meshgrid(
+                torch.arange(b_seqs),
+                torch.arange(width),
+                torch.arange(self.num_heads),
+                indexing="ij",
+            )
+            kv, g = h_idx // gqa, h_idx % gqa
+            rows = (s_idx * (self.num_kv_heads * q) + kv * q + g * width + t_idx).reshape(-1).to(
+                torch.int32
+            )
+            self._verify_unpack_rows_cache[key] = rows
+        return rows
+
+    def _plan_batched_verify(
+        self,
+        members: list[int],
+        width: int,
+        query_lens: torch.Tensor,
+        seq_lens: torch.Tensor,
+        query_start_loc: torch.Tensor,
+        real_num_blocks: list[int],
+        block_table: torch.Tensor,
+    ) -> dict[str, object] | None:
+        """The verify group's batched tensors, or None when no plan holds it.
+
+        Plain-family only: the shared-slot layout (sequence-agnostic block slots and a
+        one-hot merge) does not fit the band mask or the row tables. Every num_seqs
+        bucket has plain-family verify variants (``verify_variants``), so the bucket
+        itself always exists. The cutoffs use the REAL query length with the per-seq
+        path's clamp (padded rows replicate the last real row), so no query row is ever
+        fully masked and both kernel branches stay finite.
+        """
+        bucketer = self._attn_bucketer
+        b_seqs = bucketer.find_sequence_bucket(len(members))
+        if b_seqs is None:
+            return None
+        blocks = [real_num_blocks[m] for m in members]
+        plan = bucketer.batched_decode_plan(b_seqs, max(blocks), verify=True)
+        if plan is None:
+            return None
+        n = len(members)
+        blocks_per_chunk = plan.blocks_per_chunk
+        pbb = plan.num_chunks * blocks_per_chunk
+        gqa = self.num_heads // self.num_kv_heads
+        q_width = gqa * width
+        block_size = self.block_size
+
+        # Page ids in the decode layout: [padded_batch_blocks, b_seqs], sequence
+        # order, padding page 0. For a real sequence, block rows past its page count
+        # sit past its cutoff in the band's rank positions, so they contribute
+        # nothing; a padded sequence slot keeps cutoff 1, so its block 0's first
+        # position stays visible and its row finite.
+        block_ids = torch.zeros(pbb, b_seqs, dtype=torch.int32)
+        bt = block_table[members].to(torch.int32)
+        w = min(pbb, bt.shape[1])
+        cols = torch.arange(w)
+        in_range = cols.unsqueeze(0) < torch.tensor(blocks, dtype=torch.int64).unsqueeze(1)
+        block_ids[:w, :n] = (bt[:, :w] * in_range).t()
+
+        # Gather rows [entries * width], entry order (slot, seq) as the decode
+        # gather's; padded rows repeat the sequence's last real row.
+        starts = query_start_loc[members]
+        qls = [int(query_lens[m]) for m in members]
+        gather = torch.zeros(blocks_per_chunk * b_seqs * width, dtype=torch.int32)
+        for s in range(n):
+            row = (starts[s] + torch.arange(width).clamp(max=qls[s] - 1)).to(torch.int32)
+            for j in range(blocks_per_chunk):
+                base = (j * b_seqs + s) * width
+                gather[base : base + width] = row
+
+        # The band [pbb, b_seqs, 1, q_width, block]: 0 where the position is below the
+        # row's cutoff, -inf where not. Cutoffs from the real query length, clamped.
+        cutoffs = torch.ones(b_seqs, q_width, dtype=torch.int32)
+        for s in range(n):
+            t = torch.arange(width).clamp(max=qls[s] - 1)
+            cut = (int(seq_lens[members[s]]) - qls[s] + t + 1).to(torch.int32)
+            cutoffs[s] = cut.repeat(gqa)
+        pos = torch.arange(pbb, dtype=torch.int64).reshape(pbb, 1, 1, 1, 1) * block_size + (
+            torch.arange(block_size).reshape(1, 1, 1, 1, -1)
+        )
+        band = torch.where(pos < cutoffs.reshape(1, b_seqs, 1, q_width, 1), 0.0, float("-inf")).to(
+            self.model_dtype
+        )
+
+        # Scatter rows into dst read as [rows * H, head], padded to the bucket so the
+        # compiled unpack sees one shape per bucket (the grouped-decode store pads the
+        # same way). The spare rows land past the batch's real rows, which nothing
+        # reads: total tokens never exceed max_num_batched_tokens, and the staging
+        # buffer holds one row more than that.
+        scatter = torch.cat(
+            [
+                ((starts[s] + torch.arange(width).clamp(max=qls[s] - 1)) * self.num_heads)
+                .repeat_interleave(self.num_heads)
+                .add(torch.arange(self.num_heads).repeat(width))
+                .to(torch.int32)
+                for s in range(n)
+            ]
+        )
+        scratch = int(query_start_loc[-1]) * self.num_heads
+        pad = (scratch + torch.arange(self.num_heads)).repeat((b_seqs - n) * width)
+        scatter = torch.cat([scatter, pad.to(torch.int32)])
+        return {
+            "verify_query_len": width,
+            "verify_num_seqs": n,
+            "verify_padded_num_seqs": b_seqs,
+            "verify_blocks_per_chunk": blocks_per_chunk,
+            "verify_chunk_range": plan.chunk_range,
+            "verify_gather_rows_cpu": gather,
+            "verify_chunk_page_ids_cpu": block_ids,
+            "verify_band_cpu": band,
+            "verify_scatter_rows_cpu": scatter,
+            "verify_unpack_rows_cpu": self._verify_unpack_rows(b_seqs, width),
+        }
 
     def _bucket_groups(
         self,
@@ -1813,6 +2019,44 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
         )
         return metadata
 
+    def build_for_batched_verify_variant(
+        self, bucket: SpyreAttnBatchedDecodeBucket
+    ) -> SpyreAttentionMetadata:
+        """Metadata for the all-verify batch that dispatches to ``bucket``.
+
+        ``num_seqs`` sequences of ``query_len`` tokens each, all at one length, so the
+        verify plan lands on the bucket's own values. Every block points at page 0,
+        vLLM's null block: nothing real is read.
+        """
+        num_seqs = bucket.num_seqs
+        width = bucket.query_len
+        kv_len = bucket.num_blocks * self.block_size
+        query_start_loc = torch.arange(num_seqs + 1, dtype=torch.int32) * width
+        metadata = self.build(
+            common_prefix_len=0,
+            common_attn_metadata=CommonAttentionMetadata(
+                query_start_loc=query_start_loc,
+                query_start_loc_cpu=query_start_loc,
+                seq_lens=torch.full((num_seqs,), kv_len, dtype=torch.int32),
+                num_reqs=num_seqs,
+                num_actual_tokens=num_seqs * width,
+                max_query_len=width,
+                max_seq_len=kv_len,
+                block_table_tensor=torch.zeros(
+                    num_seqs, self._pad_num_blocks(bucket.num_blocks), dtype=torch.int32
+                ),
+                slot_mapping=torch.zeros(num_seqs * width, dtype=torch.int64),
+                causal=True,
+                is_prefilling=torch.zeros(num_seqs, dtype=torch.bool),
+            ),
+            window_pages=bucket.num_blocks,
+        )
+        assert metadata.verify_padded_num_seqs is not None, (
+            f"build() declined the verify path for {bucket}; the recorded variant would "
+            "not be the one dispatch reaches"
+        )
+        return metadata
+
 
 class SpyreAttentionBackend(AttentionBackend):
     """Paged KV-cache attention backend for Spyre."""
@@ -2079,6 +2323,99 @@ class SpyreAttentionImpl(AttentionImpl[SpyreAttentionMetadata]):
         # (torch-spyre#4033), so warmup skips these variants and the per-seq loop serves them.
         return attn_metadata.padded_num_seqs * attn_metadata.blocks_per_chunk < kv_pages.shape[0]
 
+    def _batched_verify_preconditions_met(
+        self, attn_metadata: "SpyreAttentionMetadata", kv_pages: torch.Tensor
+    ) -> bool:
+        # The builder's gate (uniform width, causal, unwindowed, target-side) is
+        # encoded by the verify fields being present; this adds the impl's own bounds.
+        if attn_metadata.verify_padded_num_seqs is None:
+            return False
+        # Sinks are [kv, gqa, 1] and cannot broadcast against the verify's query axis.
+        if self._sinks_source is not None:
+            return False
+        width = attn_metadata.verify_query_len
+        assert width is not None
+        # The recorder only warms buckets whose padded token count fits the staging
+        # buffers; a real group can schedule below that while its bucket does not,
+        # so decline here rather than compile mid-serving.
+        if attn_metadata.verify_padded_num_seqs * width > self.staging_rows:
+            return False
+        assert attn_metadata.verify_blocks_per_chunk is not None
+        # The recorder's bound, as decode's (torch-spyre#4033).
+        return (
+            attn_metadata.verify_padded_num_seqs * attn_metadata.verify_blocks_per_chunk
+            < kv_pages.shape[0]
+        )
+
+    def _run_batched_verify(
+        self,
+        query_dev: torch.Tensor,
+        k_pages: torch.Tensor,
+        v_pages: torch.Tensor,
+        attn_metadata: "SpyreAttentionMetadata",
+        output: torch.Tensor,
+    ) -> None:
+        """One batched call over the verify group: pack, walk, unpack — three chained
+        compiled artifacts (the fused graph trips an assertion inside torch-spyre's
+        compiler; bench_probe_5b). The walk reuses the batched-decode wrapper with a
+        pre-packed query, the band as its mask and the merged width as its query axis.
+        """
+        b_seqs = attn_metadata.verify_padded_num_seqs
+        blocks_per_chunk = attn_metadata.verify_blocks_per_chunk
+        width = attn_metadata.verify_query_len
+        assert b_seqs is not None and blocks_per_chunk is not None and width is not None
+        if attn_metadata.verify_band_dev is None:
+            self._mirror_batched_verify_indices(attn_metadata, k_pages.device)
+        assert attn_metadata.verify_gather_rows_dev is not None
+        assert attn_metadata.verify_chunk_page_ids_dev is not None
+        assert attn_metadata.verify_band_dev is not None
+        assert attn_metadata.verify_scatter_rows_dev is not None
+        assert attn_metadata.verify_unpack_rows_dev is not None
+        # The kernels write the staging buffers warmup recorded with.
+        q_staging, _ = self._staging_buffers(query_dev.device)
+        assert query_dev is q_staging, "batched verify runs on the staging buffers only"
+        assert output.shape == q_staging.shape and output.dtype == q_staging.dtype
+
+        q = _pack_multi_query_compiled(
+            query_dev,
+            attn_metadata.verify_gather_rows_dev,
+            entries=blocks_per_chunk * b_seqs,
+            query_len=width,
+            num_heads=self.num_heads,
+            num_kv_heads=self.num_kv_heads,
+            head_size=self.head_size,
+        )
+        scale, v_scale = self._read_scales()
+        attn = _run_with_capped_cores(
+            b_seqs * blocks_per_chunk * self.num_kv_heads,
+            self._decode_fn,
+            query=q,
+            rep_row_ids=None,
+            k_pages=k_pages,
+            v_pages=v_pages,
+            chunk_page_ids=attn_metadata.verify_chunk_page_ids_dev,
+            mask_by_chunk=attn_metadata.verify_band_dev,
+            chunk_range=attn_metadata.verify_chunk_range,
+            scale=scale,
+            num_seqs=b_seqs,
+            blocks_per_chunk=blocks_per_chunk,
+            num_kv_heads=self.num_kv_heads,
+            num_queries_per_kv=(self.num_heads // self.num_kv_heads) * width,
+            block_size=attn_metadata.block_size,
+            head_size=self.head_size,
+            logits_soft_cap=self.logits_soft_cap,
+            out=None,
+            v_scale=v_scale,
+            sinks=None,
+        )
+        _unpack_multi_query_compiled(
+            attn,
+            attn_metadata.verify_unpack_rows_dev,
+            attn_metadata.verify_scatter_rows_dev,
+            output,
+            head_size=self.head_size,
+        )
+
     # `kv_cache` widens the base's `torch.Tensor` to `SpyrePagedKVCache`,
     # which the runner's KV cache init (`v1/worker/spyre/kv_cache.py`) allocates
     # and `bind_kv_cache` smuggles through a dict typed `dict[str, Tensor]`.
@@ -2159,24 +2496,41 @@ class SpyreAttentionImpl(AttentionImpl[SpyreAttentionMetadata]):
         bucketer = builder.attn_bucketer
         variants = bucketer.variants()
         decode_variants = bucketer.shared_slot_variants() + bucketer.batched_decode_variants()
+        # Verify variants warm only where dispatch can reach them: target-side
+        # builders (a draft's groups set causal_override, and build() gates on it
+        # being None), unwindowed (build() declines windowed groups), without sinks
+        # (the impl's precondition declines them), and within the staging width —
+        # a verify variant's batch holds num_seqs * query_len token rows.
+        verify_variants = (
+            bucketer.verify_variants()
+            if builder.causal_override is None
+            and builder.sliding_window is None
+            and self._sinks_source is None
+            else []
+        )
+        verify_variants = [
+            v for v in verify_variants if v.num_seqs * v.query_len <= self.staging_rows
+        ]
         t_start = time.time()
 
         # Belt-and-suspenders: platform._raise_dynamo_recompile_limits already
         # raises this globally, but bump it here too in case that hasn't run.
         prev_limit = torch._dynamo.config.accumulated_recompile_limit
         torch._dynamo.config.accumulated_recompile_limit = max(  # ty: ignore[invalid-assignment]
-            prev_limit, 4 * (len(variants) + len(decode_variants)) + 64
+            prev_limit,
+            4 * (len(variants) + len(decode_variants) + len(verify_variants)) + 64,
         )
 
         logger.info(
-            "Recording %d per-seq + %d batched-decode attention variants for layer...",
+            "Recording %d per-seq + %d batched-decode + %d verify attention variants for layer...",
             len(variants),
             len(decode_variants),
+            len(verify_variants),
         )
         try:
             recorded = self._record_all(variants, layer, kv_cache, builder, num_pages, causal)
             recorded_decode = self._record_batched_all(
-                decode_variants, layer, kv_cache, builder, num_pages
+                decode_variants + verify_variants, layer, kv_cache, builder, num_pages
             )
         finally:
             torch._dynamo.config.accumulated_recompile_limit = prev_limit
@@ -2194,7 +2548,7 @@ class SpyreAttentionImpl(AttentionImpl[SpyreAttentionMetadata]):
             recorded,
             len(variants),
             recorded_decode,
-            len(decode_variants),
+            len(decode_variants) + len(verify_variants),
             time.time() - t_start,
         )
         return recorded + recorded_decode
@@ -2291,15 +2645,17 @@ class SpyreAttentionImpl(AttentionImpl[SpyreAttentionMetadata]):
         num_pages: int,
     ) -> int:
         # Checked once, outside the try below: the store these recordings trace needs
-        # staging at least as wide as the widest bucket, and swallowing that would
+        # staging at least as wide as the widest bucket's token rows — a verify
+        # variant holds num_seqs * query_len of them — and swallowing that would
         # leave dispatch tracing the fallback scatter instead.
-        widest = max((v.num_seqs for v in variants), default=0)
+        widest = max((v.num_seqs * v.query_len for v in variants), default=0)
         assert self.staging_rows >= widest, (
-            f"staging buffers hold {self.staging_rows} rows, below the widest num_seqs "
-            f"bucket {widest}; the recorded variants would not be the ones dispatch reaches"
+            f"staging buffers hold {self.staging_rows} rows, below the widest variant's "
+            f"{widest} token rows; the recorded variants would not be the ones dispatch "
+            "reaches"
         )
 
-        recorded: set[tuple[int, int, int, bool, bool]] = set()
+        recorded: set[tuple[int, int, int, bool, bool, int]] = set()
         for i, bucket in enumerate(variants, start=1):
             t0 = time.time()
             try:
@@ -2343,27 +2699,47 @@ class SpyreAttentionImpl(AttentionImpl[SpyreAttentionMetadata]):
         layer: AttentionLayer,
         kv_cache: SpyrePagedKVCache,
         builder: "SpyreAttentionMetadataBuilder",
-        recorded: "set[tuple[int, int, int, bool, bool]]",
+        recorded: "set[tuple[int, int, int, bool, bool, int]]",
         num_pages: int,
-    ) -> "tuple[int, int, int, bool, bool] | None":
+    ) -> "tuple[int, int, int, bool, bool, int] | None":
         """Trace the batched kernel ``bucket`` needs; None if already traced or unreachable.
 
-        Returns the ``(num_seqs, blocks_per_chunk, num_chunks, dynamic_chunks, shared_slots)``
-        key the metadata ``build()`` produced actually dispatches on, not ``bucket``'s own;
-        num_seqs is the output row count.
+        Returns the ``(num_seqs, blocks_per_chunk, num_chunks, dynamic_chunks,
+        shared_slots, query_len)`` key the metadata ``build()`` produced actually
+        dispatches on, not ``bucket``'s own; num_seqs is the output row count.
         """
-        attn_metadata = builder.build_for_batched_decode_variant(bucket)
-        assert attn_metadata.batched_out_rows is not None
-        assert attn_metadata.padded_num_seqs is not None
-        assert attn_metadata.blocks_per_chunk is not None
-        assert attn_metadata.chunk_page_ids_cpu is not None
-        realized = (
-            attn_metadata.batched_out_rows,
-            attn_metadata.blocks_per_chunk,
-            attn_metadata.chunk_page_ids_cpu.shape[0] // attn_metadata.blocks_per_chunk,
-            attn_metadata.chunk_range is not None,
-            attn_metadata.shared_slot_seqs is not None,
-        )
+        if bucket.query_len > 1:
+            attn_metadata = builder.build_for_batched_verify_variant(bucket)
+            assert attn_metadata.verify_padded_num_seqs is not None
+            assert attn_metadata.verify_blocks_per_chunk is not None
+            assert attn_metadata.verify_chunk_page_ids_cpu is not None
+            realized = (
+                attn_metadata.verify_padded_num_seqs,
+                attn_metadata.verify_blocks_per_chunk,
+                attn_metadata.verify_chunk_page_ids_cpu.shape[0]
+                // attn_metadata.verify_blocks_per_chunk,
+                attn_metadata.verify_chunk_range is not None,
+                False,
+                bucket.query_len,
+            )
+            gather_rows = (
+                attn_metadata.verify_padded_num_seqs * attn_metadata.verify_blocks_per_chunk
+            )
+        else:
+            attn_metadata = builder.build_for_batched_decode_variant(bucket)
+            assert attn_metadata.batched_out_rows is not None
+            assert attn_metadata.padded_num_seqs is not None
+            assert attn_metadata.blocks_per_chunk is not None
+            assert attn_metadata.chunk_page_ids_cpu is not None
+            realized = (
+                attn_metadata.batched_out_rows,
+                attn_metadata.blocks_per_chunk,
+                attn_metadata.chunk_page_ids_cpu.shape[0] // attn_metadata.blocks_per_chunk,
+                attn_metadata.chunk_range is not None,
+                attn_metadata.shared_slot_seqs is not None,
+                1,
+            )
+            gather_rows = attn_metadata.padded_num_seqs * attn_metadata.blocks_per_chunk
         # build() rounds onto the bucketer's own buckets, so a mismatch means the two have
         # drifted and dispatch can ask for a kernel warmup never recorded.
         requested = (
@@ -2372,6 +2748,7 @@ class SpyreAttentionImpl(AttentionImpl[SpyreAttentionMetadata]):
             bucket.num_chunks,
             bucket.dynamic_chunks,
             bucket.shared_slots,
+            bucket.query_len,
         )
         if realized != requested:
             logger.warning(
@@ -2383,7 +2760,7 @@ class SpyreAttentionImpl(AttentionImpl[SpyreAttentionMetadata]):
         # The kernel gathers `entries` pages per chunk, not num_blocks of them, and
         # selecting a whole source faults the device (torch-spyre#4033). This keys on
         # what build() realized, to skip only the variants dispatch cannot reach either.
-        if attn_metadata.padded_num_seqs * attn_metadata.blocks_per_chunk >= num_pages:
+        if gather_rows >= num_pages:
             return None
         if realized in recorded:
             return None
@@ -2625,6 +3002,42 @@ class SpyreAttentionImpl(AttentionImpl[SpyreAttentionMetadata]):
         assert all(r < scratch for r in rows), f"decode rows {rows} reach the scratch row {scratch}"
         return torch.tensor(rows + [scratch] * (padded_num_seqs - len(rows)), dtype=torch.int32)
 
+    @staticmethod
+    def _mirror_chunked_indices(
+        chunk_page_ids_cpu: torch.Tensor,
+        mask_cpu: torch.Tensor,
+        b: int,
+        bpc: int,
+        chunk_range: DynamicRange | None,
+        device: torch.device,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """The chunked device upload both batched paths share: page ids reshaped to
+        [c, e, 1] (torch-spyre#4603: each page ID gets its own stick) and the mask
+        split per chunk, both with the chunk axis outermost under a range
+        (torch-spyre#6026: copying part of a chunk-spread buffer is slower than
+        copying all of it)."""
+        e = bpc * b
+        c = chunk_page_ids_cpu.shape[0] // bpc
+        idx = chunk_page_ids_cpu.reshape(c, bpc, b).reshape(c, e, 1).to(torch.int32).contiguous()
+        mask = mask_cpu.reshape(c, bpc, b, *mask_cpu.shape[2:])
+        # CPU unit tests run this path too, and only a copy to Spyre takes `dynamic=`.
+        if chunk_range is not None and device.type == "spyre":
+            idx_layout = temporary_chunk_major_page_index_layout(chunk_range["max"], e)
+            mask_layout = row_outermost_layout((chunk_range["max"], *mask.shape[1:]), mask.dtype)
+            # The mask's last dim is block_size, a multiple of 64, so it is whole sticks.
+            assert mask_layout is not None
+            dynamic = {0: chunk_range}
+            return (
+                idx.to(device, dynamic=dynamic, device_layout=idx_layout),  # ty: ignore[no-matching-overload]
+                mask.to(device, dynamic=dynamic, device_layout=mask_layout),  # ty: ignore[no-matching-overload]
+            )
+        return (
+            convert(
+                idx, device=device, device_layout=temporary_chunk_major_page_index_layout(c, e)
+            ),
+            convert(mask, device=device),
+        )
+
     def _mirror_batched_decode_indices(
         self, attn_metadata: "SpyreAttentionMetadata", device: torch.device
     ) -> None:
@@ -2635,46 +3048,50 @@ class SpyreAttentionImpl(AttentionImpl[SpyreAttentionMetadata]):
         if attn_metadata.shared_slot_seqs is not None:
             assert attn_metadata.slot_onehot_cpu is not None
             attn_metadata.slot_onehot_dev = convert(attn_metadata.slot_onehot_cpu, device=device)
-        # TEMPORARY until torch-spyre#4603 is validated: each page ID gets its own
-        # stick. Preserve the CPU metadata shapes used by the recorder and dispatch.
-        b = attn_metadata.padded_num_seqs
-        bpc = attn_metadata.blocks_per_chunk
-        assert b is not None and bpc is not None
-        e = bpc * b
-        c = attn_metadata.chunk_page_ids_cpu.shape[0] // bpc
-        idx = (
-            attn_metadata.chunk_page_ids_cpu.reshape(c, bpc, b)
-            .reshape(c, e, 1)
-            .to(torch.int32)
-            .contiguous()
+        assert attn_metadata.padded_num_seqs is not None
+        assert attn_metadata.blocks_per_chunk is not None
+        (
+            attn_metadata.chunk_page_ids_dev,
+            attn_metadata.mask_by_chunk_dev,
+        ) = self._mirror_chunked_indices(
+            attn_metadata.chunk_page_ids_cpu,
+            attn_metadata.mask_by_chunk_cpu,
+            attn_metadata.padded_num_seqs,
+            attn_metadata.blocks_per_chunk,
+            attn_metadata.chunk_range,
+            device,
         )
-        mask = attn_metadata.mask_by_chunk_cpu.reshape(
-            c, bpc, b, *attn_metadata.mask_by_chunk_cpu.shape[2:]
+
+    def _mirror_batched_verify_indices(
+        self, attn_metadata: "SpyreAttentionMetadata", device: torch.device
+    ) -> None:
+        assert attn_metadata.verify_gather_rows_cpu is not None
+        assert attn_metadata.verify_scatter_rows_cpu is not None
+        assert attn_metadata.verify_unpack_rows_cpu is not None
+        assert attn_metadata.verify_chunk_page_ids_cpu is not None
+        assert attn_metadata.verify_band_cpu is not None
+        attn_metadata.verify_gather_rows_dev = convert(
+            attn_metadata.verify_gather_rows_cpu, device=device
         )
-        chunk_range = attn_metadata.chunk_range
-        # CPU unit tests run this path too, and only a copy to Spyre takes `dynamic=`.
-        if chunk_range is not None and device.type == "spyre":
-            # Both tensors get a layout with the chunk axis outermost on the device. The
-            # buffer is reserved for chunk_range["max"] chunks, this batch's chunks are its
-            # first rows, and only those rows are copied. In torch-spyre's default layout
-            # the mask's chunks would be spread through the buffer, and copying part of such
-            # a buffer is slower than copying all of it (torch-spyre#6026).
-            idx_layout = temporary_chunk_major_page_index_layout(chunk_range["max"], e)
-            mask_layout = row_outermost_layout((chunk_range["max"], *mask.shape[1:]), mask.dtype)
-            # The mask's last dim is block_size, a multiple of 64, so it is whole sticks.
-            assert mask_layout is not None
-            dynamic = {0: chunk_range}
-            attn_metadata.chunk_page_ids_dev = convert(
-                idx, device=device, device_layout=idx_layout, dynamic=dynamic
-            )
-            attn_metadata.mask_by_chunk_dev = convert(
-                mask, device=device, device_layout=mask_layout, dynamic=dynamic
-            )
-            return
-        attn_metadata.chunk_page_ids_dev = convert(
-            idx, device=device, device_layout=temporary_chunk_major_page_index_layout(c, e)
+        attn_metadata.verify_scatter_rows_dev = convert(
+            attn_metadata.verify_scatter_rows_cpu, device=device
         )
-        attn_metadata.mask_by_chunk_dev = convert(mask, device=device)
+        attn_metadata.verify_unpack_rows_dev = convert(
+            attn_metadata.verify_unpack_rows_cpu, device=device
+        )
+        assert attn_metadata.verify_padded_num_seqs is not None
+        assert attn_metadata.verify_blocks_per_chunk is not None
+        (
+            attn_metadata.verify_chunk_page_ids_dev,
+            attn_metadata.verify_band_dev,
+        ) = self._mirror_chunked_indices(
+            attn_metadata.verify_chunk_page_ids_cpu,
+            attn_metadata.verify_band_cpu,
+            attn_metadata.verify_padded_num_seqs,
+            attn_metadata.verify_blocks_per_chunk,
+            attn_metadata.verify_chunk_range,
+            device,
+        )
 
     def _run_batched_decode(
         self,
@@ -2845,7 +3262,17 @@ class SpyreAttentionImpl(AttentionImpl[SpyreAttentionMetadata]):
                 q_staging, k_pages, v_pages, attn_metadata, out_staging
             )
             batched_done = True
-        if batched_done and num_decode_seqs == num_seqs:
+        # After the decode branches: their padded positional writes (out_staging rows
+        # past the real decode count) must not land on rows the verify scatter wrote.
+        # Verify also requires the decode prefix to have taken a batched path (or to
+        # be empty): otherwise the per-seq loop below must serve it, and that loop
+        # runs to num_seqs — so a fallback decode prefix takes verify with it.
+        verify_done = (batched_done or num_decode_seqs == 0) and (
+            self._batched_verify_preconditions_met(attn_metadata, k_pages)
+        )
+        if verify_done:
+            self._run_batched_verify(q_staging, k_pages, v_pages, attn_metadata, out_staging)
+        if verify_done or (batched_done and num_decode_seqs == num_seqs):
             if not pre_staged:
                 output.copy_(out_staging[:batch_rows])
             return output
@@ -2857,8 +3284,9 @@ class SpyreAttentionImpl(AttentionImpl[SpyreAttentionMetadata]):
 
         self._assert_query_fits_staging(max(aligned_query_lens, default=1))
 
-        # In a mixed batch, skip the decode rows already written by the batched kernel.
-        seq_start = num_decode_seqs if batched_done else 0
+        # In a mixed batch, skip the decode rows already written by the batched kernel,
+        # and everything once the verify group has covered the remainder.
+        seq_start = num_seqs if verify_done else (num_decode_seqs if batched_done else 0)
 
         for seq_idx in range(seq_start, num_seqs):
             # Most-naive implementation: no parallelization

@@ -21,13 +21,27 @@ cannot resolve there, and anywhere online it would follow a moving `main`.
 from __future__ import annotations
 
 import functools
+import os
 from pathlib import Path
 
 import yaml
 
-CACHE_CONFIG = (
-    Path(__file__).resolve().parents[3] / ".github" / "cache_config" / "hf_models_and_datasets.yaml"
-)
+_REL_PATH = Path(".github", "cache_config", "hf_models_and_datasets.yaml")
+
+
+def _find_cache_config() -> Path:
+    # A prebaked image's plugin is not installed from this checkout, so look from the
+    # working directory before falling back to the plugin's own location.
+    if env := os.getenv("CACHE_CONFIG_FILE_PATH"):
+        return Path(env).resolve()
+    cwd = Path.cwd().resolve()
+    for root in (cwd, *cwd.parents, Path(__file__).resolve().parents[3]):
+        if (root / _REL_PATH).is_file():
+            return root / _REL_PATH
+    raise FileNotFoundError(f"{_REL_PATH} not found above {cwd}; set CACHE_CONFIG_FILE_PATH")
+
+
+CACHE_CONFIG = _find_cache_config()
 
 
 @functools.cache
@@ -47,3 +61,19 @@ def hf_revision(model: str) -> str:
         return pinned_revisions()[model.lower()]
     except KeyError:
         raise KeyError(f"{model} has no pinned revision in {CACHE_CONFIG}") from None
+
+
+_MODEL_PARAMS = ("model", "model_id", "model_name")
+
+
+def unpinned_models(params: dict) -> list[str]:
+    """Hub ids among a test's model parameters that the cache config does not pin."""
+    pins = pinned_revisions()
+    return [
+        v
+        for k in _MODEL_PARAMS
+        if isinstance(v := params.get(k), str)
+        and v.count("/") == 1
+        and not os.path.exists(v)
+        and v.lower() not in pins
+    ]

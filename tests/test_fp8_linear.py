@@ -365,6 +365,7 @@ class TestSpyreFp8LinearKernel:
         torch.testing.assert_close(out3d.reshape_as(out2d), out2d, atol=0.0, rtol=0.0)
 
     @pytest.mark.parametrize("num_tokens", [1, 4, 5, 128, 130])
+    @pytest.mark.unit_smoke(rows=["1"])
     def test_scaled_mm_apply_per_channel(self, num_tokens):
         """apply_weights with Granite per-channel weight scales + per-token acts."""
         if not spyre_available():
@@ -515,6 +516,7 @@ class TestSpyreFp8LinearKernel:
         torch.testing.assert_close(out_view, out_contig, atol=0.0, rtol=0.0)
 
     @pytest.mark.parametrize("num_tokens", [1, 4, 128])
+    @pytest.mark.unit_smoke(rows=["1"])
     def test_installed_qfp8wt_matches_in_graph_qfp8wt(self, num_tokens):
         """Load-time QFP8WT matches compiling qfp8wt in the GEMM graph.
 
@@ -605,6 +607,7 @@ class TestSpyreFp8LinearKernel:
 
     @pytest.mark.parametrize("act_static", [False, True], ids=["dynamic", "static"])
     @pytest.mark.parametrize("shared", [True, False], ids=["equal", "differ"])
+    @pytest.mark.unit_smoke(rows=["equal-static"])
     def test_qkv_shard_scales_match_cpu_dequant(self, shared, act_static, tp_group):
         """Shard scales, collapsed to ``[1]`` or expanded per channel, run on the card."""
         if not spyre_available():

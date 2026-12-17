@@ -99,7 +99,7 @@ on:
             unit        — all spyre-native tests (per-op + attention +
                           distributed), excludes the heavy upstream-vLLM
                           suites
-            integration — the unit-level smoke tests plus the opt-in
+            integration — the opt-in unit_smoke tests plus the opt-in
                           e2e_smoke and attention_smoke subsets (1- and
                           2-card jobs); the upstream-dependency dispatch's
                           default
@@ -269,12 +269,12 @@ jobs:
           sparse-checkout: spyre-rpms.lock
           sparse-checkout-cone-mode: false
 
-      # At torch-spyre main, the same ref the v2 ingest action runs, so both use one id formula.
+      # The same rev as the v2 ingest install, so both use one id formula (test_torch_spyre_pins.py).
       - name: Checkout the identity library
         uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
         with:
           repository: torch-spyre/torch-spyre
-          ref: main
+          ref: b7f5b4596e5fad7063a3c21f14b8964a0055aac2 # main pinned 2026-12-15
           path: .torch-spyre-identity
           sparse-checkout: |
             .github/scripts/derive_artifact_id.py
@@ -310,7 +310,7 @@ jobs:
           echo "installed=${TOKENS}" >> "$GITHUB_OUTPUT"
 
       - name: Derive and upload the artifact identity
-        uses: torch-spyre/torch-spyre/.github/actions/derive-gha-artifact-id@e4ff7fe8e86232291d5d57e3099f5dc4b49c0726 # main pinned 2026-11-22
+        uses: torch-spyre/torch-spyre/.github/actions/derive-gha-artifact-id@b7f5b4596e5fad7063a3c21f14b8964a0055aac2 # main pinned 2026-12-15
         with:
           component: spyre-inference
           arch: x86_64
@@ -472,7 +472,8 @@ jobs:
           name: sampling-kernels-wheel
           path: ${{ runner.temp }}/kernels-wheel
           if-no-files-found: error
-          retention-days: 1
+          # retention must outlast the run's legs and their pod retries, which download this
+          retention-days: 14
 
   test:
     name: '${{ matrix.cfg }}'
@@ -581,7 +582,7 @@ jobs:
             test_target: test-smoke-shard-10
           # Integration tier: tests/e2e enters only via the opt-in e2e_smoke marker
           # (docs/contributing/integration-tier.md); other tiers run the full shards.
-          - cfg: Unit-level spyre tests (shard 1/8)
+          - cfg: Unit-level spyre tests (shard 1/3)
             test_types: integration
             runs_on:
               - x86_64
@@ -589,7 +590,7 @@ jobs:
               - linux
             image_label: image_torch_spyre
             test_target: test-smoke-unit-shard-0
-          - cfg: Unit-level spyre tests (shard 2/8)
+          - cfg: Unit-level spyre tests (shard 2/3)
             test_types: integration
             runs_on:
               - x86_64
@@ -597,7 +598,7 @@ jobs:
               - linux
             image_label: image_torch_spyre
             test_target: test-smoke-unit-shard-1
-          - cfg: Unit-level spyre tests (shard 3/8)
+          - cfg: Unit-level spyre tests (shard 3/3)
             test_types: integration
             runs_on:
               - x86_64
@@ -605,47 +606,7 @@ jobs:
               - linux
             image_label: image_torch_spyre
             test_target: test-smoke-unit-shard-2
-          - cfg: Unit-level spyre tests (shard 4/8)
-            test_types: integration
-            runs_on:
-              - x86_64
-              - spyre_pf_x1
-              - linux
-            image_label: image_torch_spyre
-            test_target: test-smoke-unit-shard-3
-          - cfg: Unit-level spyre tests (shard 5/8)
-            test_types: integration
-            runs_on:
-              - x86_64
-              - spyre_pf_x1
-              - linux
-            image_label: image_torch_spyre
-            test_target: test-smoke-unit-shard-4
-          - cfg: Unit-level spyre tests (shard 6/8)
-            test_types: integration
-            runs_on:
-              - x86_64
-              - spyre_pf_x1
-              - linux
-            image_label: image_torch_spyre
-            test_target: test-smoke-unit-shard-5
-          - cfg: Unit-level spyre tests (shard 7/8)
-            test_types: integration
-            runs_on:
-              - x86_64
-              - spyre_pf_x1
-              - linux
-            image_label: image_torch_spyre
-            test_target: test-smoke-unit-shard-6
-          - cfg: Unit-level spyre tests (shard 8/8)
-            test_types: integration
-            runs_on:
-              - x86_64
-              - spyre_pf_x1
-              - linux
-            image_label: image_torch_spyre
-            test_target: test-smoke-unit-shard-7
-          - cfg: Spyre e2e smoke (shard 1/3)
+          - cfg: Spyre e2e smoke (shard 1/4)
             test_types: integration
             runs_on:
               - x86_64
@@ -653,7 +614,7 @@ jobs:
               - linux
             image_label: image_torch_spyre
             test_target: test-e2e-smoke-shard-0
-          - cfg: Spyre e2e smoke (shard 2/3)
+          - cfg: Spyre e2e smoke (shard 2/4)
             test_types: integration
             runs_on:
               - x86_64
@@ -661,7 +622,7 @@ jobs:
               - linux
             image_label: image_torch_spyre
             test_target: test-e2e-smoke-shard-1
-          - cfg: Spyre e2e smoke (shard 3/3)
+          - cfg: Spyre e2e smoke (shard 3/4)
             test_types: integration
             runs_on:
               - x86_64
@@ -669,7 +630,15 @@ jobs:
               - linux
             image_label: image_torch_spyre
             test_target: test-e2e-smoke-shard-2
-          - cfg: Spyre e2e smoke TP=2 (shard 1/2)
+          - cfg: Spyre e2e smoke (shard 4/4)
+            test_types: integration
+            runs_on:
+              - x86_64
+              - spyre_pf_x1
+              - linux
+            image_label: image_torch_spyre
+            test_target: test-e2e-smoke-shard-3
+          - cfg: Spyre e2e smoke TP=2 (shard 1/1)
             test_types: integration
             runs_on:
               - x86_64
@@ -677,14 +646,6 @@ jobs:
               - linux
             image_label: image_torch_spyre
             test_target: test-e2e-smoke-dist-shard-0
-          - cfg: Spyre e2e smoke TP=2 (shard 2/2)
-            test_types: integration
-            runs_on:
-              - x86_64
-              - spyre_pf_x2
-              - linux
-            image_label: image_torch_spyre
-            test_target: test-e2e-smoke-dist-shard-1
           # Model-output quality gate: the product-model output checks (model_quality)
           # plus the GSM8K accuracy evals (gsm8k). Its own jobs and not in `integration`,
           # since every case compiles a product model or starts a vLLM server. Sharded

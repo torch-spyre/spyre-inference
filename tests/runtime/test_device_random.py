@@ -42,6 +42,7 @@ def _runner(
     top_p=1.0,
     min_p=0.0,
     needs=None,
+    other=False,
     ready=True,
     tp=1,
     logprobs=None,
@@ -63,6 +64,7 @@ def _runner(
         compute_nans=False,
         sampling_states=states,
         needs_logits_processing=np.full(n, own if needs is None else needs),
+        may_mask_logits=np.full(n, other),
         get_logprobs_dims=lambda idx: logprobs,
     )
     parallel = SimpleNamespace(tensor_parallel_size=tp, pipeline_parallel_size=1)
@@ -112,6 +114,11 @@ def test_penalties_and_other_processors_stay_on_the_host() -> None:
     # Plain temperature 1.0 needs no processing, so a row that still needs it has a
     # penalty, logit bias, bad words or a thinking budget.
     assert not dr.eligible(_runner(temperature=1.0, needs=True), _batch(), None)
+    # With T=0.8 the temperature already sets needs_logits_processing, so only
+    # may_mask_logits shows the penalty (the case a card run let through).
+    assert not dr.eligible(_runner(temperature=0.8, other=True), _batch(), None)
+    assert not dr.eligible(_runner(temperature=1.0, needs=False, other=True), _batch(), None)
+    assert dr.eligible(_runner(temperature=0.8, other=False), _batch(), None)
 
 
 def test_sampling_context_restores() -> None:

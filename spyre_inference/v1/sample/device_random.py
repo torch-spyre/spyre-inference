@@ -103,9 +103,15 @@ def eligible(runner: "SpyreModelRunnerV2", input_batch: Any, grammar_output: Any
         return False
     states = getattr(sampler, "sampling_states", None)
     needs_processing = getattr(sampler, "needs_logits_processing", None)
-    if states is None or needs_processing is None:
+    other_processing = getattr(sampler, "may_mask_logits", None)
+    if states is None or needs_processing is None or other_processing is None:
         return False
     idx = input_batch.idx_mapping_np
+    # Penalties, logit bias, bad words, the thinking budget and custom processors all set
+    # ``may_mask_logits``. ``needs_logits_processing`` alone cannot tell them from a
+    # temperature other than 1.0, which sets it too, so a penalty at T=0.8 would pass it.
+    if np.any(other_processing[idx]):
+        return False
     if sampler.get_logprobs_dims(idx) is not None:
         return False
     temperature = states.temperature.np[idx]
@@ -118,9 +124,8 @@ def eligible(runner: "SpyreModelRunnerV2", input_batch: Any, grammar_output: Any
     # (``topk(values, k).values[:, k - 1 : k]``); top-p waits on torch-spyre/RFCs#52.
     if np.any(states.top_k.np[idx] != states.vocab_size) or np.any(states.top_p.np[idx] != 1.0):
         return False
-    # ``needs_logits_processing`` is also set by penalties, logit bias, bad words and the
-    # thinking budget. Temperature is what this path applies itself, so a row that needs
-    # processing for any other reason is one that differs from this.
+    # Temperature is the only processing this path applies itself, so a row that needs
+    # processing for any other reason differs from it (belt and braces with the check above).
     return bool(np.array_equal(needs_processing[idx], temperature != 1.0))
 
 

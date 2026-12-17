@@ -55,14 +55,10 @@ _cache: dict[str, Any] = {}
 
 # --8<-- [start:env-vars-definition]
 def _default_sparse_min_tokens() -> int:
-    """2560 tokens on the torch-spyre the sparse path is tuned for (it has
-    nested_tile_read_elision and the fix that lets sparse_moe._token_split_hint keep
-    the expert matmuls from splitting K), 4608 elsewhere."""
-    try:
-        from torch_spyre._inductor import config as spyre_config
-    except ImportError:
-        return 4608
-    return 2560 if hasattr(spyre_config, "nested_tile_read_elision") else 4608
+    """2560 tokens, which needs a torch-spyre in which sparse_moe._token_split_hint takes
+    effect (torch-spyre#7333); with the expert matmuls split along K, sparse only wins
+    from about 4608."""
+    return 2560
 
 
 environment_variables: dict[str, Callable[[], Any]] = {

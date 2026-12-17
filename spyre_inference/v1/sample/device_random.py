@@ -14,25 +14,17 @@
 
 """Random sampling on the Spyre card.
 
-Two draws, selected by ``SPYRE_DEVICE_RANDOM_DRAW``:
+``argmax(masked_logits / T + gumbel)``. The noise is ``-log(-log1p(-U))`` with ``U`` from
+torch-spyre's stateless Threefry generator (``stateless_uniform``, torch-spyre #6916 and
+#7233), keyed per row by the request's seed and the position of the token being sampled.
+A row is the same whatever else is in the batch.
 
-* ``inverse_cdf`` — one host uniform per row, then
-  ``(cumsum(softmax(masked_logits / T)) < u * total).sum(-1)``.
-  This is route 1 from torch-spyre #5851. The same ``u`` is the same token
-  in any row. It needs device ``cumsum`` (#5853).
-* ``gumbel`` — ``argmax(masked_logits / T + gumbel)``. The noise is
-  ``-log(-log1p(-U))`` with ``U`` from torch-spyre's stateless Threefry
-  generator (``stateless_uniform``, torch-spyre #6916 and #7233), keyed per
-  row by the request's seed and the position of the token being sampled. A
-  row is the same whatever else is in the batch.
+Only the ``[B]`` token ids are copied back. The draw needs the fp16 upcast (#5856). Its
+token is not the host Gumbel kernel's token for the same seed.
 
-Only the ``[B]`` token ids are copied back. Both draws need the fp16 upcast
-(#5856). Top-k reads ``topk`` values (#5846, and #5854 when k > 128). Top-p
-sorts the row (#5854). Neither draw matches the host Gumbel kernel's token
-for the same seed.
-
-Penalties, masks, logprobs, logits processors and structured outputs stay on
-the host path. A batch that is not all-random stays there too.
+Temperature-only rows take this path. Top-k, top-p, min-p, penalties, bad words, logit
+bias, logprobs, structured outputs and speculative decoding stay on the host path, and so
+does a batch that is not all-random.
 """
 
 from collections.abc import Callable, Generator, Sequence
@@ -44,8 +36,6 @@ import numpy as np
 import torch
 from vllm.logger import init_logger
 
-from spyre_inference import envs
-
 if TYPE_CHECKING:
     from spyre_inference.custom_ops.logits_processor import SpyreLogitsProcessor
     from spyre_inference.v1.worker.spyre.model_runner import SpyreModelRunnerV2
@@ -53,7 +43,7 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 _active: ContextVar[bool] = ContextVar("spyre_device_random", default=False)
-_compiled: dict[str, Callable[..., torch.Tensor]] = {}
+_compiled: Callable[..., torch.Tensor] | None = None
 
 
 def sampling_active() -> bool:
@@ -67,21 +57,6 @@ def activated() -> Generator[None]:
         yield
     finally:
         _active.reset(token)
-
-
-def row_uniforms(seeds: Sequence[int], positions: Sequence[int]) -> torch.Tensor:
-    """One host ``u ~ Uniform[0, 1)`` per row for ``inverse_cdf``.
-
-    A row's value is a function of its request seed and its position only, so it
-    does not depend on which other rows share the step. MRV2 gives every request a
-    seed (random when the user set none), so no per-request generator is needed.
-    """
-    mask = (1 << 64) - 1
-    values = [
-        np.random.default_rng([int(seed) & mask, int(pos)]).random()
-        for seed, pos in zip(seeds, positions)
-    ]
-    return torch.tensor(values, dtype=torch.float32)
 
 
 def row_keys(seeds: Sequence[int], positions: Sequence[int]) -> torch.Tensor:
@@ -139,6 +114,7 @@ def eligible(runner: "SpyreModelRunnerV2", input_batch: Any, grammar_output: Any
     # Top-k and top-p stay on the host: their device graph (sort, gather, mask) does not
     # compile on torch-spyre yet (``Cannot resolve target for 'index_expr'`` in
     # split_multi_ops; top-k wants #5846 and #5854, top-p the device sort of #5854).
+    # TODO: draw them on the card once that compiles.
     if np.any(states.top_k.np[idx] != states.vocab_size) or np.any(states.top_p.np[idx] != 1.0):
         return False
     # ``needs_logits_processing`` is also set by penalties, logit bias, bad words and the
@@ -188,7 +164,6 @@ def sample_batch(
     seeds = states.seeds.np[idx].tolist()
     positions = input_batch.positions[input_batch.logits_indices].tolist()
     temperature = torch.from_numpy(states.temperature.np[idx].copy())
-    name = selected_draw()
 
     with activated():
         logits = runner.model_state.compute_sample_logits(hidden_states[input_batch.logits_indices])
@@ -197,13 +172,8 @@ def sample_batch(
         logits,
         _pad_mask(runner, logits),
         temperature,
-        # One draw reads the host uniforms, the other the keys: build only what is read.
-        row_uniforms(seeds, positions) if name == "inverse_cdf" else None,
-        None,
-        None,
+        row_keys(seeds, positions),
         compile_kernel=processor.spyre_compile_enabled,
-        draw=name,
-        keys=row_keys(seeds, positions) if name == "gumbel" else None,
     )
     # The same call Sampler.__call__ makes: a request still in chunked prefill samples nothing.
     num_sampled, num_rejected = get_num_sampled_and_rejected(
@@ -228,7 +198,7 @@ def warm(runner: "SpyreModelRunnerV2", hidden_states: torch.Tensor) -> bool:
 
     False keeps the host sampler: the logits processor returned full CPU logits (the
     model is not on the single-card path), or the device draw raised, as on a
-    torch-spyre without the stateless RNG (#6916, #7233) or device cumsum (#5853).
+    torch-spyre without the stateless RNG (#6916, #7233).
     """
     try:
         wrapper = cast(Any, runner.model)
@@ -242,11 +212,8 @@ def warm(runner: "SpyreModelRunnerV2", hidden_states: torch.Tensor) -> bool:
             logits,
             _pad_mask(runner, logits),
             torch.ones(rows, dtype=torch.float32),
-            torch.rand(rows),
-            None,
-            None,
+            row_keys([0] * rows, [0] * rows),
             compile_kernel=_logits_processor(runner).spyre_compile_enabled,
-            keys=row_keys([0] * rows, [0] * rows) if selected_draw() == "gumbel" else None,
         )
     except Exception:
         logger.warning("Device random sampling disabled: the draw failed in warmup.", exc_info=True)
@@ -269,66 +236,14 @@ def padding_mask(padded_vocab: int, org_vocab_size: int, device: torch.device) -
     return mask.to(device)
 
 
-def _apply_top_k(logits: torch.Tensor, top_k: torch.Tensor, k_max: int) -> torch.Tensor:
-    """Keep every logit tied with the k-th largest. A row whose k is the vocab is unchanged."""
-    vocab = logits.shape[-1]
-    no_top_k = top_k == vocab
-    index = (top_k - 1).clamp(min=0).unsqueeze(1).long()
-    kth = torch.topk(logits, k_max, dim=-1).values.gather(1, index)
-    kth = kth.masked_fill(no_top_k.unsqueeze(1), float("-inf"))
-    return logits.masked_fill(logits < kth, float("-inf"))
-
-
-def _apply_top_p(logits: torch.Tensor, top_p: torch.Tensor) -> torch.Tensor:
-    """Nucleus mask. The token that crosses ``p`` stays, and so does the largest."""
-    ascending = torch.argsort(logits, dim=-1, descending=False)
-    sorted_logits = logits.gather(-1, ascending)
-    cdf = torch.cumsum(torch.softmax(sorted_logits, dim=-1), dim=-1)
-    drop_rank = cdf <= (1 - top_p.unsqueeze(1))
-    drop_rank = drop_rank.clone()
-    drop_rank[:, -1] = False
-    rank = torch.argsort(ascending, dim=-1)
-    return logits.masked_fill(drop_rank.gather(-1, rank), float("-inf"))
-
-
 def _masked_logits(
-    logits: torch.Tensor,
-    pad_mask: torch.Tensor,
-    temperature: torch.Tensor,
-    top_k: torch.Tensor | None,
-    k_max: int,
-    top_p: torch.Tensor | None,
+    logits: torch.Tensor, pad_mask: torch.Tensor, temperature: torch.Tensor
 ) -> torch.Tensor:
-    """Pad, temperature, top-k and top-p. Both draws start from this row."""
+    """Pad columns to -inf, upcast, then divide by the temperature."""
     # Mask the pad in the logits' dtype, then upcast. An fp32 mask of a host bool
     # does not compile on current torch-spyre; fp16 does, and #5856 covers the cast.
     values = logits.masked_fill(pad_mask, float("-inf")).float()
-    values = values / temperature.unsqueeze(1)
-    if top_k is not None:
-        values = _apply_top_k(values, top_k, k_max)
-    if top_p is not None:
-        values = _apply_top_p(values, top_p)
-    return values
-
-
-def _inverse_cdf(logits: torch.Tensor, uniform: torch.Tensor) -> torch.Tensor:
-    cdf = torch.cumsum(torch.softmax(logits, dim=-1), dim=-1)
-    total = torch.amax(cdf, dim=-1, keepdim=True)
-    return torch.sum(cdf < uniform.unsqueeze(1) * total, dim=-1)
-
-
-def inverse_cdf_token_ids(
-    logits: torch.Tensor,
-    pad_mask: torch.Tensor,
-    temperature: torch.Tensor,
-    uniform: torch.Tensor,
-    top_k: torch.Tensor | None,
-    k_max: int,
-    top_p: torch.Tensor | None,
-) -> torch.Tensor:
-    """``[B, V]`` logits to ``[B]`` ids. ``pad_mask`` is ``[V]`` and broadcasts over rows."""
-    values = _masked_logits(logits, pad_mask, temperature, top_k, k_max, top_p)
-    return _inverse_cdf(values, uniform)
+    return values / temperature.unsqueeze(1)
 
 
 # Whether the float32 argmax first rewrites every NaN as a positive one (three more passes
@@ -349,16 +264,13 @@ def gumbel_max_token_ids(
     pad_mask: torch.Tensor,
     temperature: torch.Tensor,
     keys: torch.Tensor,
-    top_k: torch.Tensor | None,
-    k_max: int,
-    top_p: torch.Tensor | None,
 ) -> torch.Tensor:
-    """``argmax(masked_logits / T + gumbel)``. ``pad_mask`` is ``[V]``.
+    """``[B, V]`` logits to ``[B]`` ids. ``pad_mask`` is ``[V]`` and broadcasts over rows.
 
-    ``keys`` are ``row_keys`` on the card. ``U`` is one value per score from the
-    stateless Threefry generator, not the host uniform of ``inverse_cdf_token_ids``.
+    ``keys`` are ``row_keys`` on the card; ``U`` is one value per score from the
+    stateless Threefry generator.
     """
-    values = _masked_logits(logits, pad_mask, temperature, top_k, k_max, top_p)
+    values = _masked_logits(logits, pad_mask, temperature)
     uniform = _stateless_uniform(keys, values.shape[-1])
     # -log1p(-u), not -log(u): on the device float32 log near 1 is off by about
     # 2**-24, which is 0 at the largest uniform and would make that token win.
@@ -366,77 +278,37 @@ def gumbel_max_token_ids(
     return _argmax(values + gumbel)
 
 
-_DRAW_FNS: dict[str, Callable[..., torch.Tensor]] = {
-    "inverse_cdf": inverse_cdf_token_ids,
-    "gumbel": gumbel_max_token_ids,
-}
-
-
-def selected_draw(draw: str | None = None) -> str:
-    """``SPYRE_DEVICE_RANDOM_DRAW`` unless ``draw`` is passed."""
-    name = envs.SPYRE_DEVICE_RANDOM_DRAW if draw is None else draw
-    if name not in _DRAW_FNS:
-        choices = ", ".join(_DRAW_FNS)
-        raise ValueError(f"SPYRE_DEVICE_RANDOM_DRAW must be one of {choices}, got {name!r}")
-    return name
-
-
 def sample(
     logits: torch.Tensor,
     pad_mask: torch.Tensor,
     temperature: torch.Tensor,
-    uniform: torch.Tensor | None,
-    top_k: torch.Tensor | None,
-    top_p: torch.Tensor | None,
+    keys: torch.Tensor,
     *,
     compile_kernel: bool,
-    draw: str | None = None,
-    keys: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Move the per-row vectors across, then run the selected draw.
+    """Move the per-row vectors across, then draw.
 
-    ``k_max`` is a Python int, so each distinct top-k compiles its own graph.
-    Top-p does too. Those graphs are not registered with the compile guard:
-    the k is only known when a request arrives. Warmup compiles the
-    temperature-only graph at each row width, for the draw selected at startup.
-    ``keys`` (host, from ``row_keys``) are required for ``gumbel``; ``uniform``
-    is read only by ``inverse_cdf``.
+    ``keys`` (host, from ``row_keys``) become a graph input, so a new seed or offset does
+    not recompile. Warmup compiles the draw at each row width.
     """
     device = logits.device
     temperature = temperature.to(device=device, dtype=torch.float32)
-    k_max = 0
-    if top_k is not None:
-        # On the host: a max over the device tensor falls back to the CPU.
-        k_max = int(top_k.max())
-        top_k = top_k.to(device=device)
-    if top_p is not None:
-        top_p = top_p.to(device=device, dtype=torch.float32)
-    name = selected_draw(draw)
-    fn = _kernel(compile_kernel, name)
-    if name == "gumbel":
-        if keys is None:
-            raise ValueError("the gumbel draw needs keys from row_keys")
-        return fn(logits, pad_mask, temperature, keys.to(device=device), top_k, k_max, top_p)
-    if uniform is None:
-        raise ValueError("the inverse_cdf draw needs host uniforms from row_uniforms")
-    uniform = uniform.to(device=device, dtype=torch.float32)
-    return fn(logits, pad_mask, temperature, uniform, top_k, k_max, top_p)
+    return _kernel(compile_kernel)(logits, pad_mask, temperature, keys.to(device=device))
 
 
-def _kernel(compile_kernel: bool, draw: str) -> Callable[..., torch.Tensor]:
+def _kernel(compile_kernel: bool) -> Callable[..., torch.Tensor]:
+    global _compiled
     if not compile_kernel:
-        return _DRAW_FNS[draw]
-    compiled = _compiled.get(draw)
-    if compiled is None:
+        return gumbel_max_token_ids
+    if _compiled is None:
         from vllm.platforms import current_platform
 
         # Not @maybe_compile: SpyreLogitsProcessor already stores one compiled
         # kernel for the TP all-gather, and a second method would replace it.
-        compiled = torch.compile(
-            _DRAW_FNS[draw],
+        _compiled = torch.compile(
+            gumbel_max_token_ids,
             backend=current_platform.simple_compile_backend,
             fullgraph=True,
             dynamic=False,
         )
-        _compiled[draw] = compiled
-    return compiled
+    return _compiled

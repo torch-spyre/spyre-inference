@@ -14,11 +14,9 @@
 
 """Device random sampling, checked on CPU.
 
-The card runs the same functions once cumsum, topk and the fp16 upcast do.
-``inverse_cdf_token_ids`` is the masked-softmax inverse CDF, so the same
-uniform draws the same id. ``gumbel_max_token_ids`` is argmax of the masked
-scores plus Gumbel noise from the stateless Threefry RNG (stubbed here with
-a per-row seeded CPU generator). Neither is the host Gumbel token.
+The card runs the same functions with torch-spyre's stateless Threefry RNG, which is
+stubbed here with a per-row seeded CPU generator. ``gumbel_max_token_ids`` is the argmax
+of the masked scores plus Gumbel noise; it is not the host Gumbel kernel's token.
 """
 
 from types import SimpleNamespace
@@ -88,39 +86,6 @@ def _batch(structured: bool = False) -> SimpleNamespace:
     )
 
 
-def _reference(logits, pad_mask, temperature, uniform, top_k, top_p):
-    """Sort-based top-k and top-p, then a token-order inverse CDF."""
-    values = logits.masked_fill(pad_mask, float("-inf")).float()
-    values = values / temperature.unsqueeze(1)
-    if top_k is not None:
-        ascending = torch.argsort(values, dim=-1, descending=False)
-        sorted_values = values.gather(-1, ascending)
-        kth_index = (values.shape[-1] - top_k).unsqueeze(1).long()
-        kth = sorted_values.gather(1, kth_index)
-        sorted_values = sorted_values.masked_fill(sorted_values < kth, float("-inf"))
-        values = torch.empty_like(values).scatter_(-1, ascending, sorted_values)
-    if top_p is not None:
-        ascending = torch.argsort(values, dim=-1, descending=False)
-        sorted_values = values.gather(-1, ascending)
-        cdf = torch.cumsum(torch.softmax(sorted_values, dim=-1), dim=-1)
-        drop_rank = cdf <= (1 - top_p.unsqueeze(1))
-        drop_rank = drop_rank.clone()
-        drop_rank[:, -1] = False
-        rank = torch.argsort(ascending, dim=-1)
-        values = values.masked_fill(drop_rank.gather(-1, rank), float("-inf"))
-    cdf = torch.cumsum(torch.softmax(values, dim=-1), dim=-1)
-    total = torch.amax(cdf, dim=-1, keepdim=True)
-    return torch.sum(cdf < uniform.unsqueeze(1) * total, dim=-1)
-
-
-def _draw(logits, uniform, temperature, top_k=None, top_p=None, org=VOCAB):
-    mask = dr.padding_mask(logits.shape[-1], org, logits.device)
-    k_max = 0 if top_k is None else int(top_k.max())
-    got = dr.inverse_cdf_token_ids(logits, mask, temperature, uniform, top_k, k_max, top_p)
-    expected = _reference(logits, mask, temperature, uniform, top_k, top_p)
-    return got, expected
-
-
 def test_plain_temperature_batch_is_eligible() -> None:
     assert dr.eligible(_runner(), _batch(), None)
     assert dr.eligible(_runner(temperature=1.0, needs=False), _batch(), None)
@@ -147,68 +112,6 @@ def test_penalties_and_other_processors_stay_on_the_host() -> None:
     # Plain temperature 1.0 needs no processing, so a row that still needs it has a
     # penalty, logit bias, bad words or a thinking budget.
     assert not dr.eligible(_runner(temperature=1.0, needs=True), _batch(), None)
-
-
-def test_inverse_cdf_matches_the_masked_softmax() -> None:
-    torch.manual_seed(0)
-    logits = torch.randn(4, VOCAB).half()
-    temperature = torch.tensor([0.7, 1.0, 1.3, 0.5])
-    uniform = torch.tensor([0.01, 0.25, 0.5, 0.99])
-    got, expected = _draw(logits, uniform, temperature)
-    assert torch.equal(got, expected)
-
-
-def test_same_uniform_is_the_same_token_in_any_row() -> None:
-    torch.manual_seed(1)
-    row = torch.randn(1, VOCAB).half()
-    uniform = torch.tensor([0.4])
-    temperature = torch.ones(1)
-    alone, _ = _draw(row, uniform, temperature)
-    batch = row.expand(3, VOCAB).contiguous()
-    got, expected = _draw(batch, torch.tensor([0.1, 0.4, 0.9]), torch.ones(3))
-    assert torch.equal(got, expected)
-    assert got[1] == alone[0]
-
-
-def test_top_k_and_top_p_match_the_sort_mask() -> None:
-    torch.manual_seed(2)
-    logits = torch.randn(3, VOCAB).half()
-    logits[0] = -1
-    logits[0, 4] = 5
-    logits[0, 20] = 5
-    temperature = torch.ones(3)
-    uniform = torch.tensor([0.2, 0.6, 0.95])
-    top_k = torch.tensor([1, 8, VOCAB])
-    got, expected = _draw(logits, uniform, temperature, top_k=top_k)
-    assert torch.equal(got, expected)
-    # u = 0.2 falls in the first tied token. k = 1 keeps both equals.
-    assert got[0] == 4
-
-    top_p = torch.tensor([0.2, 0.9, 1.0])
-    got, expected = _draw(logits, uniform, temperature, top_k=top_k, top_p=top_p)
-    assert torch.equal(got, expected)
-    got, expected = _draw(logits, uniform, temperature, top_p=top_p)
-    assert torch.equal(got, expected)
-
-
-def test_padding_columns_take_no_mass() -> None:
-    torch.manual_seed(3)
-    logits = torch.randn(2, PADDED).half()
-    logits[0, VOCAB + 4] = 100
-    temperature = torch.ones(2)
-    uniform = torch.tensor([0.5, 0.999])
-    got, expected = _draw(logits, uniform, temperature, org=VOCAB)
-    assert torch.equal(got, expected)
-    assert int(got.max()) < VOCAB
-
-
-def test_host_uniform_depends_only_on_seed_and_position() -> None:
-    alone = dr.row_uniforms([7], [12])
-    batch = dr.row_uniforms([1, 2, 7, 3], [5, 6, 12, 8])
-    assert batch[2] == alone[0]
-    assert dr.row_uniforms([7], [13])[0] != alone[0]
-    assert dr.row_uniforms([-7], [12])[0] != alone[0]  # a negative seed is its own seed
-    assert bool(((batch >= 0) & (batch < 1)).all())
 
 
 def test_sampling_context_restores() -> None:
@@ -238,7 +141,7 @@ def test_gumbel_max_matches_argmax_of_scores_plus_gumbel(monkeypatch) -> None:
     temperature = torch.tensor([0.7, 1.0, 1.3, 0.5])
     keys = torch.tensor([3, 4, 5, 6])
     mask = dr.padding_mask(VOCAB, VOCAB, logits.device)
-    got = dr.gumbel_max_token_ids(logits, mask, temperature, keys, None, 0, None)
+    got = dr.gumbel_max_token_ids(logits, mask, temperature, keys)
     values = logits.masked_fill(mask, float("-inf")).float() / temperature.unsqueeze(1)
     assert torch.equal(got, _gumbel_reference(values, keys))
 
@@ -249,93 +152,30 @@ def test_gumbel_row_depends_only_on_its_key(monkeypatch) -> None:
     row = torch.randn(1, VOCAB).half()
     logits = torch.cat([torch.randn(2, VOCAB).half(), row])
     mask = dr.padding_mask(VOCAB, VOCAB, logits.device)
-    alone = dr.gumbel_max_token_ids(row, mask, torch.ones(1), torch.tensor([9]), None, 0, None)
-    batch = dr.gumbel_max_token_ids(
-        logits, mask, torch.ones(3), torch.tensor([1, 2, 9]), None, 0, None
-    )
+    alone = dr.gumbel_max_token_ids(row, mask, torch.ones(1), torch.tensor([9]))
+    batch = dr.gumbel_max_token_ids(logits, mask, torch.ones(3), torch.tensor([1, 2, 9]))
     assert torch.equal(alone, batch[2:])
 
 
-def test_sample_gumbel_needs_keys_and_inverse_cdf_does_not() -> None:
-    logits = torch.randn(2, VOCAB).half()
-    temperature = torch.ones(2)
-    mask = dr.padding_mask(VOCAB, VOCAB, logits.device)
-    uniform = torch.tensor([0.1, 0.9])
-    try:
-        dr.sample(
-            logits, mask, temperature, uniform, None, None, compile_kernel=False, draw="gumbel"
-        )
-    except ValueError as exc:
-        assert "keys" in str(exc)
-    else:
-        raise AssertionError("expected ValueError")
-    inverse = dr.sample(
-        logits, mask, temperature, uniform, None, None, compile_kernel=False, draw="inverse_cdf"
-    )
-    alone, _ = _draw(logits, uniform, temperature)
-    assert torch.equal(inverse, alone)
-
-
-def test_gumbel_max_never_picks_a_masked_token(monkeypatch) -> None:
+def test_padding_columns_take_no_mass(monkeypatch) -> None:
     monkeypatch.setattr(dr, "_stateless_uniform", _fake_uniform)
     logits = torch.full((6, PADDED), -1.0).half()
-    logits[:, VOCAB:] = 100
+    logits[:, VOCAB:] = 100  # the lm_head pad columns would win without the mask
     logits[:, 3] = 4
-    temperature = torch.ones(6)
     mask = dr.padding_mask(PADDED, VOCAB, logits.device)
-    top_k = torch.ones(6, dtype=torch.long)
     for seed in range(5):
         keys = torch.arange(6) + 10 * seed
-        got = dr.gumbel_max_token_ids(logits, mask, temperature, keys, top_k, 1, None)
-        assert torch.equal(got, torch.full((6,), 3))
+        got = dr.gumbel_max_token_ids(logits, mask, torch.ones(6), keys)
+        assert int(got.max()) < VOCAB
 
 
-def test_unknown_draw_is_rejected() -> None:
-    logits = torch.zeros(1, VOCAB).half()
-    mask = dr.padding_mask(VOCAB, VOCAB, logits.device)
-    try:
-        dr.sample(
-            logits,
-            mask,
-            torch.ones(1),
-            torch.tensor([0.5]),
-            None,
-            None,
-            compile_kernel=False,
-            draw="softmax",
-        )
-    except ValueError as exc:
-        assert "inverse_cdf" in str(exc)
-        assert "gumbel" in str(exc)
-    else:
-        raise AssertionError("expected ValueError")
-
-
-def test_inverse_cdf_needs_uniforms_and_gumbel_does_not(monkeypatch) -> None:
+def test_sample_runs_the_draw_uncompiled(monkeypatch) -> None:
     monkeypatch.setattr(dr, "_stateless_uniform", _fake_uniform)
     logits = torch.randn(2, VOCAB).half()
     mask = dr.padding_mask(VOCAB, VOCAB, logits.device)
     keys = torch.tensor([1, 2])
-    ids = dr.sample(
-        logits,
-        mask,
-        torch.ones(2),
-        None,
-        None,
-        None,
-        compile_kernel=False,
-        draw="gumbel",
-        keys=keys,
-    )
-    assert ids.shape == (2,)
-    try:
-        dr.sample(
-            logits, mask, torch.ones(2), None, None, None, compile_kernel=False, draw="inverse_cdf"
-        )
-    except ValueError as exc:
-        assert "uniform" in str(exc)
-    else:
-        raise AssertionError("expected ValueError")
+    ids = dr.sample(logits, mask, torch.ones(2), keys, compile_kernel=False)
+    assert torch.equal(ids, dr.gumbel_max_token_ids(logits, mask, torch.ones(2), keys))
 
 
 def test_argmax_skips_the_nan_pass_only_on_the_card() -> None:

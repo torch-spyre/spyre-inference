@@ -219,17 +219,17 @@ def record_uploads(uploads: Uploads) -> Iterator[Uploads]:
         for name, m in list(sys.modules.items())
         if name.split(".")[0] == "torch_spyre" and getattr(m, "copy_tensor", None) is original
     ]
-    for m in modules:
-        m.copy_tensor = copy_tensor
-    torch.Tensor.copy_ = copy_  # ty: ignore[invalid-assignment]
-    torch.Tensor.contiguous = contiguous  # ty: ignore[invalid-assignment]
+    patches = [(m, "copy_tensor", copy_tensor, original) for m in modules] + [
+        (torch.Tensor, "copy_", copy_, original_copy_),
+        (torch.Tensor, "contiguous", contiguous, original_contiguous),
+    ]
+    for owner, name, patched, _ in patches:
+        setattr(owner, name, patched)
     try:
         yield uploads
     finally:
-        torch.Tensor.copy_ = original_copy_  # ty: ignore[invalid-assignment]
-        torch.Tensor.contiguous = original_contiguous  # ty: ignore[invalid-assignment]
-        for m in modules:
-            m.copy_tensor = original
+        for owner, name, _, unpatched in patches:
+            setattr(owner, name, unpatched)
 
 
 @dataclass
@@ -362,7 +362,9 @@ class SleepMode:
                         entry.writes = writes  # refilled from the host on wake_up
                     entries.append(entry)
             read = [e for e in self._weights if not e.writes]
-            self.read_back = sum(e.base.untyped_storage().nbytes() for e in read)
+            self.read_back = sum(
+                e.base.untyped_storage().nbytes() for e in read if e.base is not None
+            )
             hosts = _map(_read_back, read, self.device)
             for entry, host in zip(read, hosts):
                 entry.host = host

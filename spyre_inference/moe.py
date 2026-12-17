@@ -85,6 +85,25 @@ _MOE_COMPILER_CONFIG = {"frontend_pool_allocation": True}
 # goes from 244 to 210 ms and compiles about 3x faster. The cost is that the kernel keeps
 # its pool while loaded; a model has few sparse MoE kernels.
 _SPARSE_COMPILER_CONFIG = {"frontend_pool_allocation": False}
+# And, where torch-spyre has them: no K-split of the expert matmuls inside the loop (the
+# cost model's K-split for gate/up costs ~0.45 ms per expert tile, 210 -> 124 ms at 8192
+# tokens; decode is unaffected), and the down projection reading its expert slice
+# straight from the weight instead of a per-trip copy (124 -> 113 ms).
+_SPARSE_LOOP_COMPILER_CONFIG = {
+    "cost_model_matmul_division_in_loops": "no_k_split",
+    "nested_tile_read_elision": True,
+}
+
+
+def _sparse_compiler_config() -> dict:
+    from torch_spyre._inductor import config as spyre_config
+
+    return {
+        **_SPARSE_COMPILER_CONFIG,
+        **{k: v for k, v in _SPARSE_LOOP_COMPILER_CONFIG.items() if hasattr(spyre_config, k)},
+    }
+
+
 _PERSISTENT_COMPILER_CONFIG = {"allow_all_ops_in_lx_planning": True}
 
 
@@ -715,7 +734,11 @@ def _sparse(
     graph there is none: an in-graph fp32 softmax cannot be lowered, so routing
     stays in the logits' dtype, as on the current in-graph path.
     """
-    from spyre_inference.sparse_moe import sparse_decode_chunked, sparse_prefill
+    from spyre_inference.sparse_moe import (
+        sparse_decode_chunked,
+        sparse_prefill,
+        sparse_prefill_granularity,
+    )
 
     recipe = layer.spyre_moe_recipe
     if recipe.routing == "full_softmax":
@@ -761,6 +784,7 @@ def _sparse(
         layer.spyre_moe_down,
         layer.spyre_moe_token_ids,
         recipe.activation,
+        granularity=sparse_prefill_granularity(x.shape[0]),
         top_k=layer.top_k,
         selected_experts=indices,
         expert_ids=layer.spyre_moe_expert_ids,
@@ -1278,7 +1302,7 @@ class SpyreUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
                     )
             from torch_spyre._inductor import config as spyre_config
 
-            with moe_scope, persistent_scope, spyre_config.patch(_SPARSE_COMPILER_CONFIG):
+            with moe_scope, persistent_scope, spyre_config.patch(_sparse_compiler_config()):
                 return _region(layer, "sparse_decode" if decode else "sparse_prefill", _sparse)(
                     layer, x, router_logits, decode, probs
                 )

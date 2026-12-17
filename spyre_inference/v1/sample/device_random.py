@@ -41,7 +41,6 @@ from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
-
 import torch
 from vllm.logger import init_logger
 
@@ -245,9 +244,7 @@ def warm(runner: "SpyreModelRunnerV2", hidden_states: torch.Tensor) -> bool:
             keys=row_keys([0] * rows, [0] * rows) if selected_draw() == "gumbel" else None,
         )
     except Exception:
-        logger.warning(
-            "Device random sampling disabled: the draw failed in warmup.", exc_info=True
-        )
+        logger.warning("Device random sampling disabled: the draw failed in warmup.", exc_info=True)
         return False
     return True
 

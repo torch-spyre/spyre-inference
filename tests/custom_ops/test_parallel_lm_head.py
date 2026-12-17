@@ -660,6 +660,7 @@ def _tp_greedy_worker(rank: int, world_size: int, port: int, logits: torch.Tenso
     processor._shard_argmax = functools.partial(
         SpyreLogitsProcessor._shard_argmax.__wrapped__, processor
     )
+    processor._real_columns = functools.partial(SpyreLogitsProcessor._real_columns, processor)
     hidden = torch.zeros(logits.shape[0], 8, dtype=torch.float16)
 
     ids = SpyreLogitsProcessor._tp_greedy_ids(processor, lm_head, hidden, None)
@@ -733,17 +734,21 @@ def test_device_argmax_matches_cpu(tp_group, spyre_or_cpu_device, compiled):
             argmax, backend=current_platform.simple_compile_backend, fullgraph=True, dynamic=False
         )
 
-    got = argmax(logits.to(spyre_or_cpu_device)).cpu()
+    on_device = logits.to(spyre_or_cpu_device)
+    got = argmax(on_device).cpu()
 
-    assert got.tolist() == logits[:, :vocab].float().argmax(dim=-1).tolist()
+    # The card holds fp16 in its own format: compare with what it holds, not the upload.
+    held = on_device.cpu()
+    assert got.tolist() == held[:, :vocab].float().argmax(dim=-1).tolist()
 
 
 @pytest.mark.parallel_lm_head
 @pytest.mark.parametrize("compiled", [False, True])
-@pytest.mark.parametrize("num_real", [512, 488])  # a full shard, and a shard ending in pad
+# A full shard, and shards whose real columns end off the 64-column alignment.
+@pytest.mark.parametrize("num_real", [512, 488, 448])
 def test_device_shard_argmax_matches_cpu(tp_group, spyre_or_cpu_device, compiled, num_real):
     """``_shard_argmax`` on the card: the shard's ``torch.argmax`` and its max, NaN when the
-    row has one, over the real columns only."""
+    row has one, -inf when every real logit is, over the real columns only."""
     import functools
 
     from vllm.platforms import current_platform
@@ -761,9 +766,11 @@ def test_device_shard_argmax_matches_cpu(tp_group, spyre_or_cpu_device, compiled
             dynamic=False,
         )
 
-    values, ids = shard_argmax(shard.to(spyre_or_cpu_device), num_real)
+    on_device = shard.to(spyre_or_cpu_device)
+    values, ids = shard_argmax(on_device, processor._real_columns(on_device, num_real))
 
-    real = shard[:, :num_real].float()
+    # The card holds fp16 in its own format: compare with what it holds, not the upload.
+    real = on_device.cpu()[:, :num_real].float()
     assert ids.cpu().tolist() == real.argmax(dim=-1).tolist()
     nan = real.isnan()
     expected = torch.where(

@@ -148,7 +148,12 @@ def test_a_sampler_without_the_processing_flag_fails_closed() -> None:
 
 _PROCESSOR = SimpleNamespace(org_vocab_size=VOCAB)
 argmax = partial(SpyreLogitsProcessor._argmax.__wrapped__, _PROCESSOR)
-shard_argmax = partial(SpyreLogitsProcessor._shard_argmax.__wrapped__, _PROCESSOR)
+_shard_argmax = partial(SpyreLogitsProcessor._shard_argmax.__wrapped__, _PROCESSOR)
+
+
+def shard_argmax(logits: torch.Tensor, num_real: int) -> tuple[torch.Tensor, torch.Tensor]:
+    real_columns = SpyreLogitsProcessor._real_columns(SimpleNamespace(), logits, num_real)
+    return _shard_argmax(logits, real_columns)
 
 
 def test_argmax_matches_cpu_including_ties_and_nan() -> None:

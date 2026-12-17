@@ -74,7 +74,7 @@ class SpyreLogitsProcessor(CompileOutermost, LogitsProcessor):
                 # All padding: ids past every real one, so -inf ties never pick them.
                 return torch.full((rows,), float("-inf")), torch.zeros(rows, dtype=torch.int64)
             logits = LogitsProcessor._apply_head(self, lm_head, hidden_states, embedding_bias)
-            values, ids = self._shard_argmax(logits, num_real)
+            values, ids = self._shard_argmax(logits, self._real_columns(logits, num_real))
             return convert(values, device="cpu"), convert(ids, device="cpu")
 
         packed = device_greedy.pack_shard(local, start, rows)
@@ -83,14 +83,28 @@ class SpyreLogitsProcessor(CompileOutermost, LogitsProcessor):
         dist.all_gather(gathered, packed, group=tp.cpu_group)  # ty: ignore[possibly-missing-attribute]
         return device_greedy.combine_shards(gathered, rows)
 
+    def _real_columns(self, logits: torch.Tensor, num_real: int) -> torch.Tensor:
+        """``[1, width]`` bool, True on this shard's real vocab columns, on the logits'
+        device. Built once per shape: a host upload, not an op in the argmax graph."""
+        key = (logits.shape[-1], num_real, logits.device)
+        cache = self.__dict__.setdefault("_greedy_real_columns", {})
+        if key not in cache:
+            real = torch.arange(logits.shape[-1]) < num_real
+            cache[key] = real.reshape(1, -1).to(logits.device)
+        return cache[key]
+
     @maybe_compile
     def _shard_argmax(
-        self, logits: torch.Tensor, num_real: int
+        self, logits: torch.Tensor, real_columns: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Each row's argmax over this shard's real columns, and its value: NaN when the
         row has one, as ``combine_shards`` needs. The index is #5901's argmax; NaN is
-        flagged here rather than left to the card's ``amax``, which does not promise it."""
-        real = logits[:, :num_real]
+        flagged here rather than left to the card's ``amax``, which does not promise it.
+
+        The pad columns are masked to -inf rather than sliced off: the card's ``amax``
+        over a slice that ends off its 64-column alignment returns a finite floor, not
+        -inf, for a row whose real logits are all -inf."""
+        real = torch.where(real_columns, logits, float("-inf"))
         ids = torch.argmax(real, dim=-1)
         number = real.abs() <= float("inf")  # False only for NaN
         has_nan = torch.amax((~number).to(real.dtype), dim=-1) > 0

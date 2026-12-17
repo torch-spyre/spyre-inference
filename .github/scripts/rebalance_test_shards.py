@@ -110,7 +110,9 @@ def _resolve_expr(text: str, expr: str) -> str:
         return expr
     value = _resolve_make_var(text, m.group(1))
     if value is None:
-        raise SystemExit(f"Makefile: marker expression references $({m.group(1)}), which is not defined")
+        raise SystemExit(
+            f"Makefile: marker expression references $({m.group(1)}), which is not defined"
+        )
     return value
 
 

@@ -33,8 +33,8 @@ from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import set_eagle3_aux_hid
 
 from spyre_inference.v1.worker.spyre import load
 from spyre_inference.v1.worker.spyre.model_states.base import SpyreModelStateMixin
+from spyre_inference.v1.worker.spyre.model_wrapper import _SpyreModelWrapper, unwrap_model
 from spyre_inference.v1.worker.spyre.pool.pooling_runner import SpyrePoolingRunner
-from spyre_inference.v1.worker.spyre_model_runner import _SpyreModelWrapper, unwrap_model
 
 from .fakes import FakeModel
 
@@ -103,14 +103,14 @@ def steps(monkeypatch: pytest.MonkeyPatch) -> list[str]:
         "fix_padded_model",
         "resolve_kv_scales",
         "move_model_to_spyre",
-        "apply_multimodal_patches",
+        "check_multimodal_towers",
     ):
         monkeypatch.setattr(load, name, record(name))
     monkeypatch.setattr(load, "get_model_architecture", lambda config: (None, "FakeModel"))
     monkeypatch.setattr(load, "configure_pooling_for_spyre", record("configure_pooling", True))
     monkeypatch.setattr(load, "encoder_len_ladder", lambda config: [])
     monkeypatch.setattr(
-        load, "compile_for_spyre", lambda model, config: calls.append("compile") or (model, 3)
+        load, "compile_for_spyre", lambda model, config: calls.append("compile") or model
     )
     monkeypatch.setattr(load.SpyreShapeBucketer, "for_config", staticmethod(lambda config: None))
     return calls
@@ -131,11 +131,11 @@ def test_the_loader_runs_the_shared_steps_and_returns_the_wrapper(steps) -> None
         "fix_padded_model",
         "resolve_kv_scales",
         "move_model_to_spyre",
-        "apply_multimodal_patches",
+        "check_multimodal_towers",
         "compile",
     ]
     assert isinstance(wrapper, _SpyreModelWrapper) and wrapper._model is model
-    assert runner.pooling_on_spyre is False and runner.compiled_tower_blocks == 3
+    assert runner.pooling_on_spyre is False
     assert wrapper._keep_outputs_on_device is False
 
 
@@ -423,7 +423,7 @@ def test_load_model_through_upstreams_body() -> None:
         from spyre_inference.v1.worker.spyre import device_shims
         from spyre_inference.v1.worker.spyre.model_runner import SpyreModelRunnerV2
         from spyre_inference.v1.worker.spyre.model_states.base import SpyreModelStateMixin
-        from spyre_inference.v1.worker.spyre_model_runner import _SpyreModelWrapper
+        from spyre_inference.v1.worker.spyre.model_wrapper import _SpyreModelWrapper
 
         from spyre_inference.v1.worker.spyre import load
 
@@ -431,7 +431,7 @@ def test_load_model_through_upstreams_body() -> None:
         upstream.compile_model_with_stock_torch = lambda model, config: stock.append(model)
         # Not enforce_eager: that resets the mode to NONE and upstream's stock branch
         # would never run. The block compile itself is stubbed to keep the model on CPU.
-        load.compile_for_spyre = lambda model, config: (model, 0)
+        load.compile_for_spyre = lambda model, config: model
         device_shims.install()
         config = VllmConfig(
             model_config=ModelConfig(
@@ -461,7 +461,7 @@ def test_load_model_through_upstreams_body() -> None:
             [sys.executable, "-c", script.replace("{store}", os.path.join(tmp, "store"))],
             capture_output=True,
             text=True,
-            env={**os.environ, "SPYRE_MODEL_RUNNER": "v2"},
+            env=os.environ,
             timeout=600,
         )
     assert result.returncode == 0, result.stderr[-4000:]

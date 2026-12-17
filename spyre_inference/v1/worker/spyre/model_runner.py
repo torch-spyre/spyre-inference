@@ -34,13 +34,14 @@ from spyre_inference.v1.attention.backends.spyre_attn import (
     SpyrePagedKVCache,
     allocate_staging_buffers,
 )
+from spyre_inference.v1.sample import device_random
 from spyre_inference.v1.spec_decode.config import validate_dflash_config
 from spyre_inference.v1.worker.model_load import rewarm_after_reload
 from spyre_inference.v1.worker.spyre import bucketing, kv_cache, load, warmup
+from spyre_inference.v1.worker.spyre.model_wrapper import unwrap_model
 from spyre_inference.v1.worker.spyre.pool import output as pool_output
 from spyre_inference.v1.worker.spyre.pool.pooling_runner import SpyrePoolingRunner
 from spyre_inference.v1.worker.spyre.spec_decode import SpyreDFlashSpeculator
-from spyre_inference.v1.worker.spyre_model_runner import unwrap_model
 
 
 class SpyreModelRunnerV2(GPUModelRunner):
@@ -56,7 +57,8 @@ class SpyreModelRunnerV2(GPUModelRunner):
         self.spyre_kv_caches: dict[str, SpyrePagedKVCache] = {}
         # Set by load_model.
         self.pooling_on_spyre = False
-        self.compiled_tower_blocks = 0
+        # Set by warmup, once the device draw has compiled at every row width.
+        self.device_random_ready = False
 
     def load_model(self, *args: Any, **kwargs: Any) -> None:
         load.load_and_wrap(self, *args, **kwargs)
@@ -71,7 +73,11 @@ class SpyreModelRunnerV2(GPUModelRunner):
         kv_cache_config: KVCacheConfig,
         is_profiling: bool = False,
         kv_cache_allocation_context: AbstractContextManager | None = None,
+        extensible: bool = False,
     ) -> None:
+        if extensible:
+            # VllmConfig only enables it on CUDA/ROCm.
+            raise NotImplementedError("Spyre does not support an extensible KV cache.")
         kv_cache.init(
             self,
             kv_cache_config,
@@ -102,6 +108,11 @@ class SpyreModelRunnerV2(GPUModelRunner):
             )
         super().update_requests(scheduler_output)
 
+    def sample(self, hidden_states: torch.Tensor, input_batch: Any, grammar_output: Any):
+        if device_random.eligible(self, input_batch, grammar_output):
+            return device_random.sample_batch(self, hidden_states, input_batch)
+        return super().sample(hidden_states, input_batch, grammar_output)
+
     def pool(self) -> ModelRunnerOutput | None:
         return pool_output.pool_sync(self)
 
@@ -109,5 +120,6 @@ class SpyreModelRunnerV2(GPUModelRunner):
         warmup.run(self)
 
     def profile_run(self, randomize_inputs: bool = False) -> None:
-        # No forward, only the staging buffers, as TorchSpyreModelRunner.profile_run.
+        # No forward: the first forward is the trace, and without KV pages it traces no KV
+        # write. Allocated here, the staging buffers count towards the measured memory.
         allocate_staging_buffers(self.compilation_config.static_forward_context, self.spyre_device)

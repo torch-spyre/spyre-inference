@@ -21,34 +21,70 @@ scores plus Gumbel noise from the stateless Threefry RNG (stubbed here with
 a per-row seeded CPU generator). Neither is the host Gumbel token.
 """
 
+from types import SimpleNamespace
+
+import numpy as np
 import torch
-from vllm.v1.sample.logits_processor import LogitsProcessors
-from vllm.v1.sample.metadata import SamplingMetadata
 
 from spyre_inference.v1.sample import device_random as dr
 
 VOCAB = 64
 PADDED = 96
+NUM_REQS = 4
 
 
-def _meta(rows: int, *, random: bool) -> SamplingMetadata:
-    return SamplingMetadata(
-        temperature=torch.full((rows,), 0.8) if random else torch.zeros(rows),
-        all_greedy=not random,
-        all_random=random,
-        top_p=None,
-        top_k=None,
-        generators={},
-        max_num_logprobs=None,
-        no_penalties=True,
-        prompt_token_ids=None,
-        frequency_penalties=torch.zeros(rows),
-        presence_penalties=torch.zeros(rows),
-        repetition_penalties=torch.ones(rows),
-        output_token_ids=[[] for _ in range(rows)],
-        allowed_token_ids_mask=None,
-        bad_words_token_ids={},
-        logitsprocs=LogitsProcessors(),
+def _field(values) -> SimpleNamespace:
+    return SimpleNamespace(np=np.asarray(values))
+
+
+def _runner(
+    *,
+    temperature=0.8,
+    top_k=VOCAB,
+    top_p=1.0,
+    min_p=0.0,
+    needs=None,
+    ready=True,
+    tp=1,
+    logprobs=None,
+    **overrides,
+):
+    """The attributes ``eligible`` reads, for NUM_REQS plain temperature requests."""
+    n = NUM_REQS
+    own = (temperature != 1.0) or (top_k != VOCAB) or (top_p != 1.0)
+    states = SimpleNamespace(
+        vocab_size=VOCAB,
+        temperature=_field(np.full(n, temperature, np.float32)),
+        top_k=_field(np.full(n, top_k, np.int32)),
+        top_p=_field(np.full(n, top_p, np.float32)),
+        min_p=_field(np.full(n, min_p, np.float32)),
+    )
+    sampler = SimpleNamespace(
+        trace_replay_state=None,
+        return_sampling_mask=False,
+        compute_nans=False,
+        sampling_states=states,
+        needs_logits_processing=np.full(n, own if needs is None else needs),
+        get_logprobs_dims=lambda idx: logprobs,
+    )
+    parallel = SimpleNamespace(tensor_parallel_size=tp, pipeline_parallel_size=1)
+    runner = SimpleNamespace(
+        device_random_ready=ready,
+        vllm_config=SimpleNamespace(parallel_config=parallel),
+        speculator=None,
+        batch_sharder=None,
+        sampler=sampler,
+    )
+    for name, value in overrides.items():
+        setattr(sampler if hasattr(sampler, name) else runner, name, value)
+    return runner
+
+
+def _batch(structured: bool = False) -> SimpleNamespace:
+    return SimpleNamespace(
+        num_reqs=NUM_REQS,
+        idx_mapping_np=np.arange(NUM_REQS),
+        has_structured_output_reqs=structured,
     )
 
 
@@ -85,31 +121,30 @@ def _draw(logits, uniform, temperature, top_k=None, top_p=None, org=VOCAB):
     return got, expected
 
 
-def test_random_batch_is_eligible() -> None:
-    assert dr.batch_is_device_random(_meta(4, random=True), has_structured_output=False)
-    assert not dr.batch_is_device_random(_meta(4, random=False), has_structured_output=False)
-    assert not dr.batch_is_device_random(_meta(4, random=True), has_structured_output=True)
+def test_plain_temperature_batch_is_eligible() -> None:
+    assert dr.eligible(_runner(), _batch(), None)
+    assert dr.eligible(_runner(temperature=1.0, needs=False), _batch(), None)
+    assert dr.eligible(_runner(top_k=8, top_p=0.9), _batch(), None)
 
 
-def test_penalties_logprobs_and_masks_stay_on_the_host() -> None:
-    meta = _meta(2, random=True)
-    meta.no_penalties = False
-    assert not dr.batch_is_device_random(meta, False)
-    meta = _meta(2, random=True)
-    meta.max_num_logprobs = 0
-    assert not dr.batch_is_device_random(meta, False)
-    meta = _meta(2, random=True)
-    meta.allowed_token_ids_mask = torch.ones(2, VOCAB, dtype=torch.bool)
-    assert not dr.batch_is_device_random(meta, False)
-    meta = _meta(2, random=True)
-    meta.bad_words_token_ids = {0: [[1, 2]]}
-    assert not dr.batch_is_device_random(meta, False)
-    meta = _meta(2, random=True)
-    meta.spec_token_ids = [[7]]
-    assert not dr.batch_is_device_random(meta, False)
-    meta = _meta(2, random=True)
-    meta.logitsprocs.argmax_invariant.append(object())  # type: ignore[arg-type]
-    assert not dr.batch_is_device_random(meta, False)
+def test_anything_else_stays_on_the_host() -> None:
+    assert not dr.eligible(_runner(ready=False), _batch(), None)
+    assert not dr.eligible(_runner(temperature=0.0), _batch(), None)  # greedy rows
+    assert not dr.eligible(_runner(min_p=0.1), _batch(), None)
+    assert not dr.eligible(_runner(tp=2), _batch(), None)
+    assert not dr.eligible(_runner(), _batch(structured=True), None)
+    assert not dr.eligible(_runner(), _batch(), object())  # grammar bitmask
+    assert not dr.eligible(_runner(logprobs=(1, 0)), _batch(), None)
+    assert not dr.eligible(_runner(speculator=object()), _batch(), None)
+    assert not dr.eligible(_runner(compute_nans=True), _batch(), None)
+    assert not dr.eligible(_runner(return_sampling_mask=True), _batch(), None)
+    assert not dr.eligible(_runner(trace_replay_state=object()), _batch(), None)
+
+
+def test_penalties_and_other_processors_stay_on_the_host() -> None:
+    # Plain temperature 1.0 needs no processing, so a row that still needs it has a
+    # penalty, logit bias, bad words or a thinking budget.
+    assert not dr.eligible(_runner(temperature=1.0, needs=True), _batch(), None)
 
 
 def test_inverse_cdf_matches_the_masked_softmax() -> None:
@@ -165,23 +200,13 @@ def test_padding_columns_take_no_mass() -> None:
     assert int(got.max()) < VOCAB
 
 
-def test_seeded_row_does_not_depend_on_its_position() -> None:
-    alone = dr.row_uniforms(1, {0: torch.Generator().manual_seed(7)})
-    batch = dr.row_uniforms(
-        4,
-        {0: torch.Generator().manual_seed(1), 3: torch.Generator().manual_seed(7)},
-    )
-    assert torch.equal(batch[3], alone[0])
-    again = dr.row_uniforms(1, {0: torch.Generator().manual_seed(7)})
-    assert torch.equal(again, alone)
-
-
-def test_sampler_output_is_one_int32_id_per_row() -> None:
-    out = dr.sampler_output(torch.tensor([3, 11, 0]))
-    assert out.sampled_token_ids.dtype == torch.int32
-    assert out.sampled_token_ids.shape == (3, 1)
-    assert out.logprobs_tensors is None
-    assert torch.equal(out.sampled_token_ids.flatten(), torch.tensor([3, 11, 0], dtype=torch.int32))
+def test_host_uniform_depends_only_on_seed_and_position() -> None:
+    alone = dr.row_uniforms([7], [12])
+    batch = dr.row_uniforms([1, 2, 7, 3], [5, 6, 12, 8])
+    assert batch[2] == alone[0]
+    assert dr.row_uniforms([7], [13])[0] != alone[0]
+    assert dr.row_uniforms([-7], [12])[0] != alone[0]  # a negative seed is its own seed
+    assert bool(((batch >= 0) & (batch < 1)).all())
 
 
 def test_sampling_context_restores() -> None:

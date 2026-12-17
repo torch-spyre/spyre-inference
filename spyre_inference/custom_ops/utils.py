@@ -87,7 +87,9 @@ def _convert_op_func(
         tensor = tensor.to(dtype=target_dtype)
 
     if tensor.device.type != target_device.type:
-        tensor = tensor.to(device=target_device)
+        # torch-spyre finishes reading a pageable source before a non-blocking upload
+        # returns, so the caller may reuse it at once.
+        tensor = tensor.to(device=target_device, non_blocking=tensor.device.type == "cpu")
 
     return tensor
 
@@ -102,21 +104,23 @@ def _convert_op_fake(
     return torch.empty(tensor.shape, dtype=target_dtype, device=target_device)
 
 
-def convert(tensor, device=None, dtype=None, device_layout=None):
+def convert(tensor, device=None, dtype=None, device_layout=None, dynamic=None):
     """Convert tensor device and/or dtype. No-op when both are None.
 
     Normal transfers route through the opaque custom op
     `torch.ops.vllm.spyre_convert` so the transfer is invisible to torch.compile
-    / Dynamo. A device layout bypasses that op because ``SpyreTensorLayout`` is
-    not representable in the custom-op schema. None tensors are short-circuited
+    / Dynamo. A device layout or a dynamic dim bypasses that op because neither
+    is representable in the custom-op schema. None tensors are short-circuited
     at the Python boundary because `infer_schema` does not accept
-    Optional[Tensor] returns.
+    Optional[Tensor] returns. Uploads to Spyre do not wait for the copy to finish.
 
     Args:
         tensor: Input tensor, or None (passed through as None).
         device: Target device as `str` or `torch.device` (None = keep current).
         dtype: Target dtype (None = keep current).
         device_layout: Optional physical Spyre tensor layout to place the result in.
+        dynamic: Optional torch-spyre reservation (``{0: {"min", "max", "granularity"}}``)
+            for a host-to-Spyre upload whose dim 0 varies between calls.
 
     Returns:
         Converted tensor, or None if input is None.
@@ -125,15 +129,19 @@ def convert(tensor, device=None, dtype=None, device_layout=None):
         return None
     if isinstance(device, str):
         device = torch.device(device)
-    if device_layout is not None:
+    if device_layout is not None or dynamic is not None:
         # `Tensor.to` is the only entry point that takes a layout, and it covers
         # both a host->device placement and a same-device relayout (copy_from_d2d),
         # so a layout-aware conversion must not insist on a device transfer: a
         # cache already moved to Spyre still needs its rows placed outermost.
+        spyre_kwargs = {"device_layout": device_layout} if device_layout is not None else {}
+        if dynamic is not None:
+            spyre_kwargs["dynamic"] = dynamic
         return tensor.to(
             tensor.device if device is None else device,
             dtype=tensor.dtype if dtype is None else dtype,
-            device_layout=device_layout,
+            non_blocking=True,
+            **spyre_kwargs,
         )
     # Short-circuit a true no-op at the call site so Inductor never emits a
     # same-device/dtype spyre_convert FallbackKernel into the graph.

@@ -23,9 +23,8 @@ Two draws, selected by ``SPYRE_DEVICE_RANDOM_DRAW``:
 * ``gumbel`` — ``argmax(masked_logits / T + gumbel)``. The noise is
   ``-log(-log1p(-U))`` with ``U`` from torch-spyre's stateless Threefry
   generator (``stateless_uniform``, torch-spyre #6916 and #7233), keyed per
-  row by a seed and an offset. A seeded request's row is the same whatever
-  else is in the batch, and its offset is its output-token count, so a
-  chunked-prefill step that is discarded redraws the same noise.
+  row by the request's seed and the position of the token being sampled. A
+  row is the same whatever else is in the batch.
 
 Only the ``[B]`` token ids are copied back. Both draws need the fp16 upcast
 (#5856). Top-k reads ``topk`` values (#5846, and #5854 when k > 128). Top-p
@@ -39,12 +38,20 @@ the host path. A batch that is not all-random stays there too.
 from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
+from typing import TYPE_CHECKING, Any
+
+import numpy as np
 
 import torch
-from vllm.v1.outputs import SamplerOutput
-from vllm.v1.sample.metadata import SamplingMetadata
+from vllm.logger import init_logger
 
 from spyre_inference import envs
+
+if TYPE_CHECKING:
+    from spyre_inference.custom_ops.logits_processor import SpyreLogitsProcessor
+    from spyre_inference.v1.worker.spyre.model_runner import SpyreModelRunnerV2
+
+logger = init_logger(__name__)
 
 _active: ContextVar[bool] = ContextVar("spyre_device_random", default=False)
 _compiled: dict[str, Callable[..., torch.Tensor]] = {}
@@ -63,56 +70,186 @@ def activated() -> Generator[None]:
         _active.reset(token)
 
 
-def batch_is_device_random(meta: SamplingMetadata, has_structured_output: bool) -> bool:
-    """True when every row is a temperature draw and nothing else reads the logits."""
-    if (
-        not meta.all_random
-        or meta.temperature is None
-        or has_structured_output
-        or not meta.no_penalties
-        or meta.allowed_token_ids_mask is not None
-        or meta.bad_words_token_ids
-        or meta.max_num_logprobs is not None
-        or meta.logprob_token_ids
-        or meta.spec_token_ids
-        or meta.logitsprocs.argmax_invariant
-        or meta.logitsprocs.non_argmax_invariant
-    ):
-        return False
-    holder = meta.thinking_budget_state_holder
-    return holder is None or not holder.has_tracked_requests()
+def row_uniforms(seeds: Sequence[int], positions: Sequence[int]) -> torch.Tensor:
+    """One host ``u ~ Uniform[0, 1)`` per row for ``inverse_cdf``.
 
-
-def row_uniforms(rows: int, generators: dict[int, torch.Generator]) -> torch.Tensor:
-    """One ``u ~ Uniform[0, 1)`` per row.
-
-    A seeded row draws from its own generator, so the value does not depend on
-    which other rows share the step. Unseeded rows share the process generator,
-    as the host sampler does.
+    A row's value is a function of its request seed and its position only, so it
+    does not depend on which other rows share the step. MRV2 gives every request a
+    seed (random when the user set none), so no per-request generator is needed.
     """
-    uniform = torch.rand(rows)
-    for index, generator in generators.items():
-        uniform[index] = torch.rand((), generator=generator)
-    return uniform
+    mask = (1 << 64) - 1
+    values = [
+        np.random.default_rng([int(seed) & mask, int(pos)]).random()
+        for seed, pos in zip(seeds, positions)
+    ]
+    return torch.tensor(values, dtype=torch.float32)
 
 
-def row_keys(
-    rows: int, generators: dict[int, torch.Generator], offsets: Sequence[int]
-) -> torch.Tensor:
+def row_keys(seeds: Sequence[int], positions: Sequence[int]) -> torch.Tensor:
     """Host Threefry keys for ``stateless_uniform``, one row per request.
 
-    A seeded row uses its generator's seed and ``offsets[row]`` (its output-token
-    count), so its noise depends on neither the batch position nor the batch.
-    An unseeded row takes a fresh seed from the process generator each step, as
-    the host sampler's shared generator does. The result is an int32 host tensor;
-    the caller moves it to the card, and a new seed or offset does not recompile.
+    The seed is the request's seed and the offset is the position of the token
+    being sampled, so a row's noise depends on neither its batch position nor the
+    batch, and each step of a request draws fresh noise. The result is an int32
+    host tensor; the caller moves it to the card, and a new seed or offset does
+    not recompile.
     """
     from torch_spyre.ops import stateless_rng_keys
 
-    seeds = torch.randint(0, 2**62, (rows,)).tolist()
-    for index, generator in generators.items():
-        seeds[index] = generator.initial_seed()
-    return stateless_rng_keys(seeds=seeds, offsets=[int(o) for o in offsets])
+    return stateless_rng_keys(seeds=[int(s) for s in seeds], offsets=[int(p) for p in positions])
+
+
+def eligible(runner: "SpyreModelRunnerV2", input_batch: Any, grammar_output: Any) -> bool:
+    """True when every request in the step is a plain temperature draw.
+
+    Fails closed: a sampler without the attributes read here keeps the host path.
+    """
+    if not runner.device_random_ready or input_batch.num_reqs == 0:
+        return False
+    parallel = runner.vllm_config.parallel_config
+    if (
+        parallel.tensor_parallel_size > 1
+        or parallel.pipeline_parallel_size > 1
+        or runner.speculator is not None
+        or runner.batch_sharder is not None
+        or grammar_output is not None
+        or input_batch.has_structured_output_reqs
+    ):
+        return False
+    sampler = runner.sampler
+    # Trace replay overwrites the sampled ids, and a sampling mask and the NaN count are
+    # computed from the full logits: none of them exist on this path.
+    if (
+        getattr(sampler, "trace_replay_state", None) is not None
+        or getattr(sampler, "return_sampling_mask", True)
+        or getattr(sampler, "compute_nans", True)
+    ):
+        return False
+    states = getattr(sampler, "sampling_states", None)
+    needs_processing = getattr(sampler, "needs_logits_processing", None)
+    if states is None or needs_processing is None:
+        return False
+    idx = input_batch.idx_mapping_np
+    if sampler.get_logprobs_dims(idx) is not None:
+        return False
+    temperature = states.temperature.np[idx]
+    top_k, top_p = states.top_k.np[idx], states.top_p.np[idx]
+    if np.any(temperature == 0.0) or np.any(states.min_p.np[idx] != 0.0):
+        return False
+    # ``needs_logits_processing`` is also set by penalties, logit bias, bad words and the
+    # thinking budget. Temperature, top-k and top-p are what this path applies itself, so
+    # a row that needs processing for any other reason is one that differs from this.
+    own = (temperature != 1.0) | (top_k != states.vocab_size) | (top_p != 1.0)
+    return bool(np.array_equal(needs_processing[idx], own))
+
+
+def _logits_processor(runner: "SpyreModelRunnerV2") -> "SpyreLogitsProcessor":
+    from spyre_inference.custom_ops.logits_processor import SpyreLogitsProcessor
+
+    cached = getattr(runner, "_device_random_processor", None)
+    if cached is not None:
+        return cached
+    for module in runner.get_model().modules():
+        inner = getattr(module, "_orig_mod", module)
+        if isinstance(inner, SpyreLogitsProcessor):
+            runner._device_random_processor = inner
+            return inner
+    raise RuntimeError("model has no SpyreLogitsProcessor")
+
+
+def _pad_mask(runner: "SpyreModelRunnerV2", logits: torch.Tensor) -> torch.Tensor:
+    padded = logits.shape[-1]
+    cached = getattr(runner, "_device_random_pad_mask", None)
+    if cached is None or cached.shape[0] != padded or cached.device != logits.device:
+        processor = _logits_processor(runner)
+        cached = padding_mask(padded, processor.org_vocab_size, logits.device)
+        runner._device_random_pad_mask = cached
+    return cached
+
+
+def sample_batch(
+    runner: "SpyreModelRunnerV2", hidden_states: torch.Tensor, input_batch: Any
+) -> tuple[Any, torch.Tensor, torch.Tensor]:
+    """The ``(sampler_output, num_sampled, num_rejected)`` that ``GPUModelRunner.sample``
+    returns, with the ids drawn on the card. Imported here: the MRV2 modules need the
+    Triton gate."""
+    from vllm.v1.worker.gpu.input_batch import get_num_sampled_and_rejected
+    from vllm.v1.worker.gpu.sample.output import SamplerOutput
+
+    from spyre_inference.custom_ops.utils import convert
+
+    states = runner.sampler.sampling_states
+    idx = input_batch.idx_mapping_np
+    seeds = states.seeds.np[idx].tolist()
+    positions = input_batch.positions[input_batch.logits_indices].tolist()
+    temperature = torch.from_numpy(states.temperature.np[idx].copy())
+    top_k = torch.from_numpy(states.top_k.np[idx].astype(np.int64))
+    top_p = torch.from_numpy(states.top_p.np[idx].copy())
+    has_top_k = bool(np.any(top_k.numpy() != states.vocab_size))
+    has_top_p = bool(np.any(top_p.numpy() != 1.0))
+
+    with activated():
+        logits = runner.model_state.compute_sample_logits(hidden_states[input_batch.logits_indices])
+    processor = _logits_processor(runner)
+    token_ids = sample(
+        logits,
+        _pad_mask(runner, logits),
+        temperature,
+        row_uniforms(seeds, positions),
+        top_k if has_top_k else None,
+        top_p if has_top_p else None,
+        compile_kernel=processor.spyre_compile_enabled,
+        keys=row_keys(seeds, positions) if selected_draw() == "gumbel" else None,
+    )
+    # The same call Sampler.__call__ makes: a request still in chunked prefill samples nothing.
+    num_sampled, num_rejected = get_num_sampled_and_rejected(
+        input_batch.seq_lens.new_ones(input_batch.num_reqs),
+        input_batch.seq_lens,
+        input_batch.cu_num_logits,
+        input_batch.idx_mapping,
+        runner.req_states.prefill_len.gpu,
+    )
+    output = SamplerOutput(
+        sampled_token_ids=convert(token_ids, device="cpu").to(torch.int64).reshape(-1, 1),
+        logprobs_tensors=None,
+        num_nans=None,
+        num_sampled=num_sampled,
+        num_rejected=num_rejected,
+    )
+    return output, num_sampled, num_rejected
+
+
+def warm(runner: "SpyreModelRunnerV2", hidden_states: torch.Tensor) -> bool:
+    """Compile the temperature-only draw at this row width. The result is discarded.
+
+    False keeps the host sampler: the logits processor returned full CPU logits (the
+    model is not on the single-card path), or the device draw raised, as on a
+    torch-spyre without the stateless RNG (#6916, #7233) or device cumsum (#5853).
+    """
+    try:
+        wrapper = runner.model
+        with activated():
+            logits = wrapper.compute_logits(hidden_states)
+        if not isinstance(logits, torch.Tensor) or logits.device.type == "cpu":
+            logger.info("Device random sampling is not available for this model's logits.")
+            return False
+        rows = logits.shape[0]
+        sample(
+            logits,
+            _pad_mask(runner, logits),
+            torch.ones(rows, dtype=torch.float32),
+            torch.rand(rows),
+            None,
+            None,
+            compile_kernel=_logits_processor(runner).spyre_compile_enabled,
+            keys=row_keys([0] * rows, [0] * rows) if selected_draw() == "gumbel" else None,
+        )
+    except Exception:
+        logger.warning(
+            "Device random sampling disabled: the draw failed in warmup.", exc_info=True
+        )
+        return False
+    return True
 
 
 def _stateless_uniform(keys: torch.Tensor, cols: int) -> torch.Tensor:
@@ -285,11 +422,3 @@ def _kernel(compile_kernel: bool, draw: str) -> Callable[..., torch.Tensor]:
         )
         _compiled[draw] = compiled
     return compiled
-
-
-def sampler_output(token_ids: torch.Tensor) -> SamplerOutput:
-    """The shape ``Sampler.forward`` returns for an all-random batch with no logprobs."""
-    return SamplerOutput(
-        sampled_token_ids=token_ids.to(torch.int32).reshape(-1, 1),
-        logprobs_tensors=None,
-    )

@@ -193,15 +193,12 @@ def _warm_multimodal(runner: "SpyreModelRunnerV2", sizes: list[int]) -> None:
             wrapper.embed_input_ids(torch.zeros(n, dtype=torch.int32))
 
 
-def _record_vision_graphs(runner: "SpyreModelRunnerV2", sizes: list[int]) -> None:
-    """A SpyreVisionEncoderMixin tower compiles per token budget, then serves through the
-    encoder runner's graph manager.
-
-    Not keyed on cudagraph_mm_encoder, which also gates GPU-only memory profiling.
-    """
+def _vision_graph_manager(runner: "SpyreModelRunnerV2") -> SpyreEncoderGraphManager | None:
+    """The graph manager of a SpyreVisionEncoderMixin tower, its graphs not yet compiled;
+    None for any other model."""
     model = runner.get_model()
     if not runner.supports_mm_inputs or not isinstance(model, SpyreVisionEncoderMixin):
-        return
+        return None
     budget = MultiModalBudget(runner.vllm_config, runner.mm_registry, enable_cache=False)
     # The processor's largest item, as upstream computes it for the scheduler's budget.
     model.max_tokens_per_item = max(budget.mm_max_toks_per_item[m] for m in model.vision_modalities)
@@ -211,14 +208,26 @@ def _record_vision_graphs(runner: "SpyreModelRunnerV2", sizes: list[int]) -> Non
     # The platform sets float16 for every engine run; the field is typed wider.
     dtype = cast(torch.dtype, runner.model_config.dtype)
     model.compile_vision_graphs()
+    return SpyreEncoderGraphManager(runner.vllm_config, runner.spyre_device, dtype, model)
+
+
+def _record_vision_graphs(runner: "SpyreModelRunnerV2", sizes: list[int]) -> None:
+    """A SpyreVisionEncoderMixin tower compiles per token budget, then serves through the
+    encoder runner's graph manager.
+
+    Not keyed on cudagraph_mm_encoder, which also gates GPU-only memory profiling.
+    """
+    manager = _vision_graph_manager(runner)
+    if manager is None:
+        return
     encoder_runner = runner.model_state.encoder_runner
-    encoder_runner.cudagraph_manager = SpyreEncoderGraphManager(
-        runner.vllm_config, runner.spyre_device, dtype, model
-    )
-    encoder_runner.cudagraph_manager.capture(graph_pool=None)
+    encoder_runner.cudagraph_manager = manager
+    manager.capture(graph_pool=None)
     if has_ec_transfer() and isinstance(connector := get_ec_transfer(), SpyreVisionSliceConnector):
-        connector.bind_encoder(encoder_runner.cudagraph_manager, runner.device)
+        connector.bind_encoder(manager, runner.device)
     wrapper = cast(_SpyreModelWrapper, runner.model)
+    model = cast(SpyreVisionEncoderMixin, runner.get_model())
+    dtype = cast(torch.dtype, runner.model_config.dtype)
     image_rows = [torch.zeros(1, model.out_hidden_size, dtype=dtype)]
     # An image step stages at least two rows (see _SpyreModelWrapper.embed_input_ids).
     for n in sizes:
@@ -283,6 +292,21 @@ def _precompile_in_workers(runner: "SpyreModelRunnerV2", calls: list[DummyCall],
     """The dummy runs once more, first, with their graphs compiled in forked workers."""
     wrapper = cast(_SpyreModelWrapper, runner.model)
 
+    def trace_vision() -> None:
+        # The manager and its staging buffers are dropped: _record_vision_graphs builds its own.
+        manager = None
+        try:
+            manager = _vision_graph_manager(runner)
+            if manager is not None:
+                manager.capture(graph_pool=None)
+        except Exception:
+            logger.warning(
+                "Parallel warm-up precompile: tracing the vision budgets failed; the "
+                "normal pass compiles them.",
+                exc_info=True,
+            )
+        del manager
+
     def trace(pool) -> bool:
         widest = None
         for call in calls:
@@ -294,6 +318,10 @@ def _precompile_in_workers(runner: "SpyreModelRunnerV2", calls: list[DummyCall],
                 return True  # a restart: the first bucket found every graph cached
             if widest is None:
                 widest = sample_hidden_states
+                if envs.SPYRE_PARALLEL_WARMUP_VISION:
+                    # Right after the restart check, so a restart never runs them here, and
+                    # early, since the budgets' compiles are among the pool's longest.
+                    trace_vision()
         if widest is not None:
             _warm_logits_widths(runner, widest)
         return False
@@ -308,6 +336,26 @@ def _precompile_in_workers(runner: "SpyreModelRunnerV2", calls: list[DummyCall],
         )
 
     return precompile_in_workers(trace, warm_regions)
+
+
+@contextmanager
+def _pool_second_pass(on: bool, what: str):
+    """With the pool pass tracing ``what``, count the normal pass's FX hits and misses."""
+    if not on:
+        yield
+        return
+    from torch_spyre._inductor.parallel_precompile import SecondPassCheck
+
+    check = SecondPassCheck()
+    yield
+    hits, misses = check.finish()
+    logger.info(
+        "Parallel warm-up precompile: the %s' second pass hit the FX graph cache %d times "
+        "and compiled %d graphs.",
+        what,
+        hits,
+        misses,
+    )
 
 
 @contextmanager
@@ -377,7 +425,9 @@ def run(runner: "SpyreModelRunnerV2") -> None:
             if widest is None:
                 widest = sample_hidden_states
         if check is not None:
-            # Before the paths the pool pass does not trace, so its counts are the pool's.
+            # Before the paths the pool pass does not trace, so its counts are the pool's
+            # buckets'. The vision budgets, which SPYRE_PARALLEL_WARMUP_VISION puts in the pool
+            # pass, get their own check below.
             # The logits widths come after it: at TP > 1 their copies of the gathered logits
             # follow a collective the pool replaces with stand-ins, so the pool never reaches
             # them.
@@ -396,6 +446,9 @@ def run(runner: "SpyreModelRunnerV2") -> None:
         if runner.spyre_kv_caches:
             _record_attention(runner)
         if not runner.model_config.enforce_eager:
-            _record_vision_graphs(runner, [c.num_tokens for c in calls])
+            with _pool_second_pass(
+                check is not None and envs.SPYRE_PARALLEL_WARMUP_VISION, "vision budgets"
+            ):
+                _record_vision_graphs(runner, [c.num_tokens for c in calls])
     runner.device_greedy_ready = bool(greedy) and widest is not None
     logger.info("MRV2 warmup done in %.3fs.", time.time() - t0)

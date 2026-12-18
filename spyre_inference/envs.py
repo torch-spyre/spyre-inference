@@ -46,6 +46,7 @@ if TYPE_CHECKING:
     SPYRE_MOE_PREP_THREADS: int = 0
     SPYRE_NUM_CPUS: int = 0
     SPYRE_PARALLEL_WARMUP_PRECOMPILE: int = 0
+    SPYRE_PARALLEL_WARMUP_VISION: bool = False
     SPYRE_UPDATE_THREAD_CONFIG: bool = True
     SPYRE_VISION_BLOCKS_PER_STEP: int | None = None
 
@@ -142,6 +143,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "SPYRE_PARALLEL_WARMUP_PRECOMPILE": lambda: int(
         os.getenv("SPYRE_PARALLEL_WARMUP_PRECOMPILE", "0")
     ),
+    # When "1", the forked compile workers of SPYRE_PARALLEL_WARMUP_PRECOMPILE also compile
+    # every vision encoder token budget, largest first and ahead of the buckets, instead of
+    # the warm-up compiling them one after another once the workers are done. Off by default.
+    "SPYRE_PARALLEL_WARMUP_VISION": lambda: os.getenv("SPYRE_PARALLEL_WARMUP_VISION", "0") == "1",
     # CPU budget used to size thread pools. "0" (default) auto-detects the budget
     # (cgroup CPU quota, then physical core count).
     "SPYRE_NUM_CPUS": lambda: int(os.getenv("SPYRE_NUM_CPUS", "0")),

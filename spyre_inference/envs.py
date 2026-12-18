@@ -39,6 +39,7 @@ if TYPE_CHECKING:
     SPYRE_BLOCKED_TRANSPOSE: bool = True
     SPYRE_KERNEL_CACHE: bool = False
     SPYRE_LOGITS_CPU_GATHER: bool = False
+    SPYRE_DEVICE_GREEDY: bool = True
     SPYRE_MAX_NUM_PARTIAL_PREFILLS: int = 1
     SPYRE_MOE_GATHERED_MAX_TOKENS: int = 8
     SPYRE_MOE_CHUNKS: int | None = None
@@ -112,6 +113,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # shards are gathered on the CPU. Needs OMP_WAIT_POLICY=PASSIVE (spinning OpenMP
     # threads otherwise slow the next step).
     "SPYRE_LOGITS_CPU_GATHER": lambda: os.getenv("SPYRE_LOGITS_CPU_GATHER", "0") == "1",
+    # On by default: an all-greedy batch with no penalties, masks, logprobs or structured
+    # outputs takes torch.argmax on the card and copies back only the token ids, for the
+    # models device_greedy.model_supported lists. "0" turns it off. With tensor parallel each
+    # card takes the argmax over its vocab shard and only the [B] values and ids are gathered.
+    "SPYRE_DEVICE_GREEDY": lambda: os.getenv("SPYRE_DEVICE_GREEDY", "1") == "1",
     # Maximum number of sequences allowed to prefill in the same batch. "1" (default)
     # serialises prefills, so a batch spends the whole token budget on one prompt
     # instead of topping itself up with a short chunk of the next. Any non-positive

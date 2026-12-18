@@ -30,9 +30,8 @@ _CHECKOUT = re.compile(
 )
 _CHECKOUT_REF = re.compile(r"^\s*ref:\s*[\"']?(?P<ref>[^\s\"'#]+)")
 # The ingest installs and the mark_retried.py fetch; a lower count means the scan stopped
-# matching. uses: refs and checkouts have no floor, so either form of reaching torch-spyre's
-# actions (by reference, or a pinned checkout plus a local uses: ./...) passes.
-_KNOWN_INGEST_SITES = 5
+# matching. Checkouts have no floor.
+_KNOWN_INGEST_SITES = 4
 
 
 def _checkout_ref(lines, start, indent):
@@ -66,3 +65,13 @@ def test_torch_spyre_refs_are_pinned_to_one_full_commit_sha():
     floating = [(site, rev) for site, rev in refs if not re.fullmatch(r"[0-9a-f]{40}", rev)]
     assert not floating, f"pin these to a full 40-hex commit SHA: {floating}"
     assert len({rev for _, rev in refs}) == 1, f"pin every site to the same rev: {refs}"
+
+
+def test_torch_spyre_actions_run_from_a_checkout():
+    hits = [
+        f"{p.relative_to(_GITHUB)}:{n}"
+        for p in sorted(_GITHUB.rglob("*.y*ml"))
+        for n, line in enumerate(p.read_text(encoding="utf-8").splitlines(), 1)
+        if re.search(r"uses:\s*torch-spyre/torch-spyre/", line)
+    ]
+    assert not hits, f"cross-repo uses: downloads through codeload (#2020): {hits}"

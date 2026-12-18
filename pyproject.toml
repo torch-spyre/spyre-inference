@@ -162,7 +162,7 @@ PYTORCH_VERSION = "2.14.1"
 
 [tool.uv.extra-build-variables.torch-spyre]
 # Must equal [tool.spyre-rpms] bundle: a change makes uv rebuild a cached torch-spyre wheel against the new RPMs.
-SPYRE_RPM_BUNDLE = "main_snap_2026_12_15_22"
+SPYRE_RPM_BUNDLE = "main_snap_2026_12_18_06"
 
 # vLLM and torch-spyre must be pulled from github to be built from source
 # NB: torch-spyre can only be compiled where `sendnn` is available
@@ -171,7 +171,7 @@ vllm = [
   # Built from source with VLLM_TARGET_DEVICE=empty (no C kernels).
   { git = "https://github.com/vllm-project/vllm", rev = "v0.34.0" },
 ]
-torch-spyre = { git = "https://github.com/torch-spyre/torch-spyre", rev = "d501a757f2a18be812c30d3ea3f495bfb5ad0a17" }
+torch-spyre = { git = "https://github.com/torch-spyre/torch-spyre", rev = "e142b43b249de5c20ced734e6077636321ea9e74" }
 torch = [
   # Power has no prebuilt wheels on the pytorch-cpu index; build from source at the
   # tag matching the runtime pin. Everything else keeps the fast CPU-wheel path.
@@ -258,7 +258,7 @@ provides-extras = ["gdown", "scipy"]
 # spyre-rpms.lock is generated from this; after editing, re-run
 # `python3 scripts/lock_spyre_rpms.py`. Bump SPYRE_RPM_BUNDLE above with `bundle`.
 [tool.spyre-rpms]
-bundle = "main_snap_2026_12_15_22"
+bundle = "main_snap_2026_12_18_06"
 packages = [
   "ibm-aiu-toolbox-e2e",
   "ibm-deeptools",

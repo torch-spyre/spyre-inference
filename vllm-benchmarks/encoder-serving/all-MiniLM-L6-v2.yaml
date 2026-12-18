@@ -1,0 +1,52 @@
+defaults:
+  server_health_timeout: 1800
+  server_parameters:
+    enable-prefix-caching: false
+    load-format: auto
+    max-model-len: 256
+    max-num-seqs: 8
+    model: sentence-transformers/all-MiniLM-L6-v2
+    runner: pooling
+    tensor-parallel-size: 1
+  parameters:
+    backend: openai-embeddings
+    dataset-name: random
+    endpoint: /v1/embeddings
+    metric-percentiles: 99,100
+    model: sentence-transformers/all-MiniLM-L6-v2
+    num-prompts: 10000
+    num-warmups: 100
+    percentile-metrics: e2el
+    random-input-len: 196
+    random-range-ratio: 0.3
+    request-rate: inf
+  container_parameters:
+    container_cpu: 12
+    container_memory: 16g
+    container_shm_size: 1G
+
+tests:
+  - test_name: serve_all-MiniLM-L6-v2_mc4
+    labels: [reference]
+    parameters:
+      max-concurrency: 4
+
+  - test_name: serve_all-MiniLM-L6-v2_mc8
+    labels: [reference]
+    parameters:
+      max-concurrency: 8
+
+  - test_name: serve_all-MiniLM-L6-v2_mc16
+    labels: [reference]
+    parameters:
+      max-concurrency: 16
+
+  - test_name: serve_all-MiniLM-L6-v2_mc32
+    labels: [base]
+    parameters:
+      max-concurrency: 32
+
+  - test_name: serve_all-MiniLM-L6-v2_mc64
+    labels: [reference]
+    parameters:
+      max-concurrency: 64

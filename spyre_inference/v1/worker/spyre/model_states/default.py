@@ -29,7 +29,8 @@ class SpyreDefaultModelState(SpyreModelStateMixin, DefaultModelState):
     """MRV2: DefaultModelState, constructed with the Spyre device."""
 
     def prepare_attn(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
-        # vLLM v0.33's build_attn_metadata reuses metadata across same-spec groups for
-        # Mamba groups only; the hybrid manager's sliding-window groups qualify too.
+        # Until vllm-project/vllm#70132, build_attn_metadata reuses metadata across
+        # same-spec groups for Mamba groups only; the hybrid manager's sliding-window groups
+        # qualify too.
         with reuse_metadata_across_groups():
             return super().prepare_attn(*args, **kwargs)

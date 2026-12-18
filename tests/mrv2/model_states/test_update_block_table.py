@@ -204,8 +204,8 @@ def _check_prepare_attn_shares(window, query_lens, num_computed):
 def test_runner_shares_metadata_across_same_spec_groups(
     default_vllm_config, monkeypatch, window, query_lens, num_computed
 ):
-    # A runner that gates the reuse on supports_update_block_table alone; v0.33's
-    # also requires a Mamba spec.
+    # A runner that gates the reuse on supports_update_block_table alone, as after
+    # vllm-project/vllm#70132; before it, the reuse also requires a Mamba spec.
     monkeypatch.setattr(attn_utils, "MambaSpec", object, raising=False)
     monkeypatch.delattr(SpyreDefaultModelState, "prepare_attn", raising=False)
     _check_prepare_attn_shares(window, query_lens, num_computed)
@@ -216,5 +216,6 @@ def test_runner_shares_metadata_across_same_spec_groups(
 def test_prepare_attn_shares_as_the_runner_would(
     default_vllm_config, window, query_lens, num_computed
 ):
-    """SpyreDefaultModelState.prepare_attn's scope on v0.33's runner."""
+    """SpyreDefaultModelState.prepare_attn's scope on a runner that reuses metadata for
+    Mamba groups only, as before vllm-project/vllm#70132."""
     _check_prepare_attn_shares(window, query_lens, num_computed)

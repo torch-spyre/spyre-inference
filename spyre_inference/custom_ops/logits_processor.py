@@ -53,12 +53,15 @@ class SpyreLogitsProcessor(CompileOutermost, LogitsProcessor):
         if lm_head.tp_size > 1:
             return self._tp_greedy_ids(lm_head, hidden_states, embedding_bias)
         logits = LogitsProcessor._apply_head(self, lm_head, hidden_states, embedding_bias)
-        return convert(self._argmax(logits), device="cpu")
+        real_columns = self._real_columns(logits, self.org_vocab_size)
+        return convert(self._argmax(logits, real_columns), device="cpu")
 
     @maybe_compile
-    def _argmax(self, logits: torch.Tensor) -> torch.Tensor:
-        # Real columns only: the lm_head pad columns are logit 0 and could win.
-        return torch.argmax(logits[:, : self.org_vocab_size], dim=-1)
+    def _argmax(self, logits: torch.Tensor, real_columns: torch.Tensor) -> torch.Tensor:
+        """Each row's argmax over the real vocab columns. The pad columns are logit 0 and
+        could win; they are masked to -inf rather than sliced off, as in ``_shard_argmax``:
+        the padded width is 64-aligned, the real vocab (49155 for Granite) need not be."""
+        return torch.argmax(torch.where(real_columns, logits, float("-inf")), dim=-1)
 
     def _tp_greedy_ids(self, lm_head, hidden_states, embedding_bias) -> torch.Tensor:
         """Each rank takes the argmax over its own vocab shard on the card; only ``[B]``
@@ -101,9 +104,9 @@ class SpyreLogitsProcessor(CompileOutermost, LogitsProcessor):
         row has one, as ``combine_shards`` needs. The index is #5901's argmax; NaN is
         flagged here rather than left to the card's ``amax``, which does not promise it.
 
-        The pad columns are masked to -inf rather than sliced off: the card's ``amax``
-        over a slice that ends off its 64-column alignment returns a finite floor, not
-        -inf, for a row whose real logits are all -inf."""
+        The pad columns are masked to -inf rather than sliced off: the card's reductions
+        over a slice that ends off its 64-column alignment are not exact (``amax`` returns
+        a finite floor, not -inf, for a row whose real logits are all -inf)."""
         real = torch.where(real_columns, logits, float("-inf"))
         ids = torch.argmax(real, dim=-1)
         number = real.abs() <= float("inf")  # False only for NaN

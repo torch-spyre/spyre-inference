@@ -356,6 +356,65 @@ def test_warm_logits_widths_compiles_device_greedy_only_when_asked() -> None:
     assert greedy == [2, 1]
 
 
+def test_warm_logits_widths_keeps_the_host_sampler_when_device_greedy_fails() -> None:
+    """A device greedy failure is logged, not raised: the engine still starts."""
+    calls = []
+
+    def compute_greedy_ids(hidden):
+        calls.append(hidden.shape[0])
+        raise RuntimeError("DL16_TO_FP32")
+
+    runner = SimpleNamespace(
+        model=SimpleNamespace(
+            _logits_row_buckets=[1, 2],
+            compute_logits=lambda h: None,
+            compute_greedy_ids=compute_greedy_ids,
+        ),
+        _dummy_sampler_run=lambda hidden: None,
+    )
+
+    assert warmup._warm_logits_widths(runner, torch.zeros(2, 4), greedy=True) is False
+    assert calls == [2]  # no further widths once it failed
+
+
+def test_run_does_not_arm_device_greedy_after_a_warmup_failure(monkeypatch) -> None:
+    monkeypatch.setattr(warmup.envs, "SPYRE_DEVICE_GREEDY", True, raising=False)
+    monkeypatch.setattr(warmup, "allocate_staging_buffers", lambda *args: None)
+    monkeypatch.setattr(
+        warmup, "_set_spyre_compilation_settings", lambda config: contextlib.nullcontext()
+    )
+    monkeypatch.setattr(
+        warmup,
+        "_dummy_run",
+        lambda runner, num_tokens, skip_attn: (
+            torch.zeros(num_tokens, 4),
+            torch.zeros(min(num_tokens, 2), 4),
+        ),
+    )
+    monkeypatch.setattr(warmup.device_greedy, "model_supported", lambda model: True)
+
+    def compute_greedy_ids(hidden):
+        raise RuntimeError("DL16_TO_FP32")
+
+    runner = _runner(buckets=(1, 2), max_reqs=2, max_tokens=2)
+    runner.compilation_config = SimpleNamespace(static_forward_context={})
+    runner.pooling_runner = None
+    runner.supports_mm_inputs = False
+    runner.get_model = lambda: None
+    runner.spyre_kv_caches = {}
+    runner.spyre_device = torch.device("cpu")
+    runner.model = SimpleNamespace(
+        _logits_row_buckets=[1, 2],
+        compute_logits=lambda h: None,
+        compute_greedy_ids=compute_greedy_ids,
+    )
+    runner._dummy_sampler_run = lambda hidden: None
+
+    warmup.run(runner)
+
+    assert runner.device_greedy_ready is False
+
+
 def test_run_logs_the_warmup_line_the_bench_tooling_parses(monkeypatch) -> None:
     """vllm-bench-serve's collect.py reads the model-graph warmup time from this line."""
     import re

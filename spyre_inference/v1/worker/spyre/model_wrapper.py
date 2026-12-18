@@ -107,20 +107,36 @@ class _SpyreHiddenStates(torch.Tensor):
         return out
 
 
+def warm_greedy_ids(model: _SpyreModelWrapper, hidden_states: torch.Tensor) -> bool:
+    """Run ``compute_greedy_ids`` once, compiling it for these rows. False, logged, when it
+    fails: device greedy is an optimization, so the host sampler serves instead of the
+    engine failing to start. Every TP rank fails alike (``combine_shards``)."""
+    try:
+        model.compute_greedy_ids(hidden_states)
+    except Exception:
+        logger.warning(
+            "Device greedy sampling failed during warmup; the host sampler serves.",
+            exc_info=True,
+        )
+        return False
+    return True
+
+
 def warm_sample_row_gathers(
     model: _SpyreModelWrapper,
     hidden_states: torch.Tensor,
     row_widths: list[int],
     greedy: bool = False,
-) -> None:
+) -> bool:
     """Compile the sampled-row gather and the lm_head on its output, per row bucket.
 
     A multi-row gather returns a padded device layout that ``_dummy_sampler_run``'s
     rows lack, and the lm_head graph guards on layout. With ``greedy``, the device argmax
-    compiles on the same rows, as ``device_greedy.sample`` hands them over.
+    compiles on the same rows, as ``device_greedy.sample`` hands them over. Returns
+    whether device greedy is still usable (``warm_greedy_ids``).
     """
     if not isinstance(hidden_states, _SpyreHiddenStates):
-        return
+        return greedy
     for rows in row_widths:
         if rows <= hidden_states.shape[0]:
             indices = torch.arange(rows, dtype=torch.int64)
@@ -135,7 +151,8 @@ def warm_sample_row_gathers(
             for index in gathers:
                 model.compute_logits(hidden_states[index])
                 if greedy:
-                    model.compute_greedy_ids(hidden_states[index])
+                    greedy = warm_greedy_ids(model, hidden_states[index])
+    return greedy
 
 
 class _SpyreModelWrapper:

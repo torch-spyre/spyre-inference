@@ -54,6 +54,7 @@ from spyre_inference.v1.worker.parallel_precompile import precompile_in_workers
 from spyre_inference.v1.worker.spyre.model_wrapper import (
     _SpyreModelWrapper,
     unwrap_model,
+    warm_greedy_ids,
     warm_sample_row_gathers,
 )
 from spyre_inference.v1.worker.spyre.spec_decode import SpyreDFlashSpeculator
@@ -258,23 +259,24 @@ def _record_attention(runner: "SpyreModelRunnerV2") -> None:
 
 def _warm_logits_widths(
     runner: "SpyreModelRunnerV2", widest: torch.Tensor, greedy: bool = False
-) -> None:
+) -> bool:
     """The wrapper pads compute_logits onto these widths, so the lm_head and the sampler
     compile one graph per width here instead of on first use.
 
     With ``greedy``, the device argmax compiles per width too. Only the main process passes
     it: at TP > 1 the device path runs a host all_gather, which the precompile pool replaces
-    with stand-ins."""
+    with stand-ins. Returns whether device greedy is still usable."""
     wrapper = cast(_SpyreModelWrapper, runner.model)
     for rows in sorted(wrapper._logits_row_buckets, reverse=True):
         if rows <= widest.shape[0]:
             runner._dummy_sampler_run(widest[:rows])
             if greedy:
-                wrapper.compute_greedy_ids(widest[:rows])
+                greedy = warm_greedy_ids(wrapper, widest[:rows])
         else:
             # Wider than any sampled batch: the prompt-logprobs chunk, which only goes
             # through compute_logits, never the sampler.
             wrapper.compute_logits(widest.new_zeros(rows, widest.shape[1]))
+    return greedy
 
 
 def _precompile_in_workers(runner: "SpyreModelRunnerV2", calls: list[DummyCall], row_widths):
@@ -369,7 +371,7 @@ def run(runner: "SpyreModelRunnerV2") -> None:
             if runner.pooling_runner is not None:
                 _warm_pooling(runner, hidden_states)
                 continue
-            warm_sample_row_gathers(
+            greedy = warm_sample_row_gathers(
                 cast(_SpyreModelWrapper, runner.model), hidden_states, row_widths, greedy
             )
             if widest is None:
@@ -381,7 +383,7 @@ def run(runner: "SpyreModelRunnerV2") -> None:
             # them.
             check.finish()
         if widest is not None:
-            _warm_logits_widths(runner, widest, greedy)
+            greedy = _warm_logits_widths(runner, widest, greedy)
         if isinstance(runner.speculator, SpyreDFlashSpeculator):
             runner.speculator.warm_draft_batches()
         if runner.pooling_runner is not None and not runner.model_config.enforce_eager:
@@ -395,5 +397,5 @@ def run(runner: "SpyreModelRunnerV2") -> None:
             _record_attention(runner)
         if not runner.model_config.enforce_eager:
             _record_vision_graphs(runner, [c.num_tokens for c in calls])
-    runner.device_greedy_ready = greedy and widest is not None
+    runner.device_greedy_ready = bool(greedy) and widest is not None
     logger.info("MRV2 warmup done in %.3fs.", time.time() - t0)

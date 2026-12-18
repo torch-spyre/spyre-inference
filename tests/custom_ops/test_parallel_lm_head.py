@@ -709,7 +709,8 @@ def _greedy_cases(vocab: int, padded: int) -> torch.Tensor:
     logits[2, 5] = 30
     logits[3, 7] = logits[3, vocab // 2] = float("nan")  # two NaN: the first
     logits[4] = float("-inf")  # every logit -inf: id 0
-    logits[5, vocab + 3] = 50  # a pad column never wins
+    if vocab + 3 < padded:
+        logits[5, vocab + 3] = 50  # a pad column never wins
     logits[6, :vocab] = 0  # every real logit tied
     logits[7, vocab - 1] = float("inf")
     return logits
@@ -717,7 +718,10 @@ def _greedy_cases(vocab: int, padded: int) -> torch.Tensor:
 
 @pytest.mark.parallel_lm_head
 @pytest.mark.parametrize("compiled", [False, True])
-def test_device_argmax_matches_cpu(tp_group, spyre_or_cpu_device, compiled):
+# The real vocab off the 64-column alignment of the padded width (Granite's is 49155),
+# and on it (Qwen2.5's 151936 needs no pad).
+@pytest.mark.parametrize(("vocab", "padded"), [(1000, 1024), (49155, 49216), (1024, 1024)])
+def test_device_argmax_matches_cpu(tp_group, spyre_or_cpu_device, compiled, vocab, padded):
     """``_argmax`` on the card, eager and as its own graph, matches CPU ``torch.argmax``."""
     import functools
 
@@ -725,7 +729,6 @@ def test_device_argmax_matches_cpu(tp_group, spyre_or_cpu_device, compiled):
 
     from spyre_inference.custom_ops.logits_processor import SpyreLogitsProcessor
 
-    vocab, padded = 1000, 1024
     logits = _greedy_cases(vocab, padded)
     processor = _greedy_processor(vocab)
     argmax = functools.partial(SpyreLogitsProcessor._argmax.__wrapped__, processor)
@@ -735,7 +738,7 @@ def test_device_argmax_matches_cpu(tp_group, spyre_or_cpu_device, compiled):
         )
 
     on_device = logits.to(spyre_or_cpu_device)
-    got = argmax(on_device).cpu()
+    got = argmax(on_device, processor._real_columns(on_device, vocab)).cpu()
 
     # The card holds fp16 in its own format: compare with what it holds, not the upload.
     held = on_device.cpu()

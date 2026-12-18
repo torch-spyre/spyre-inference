@@ -147,7 +147,14 @@ def test_a_sampler_without_the_processing_flag_fails_closed() -> None:
 
 
 _PROCESSOR = SimpleNamespace(org_vocab_size=VOCAB)
-argmax = partial(SpyreLogitsProcessor._argmax.__wrapped__, _PROCESSOR)
+_argmax = partial(SpyreLogitsProcessor._argmax.__wrapped__, _PROCESSOR)
+
+
+def argmax(logits: torch.Tensor) -> torch.Tensor:
+    real_columns = SpyreLogitsProcessor._real_columns(SimpleNamespace(), logits, VOCAB)
+    return _argmax(logits, real_columns)
+
+
 _shard_argmax = partial(SpyreLogitsProcessor._shard_argmax.__wrapped__, _PROCESSOR)
 
 
@@ -173,11 +180,13 @@ def test_argmax_matches_cpu_including_ties_and_nan() -> None:
 
 
 def test_padding_columns_cannot_win() -> None:
-    logits = torch.randn(2, PADDED).half()
+    logits = torch.randn(3, PADDED).half()
     logits[0, VOCAB + 4] = 100
+    logits[1, VOCAB + 2] = float("nan")  # NaN in a pad column is not the row's NaN
+    logits[2, :VOCAB] = float("-inf")  # every real logit -inf: the first real id
     got = argmax(logits)
-    assert got[0] == logits[0, :VOCAB].argmax()
-    assert int(got.max()) < VOCAB
+    assert got.tolist() == logits[:, :VOCAB].float().argmax(dim=-1).tolist()
+    assert got[2] == 0
 
 
 def test_shard_argmax_flags_nan_in_the_value() -> None:

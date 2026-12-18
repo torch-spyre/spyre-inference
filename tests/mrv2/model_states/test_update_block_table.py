@@ -23,6 +23,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 import torch.nn as nn
+from spyre_testing_plugin.attn_helpers import register_attn_layer
 from vllm.config import get_current_vllm_config
 from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.attention.backend import CommonAttentionMetadata
@@ -53,6 +54,8 @@ def _builder(window, max_model_len=2048):
         spec = SlidingWindowSpec(
             block_size=BS, num_kv_heads=1, head_size=256, dtype=torch.float16, sliding_window=window
         )
+    # The builder reads its window from its layers, not the spec.
+    register_attn_layer(cfg, "layers.0.self_attn", sliding_window=window)
     return SpyreAttentionMetadataBuilder(spec, ["layers.0.self_attn"], cfg, torch.device("cpu"))
 
 

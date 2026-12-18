@@ -77,6 +77,8 @@ public_models:
     revision: c0650403e44e78ec0262dab1c90914c65b196c4e
   - repo: ibm-granite/granite-vision-4.1-4b
     revision: 37d591f06319e8f1638b5adcf58bdf50e0f84f7a
+  - repo: ibm-granite/granite-speech-5.0-2b
+    revision: cf467f6cc2698739019113bc71739c4663b81d80
   - repo: ibm-granite/granite-3.3-8b-instruct
     revision: 51dd4bc2ade4059a6bd87649d68aa11e4fb2529b
   - repo: ibm-granite/granite-4.1-8b

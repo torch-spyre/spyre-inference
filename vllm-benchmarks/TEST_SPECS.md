@@ -25,7 +25,7 @@ A file consists of a `defaults` object and a `tests` list. The effective test ca
 | Field | Type | Content |
 |---|---|---|
 | `test_name` | string | Unique name of the test case, only in `tests`, see [Test names](#test-names). |
-| `labels` | list | Suites the test case belongs to, see [Labels](#labels). Optional. |
+| `labels` | list | Suites the test case belongs to, only in `tests`, see [Labels](#labels). Optional. |
 | `server_health_timeout` | integer | Seconds to wait for the server to become healthy. |
 | `environment_variables` | object | Environment variables of the server. |
 | `server_parameters` | object | Options of `vllm serve`, without the leading `--`. |
@@ -35,7 +35,7 @@ A file consists of a `defaults` object and a `tests` list. The effective test ca
 ## Rules
 
 1. **Sort keys.** The keys inside `environment_variables`, `server_parameters`, `parameters` and `container_parameters` are sorted alphabetically, in `defaults` and in `tests`.
-2. **Keep test cases minimal.** A field with the same value in all test cases of the file goes into `defaults`. A test case only contains its `test_name`, its `labels` and the fields that are not shared by all test cases.
+2. **Keep test cases minimal.** A field with the same value in all test cases of the file goes into `defaults`, except `labels`. A test case only contains its `test_name`, its `labels` and the fields that are not shared by all test cases.
 3. **Avoid overrides.** Set a field either in `defaults` or in test cases, preferably not in both. If some test cases need a different value, or must not set the field, prefer removing it from `defaults` and setting it in each test case that needs it. For the four objects this applies to each key, not to the object as a whole. If a test case does override a field, its value takes precedence.
 4. **Do not hardcode dataset paths.** Use a placeholder, see [Datasets](#datasets).
 
@@ -60,7 +60,7 @@ A test case can carry any number of these labels:
 | `reference` | The configs used for reporting and decisions. |
 | `power-applications` | The Power use-case workloads. |
 
-`labels` follows rules 2 and 3 as a whole: if all test cases have the same labels, the list goes into `defaults`, otherwise into the test cases.
+`labels` is always set in the test case and never in `defaults`, even if all test cases of a file have the same labels.
 
 ## Datasets
 

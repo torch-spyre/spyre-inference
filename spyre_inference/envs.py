@@ -171,5 +171,7 @@ def __dir__() -> list[str]:
 
 
 def clear_env_cache() -> None:
-    """Drop cached values so the next access re-reads the environment."""
+    """Drop cached values and any real attributes monkeypatch materialised over the lazy ones."""
     _cache.clear()
+    for name in environment_variables:
+        globals().pop(name, None)

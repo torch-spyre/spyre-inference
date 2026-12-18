@@ -351,6 +351,8 @@ dout = "dout"
 indicies = "indicies"
 subtile = "subtile"
 arange = "arange"
+# vLLM's GatedDeltaNet `[b | a]` projection, allowed upstream too.
+ba = "ba"
 
 [tool.typos.files]
 # SVGs are generated (and full of compressed/escaped text that trips false

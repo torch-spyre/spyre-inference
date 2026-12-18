@@ -30,6 +30,7 @@ from . import (
     logits_processor,  # noqa: F401
     multimodal_embeddings,
     parallel_lm_head,
+    qwen_gdn_linear_attn,  # noqa: F401
     rms_norm,  # noqa: F401
     rotary_embedding,
     utils,

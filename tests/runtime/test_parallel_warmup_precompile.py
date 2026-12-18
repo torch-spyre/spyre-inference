@@ -36,9 +36,10 @@ class _Pool:
 
     def __init__(self):
         self.submitted = self.ok = self.failed = self.time_limited = self.left = 0
+        self.deferred = 0
 
 
-def _runner(monkeypatch, *, cold, workers="3", time_limited=0, failed=0):
+def _runner(monkeypatch, *, cold, workers="3", time_limited=0, failed=0, deferred=0):
     monkeypatch.setenv("SPYRE_PARALLEL_WARMUP_PRECOMPILE", workers)
     envs.clear_env_cache()
     pools, checks, resets, in_pool = [], [], [], []
@@ -49,6 +50,7 @@ def _runner(monkeypatch, *, cold, workers="3", time_limited=0, failed=0):
         pool = _Pool()
         pool.workers = n
         pool.ranks = ranks
+        pool.deferred = deferred
         pools.append(pool)
         in_pool.append(True)
         try:
@@ -185,6 +187,23 @@ def test_tp_ranks_split_the_graphs_with_a_device_agnostic_cache(monkeypatch, cap
     assert pools[0].ranks == (2, 4)
     assert len(barriers) == 2
     assert any("0 left to the other ranks" in r.message for r in caplog.records)
+
+
+@pytest.mark.parametrize("deferred", [0, 3])
+def test_a_warm_start_keeps_its_graphs_unless_the_pool_deferred_some(monkeypatch, caplog, deferred):
+    """Under TP ranks a cached graph with a collective gets a stand-in without a worker:
+    the start is still warm, but the normal pass has to retrace that stand-in away."""
+    from torch_spyre._inductor import config as spyre_config
+
+    _tp(monkeypatch, rank=1, world=4)
+    runner, runs, _, checks, resets = _runner(monkeypatch, cold=False, deferred=deferred)
+    with spyre_config.patch(device_agnostic_cache=True), caplog.at_level("INFO"):
+        runner.warming_up_model()
+
+    assert [s for where, s in runs if where == "pool"] == [512]
+    assert resets == ([True] if deferred else [])
+    assert checks == []
+    assert any("skipped, the caches are warm" in r.message for r in caplog.records)
 
 
 @pytest.mark.parametrize(

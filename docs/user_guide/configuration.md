@@ -338,13 +338,13 @@ left of `--gpu-memory-utilization` (default 0.92) × total. The cache keeps ever
 that memory pays for, usually far more than `--max-num-seqs` requests at `--max-model-len`
 need; with prefix caching on, the spare blocks keep earlier prompts' KV for reuse.
 
-Spyre turns vLLM's hybrid KV cache manager off by default, so every layer allocates its own
-page per block and the budget is converted into blocks at the device cost of all layers' pages.
-`--no-disable-hybrid-kv-cache-manager` turns it on: a model that mixes
-sliding-window and full-attention layers (Gemma-3, Gemma-4) then gets one KV cache group per
-kind, sliding-window groups return blocks that fall out of the window, and the groups overlay
-one another as upstream lays them out, each layer reading the shared pages in its own shape, so
-a block costs what vLLM's pool counts. Either way the pages are
+vLLM's hybrid KV cache manager is on by default: a model that mixes sliding-window and
+full-attention layers (Gemma-3, Gemma-4) gets one KV cache group per kind, sliding-window
+groups return blocks that fall out of the window, and the groups overlay one another as
+upstream lays them out, each layer reading the shared pages in its own shape, so a block costs
+what vLLM's pool counts. `--disable-hybrid-kv-cache-manager` turns it off: every layer then
+allocates its own page per block and the budget is converted into blocks at the device cost of
+all layers' pages. Either way the pages are
 laid out layer-outer, so `VLLM_KV_CACHE_LAYOUT` accepts only `LBNHC` (the default) or `LBHNC`,
 and a block-outer value fails at startup. Every K and V page allocation is one tensor, and the
 Spyre allocator never splits a tensor across its 16 GiB memory regions, so a model with few

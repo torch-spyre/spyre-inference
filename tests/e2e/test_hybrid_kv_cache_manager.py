@@ -14,9 +14,8 @@
 
 """An engine run with vLLM's hybrid KV cache manager on answers as one with it off.
 
-The manager is opt-in (``--no-disable-hybrid-kv-cache-manager``) on the V2 runner. Remove
-this test once the flag is dropped or the manager defaults to on, when every hybrid-model
-e2e test covers it.
+The manager is on by default; this keeps ``--disable-hybrid-kv-cache-manager`` checked
+against it, with blocks one group freed reused by another.
 """
 
 from __future__ import annotations

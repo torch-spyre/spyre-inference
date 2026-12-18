@@ -25,11 +25,11 @@ import math
 import pytest
 import torch
 import torch.nn.functional as F
+from spyre_testing_plugin.hf_revisions import hf_revision
 from spyre_testing_plugin.pytest_plugin import spyre_device_count
 
 MODEL = "openai/clip-vit-base-patch32"
-# Keep in sync with .github/cache_config/hf_models_and_datasets.yaml.
-REVISION = "3d74acf9a28c67741b2f4f2ea7635f0aaf6f0268"
+REVISION = hf_revision(MODEL)
 MAX_MODEL_LEN = 77
 
 PROMPTS = [

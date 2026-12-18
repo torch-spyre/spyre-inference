@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import pytest
 from spyre_testing_plugin.greedy_checks import Trace, assert_greedy_runs_agree, logprob_trace
+from spyre_testing_plugin.hf_revisions import hf_revision
 
 # Wide top-1/top-2 margin at every step, so no near-tie decides the comparison.
 PROMPTS = [
@@ -44,6 +45,8 @@ def _generate_greedy(model: str, model_impl: str) -> Trace:
 
     llm = LLM(
         model=model,
+        revision=hf_revision(model),
+        tokenizer_revision=hf_revision(model),
         dtype="float16",
         enforce_eager=True,
         max_model_len=128,

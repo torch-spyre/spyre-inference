@@ -84,6 +84,16 @@ def test_empty_source_is_refused(tmp_path):
     assert nrc.lookup(tmp_path / "nfs", "k1") is None
 
 
+def test_gc_failure_is_not_a_publish_failure(tmp_path, monkeypatch, capsys):
+    def racing_gc(*_, **__):
+        raise FileNotFoundError("another job removed it")
+
+    monkeypatch.setattr(nrc, "_gc", racing_gc)
+    assert nrc.publish(_rpms(tmp_path / "src", "pkg"), tmp_path / "nfs", "k1")
+    assert nrc.lookup(tmp_path / "nfs", "k1")
+    assert "GC failed" in capsys.readouterr().out
+
+
 def test_gc_sweeps_stale_staging_dirs(tmp_path):
     root = tmp_path / "nfs"
     stale = _rpms(root / ".k0.old", "pkg")

@@ -74,7 +74,10 @@ def publish(src, root, key, keep=KEEP):
             return False
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
-    _gc(root, keep, protect=key)
+    try:
+        _gc(root, keep, protect=key)
+    except OSError as e:
+        print(f"::warning::Published RPMs to NFS, but GC failed: {e}")
     return True
 
 

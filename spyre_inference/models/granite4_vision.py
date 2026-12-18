@@ -113,6 +113,16 @@ class SpyreGranite4VisionForConditionalGeneration(
 
     vision_blocks_per_step = 7
 
+    # Tiles per ``_project`` call. A bucket of more tiles runs the projectors once per chunk of
+    # this many, so the Q-Former graph compiles at one or two tile counts (1 and this value)
+    # instead of at every bucket's size.
+    #
+    # That bound holds only for 2: a bucket's last chunk has ``tiles % step`` tiles, which is
+    # always 1 when step is 2. A larger step gives remainders 1..step-1, so shapes (step, ..., 1)
+    # and a compile per remainder. Change it only together with this reasoning and
+    # ``test_project_chunk_tiles_keeps_remainder_chunks_to_one_tile``.
+    _PROJECT_CHUNK_TILES = 2
+
     # --- construction ---
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
@@ -149,6 +159,9 @@ class SpyreGranite4VisionForConditionalGeneration(
                 f"strategy 'full'; got downsample_rate={cfg.downsample_rate!r}, "
                 f"{side}x{side} patches, strategy {cfg.vision_feature_select_strategy!r}"
             )
+        # Never evicted: keys are (start, count, device) of chunks of the fixed buckets, so the
+        # set is small and bounded. A bucket count that grows at runtime would break that.
+        self._chunk_indices: dict[tuple[int, int, str], torch.Tensor] = {}
         self._side, self._window, self._query = side, window, query
         self._windows = (side // window) ** 2
         self._tile_patches = side * side
@@ -302,10 +315,12 @@ class SpyreGranite4VisionForConditionalGeneration(
         self._spyre_vision_merge = torch.compile(self.vision_merge, **compile_kwargs)
         self._spyre_vision_project = self.vision_project
         self._spyre_project = torch.compile(self._project, **compile_kwargs)
+        self._spyre_take_tiles = torch.compile(self._take_tiles, **compile_kwargs)
         for name, graph in (
             ("vision_embed", self._spyre_vision_embed),
             ("vision_merge", self._spyre_vision_merge),
             ("_project", self._spyre_project),
+            ("_take_tiles", self._spyre_take_tiles),
         ):
             compile_guard.watch(graph, f"{type(self).__name__}.{name}")
         for block in self.vision_blocks():
@@ -314,19 +329,59 @@ class SpyreGranite4VisionForConditionalGeneration(
 
     def vision_project(self, x: torch.Tensor, taps: list[torch.Tensor]) -> torch.Tensor:
         """Each level's projector over its tap, packed on the last dimension: the deepstack
-        levels, then the spatial offsets, in the order of upstream's ``_ds_layer_indices``."""
+        levels, then the spatial offsets, in the order of upstream's ``_ds_layer_indices``.
+
+        Tiles are independent, so the taps (``[tiles, patches, D]``) go through ``_project`` in
+        chunks of ``_PROJECT_CHUNK_TILES`` tiles: the one compiled projector graph then has a
+        fixed shape whatever the bucket. Each chunk's tiles are gathered by index, as a slice at
+        a varying offset would recompile the graph per offset. The chunks are joined on the card,
+        so the caller makes one copy to the host, as without chunking.
+        """
         project = getattr(self, "_spyre_project", self._project)
-        spatial_tap = taps[len(self.layerwise_projectors)]
-        # (projector, tap, down): each deepstack level reads its own tap through the area mean;
-        # the spatial offsets all read the one spatial tap, each through its own offset.
-        levels = [
-            project(proj, taps[i], self._down_mean)
-            for i, proj in enumerate(self.layerwise_projectors)
-        ] + [
-            project(proj, spatial_tap, cast(torch.Tensor, getattr(self, f"_down_offset{k}")))
-            for k, proj in enumerate(self.spatial_projectors)
-        ]
-        return torch.cat(levels, dim=-1)
+        take = getattr(self, "_spyre_take_tiles", self._take_tiles)
+        tiles, step = taps[0].shape[0], self._PROJECT_CHUNK_TILES
+        assert tiles > 0, "vision_project needs at least one tile; got an empty bucket"
+        chunks = []
+        for start in range(0, tiles, step):
+            count = min(step, tiles - start)
+            if count == tiles:
+                chunk_taps = taps
+            else:
+                index = self._tile_index(start, count, taps[0].device)
+                chunk_taps = take(tuple(taps), index)
+            spatial_tap = chunk_taps[len(self.layerwise_projectors)]
+            # (projector, tap, down): each deepstack level reads its own tap through the area
+            # mean; the spatial offsets all read the one spatial tap, each through its own offset.
+            levels = [
+                project(proj, chunk_taps[i], self._down_mean)
+                for i, proj in enumerate(self.layerwise_projectors)
+            ] + [
+                project(proj, spatial_tap, cast(torch.Tensor, getattr(self, f"_down_offset{k}")))
+                for k, proj in enumerate(self.spatial_projectors)
+            ]
+            chunks.append(torch.cat(levels, dim=-1))
+        return chunks[0] if len(chunks) == 1 else torch.cat(chunks, dim=0)
+
+    @staticmethod
+    def _take_tiles(
+        taps: tuple[torch.Tensor, ...], index: torch.Tensor
+    ) -> tuple[torch.Tensor, ...]:
+        """The tiles at ``index`` of every tap."""
+        return tuple(tap.index_select(0, index) for tap in taps)
+
+    def _tile_index(self, start: int, count: int, device: torch.device) -> torch.Tensor:
+        """Tiles ``start`` to ``start + count`` as a device index, built on the host (there is no
+        on-device ``arange``) and kept: every bucket's chunks reuse the same few."""
+        key = (start, count, str(device))
+        if key not in self._chunk_indices:
+            # int32 on Spyre, which has no int64; int64 elsewhere, where eager index_select
+            # takes only that. Spyre and CPU are the only devices this runs on: a new device type
+            # needs its index dtype checked here.
+            dtype = torch.int32 if device.type == "spyre" else torch.int64
+            self._chunk_indices[key] = convert(
+                torch.arange(start, start + count, dtype=dtype), device=device
+            )
+        return self._chunk_indices[key]
 
     def _project(self, proj: nn.Module, tap: torch.Tensor, down: torch.Tensor) -> torch.Tensor:
         """``WindowQFormerDownsampler.forward`` on window-major patches, to ``[tokens, H]``.

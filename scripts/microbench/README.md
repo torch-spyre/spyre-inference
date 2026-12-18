@@ -265,17 +265,24 @@ indexes the whole cache tensor, and the cost model charges such a gather for the
 pool (torch-spyre#5221, reported on the decode kernel), the likely reason one kernel
 can get a different core split at a different pool size. In one prefill A/B, a PV `batched_matmul` ran on
 32 cores at 2941 blocks but on 1 core at the 14232 blocks a granite TP4 server
-allocates, which turned a 25% gain into a 4.6x slowdown.
+allocates: the kernel went from 25% faster to 4.6x slower, and serving TTFT up to
+2.6x slower.
 
 Measure at the pool the server allocates per card: the `KV cache size: N tokens` line in
-its log divided by the block size, set with `--num-blocks` or in the config. Recent
-servers allocated these (they shift with the runtime and the model's footprint):
+its log divided by the block size, set with `--num-blocks` or in the config. The
+checked-in configs keep small pools to stay quick and comparable with earlier
+results, so their plans may differ from the ones serving gets. Servers allocated these
+in December 2026 (the counts shift with the runtime, the model's footprint and the
+`--gpu-memory-utilization` serve flag):
 
 | model | TP | blocks per card (block size 128) |
 |---|---|---|
 | granite-3.3-8b-instruct | 1 | 2941 |
 | granite-3.3-8b-instruct | 4 | 14232 |
 | gemma-4-26B-A4B | 4 | 10142 |
+
+A TP row matches serving only with the per-card shape too: set `num_query_heads` and
+`num_kv_heads` to the model's counts divided by TP.
 
 ## Attribution
 

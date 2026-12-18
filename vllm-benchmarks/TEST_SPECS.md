@@ -24,7 +24,7 @@ A file consists of a `defaults` object and a `tests` list. The effective test ca
 
 | Field | Type | Content |
 |---|---|---|
-| `test_name` | string | Name of the test case, only in `tests`. Unique across all files, without `/`, since it names the result files. |
+| `test_name` | string | Unique name of the test case, only in `tests`, see [Test names](#test-names). |
 | `labels` | list | Suites the test case belongs to, see [Labels](#labels). Optional. |
 | `server_health_timeout` | integer | Seconds to wait for the server to become healthy. |
 | `environment_variables` | object | Environment variables of the server. |
@@ -38,6 +38,16 @@ A file consists of a `defaults` object and a `tests` list. The effective test ca
 2. **Keep test cases minimal.** A field with the same value in all test cases of the file goes into `defaults`. A test case only contains its `test_name`, its `labels` and the fields that are not shared by all test cases.
 3. **Avoid overrides.** Set a field either in `defaults` or in test cases, preferably not in both. If some test cases need a different value, or must not set the field, prefer removing it from `defaults` and setting it in each test case that needs it. For the four objects this applies to each key, not to the object as a whole. If a test case does override a field, its value takes precedence.
 4. **Do not hardcode dataset paths.** Use a placeholder, see [Datasets](#datasets).
+
+## Test names
+
+`test_name` is a unique, human-readable identifier of the test case.
+
+- It is unique across all files and contains no `/`, since it names the result files.
+- It may encode the model name, tensor-parallel size, dataset and other fields that help to tell test cases apart. There is no strict scheme; what to include is up to human judgement.
+- It is not a source of metadata. ClickHouse, including the ingestion into it, must never make assumptions about the metadata of a run based on its `test_name`. Metadata comes from the fields of the test case.
+
+> **TODO:** the uniqueness of `test_name` will be tested later.
 
 ## Labels
 
@@ -54,6 +64,18 @@ A test case can carry any number of these labels:
 
 ## Datasets
 
-`dataset-path` is a placeholder of the form `${<NAME>_DATASET}`, never a path on a specific host. The same applies to any other option that points to dataset files.
+`dataset-path` is one of these placeholders, never a path on a specific host:
 
-> **TODO:** define the supported placeholders and how they are resolved.
+| Placeholder | `dataset-name` | Content |
+|---|---|---|
+| `${SPYRE_AIOPS_DATASET}` | `custom` | Recorded agentic trace: aiops |
+| `${SPYRE_ALL_SEQUENCES_TRUNCATED_32K_DATASET}` | `custom` | Recorded agentic trace: all sequences, truncated to 32k |
+| `${SPYRE_CICS_DATASET}` | `custom` | Recorded agentic trace: cics |
+| `${SPYRE_DB2_DATASET}` | `custom` | Recorded agentic trace: db2 |
+| `${SPYRE_IMS_DATASET}` | `custom` | Recorded agentic trace: ims |
+| `${SPYRE_RANDOM_IMAGES_224_DATASET}` | `custom_image` | Random images, 224x224 pixels |
+| `${SPYRE_TLS_DATASET}` | `custom` | Recorded agentic trace: tls |
+
+Synthetic prompts (`dataset-name: random`) are supported as well and need no `dataset-path`.
+
+The resolution of the placeholders is outside the scope of the PR that introduces these specs and will be addressed in the future.

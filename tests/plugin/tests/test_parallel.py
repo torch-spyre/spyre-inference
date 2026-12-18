@@ -53,7 +53,7 @@ def _make_targets() -> list[str]:
 
 
 @pytest.mark.skipif(shutil.which("make") is None, reason="needs make")
-@pytest.mark.parametrize("tier", ["regression", "trunk"])
+@pytest.mark.parametrize("tier", ["trunk"])
 def test_targets_match_the_ci_matrix(tier):
     # Legs with extra_groups (triton-cpu) are not in the serial run either.
     doc = yaml.safe_load(_MATRIX.read_text())

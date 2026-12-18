@@ -47,7 +47,7 @@ BASELINE_RUNS = 5
 REMOVED_MIN_RUNS = 3
 # Median setup cost of one matrix leg (job wall clock minus its test time).
 LEG_OVERHEAD_S = 432.0
-TIER = "regression"
+TIER = "trunk"
 WORKFLOW = "test_each_commit.yaml"
 MATRIX_PATH = ".github/workflows/_test_matrix.yaml"
 MARKER = "<!-- ci-time-report -->"

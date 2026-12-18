@@ -191,10 +191,12 @@ def _spyre_loader_supported(vllm_config) -> bool:
     non-multimodal, non-transformers-backend models are supported. Any config
     outside that set stays on the stock loader until explicitly validated.
     Excluded:
-      - multimodal, including language_model_only runs, until the path is validated:
+      - multimodal with any modality enabled, until the path is validated:
         Pixtral-architecture checkpoints lose their vision projector (#1886).
         ``model_loader._get_host_loaded_param_names`` keeps the tower and projector
-        handling for when this is re-enabled.
+        handling for when this is re-enabled. With every modality limit at 0
+        (``--language-model-only``) the towers are weightless placeholders, so it loads
+        the language model alone.
       - runner_type != "generate": pooling and any future runner types are
         excluded; their host-residency needs are not yet covered (torch-spyre#2971).
       - quantized: FP8 and other quant schemes have their own weight layout logic.
@@ -214,7 +216,10 @@ def _spyre_loader_supported(vllm_config) -> bool:
     model_config = getattr(vllm_config, "model_config", None)
     if model_config is None:
         return False
-    if getattr(model_config, "multimodal_config", None) is not None:
+    if (
+        getattr(model_config, "multimodal_config", None) is not None
+        and model_config.supports_multimodal_inputs
+    ):
         return False
     if getattr(model_config, "quantization", None) is not None:
         return False
@@ -883,7 +888,7 @@ class TorchSpyrePlatform(CpuPlatform):
 
         cls._vision_token_limits = {}
         model_config = vllm_config.model_config
-        if model_config.enforce_eager or not model_config.is_multimodal_model:
+        if model_config.enforce_eager or not model_config.supports_multimodal_inputs:
             return
         model_cls = spyre_model_cls(model_config.architecture)
         if model_cls is None or not issubclass(model_cls, SpyreVisionEncoderMixin):
@@ -1054,7 +1059,8 @@ class TorchSpyrePlatform(CpuPlatform):
         ):
             raise ValueError(
                 "--load-format spyre is not supported for this configuration. "
-                "Supported: unquantized, dense, non-MoE, non-multimodal, generate-only, "
+                "Supported: unquantized, dense, non-MoE, generate-only, text-only "
+                "(a multimodal model under --language-model-only counts), "
                 "non-transformers-backend models without head_dim / "
                 "intermediate_size padding or speculative decoding. "
                 "Use --load-format auto or --load-format safetensors instead."

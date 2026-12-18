@@ -1129,7 +1129,7 @@ def _vision_config(
     return SimpleNamespace(
         model_config=SimpleNamespace(
             architecture="Gemma4ForConditionalGeneration",
-            is_multimodal_model=multimodal,
+            supports_multimodal_inputs=multimodal,
             max_model_len=4096,
             enforce_eager=eager,
         ),

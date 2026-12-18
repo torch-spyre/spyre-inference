@@ -57,14 +57,14 @@ attention buckets, compilation sizes and the default single partial prefill.
 The Gemma-trained checkpoint uses the same Qwen3 XPress draft architecture,
 with four sliding causal layers and one full non-causal layer. Spyre preserves
 these settings and captures the six target layers specified by the checkpoint.
-Use the text-backbone override to load the target's decoder:
+Run the target text only:
 
 ```bash
 export SPYRE_ATTN_QUERY_BUCKETS=1,16,64
 uv run --no-sync vllm serve google/gemma-4-26B-A4B-it \
   --revision 4d7ae4984b7db7de8f8457170b3f1a419ee76d52 \
   --tokenizer-revision 4d7ae4984b7db7de8f8457170b3f1a419ee76d52 \
-  --hf-overrides '{"architectures": ["Gemma4ForCausalLM"]}' \
+  --language-model-only \
   --dtype float16 --tensor-parallel-size 1 \
   --max-num-seqs 1 --max-model-len 256 --max-num-batched-tokens 64 \
   --no-enable-prefix-caching \

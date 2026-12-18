@@ -25,8 +25,6 @@ from spyre_testing_plugin.pytest_plugin import spyre_device_count
 from spyre_testing_plugin.tags import record_serving_capability
 from spyre_testing_plugin.vfio_reaper import wait_until_card_free
 
-from spyre_inference.models.gemma4 import GEMMA4_TEXT_BACKBONE_OVERRIDE
-
 MAX_MODEL_LEN = 128
 MAX_NUM_SEQS = 2
 NUM_LOGPROBS = 5
@@ -39,7 +37,7 @@ def _generate(
     tp: int,
     enforce_eager: bool,
     compilation_config: dict | None = None,
-    hf_overrides=None,
+    language_model_only: bool = False,
     kv_cache_dtype: str = "auto",
 ) -> Trace:
     from vllm import LLM, SamplingParams
@@ -53,7 +51,7 @@ def _generate(
         max_num_seqs=MAX_NUM_SEQS,
         kv_cache_dtype=kv_cache_dtype,
         **({"compilation_config": compilation_config} if compilation_config is not None else {}),
-        **({"hf_overrides": hf_overrides} if hf_overrides is not None else {}),
+        language_model_only=language_model_only,
     )
     try:
         outs = llm.generate(
@@ -133,27 +131,25 @@ def test_tp2_llm_generate_matches_tp1(record_property) -> None:
     reason="needs >=2 Spyre cards; skipping TP=2 distributed test",
 )
 @pytest.mark.parametrize(
-    "model,hf_overrides,prefill,fp8_kv",
+    "model,language_model_only,prefill,fp8_kv",
     [
         pytest.param(
             "ibm-ai-platform/micro-g3.3-8b-instruct-1b",
-            None,
+            False,
             64,
             True,
             # A third engine run, the fp8 KV cache, takes it past the 1800 s default cold.
             marks=[pytest.mark.e2e_smoke, pytest.mark.timeout(3600)],
         ),
-        # gemma-4 vision checkpoints resolve the multimodal architecture, so this row
-        # pins the text-only backbone -- the decoder is what TP splits anyway, and the
-        # tower's weights and warmup would be paid for nothing. The nano model keeps
-        # the 26B-A4B layout (MoE, sliding + full attention) at 6 layers. It prefills on
-        # the 128-token bucket, where its MoE loop runs grouped by default.
-        ("joerunde/gemma-4-moe-nano", GEMMA4_TEXT_BACKBONE_OVERRIDE, 128, False),
+        # Text only: TP splits the decoder. The nano model keeps the 26B-A4B layout (MoE,
+        # sliding + full attention) at 6 layers. It prefills on the 128-token bucket, where
+        # its MoE loop runs grouped by default.
+        ("joerunde/gemma-4-moe-nano", True, 128, False),
     ],
     ids=["micro-g3.3", "gemma-4-moe-nano-text"],
 )
 def test_tp2_compiled_llm_generate_matches_tp1(
-    model: str, hf_overrides, prefill: int, fp8_kv: bool, record_property
+    model: str, language_model_only: bool, prefill: int, fp8_kv: bool, record_property
 ) -> None:
     """TP=1 vs TP=2 greedy-decode prefix and logprob match, compiled: the in-graph reduction.
 
@@ -178,13 +174,21 @@ def test_tp2_compiled_llm_generate_matches_tp1(
         MAX_NUM_SEQS,
         task="generate",
         enforce_eager=False,
-        text_only=hf_overrides is not None,
+        text_only=language_model_only,
     )
     tp1 = _generate(
-        model, tp=1, enforce_eager=False, compilation_config=_cc, hf_overrides=hf_overrides
+        model,
+        tp=1,
+        enforce_eager=False,
+        compilation_config=_cc,
+        language_model_only=language_model_only,
     )
     tp2 = _generate(
-        model, tp=2, enforce_eager=False, compilation_config=_cc, hf_overrides=hf_overrides
+        model,
+        tp=2,
+        enforce_eager=False,
+        compilation_config=_cc,
+        language_model_only=language_model_only,
     )
     _assert_logprobs_match_tp1(model, tp1, tp2)
     if fp8_kv:
@@ -193,7 +197,7 @@ def test_tp2_compiled_llm_generate_matches_tp1(
             tp=2,
             enforce_eager=False,
             compilation_config=_cc,
-            hf_overrides=hf_overrides,
+            language_model_only=language_model_only,
             kv_cache_dtype="fp8",
         )
         assert_greedy_runs_agree(tp2, fp8, LOGPROB_TOLERANCE, names=("fp16 cache", "fp8 cache"))

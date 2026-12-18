@@ -100,10 +100,15 @@ def test_platform_defaults_load_format_to_spyre_tp2():
     assert vllm_config.load_config.load_format == "spyre"
 
 
-def test_platform_load_format_stays_auto_multimodal():
+def _accept_multimodal_inputs(monkeypatch, vllm_config):
+    vllm_config.model_config.multimodal_config = object()
+    monkeypatch.setattr(ModelConfig, "supports_multimodal_inputs", property(lambda _: True))
+
+
+def test_platform_load_format_stays_auto_multimodal(monkeypatch):
     """Multimodal models stay on the stock loader: auto does not resolve to spyre."""
     vllm_config = _make_vllm_config()
-    vllm_config.model_config.multimodal_config = object()
+    _accept_multimodal_inputs(monkeypatch, vllm_config)
     vllm_config.load_config.load_format = "auto"
     TorchSpyrePlatform.apply_config_platform_defaults(vllm_config)
     assert vllm_config.load_config.load_format == "auto"
@@ -136,6 +141,7 @@ def _make_ns(
     transformers_backend=False,
     moe=False,
     multimodal=False,
+    language_model_only=False,
 ):
     """Build a minimal SimpleNamespace config for _spyre_loader_supported tests."""
     model_config = SimpleNamespace(
@@ -143,6 +149,7 @@ def _make_ns(
         quantization=quantization,
         hf_text_config=SimpleNamespace(num_experts=8) if moe else SimpleNamespace(),
         multimodal_config=object() if multimodal else None,
+        supports_multimodal_inputs=multimodal and not language_model_only,
     )
     if transformers_backend:
         model_config.using_transformers_backend = lambda: True
@@ -159,6 +166,11 @@ def test_spyre_loader_supported_accepts_valid_config():
 def test_spyre_loader_supported_accepts_tp(tp_size):
     """TP > 1 is supported by the direct-to-device loader."""
     assert _spyre_loader_supported(_make_ns(tp_size=tp_size))
+
+
+def test_spyre_loader_supported_accepts_language_model_only():
+    """With every modality limit at 0 the towers carry no weights."""
+    assert _spyre_loader_supported(_make_ns(multimodal=True, language_model_only=True))
 
 
 @pytest.mark.parametrize(
@@ -273,9 +285,9 @@ def test_explicit_spyre_load_format_rejected_for_padded_config():
         TorchSpyrePlatform.check_and_update_config(vllm_config)
 
 
-def test_explicit_spyre_load_format_rejected_for_multimodal_config():
+def test_explicit_spyre_load_format_rejected_for_multimodal_config(monkeypatch):
     vllm_config = _make_vllm_config()
-    vllm_config.model_config.multimodal_config = object()
+    _accept_multimodal_inputs(monkeypatch, vllm_config)
     vllm_config.load_config.load_format = "spyre"
     with pytest.raises(ValueError, match="--load-format spyre is not supported"):
         TorchSpyrePlatform.check_and_update_config(vllm_config)

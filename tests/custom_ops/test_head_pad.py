@@ -339,7 +339,7 @@ def test_fix_padded_qk_norm_eps_skips_the_vision_tower_on_the_transformers_backe
 
 
 def test_fix_padded_qk_norm_eps_scans_a_text_only_model_under_any_name():
-    """E.g. ``GEMMA4_TEXT_BACKBONE_OVERRIDE``: composite config, text-only tree."""
+    """E.g. ``architectures=["Gemma4ForCausalLM"]``: composite config, text-only tree."""
     model = torch.nn.Module()
     model.model = torch.nn.Module()
     model.model.layers = torch.nn.ModuleList([torch.nn.Module()])

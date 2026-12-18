@@ -68,7 +68,7 @@ CASES = {
             max_num_seqs=1,
             max_num_batched_tokens=64,
             compilation_config={"compile_sizes": [1, 16, 64]},
-            gemma4_text_backbone=True,
+            language_model_only=True,
         ),
         env={"SPYRE_ATTN_QUERY_BUCKETS": "1,16,64"},
         batches={
@@ -85,12 +85,8 @@ CASES = {
 def _engine_outputs(case_name: str, speculative: bool) -> dict:
     from vllm import LLM, SamplingParams
 
-    from spyre_inference.models.gemma4 import GEMMA4_TEXT_BACKBONE_OVERRIDE
-
     case = CASES[case_name]
     engine = dict(case["engine"])
-    if engine.pop("gemma4_text_backbone", False):
-        engine["hf_overrides"] = GEMMA4_TEXT_BACKBONE_OVERRIDE
     spec = dict(
         method="dflash",
         model=case["draft"],

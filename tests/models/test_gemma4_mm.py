@@ -1173,3 +1173,42 @@ def test_layer_zero_reads_the_layout_every_block_returns_on_spyre():
         out = model.vision_call_block(model.vision_blocks()[0], x, block_kwargs)
 
     assert x.device_tensor_layout() == out.device_tensor_layout()
+
+
+def _row_tile_inputs(monkeypatch, tile: int):
+    """The test images padded to one budget, as the graph manager stages them."""
+    from spyre_inference import envs
+    from spyre_inference.multimodal.utils import align_up
+
+    model = _spyre_model(_tower_config())
+    values = model._checked_inputs(_mm_kwargs(_images()))
+    num_patches = next(iter(values.values())).shape[0]
+    inputs = model._vision_empty(align_up(num_patches, model.vision_patch_multiple))
+    padding = model.get_encoder_cudagraph_config().padding_logics
+    for key, src in values.items():
+        padding[key](inputs[key], src)
+    budget = next(iter(inputs.values())).shape[0]
+    monkeypatch.setattr(envs, "SPYRE_VISION_ROW_TILE", tile or budget // 3)
+    return model, inputs, budget
+
+
+def test_row_tiled_encoder_matches_the_block_encoder(monkeypatch):
+    """SPYRE_VISION_ROW_TILE runs the same layers over row tiles, with attention over every
+    patch of the budget, so the output equals the one-block-per-budget encoder's."""
+    model, inputs, budget = _row_tile_inputs(monkeypatch, 0)
+
+    with torch.inference_mode():
+        expected = model.encoder_cudagraph_forward(inputs)
+        tiles = model.vision_upload_tiles(inputs, torch.device("cpu"))
+        actual = model.encoder_cudagraph_forward(tiles)
+
+    assert len(tiles["patches"]) == 3
+    assert actual.shape == expected.shape
+    assert _cosine(actual, expected) > 0.999
+
+
+def test_row_tile_that_does_not_divide_the_budget_is_rejected(monkeypatch):
+    model, inputs, budget = _row_tile_inputs(monkeypatch, 7 * 64)
+    assert budget % (7 * 64)
+    with pytest.raises(ValueError, match="does not divide"):
+        model.vision_upload_tiles(inputs, torch.device("cpu"))

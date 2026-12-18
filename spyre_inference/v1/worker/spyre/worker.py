@@ -24,7 +24,7 @@ from vllm.config import VllmConfig
 from vllm.logger import init_logger
 from vllm.utils.gc_utils import freeze_gc_heap, maybe_attach_gc_debug_callback
 from vllm.utils.math_utils import cdiv
-from vllm.utils.mem_utils import MemorySnapshot
+from vllm.utils.mem_utils import MemorySnapshot, format_gib
 from vllm.utils.torch_utils import set_random_seed
 from vllm.v1.core.kv_cache_config_builder import get_kv_cache_config_builder
 from vllm.v1.core.kv_cache_planning import (
@@ -48,7 +48,7 @@ from spyre_inference.models import register_models
 from spyre_inference.platform import _raise_dynamo_recompile_limits
 from spyre_inference.threading_config import apply_in_process_threading
 from spyre_inference.v1.worker import compile_guard
-from spyre_inference.v1.worker.spyre import device_shims, kernels, triton_gate
+from spyre_inference.v1.worker.spyre import device_shims, kernels, sleep_mode, triton_gate
 from spyre_inference.v1.worker.spyre.model_runner import SpyreModelRunnerV2
 
 logger = init_logger(__name__)
@@ -370,9 +370,27 @@ class SpyreWorkerV2(Worker):
         )
 
     def sleep(self, level: int = 1) -> None:
-        # No sleep mode on Spyre: the GPU worker's CuMemAllocator offload does not apply.
-        pass
+        if not self.model_config.enable_sleep_mode:
+            return
+        if level != 1:
+            raise NotImplementedError(
+                f"Spyre sleep mode supports level 1 only, got level {level}: level 2 "
+                "drops the weights and needs them reloaded."
+            )
+        device = self._spyre_memory_device()
+        free_before = torch.accelerator.get_memory_info(device)[0]
+        self._sleep_mode = sleep_mode.SleepMode(device, self.model_runner.sleep_uploads)
+        kept = self._sleep_mode.sleep(self.model_runner.model, self.model_runner.spyre_kv_caches)
+        free_after, total = torch.accelerator.get_memory_info(device)
+        logger.info(
+            "Sleep mode freed %s GiB, %s GiB still in use (%s GiB not covered by a tensor, "
+            "kept; %s GiB of weights read back to host memory).",
+            format_gib(free_after - free_before),
+            format_gib(total - free_after),
+            format_gib(kept),
+            format_gib(self._sleep_mode.read_back),
+        )
 
     def wake_up(self, tags: list[str] | None = None) -> None:
-        # Nothing to restore, since sleep() keeps everything resident.
-        pass
+        if getattr(self, "_sleep_mode", None) is not None:
+            self._sleep_mode.wake_up(tags)

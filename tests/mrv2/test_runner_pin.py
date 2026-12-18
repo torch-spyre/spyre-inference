@@ -120,8 +120,12 @@ def test_hybrid_kv_cache_manager_setting_survives_config_init(
     ("feature", "configure"),
     [
         pytest.param(
-            "speculative decoding other than DFlash/XPress",
-            lambda c: setattr(c, "speculative_config", SimpleNamespace(method="ngram")),
+            "speculative decoding other than DFlash/XPress and Gemma-4 MTP",
+            lambda c: setattr(
+                c,
+                "speculative_config",
+                SimpleNamespace(method="ngram", use_gemma4_mtp=lambda: False),
+            ),
             id="spec-decode-non-dflash",
         ),
         pytest.param(
@@ -170,6 +174,16 @@ def test_a_plain_v2_config_passes_the_feature_check(
     monkeypatch: pytest.MonkeyPatch, vllm_config: VllmConfig
 ) -> None:
     _set_runner(monkeypatch, "v2")
+    TorchSpyrePlatform._reject_unsupported_v2_features(vllm_config)
+
+
+def test_gemma4_mtp_passes_the_v2_feature_check(
+    monkeypatch: pytest.MonkeyPatch, vllm_config: VllmConfig
+) -> None:
+    _set_runner(monkeypatch, "v2")
+    vllm_config.speculative_config = SimpleNamespace(  # ty: ignore[invalid-assignment]
+        method="mtp", use_gemma4_mtp=lambda: True
+    )
     TorchSpyrePlatform._reject_unsupported_v2_features(vllm_config)
 
 
@@ -291,8 +305,12 @@ def test_every_speculator_the_kernel_sweep_skips_is_refused(
         if module not in kernels._sweep()[0]:
             continue
         skipped.append(method)
-        vllm_config.speculative_config = SimpleNamespace(method=method)  # ty: ignore[invalid-assignment]
-        with pytest.raises(ValueError, match="speculative decoding other than DFlash"):
+        vllm_config.speculative_config = SimpleNamespace(  # ty: ignore[invalid-assignment]
+            method=method, use_gemma4_mtp=lambda: False
+        )
+        with pytest.raises(
+            ValueError, match="speculative decoding other than DFlash/XPress and Gemma-4 MTP"
+        ):
             TorchSpyrePlatform._reject_unsupported_v2_features(vllm_config)
     assert skipped and "dflash" not in skipped
     # Modules DFlash imports from a refused speculator's package are swept.

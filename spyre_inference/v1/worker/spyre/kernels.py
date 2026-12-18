@@ -98,6 +98,16 @@ HOST_KERNELS: dict[str, str] = {
     "gpu.spec_decode.dflash.speculator._prepare_dflash_inputs_kernel": (
         "mrv2_prepare_dflash_inputs"
     ),
+    # Gemma-4 MTP's draft steps.
+    "gpu.spec_decode.target_dependent_ar.speculator._prepare_prefill_inputs_kernel": (
+        "mrv2_draft_prepare_prefill_inputs"
+    ),
+    "gpu.spec_decode.target_dependent_ar.speculator._prepare_decode_inputs_kernel": (
+        "mrv2_draft_prepare_decode_inputs"
+    ),
+    "gpu.spec_decode.target_dependent_ar.speculator._update_draft_inputs_kernel": (
+        "mrv2_update_draft_inputs"
+    ),
 }
 
 # Launch sites behind a feature the platform rejects -> that feature.
@@ -398,7 +408,8 @@ def use_triton() -> bool:
 
 
 # Packages of the speculators the platform refuses: the sweep skips their modules, except
-# those swept code imports (DFlash uses eagle.eagle3_utils).
+# those swept code imports (DFlash uses eagle.eagle3_utils). target_dependent_ar is not
+# listed: Gemma-4 MTP runs its speculator and binds its kernels.
 _REFUSED_SPECULATORS = frozenset(
     {
         "autoregressive",
@@ -413,7 +424,6 @@ _REFUSED_SPECULATORS = frozenset(
         "ngram",
         "standalone_ar",
         "suffix",
-        "target_dependent_ar",
     }
 )
 

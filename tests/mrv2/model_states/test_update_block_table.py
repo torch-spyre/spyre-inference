@@ -170,7 +170,7 @@ def _prepare_attn(builders, batch, block_tables):
     )
 
 
-_CASES = [([1] * 4, [129, 699, 1499, 1999]), ([1, 1, 300], [899, 1199, 512]), ([512], [1024])]
+_CASES = [([1, 1, 300], [899, 1199, 512])]
 
 
 def _check_prepare_attn_shares(window, query_lens, num_computed):

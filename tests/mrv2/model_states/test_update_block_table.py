@@ -32,9 +32,11 @@ from vllm.v1.worker.gpu import attn_utils
 from vllm.v1.worker.utils import AttentionGroup
 
 from spyre_inference.v1.attention.backends.spyre_attn import (
+    SpyreAttentionBackend,
     SpyreAttentionMetadataBuilder,
     reuse_metadata_across_groups,
 )
+from spyre_inference.v1.worker.spyre import attn_groups
 from spyre_inference.v1.worker.spyre.model_states.default import SpyreDefaultModelState
 
 from .state_fakes import make_config, make_input_batch
@@ -42,12 +44,17 @@ from .state_fakes import make_config, make_input_batch
 BS = 128
 
 
-def _builder(window, max_model_len=2048):
+def _config(max_model_len=2048):
     cfg = get_current_vllm_config()
     cfg.model_config.get_num_attention_heads = Mock(return_value=4)  # ty: ignore[invalid-assignment]
     cfg.model_config.get_num_kv_heads = Mock(return_value=1)  # ty: ignore[invalid-assignment]
     cfg.cache_config.block_size = BS
     cfg.model_config.max_model_len = max_model_len
+    return cfg
+
+
+def _builder(window, max_model_len=2048):
+    cfg = _config(max_model_len)
     if window is None:
         spec = FullAttentionSpec(block_size=BS, num_kv_heads=1, head_size=256, dtype=torch.float16)
     else:
@@ -140,6 +147,30 @@ def test_shared_build_needs_scope_and_spec(default_vllm_config):
         # A draft's builder opts out.
         assert draft.build(0, c).attention_mask_stacks is not md.attention_mask_stacks
     assert full2.build(0, c).attention_mask_stacks is not md.attention_mask_stacks
+
+
+def test_window_split_groups_share_no_metadata(default_vllm_config, monkeypatch):
+    # With the hybrid manager off, gemma-3's layers reach the split as one group and its
+    # window groups keep the merged spec.
+    cfg = _config()
+    windows = {"layers.0.self_attn": 512, "layers.1.self_attn": None}
+    for name, window in windows.items():
+        register_attn_layer(cfg, name, sliding_window=window)
+    layers = {name: cfg.compilation_config.static_forward_context[name] for name in windows}
+    monkeypatch.setattr(attn_groups, "get_layers_from_vllm_config", lambda *a: layers)
+    spec = FullAttentionSpec(
+        block_size=BS, num_kv_heads=1, head_size=256, dtype=torch.float16, sliding_window=512
+    )
+    groups = [[AttentionGroup(SpyreAttentionBackend, list(windows), spec, 0)]]
+    assert attn_groups.split_by_window(groups, cfg, torch.device("cpu"), [None])
+    builders = [group.metadata_builders[0] for group in groups[0]]
+    c = _common([1, 1], [1100, 1300], torch.randint(1, 5000, (2, 16), dtype=torch.int32))
+    with reuse_metadata_across_groups():
+        mds = [b.build(0, c) for b in builders]
+    for b, md in zip(builders, mds):
+        ref = b.build(0, c)
+        for f in dataclasses.fields(ref):
+            _eq(getattr(md, f.name), getattr(ref, f.name), f.name)
 
 
 def _prepare_attn(builders, batch, block_tables):

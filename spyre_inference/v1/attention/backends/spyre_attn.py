@@ -749,6 +749,8 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
         # Set for a draft's groups: one KV group can hold both causal and non-causal
         # draft layers, so upstream's per-KV-group causality can't reach them.
         self.causal_override: bool | None = None
+        # Set for the groups split_by_window makes, which share one spec across windows.
+        self.window_split = False
         if self.sliding_window is not None and self.sliding_window <= 0:
             raise ValueError(f"sliding_window must be positive, got {self.sliding_window}")
 
@@ -1672,8 +1674,8 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
     @property
     def supports_update_block_table(self) -> bool:
         # vLLM reuses metadata across groups keyed on spec and builder type, which
-        # leaves out a draft's causal_override.
-        return self.causal_override is None
+        # leaves out a draft's causal_override and a window-split group's window.
+        return self.causal_override is None and not self.window_split
 
     def update_block_table(
         self,

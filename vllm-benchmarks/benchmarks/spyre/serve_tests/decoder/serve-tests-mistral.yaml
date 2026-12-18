@@ -29,6 +29,7 @@ tests:
   # Ministral 3 14B Instruct — text
   # ---------------------------------------------------------------------------
   - test_name: serve_ministral3-14b_tp4_aiops
+    tier: ondemand
     server_parameters:
       model: mistralai/Ministral-3-14B-Instruct-2512-BF16
       tensor-parallel-size: 4
@@ -40,10 +41,12 @@ tests:
   # Ministral 3 14B Instruct — vision
   # ---------------------------------------------------------------------------
   - test_name: serve_ministral3-14b_tp4_vision
+    tier: ondemand
     server_parameters:
       model: mistralai/Ministral-3-14B-Instruct-2512-BF16
       tensor-parallel-size: 4
       max-model-len: 32768
+      allowed-local-media-path: ${SPYRE_VISION_IMAGES_DATASET}
     parameters:
       dataset-path: ${SPYRE_VISION_DATASET}
       dataset-name: custom_image
@@ -57,6 +60,7 @@ tests:
   # Mistral Small 3.2 24B Instruct — text
   # ---------------------------------------------------------------------------
   - test_name: serve_mistral-small32-24b_tp4_aiops
+    tier: ondemand
     server_parameters:
       model: mistralai/Mistral-Small-3.2-24B-Instruct-2506
       tensor-parallel-size: 4
@@ -68,13 +72,16 @@ tests:
   # Mistral Small 3.2 24B Instruct — vision
   # ---------------------------------------------------------------------------
   - test_name: serve_mistral-small32-24b_tp4_vision
+    tier: ondemand
     server_parameters:
       model: mistralai/Mistral-Small-3.2-24B-Instruct-2506
       tensor-parallel-size: 4
       max-model-len: 32768
+      allowed-local-media-path: ${SPYRE_VISION_IMAGES_DATASET}
     parameters:
       dataset-path: ${SPYRE_VISION_DATASET}
       dataset-name: custom_image
+      tokenizer-mode: mistral
       backend: openai-chat
       endpoint: /v1/chat/completions
       num-prompts: 166

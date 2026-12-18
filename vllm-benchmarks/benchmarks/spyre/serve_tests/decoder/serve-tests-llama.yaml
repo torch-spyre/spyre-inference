@@ -28,9 +28,58 @@ tests:
   # Llama 3.1 8B Instruct — text
   # ---------------------------------------------------------------------------
   - test_name: serve_llama31-8b_tp4_aiops
+    tier: ondemand
     server_parameters:
       model: meta-llama/Llama-3.1-8B-Instruct
       tensor-parallel-size: 4
       max-model-len: 32768
     parameters:
       dataset-path: ${SPYRE_AIOPS_DATASET}
+
+  # ---------------------------------------------------------------------------
+  # Llama 3.1 8B Instruct - trace replays
+  # ---------------------------------------------------------------------------
+  - test_name: serve_llama31-8b_tp4_db2
+    tier: ondemand
+    server_parameters:
+      model: meta-llama/Llama-3.1-8B-Instruct
+      tensor-parallel-size: 4
+      max-model-len: 32768
+    parameters:
+      dataset-path: ${SPYRE_DB2_DATASET}
+
+  - test_name: serve_llama31-8b_tp4_tls
+    tier: ondemand
+    server_parameters:
+      model: meta-llama/Llama-3.1-8B-Instruct
+      tensor-parallel-size: 4
+      max-model-len: 32768
+    parameters:
+      dataset-path: ${SPYRE_TLS_DATASET}
+
+  - test_name: serve_llama31-8b_tp4_cics
+    tier: ondemand
+    server_parameters:
+      model: meta-llama/Llama-3.1-8B-Instruct
+      tensor-parallel-size: 4
+      max-model-len: 32768
+    parameters:
+      dataset-path: ${SPYRE_CICS_DATASET}
+
+  - test_name: serve_llama31-8b_tp4_ims
+    tier: ondemand
+    server_parameters:
+      model: meta-llama/Llama-3.1-8B-Instruct
+      tensor-parallel-size: 4
+      max-model-len: 32768
+    parameters:
+      dataset-path: ${SPYRE_IMS_DATASET}
+
+  - test_name: serve_llama31-8b_tp4_all
+    tier: ondemand
+    server_parameters:
+      model: meta-llama/Llama-3.1-8B-Instruct
+      tensor-parallel-size: 4
+      max-model-len: 32768
+    parameters:
+      dataset-path: ${SPYRE_ALL_SEQUENCES_DATASET}

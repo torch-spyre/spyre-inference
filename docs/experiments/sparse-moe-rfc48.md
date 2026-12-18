@@ -287,6 +287,6 @@ on, ms (sparse at that tile):
 
 - **Routing ties.** At 512, 3072 and 4096 tokens both paths fail the element-wise gate on the same rows, a shared routing-tie effect.
 - **Decode.**
-  - Since torch-spyre#7172, `non_zero_pos_to_idx` with an integral `padval` returns an index that cannot be converted to int64, so decode packs its routes with `index_put`.
-  - Sparse decode runs 9.2 ms at batch 8 and 1.8 ms at batch 1, against 6.7 and 1.0 ms on the current path, so `sparse_prefill` keeps the current decode.
+    - Since torch-spyre#7172, `non_zero_pos_to_idx` with an integral `padval` returns an index that cannot be converted to int64, so decode packs its routes with `index_put`.
+    - Sparse decode runs 9.2 ms at batch 8 and 1.8 ms at batch 1, against 6.7 and 1.0 ms on the current path, so `sparse_prefill` keeps the current decode.
 - **Gate and up.** The gate|up concat of December 17 failed the FP32 reference at 8192 tokens and is reverted; the separate matmuls pass.

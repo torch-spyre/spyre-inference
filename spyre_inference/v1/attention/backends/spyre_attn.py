@@ -528,10 +528,13 @@ def _reuses_metadata_across_groups(build: _F) -> _F:
         common_attn_metadata: CommonAttentionMetadata,
         fast_build: bool = False,
         per_seq_only: bool = False,
+        **kwargs: Any,
     ) -> "SpyreAttentionMetadata":
         reused = _reused_metadata.get()
         if reused is None or per_seq_only or not self.supports_update_block_table:
-            return build(self, common_prefix_len, common_attn_metadata, fast_build, per_seq_only)
+            return build(
+                self, common_prefix_len, common_attn_metadata, fast_build, per_seq_only, **kwargs
+            )
         key = (self.kv_cache_spec, type(self))
         if key in reused:
             return self.update_block_table(
@@ -539,7 +542,7 @@ def _reuses_metadata_across_groups(build: _F) -> _F:
                 common_attn_metadata.block_table_tensor,
                 common_attn_metadata.slot_mapping,
             )
-        reused[key] = build(self, common_prefix_len, common_attn_metadata, fast_build)
+        reused[key] = build(self, common_prefix_len, common_attn_metadata, fast_build, **kwargs)
         return reused[key]
 
     return cast(_F, wrapper)

@@ -28,7 +28,7 @@ import tempfile
 import time
 from pathlib import Path
 
-KEEP = 20
+KEEP = 40
 STAGING_TTL_S = 6 * 3600
 
 

@@ -557,7 +557,13 @@ def test_sparse_moe_dispatch(monkeypatch, mode, tokens, region):
     layer = _dispatch_layer("full_softmax")
     layer.spyre_moe_impl = mode
     _apply(layer, tokens)
-    assert calls == [(region, "_gathered" if region == "gathered" else "_sparse")]
+    if region == "gathered":
+        expected = [(region, "_gathered")]
+    else:
+        # full_softmax routing reduces in its own region before the sparse one, as
+        # on the current path.
+        expected = [("probs", "_probs"), (region, "_sparse")]
+    assert calls == expected
     assert resets == []
 
 

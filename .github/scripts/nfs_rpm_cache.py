@@ -25,9 +25,11 @@ import os
 import shutil
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 KEEP = 20
+STAGING_TTL_S = 6 * 3600
 
 
 def lookup(root, key):
@@ -36,7 +38,15 @@ def lookup(root, key):
 
 
 def _gc(root, keep, protect):
-    dirs = [d for d in root.iterdir() if d.is_dir() and not d.name.startswith(".")]
+    dirs = []
+    for d in root.iterdir():
+        if not d.is_dir():
+            continue
+        if not d.name.startswith("."):
+            dirs.append(d)
+        # A staging dir left by a killed publisher; a live one is minutes old.
+        elif time.time() - d.stat().st_mtime > STAGING_TTL_S:
+            shutil.rmtree(d, ignore_errors=True)
     dirs.sort(key=lambda d: d.stat().st_mtime, reverse=True)
     for d in dirs[keep:]:
         if d.name != protect:

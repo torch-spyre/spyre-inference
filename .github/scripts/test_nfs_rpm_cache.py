@@ -84,6 +84,16 @@ def test_empty_source_is_refused(tmp_path):
     assert nrc.lookup(tmp_path / "nfs", "k1") is None
 
 
+def test_gc_sweeps_stale_staging_dirs(tmp_path):
+    root = tmp_path / "nfs"
+    stale = _rpms(root / ".k0.old", "pkg")
+    live = _rpms(root / ".k1.new", "pkg")
+    os.utime(stale, (1, 1))
+    nrc._gc(root, keep=20, protect="k2")
+    assert not stale.exists()
+    assert live.exists()
+
+
 def test_gc_keeps_newest_and_current(tmp_path):
     root = tmp_path / "nfs"
     src = _rpms(tmp_path / "src", "pkg")

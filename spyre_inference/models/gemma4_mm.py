@@ -410,7 +410,10 @@ def gemma4_rope_tables(
 class _TilePre(nn.Module):
     """input_layernorm, q/k/v projections, q/k/v norms and RoPE over one row tile."""
 
-    def __init__(self, layer: nn.Module) -> None:
+    input_layernorm: nn.Module
+    self_attn: Any
+
+    def __init__(self, layer: Any) -> None:
         super().__init__()
         self.input_layernorm = layer.input_layernorm
         self.self_attn = layer.self_attn
@@ -435,7 +438,13 @@ class _TilePre(nn.Module):
 class _TilePost(nn.Module):
     """o_proj, post-attention norm + residual, MLP with its norms + residual, one row tile."""
 
-    def __init__(self, layer: nn.Module) -> None:
+    o_proj: nn.Module
+    post_attention_layernorm: nn.Module
+    pre_feedforward_layernorm: nn.Module
+    mlp: nn.Module
+    post_feedforward_layernorm: nn.Module
+
+    def __init__(self, layer: Any) -> None:
         super().__init__()
         self.o_proj = layer.self_attn.o_proj
         self.post_attention_layernorm = layer.post_attention_layernorm
@@ -734,7 +743,7 @@ class SpyreGemma4ForConditionalGeneration(SpyreVisionEncoderMixin, Gemma4ForCond
         pre = [_TilePre(layer) for layer in layers]
         post = [_TilePost(layer) for layer in layers]
         embed, kv = self._vision_embed_tile, _tile_kv
-        attn = _TileAttention(float(layers[0].self_attn.scaling))
+        attn = _TileAttention(float(cast(Any, layers[0]).self_attn.scaling))
         if hasattr(self, "_spyre_vision_embed"):  # compile_vision_graphs ran: compile these too
             kw: dict[str, Any] = dict(backend="inductor", fullgraph=True, dynamic=False)
             for m in (*pre, *post):
@@ -782,7 +791,7 @@ class SpyreGemma4ForConditionalGeneration(SpyreVisionEncoderMixin, Gemma4ForCond
         for i in range(state.done, stop):
             qkv = [pre[i](x, c, s) for x, c, s in zip(state.x, kw["cos"], kw["sin"])]
             keys, values = kv([t[1] for t in qkv], [t[2] for t in qkv])
-            state.x = [
+            state.x = [  # ty: ignore[invalid-assignment]  # a list of row tiles here
                 post[i](x, attn(q, keys, values, sq, kw["seg_all"]))
                 for x, (q, _, _), sq in zip(state.x, qkv, kw["seg"])
             ]

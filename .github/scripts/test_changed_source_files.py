@@ -44,9 +44,13 @@ def test_workflow_runs_the_script_with_pr_and_merge_queue_bases():
     assert "merge_group.base_sha" in step["env"]["BASE_SHA"]
 
 
+def _patterns() -> list[str]:
+    return _step()["env"]["FILES"].split()
+
+
 @pytest.mark.parametrize("base", ["", "0" * 40])
 def test_fails_open_without_a_base(base):
-    assert csf.source_changed(base, "HEAD") is True
+    assert csf.source_changed(base, "HEAD", _patterns()) is True
 
 
 def _git(repo, *args):
@@ -97,4 +101,4 @@ def _commit_change(origin, clone, edit):
 def test_detects_source_changes(repo, edit, expected):
     origin, clone = repo
     base, head = _commit_change(origin, clone, edit)
-    assert csf.source_changed(base, head) is expected
+    assert csf.source_changed(base, head, _patterns()) is expected

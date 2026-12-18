@@ -20,34 +20,15 @@ timeout on fork PRs. Writes `src_changed=true|false` to $GITHUB_OUTPUT and
 fails open: any uncertainty (no base, unreachable base, git error) reports
 `true`, since a spurious run is recoverable and a skipped matrix is not.
 
-BASE_SHA names the base commit to fetch at depth 1; HEAD is the checkout's own
-HEAD, so only the base is fetched.
+FILES holds the patterns, one per line, as tj-actions' `files:` input did; each
+is a git glob pathspec ('**' crosses directories). BASE_SHA names the base
+commit to fetch at depth 1; HEAD is the checkout's own HEAD, so only the base
+is fetched.
 """
 
 import os
 import subprocess
 import sys
-
-# ':(glob)' pathspecs are fnmatch-style globs ('**' crosses directories).
-PATTERNS = [
-    ".github/workflows/test_each_commit.yaml",
-    ".github/workflows/_test_matrix.yaml",
-    ".github/actions/override-spyre-rpms/action.yml",
-    ".github/actions/run-matrix-config/action.yml",
-    ".github/actions/spyre-rpm-install/action.yml",
-    "pyproject.toml",
-    "uv.lock",
-    "spyre-rpms.lock",
-    ":(glob)tests/**/*.py",
-    ":(glob)tests/**/*.yaml",
-    ":(glob)tests/data/**",
-    ":(glob)spyre_inference/**/*.py",
-    ":(glob)spyre_inference/**/*.yaml",
-    ":(glob)csrc/**",
-    ":(glob)cmake/**",
-    "CMakeLists.txt",
-    "setup.py",
-]
 
 
 def _git(*args: str) -> str:
@@ -64,12 +45,13 @@ def _is_zero(sha: str) -> bool:
     return set(sha) == {"0"}
 
 
-def source_changed(base: str, head: str) -> bool:
+def source_changed(base: str, head: str, patterns: list[str]) -> bool:
     if not base or not head or _is_zero(base) or _is_zero(head):
         print(f"no comparable base (base={base or '<empty>'}); treating as changed")
         return True
     _git("fetch", "--no-tags", "--depth=1", "origin", base)
-    out = _git("diff", "--name-only", base, head, "--", *PATTERNS)
+    pathspecs = [f":(glob){p}" for p in patterns]
+    out = _git("diff", "--name-only", base, head, "--", *pathspecs)
     changed = [line for line in out.splitlines() if line.strip()]
     for name in changed:
         print(f"changed: {name}")
@@ -80,9 +62,10 @@ def source_changed(base: str, head: str) -> bool:
 
 def main() -> int:
     base = os.environ.get("BASE_SHA", "").strip()
+    patterns = [p.strip() for p in os.environ.get("FILES", "").splitlines() if p.strip()]
     try:
         head = os.environ.get("HEAD_SHA", "").strip() or _git("rev-parse", "HEAD").strip()
-        changed = source_changed(base, head)
+        changed = source_changed(base, head, patterns)
     except Exception as err:
         detail = getattr(err, "stderr", None) or err
         print(f"::warning::source-change detection failed ({detail!r}); treating as changed")

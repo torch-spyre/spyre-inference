@@ -348,6 +348,24 @@ jobs:
         env:
           SKIP: ${{ inputs.skip_if_no_changes }}
           BASE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before || '' }}
+          FILES: |
+            .github/workflows/test_each_commit.yaml
+            .github/workflows/_test_matrix.yaml
+            .github/actions/override-spyre-rpms/action.yml
+            .github/actions/run-matrix-config/action.yml
+            .github/actions/spyre-rpm-install/action.yml
+            pyproject.toml
+            uv.lock
+            spyre-rpms.lock
+            tests/**/*.py
+            tests/**/*.yaml
+            tests/data/**
+            spyre_inference/**/*.py
+            spyre_inference/**/*.yaml
+            csrc/**
+            cmake/**
+            CMakeLists.txt
+            setup.py
         run: |
           if [[ "${SKIP}" == "false" ]]; then
             # Nothing downstream gates on the output; avoid the fetch entirely.

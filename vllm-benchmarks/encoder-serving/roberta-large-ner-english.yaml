@@ -1,0 +1,53 @@
+defaults:
+  server_health_timeout: 1800
+  server_parameters:
+    enable-prefix-caching: false
+    load-format: auto
+    max-model-len: 512
+    max-num-seqs: 4
+    model: Jean-Baptiste/roberta-large-ner-english
+    runner: pooling
+    tensor-parallel-size: 1
+  parameters:
+    backend: vllm-pooling
+    dataset-name: random
+    endpoint: /pooling
+    extra-body: '{"task":"token_classify"}'
+    metric-percentiles: 99,100
+    model: Jean-Baptiste/roberta-large-ner-english
+    num-prompts: 10000
+    num-warmups: 100
+    percentile-metrics: e2el
+    random-input-len: 384
+    random-range-ratio: 0.3
+    request-rate: inf
+  container_parameters:
+    container_cpu: 12
+    container_memory: 16g
+    container_shm_size: 1G
+
+tests:
+  - test_name: serve_roberta-large-ner-english_mc4
+    labels: [reference]
+    parameters:
+      max-concurrency: 4
+
+  - test_name: serve_roberta-large-ner-english_mc8
+    labels: [reference]
+    parameters:
+      max-concurrency: 8
+
+  - test_name: serve_roberta-large-ner-english_mc16
+    labels: [reference]
+    parameters:
+      max-concurrency: 16
+
+  - test_name: serve_roberta-large-ner-english_mc32
+    labels: [base]
+    parameters:
+      max-concurrency: 32
+
+  - test_name: serve_roberta-large-ner-english_mc64
+    labels: [reference]
+    parameters:
+      max-concurrency: 64

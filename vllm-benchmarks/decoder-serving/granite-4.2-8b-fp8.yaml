@@ -1,0 +1,101 @@
+defaults:
+  server_health_timeout: 3600
+  environment_variables:
+    DTLOG_LEVEL: error
+  server_parameters:
+    enable-chunked-prefill: true
+    enable-prefix-caching: true
+    kv-cache-dtype: fp8
+    load-format: auto
+    max-model-len: 32768
+    model: ibm-granite/granite-4.2-8b-fp8
+  parameters:
+    backend: vllm
+    custom-output-len: -1
+    dataset-name: custom
+    disable-shuffle: true
+    endpoint: /v1/completions
+    ignore-eos: true
+    max-concurrency: 5
+    metric-percentiles: 99,100
+    num-prompts: 200
+    num-warmups: 0
+    percentile-metrics: ttft,tpot,itl,e2el
+    skip-chat-template: true
+  container_parameters:
+    container_cpu: 24
+    container_memory: 64G
+    container_shm_size: 4G
+
+tests:
+  - test_name: serve_granite42-8b-fp8_tp1_greedy_aiops
+    labels: [reference]
+    server_parameters:
+      max-num-seqs: 8
+      tensor-parallel-size: 1
+    parameters:
+      dataset-path: ${SPYRE_AIOPS_DATASET}
+      temperature: 0
+
+  - test_name: serve_granite42-8b-fp8_tp1_sampling_aiops
+    labels: [base]
+    server_parameters:
+      max-num-seqs: 8
+      tensor-parallel-size: 1
+    parameters:
+      dataset-path: ${SPYRE_AIOPS_DATASET}
+      temperature: 0.1
+
+  - test_name: serve_granite42-8b-fp8_tp4_greedy_aiops
+    labels: [base]
+    server_parameters:
+      max-num-seqs: 32
+      tensor-parallel-size: 4
+    parameters:
+      dataset-path: ${SPYRE_AIOPS_DATASET}
+      temperature: 0
+
+  - test_name: serve_granite42-8b-fp8_tp4_sampling_aiops
+    labels: [base]
+    server_parameters:
+      max-num-seqs: 32
+      tensor-parallel-size: 4
+    parameters:
+      dataset-path: ${SPYRE_AIOPS_DATASET}
+      temperature: 0.1
+
+  - test_name: serve_granite42-8b-fp8_tp4_sampling_cics
+    labels: [reference]
+    server_parameters:
+      max-num-seqs: 32
+      tensor-parallel-size: 4
+    parameters:
+      dataset-path: ${SPYRE_CICS_DATASET}
+      temperature: 0.1
+
+  - test_name: serve_granite42-8b-fp8_tp4_sampling_db2
+    labels: [reference]
+    server_parameters:
+      max-num-seqs: 32
+      tensor-parallel-size: 4
+    parameters:
+      dataset-path: ${SPYRE_DB2_DATASET}
+      temperature: 0.1
+
+  - test_name: serve_granite42-8b-fp8_tp4_sampling_ims
+    labels: [reference]
+    server_parameters:
+      max-num-seqs: 32
+      tensor-parallel-size: 4
+    parameters:
+      dataset-path: ${SPYRE_IMS_DATASET}
+      temperature: 0.1
+
+  - test_name: serve_granite42-8b-fp8_tp4_sampling_tls
+    labels: [reference]
+    server_parameters:
+      max-num-seqs: 32
+      tensor-parallel-size: 4
+    parameters:
+      dataset-path: ${SPYRE_TLS_DATASET}
+      temperature: 0.1

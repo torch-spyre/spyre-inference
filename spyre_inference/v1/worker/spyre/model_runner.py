@@ -34,6 +34,7 @@ from spyre_inference.v1.attention.backends.spyre_attn import (
     SpyrePagedKVCache,
     allocate_staging_buffers,
 )
+from spyre_inference.v1.sample import device_random
 from spyre_inference.v1.spec_decode.config import validate_dflash_config
 from spyre_inference.v1.worker.model_load import rewarm_after_reload
 from spyre_inference.v1.worker.spyre import bucketing, kv_cache, load, warmup
@@ -56,6 +57,8 @@ class SpyreModelRunnerV2(GPUModelRunner):
         self.spyre_kv_caches: dict[str, SpyrePagedKVCache] = {}
         # Set by load_model.
         self.pooling_on_spyre = False
+        # Set by warmup, once the device draw has compiled at every row width.
+        self.device_random_ready = False
 
     def load_model(self, *args: Any, **kwargs: Any) -> None:
         load.load_and_wrap(self, *args, **kwargs)
@@ -104,6 +107,11 @@ class SpyreModelRunnerV2(GPUModelRunner):
                 "V2 runner (#1240)."
             )
         super().update_requests(scheduler_output)
+
+    def sample(self, hidden_states: torch.Tensor, input_batch: Any, grammar_output: Any):
+        if device_random.eligible(self, input_batch, grammar_output):
+            return device_random.sample_batch(self, hidden_states, input_batch)
+        return super().sample(hidden_states, input_batch, grammar_output)
 
     def pool(self) -> ModelRunnerOutput | None:
         return pool_output.pool_sync(self)

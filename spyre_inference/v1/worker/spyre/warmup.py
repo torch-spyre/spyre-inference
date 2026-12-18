@@ -48,6 +48,7 @@ from spyre_inference.v1.attention.warmup import record_attention_graphs
 from spyre_inference.v1.core.vision_slices import SpyreVisionSliceConnector
 from spyre_inference.v1.pool import select_rows
 from spyre_inference.v1.pool.warmup import warm_pooler_row_widths
+from spyre_inference.v1.sample import device_random
 from spyre_inference.v1.worker.compile_granularity import compile_granularity
 from spyre_inference.v1.worker.parallel_precompile import precompile_in_workers
 from spyre_inference.v1.worker.spyre.model_wrapper import (
@@ -255,17 +256,26 @@ def _record_attention(runner: "SpyreModelRunnerV2") -> None:
     )
 
 
-def _warm_logits_widths(runner: "SpyreModelRunnerV2", widest: torch.Tensor) -> None:
+def _warm_logits_widths(
+    runner: "SpyreModelRunnerV2", widest: torch.Tensor, device_random_check: bool = False
+) -> bool:
     """The wrapper pads compute_logits onto these widths, so the lm_head and the sampler
-    compile one graph per width here instead of on first use."""
+    compile one graph per width here instead of on first use.
+
+    With ``device_random_check``, also compiles the device random draw per width; returns
+    whether every width passed. Only the main process passes it: the forked workers of the
+    precompile pass only compile graphs."""
     wrapper = cast(_SpyreModelWrapper, runner.model)
     for rows in sorted(wrapper._logits_row_buckets, reverse=True):
         if rows <= widest.shape[0]:
             runner._dummy_sampler_run(widest[:rows])
+            if device_random_check:
+                device_random_check = device_random.warm(runner, widest[:rows])
         else:
             # Wider than any sampled batch: the prompt-logprobs chunk, which only goes
             # through compute_logits, never the sampler.
             wrapper.compute_logits(widest.new_zeros(rows, widest.shape[1]))
+    return device_random_check
 
 
 def _precompile_in_workers(runner: "SpyreModelRunnerV2", calls: list[DummyCall], row_widths):
@@ -339,6 +349,7 @@ def run(runner: "SpyreModelRunnerV2") -> None:
         )
     )
     check = None
+    random_ok = envs.SPYRE_DEVICE_RANDOM and runner.pooling_runner is None
     with _set_spyre_compilation_settings(runner.vllm_config), torch.inference_mode():
         if (
             envs.SPYRE_PARALLEL_WARMUP_PRECOMPILE > 0
@@ -366,7 +377,9 @@ def run(runner: "SpyreModelRunnerV2") -> None:
             # them.
             check.finish()
         if widest is not None:
-            _warm_logits_widths(runner, widest)
+            # Only the main process checks the device draw: the pool pass above compiles
+            # the graphs in forked workers that do not run it.
+            random_ok = _warm_logits_widths(runner, widest, random_ok)
         if isinstance(runner.speculator, SpyreDFlashSpeculator):
             runner.speculator.warm_draft_batches()
         if runner.pooling_runner is not None and not runner.model_config.enforce_eager:
@@ -380,4 +393,5 @@ def run(runner: "SpyreModelRunnerV2") -> None:
             _record_attention(runner)
         if not runner.model_config.enforce_eager:
             _record_vision_graphs(runner, [c.num_tokens for c in calls])
+    runner.device_random_ready = random_ok and widest is not None
     logger.info("MRV2 warmup done in %.3fs.", time.time() - t0)

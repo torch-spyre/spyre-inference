@@ -84,12 +84,12 @@ def shared_prefix() -> str:
     return prefix
 
 
-def _make_llm(*, enable_prefix_caching: bool, enforce_eager: bool) -> LLM:
+def _make_llm(*, enable_prefix_caching: bool, enforce_eager: bool, max_model_len: int = 512) -> LLM:
     return LLM(
         model=_MODEL,
         enforce_eager=enforce_eager,
         dtype="float16",
-        max_model_len=512,
+        max_model_len=max_model_len,
         max_num_seqs=4,
         enable_prefix_caching=enable_prefix_caching,
         attention_config=AttentionConfig(backend=AttentionBackendEnum["CUSTOM"]),
@@ -145,3 +145,32 @@ def test_prefix_caching(enforce_eager: bool, shared_prefix: str) -> None:
         assert_greedy_runs_agree(
             plain, logprob_trace(outputs), _LOGPROB_TOLERANCE, names=("plain", name)
         )
+
+
+@pytest.mark.uses_subprocess
+def test_cascade_decode_agrees_with_the_default_path(monkeypatch, shared_prefix: str) -> None:
+    """``SPYRE_ATTN_CASCADE=1`` must not change what a shared-prefix batch generates.
+
+    Several greedy requests share a long system prompt, so prefix caching gives their
+    decode steps a shared physical KV prefix, which is what cascade decode detects. The
+    cascade run is compared against the default path by logprob, as the APC test above
+    compares cached against recomputed attention: cascade merges the prefix and suffix
+    softmax states separately, so fp16 rounds differently.
+    """
+    prompts = [shared_prefix + q for q in _QUESTIONS]
+    sp = SamplingParams(temperature=0.0, max_tokens=16, logprobs=_NUM_LOGPROBS)
+
+    # A context long enough for the gate to prefer reading the prefix once.
+    monkeypatch.delenv("SPYRE_ATTN_CASCADE", raising=False)
+    llm = _make_llm(enable_prefix_caching=True, enforce_eager=False, max_model_len=4096)
+    llm.generate(prompts, sp, use_tqdm=False)
+    baseline = logprob_trace(llm.generate(prompts, sp, use_tqdm=False))
+    del llm
+
+    monkeypatch.setenv("SPYRE_ATTN_CASCADE", "1")
+    llm = _make_llm(enable_prefix_caching=True, enforce_eager=False, max_model_len=4096)
+    llm.generate(prompts, sp, use_tqdm=False)
+    cascade = logprob_trace(llm.generate(prompts, sp, use_tqdm=False))
+    del llm
+
+    assert_greedy_runs_agree(baseline, cascade, _LOGPROB_TOLERANCE, names=("default", "cascade"))

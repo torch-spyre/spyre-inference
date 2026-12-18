@@ -30,13 +30,16 @@ from vllm.model_executor.models.gemma4_mm import Gemma4ForConditionalGeneration
 from vllm.model_executor.models.utils import scatter_output_slices
 from vllm.v1.worker.encoder_cudagraph_defs import ENCODER_CUDAGRAPH_AXIS_KEYS_KWARG
 
+from spyre_inference import envs
 from spyre_inference.custom_ops.head_pad import pad_input_end, pad_output_end
 from spyre_inference.custom_ops.utils import convert
 from spyre_inference.models._vision_encoder import (
+    MASK_MIN,
     SEGMENT_ITEMS,
     GatherTable,
     SpyreVisionEncoderMixin,
     VisionBuffer,
+    VisionEncodeState,
     offset_major,
     one_hot_segments,
     segment_buffer,
@@ -51,6 +54,7 @@ from spyre_inference.multimodal.utils import (
     rope_perm_matrix,
     rope_rotate_matmul,
 )
+from spyre_inference.v1.worker import compile_guard
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -396,6 +400,84 @@ def gemma4_rope_tables(
     return cos, sin
 
 
+# --- Row-tiled encoder (SPYRE_VISION_ROW_TILE) ---
+# Every op of an encoder layer but attention's softmax(q k^T) v acts on each patch row alone,
+# so those parts compile once at a fixed row tile and serve every budget; only the attention
+# core (global over the budget's patches) compiles per budget. Activations stay as a list of
+# separate [1, T, H] tiles, never device views at an offset.
+
+
+class _TilePre(nn.Module):
+    """input_layernorm, q/k/v projections, q/k/v norms and RoPE over one row tile."""
+
+    input_layernorm: nn.Module
+    self_attn: Any
+
+    def __init__(self, layer: Any) -> None:
+        super().__init__()
+        self.input_layernorm = layer.input_layernorm
+        self.self_attn = layer.self_attn
+
+    def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor):
+        attn = self.self_attn
+        num_heads = attn.config.num_attention_heads
+        orig, padded = attn.head_dim, _padded_head_dim(attn.head_dim)
+        b, t, _ = x.shape
+        h = self.input_layernorm(x)
+        q = attn.q_proj(h).view(b, t, num_heads, padded)
+        q = _padded_rms_norm(q, attn.q_norm.weight, attn.q_norm.eps, orig)
+        q = rope_rotate_matmul(q, cos, sin, attn.spyre_rope_swap).transpose(1, 2).contiguous()
+        k = attn.k_proj(h).view(b, t, num_heads, padded)
+        k = _padded_rms_norm(k, attn.k_norm.weight, attn.k_norm.eps, orig)
+        k = rope_rotate_matmul(k, cos, sin, attn.spyre_rope_swap).transpose(1, 2).contiguous()
+        v = attn.v_proj(h).view(b, t, num_heads, padded)
+        v = _padded_rms_norm(v, None, attn.v_norm.eps, orig).transpose(1, 2).contiguous()
+        return q, k, v
+
+
+class _TilePost(nn.Module):
+    """o_proj, post-attention norm + residual, MLP with its norms + residual, one row tile."""
+
+    o_proj: nn.Module
+    post_attention_layernorm: nn.Module
+    pre_feedforward_layernorm: nn.Module
+    mlp: nn.Module
+    post_feedforward_layernorm: nn.Module
+
+    def __init__(self, layer: Any) -> None:
+        super().__init__()
+        self.o_proj = layer.self_attn.o_proj
+        self.post_attention_layernorm = layer.post_attention_layernorm
+        self.pre_feedforward_layernorm = layer.pre_feedforward_layernorm
+        self.mlp = layer.mlp
+        self.post_feedforward_layernorm = layer.post_feedforward_layernorm
+
+    def forward(self, x: torch.Tensor, attn_out: torch.Tensor) -> torch.Tensor:
+        x = x + self.post_attention_layernorm(self.o_proj(attn_out))
+        h = self.post_feedforward_layernorm(self.mlp(self.pre_feedforward_layernorm(x)))
+        return x + h
+
+
+def _tile_kv(ks: list[torch.Tensor], vs: list[torch.Tensor]):
+    """All row tiles' keys and values as one ``[1, heads, P, D]`` pair (per budget)."""
+    return torch.cat(ks, dim=2), torch.cat(vs, dim=2)
+
+
+class _TileAttention:
+    """Attention for one query tile against every patch of the budget (per budget).
+
+    The additive mask rows come from the one-hot segments, as ``segment_mask`` builds them.
+    """
+
+    def __init__(self, scale: float) -> None:
+        self.scale = scale
+
+    def __call__(self, q, k, v, seg_q, seg_all):
+        mask = (1.0 - torch.matmul(seg_q.to(q.dtype), seg_all.to(q.dtype).t())) * MASK_MIN
+        out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask[None, None], scale=self.scale)
+        return out.transpose(1, 2).reshape(1, q.shape[2], -1)
+
+
 # Not a module, so the model's move to the card leaves it on the host.
 @dataclass
 class _VisionTail:
@@ -613,6 +695,115 @@ class SpyreGemma4ForConditionalGeneration(SpyreVisionEncoderMixin, Gemma4ForCond
 
     def vision_blocks(self) -> nn.ModuleList:
         return self.vision_tower.encoder.layers
+
+    # --- Row-tiled encoder (SPYRE_VISION_ROW_TILE) ---
+
+    @property
+    def vision_row_tile(self) -> int:
+        return envs.SPYRE_VISION_ROW_TILE
+
+    def vision_upload_tiles(
+        self, values: dict[str, torch.Tensor], device: torch.device
+    ) -> dict[str, Any]:
+        """Host buffers -> per-key lists of separate ``T``-row device tiles, plus the whole
+        segments buffer for the attention masks."""
+        t = self.vision_row_tile
+        num_patches = next(iter(values.values())).shape[0]
+        if num_patches % t:
+            raise ValueError(
+                f"SPYRE_VISION_ROW_TILE={t} does not divide the budget's {num_patches} patches"
+            )
+        out: dict[str, Any] = {
+            key: [
+                convert(value[i : i + t].clone(), device=device) for i in range(0, num_patches, t)
+            ]
+            for key, value in values.items()
+        }
+        out["segments_all"] = convert(values["segments"], device=device)
+        return out
+
+    def _vision_embed_tile(self, patches, pos_x, pos_y):
+        """``vision_embed`` without the mask, over one row tile."""
+        tower = self.vision_tower
+        hidden = tower.config.hidden_size
+        head_dim = _padded_head_dim(tower.config.head_dim)
+        rows = self.spyre_vision_x.gather(pos_x) + self.spyre_vision_y.gather(pos_y)
+        patch_weight_t = cast(torch.Tensor, tower.patch_embedder.input_proj.weight)
+        x = torch.matmul(patches.unsqueeze(0), patch_weight_t) + rows[:, :hidden]
+        cos = rows[:, hidden : hidden + head_dim][None, :, None]
+        sin = rows[:, hidden + head_dim :][None, :, None]
+        return x, cos, sin
+
+    def _tile_parts(self):
+        """The tiled graphs, built on first use (after the weights are on the card)."""
+        parts = self.__dict__.get("_spyre_tile_parts")
+        if parts is not None:
+            return parts
+        layers = self.vision_blocks()
+        pre = [_TilePre(layer) for layer in layers]
+        post = [_TilePost(layer) for layer in layers]
+        embed, kv = self._vision_embed_tile, _tile_kv
+        attn = _TileAttention(float(cast(Any, layers[0]).self_attn.scaling))
+        if hasattr(self, "_spyre_vision_embed"):  # compile_vision_graphs ran: compile these too
+            kw: dict[str, Any] = dict(backend="inductor", fullgraph=True, dynamic=False)
+            for m in (*pre, *post):
+                m.compile(**kw)
+            compile_guard.watch(pre[0], "Gemma4 vision row-tile pre")
+            compile_guard.watch(post[0], "Gemma4 vision row-tile post")
+            embed = torch.compile(self._vision_embed_tile, **kw)
+            kv = torch.compile(_tile_kv, **kw)
+            attn = torch.compile(attn, **kw)
+            compile_guard.watch(self._vision_embed_tile, "Gemma4 vision row-tile embed")
+            compile_guard.watch(_tile_kv, "Gemma4 vision row-tile kv")
+            compile_guard.watch(_TileAttention.__call__, "Gemma4 vision row-tile attention")
+        parts = (embed, pre, post, kv, attn)
+        if hasattr(self, "_spyre_vision_embed"):
+            # Plain attribute: the lists hold modules that are already the model's.
+            self.__dict__["_spyre_tile_parts"] = parts
+        return parts
+
+    def vision_start(self, inputs: dict[str, Any]) -> VisionEncodeState:
+        if not isinstance(inputs.get("patches"), list):
+            return super().vision_start(inputs)
+        if self.vision_taps:
+            raise NotImplementedError("row-tiled encoder: vision_taps are not supported")
+        embed = self._tile_parts()[0]
+        xs, coss, sins = [], [], []
+        for p, px, py in zip(inputs["patches"], inputs["pos_x"], inputs["pos_y"], strict=True):
+            x, c, s = embed(p, px, py)
+            xs.append(x)
+            coss.append(c)
+            sins.append(s)
+        kwargs = {
+            "cos": coss,
+            "sin": sins,
+            "seg": inputs["segments"],
+            "seg_all": inputs["segments_all"],
+        }
+        return VisionEncodeState(cast(Any, xs), kwargs, frozenset(), {})
+
+    def vision_advance(self, state: VisionEncodeState, num_blocks: int | None = None) -> None:
+        if not isinstance(state.x, list):
+            return super().vision_advance(state, num_blocks)
+        _, pre, post, kv, attn = self._tile_parts()
+        kw = state.block_kwargs
+        stop = len(pre) if num_blocks is None else min(len(pre), state.done + num_blocks)
+        for i in range(state.done, stop):
+            qkv = [pre[i](x, c, s) for x, c, s in zip(state.x, kw["cos"], kw["sin"])]
+            keys, values = kv([t[1] for t in qkv], [t[2] for t in qkv])
+            state.x = [  # ty: ignore[invalid-assignment]  # a list of row tiles here
+                post[i](x, attn(q, keys, values, sq, kw["seg_all"]))
+                for x, (q, _, _), sq in zip(state.x, qkv, kw["seg"])
+            ]
+        state.done = stop
+
+    def vision_finish(self, state: VisionEncodeState) -> torch.Tensor:
+        if not isinstance(state.x, list):
+            return super().vision_finish(state)
+        self.vision_advance(state)
+        # The pool on the host: tiles do not line up with the offset groups.
+        x = torch.cat([convert(t, device="cpu") for t in state.x], dim=1).squeeze(0)
+        return x.float().reshape(self.patches_per_token, -1, x.shape[-1]).sum(dim=0)
 
     def vision_project(self, x: torch.Tensor, taps: list[torch.Tensor]) -> torch.Tensor:
         """The pool only: the tail runs in ``postprocess_encoder_output``."""

@@ -114,16 +114,6 @@ def test_all_reduce_hidden5120_decode_works(run_tp_probe) -> None:
     spyre_device_count() < 2,
     reason="needs >=2 Spyre cards; skipping TP=2 native-probe test",
 )
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "torch-spyre's spyreccl backend stubs _allgather_base, so "
-        "dist.all_gather_into_tensor fails even though libspyre_comms "
-        "implements single-tensor allgather. When this flips to passing, "
-        "the base DeviceCommunicatorBase.all_gather can replace "
-        "SpyreCommunicator.all_gather."
-    ),
-)
 def test_native_all_gather_into_tensor_works(run_tp_probe) -> None:
     run_tp_probe("native_all_gather_into_tensor", world_size=2)
 
@@ -208,14 +198,6 @@ def test_compiled_all_gather_works(run_tp_probe) -> None:
 @pytest.mark.skipif(
     spyre_device_count() < 2,
     reason="needs >=2 Spyre cards; skipping TP=2 native-probe test",
-)
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "Eager `_c10d_functional.all_gather_into_tensor` routes to "
-        "allgather_into_tensor_coalesced, which the spyreccl backend rejects. "
-        "Blocker 1 of 2 for making SpyreCommunicator.all_gather functional."
-    ),
 )
 def test_functional_all_gather_eager_works(run_tp_probe) -> None:
     run_tp_probe("functional_all_gather_eager", world_size=2)

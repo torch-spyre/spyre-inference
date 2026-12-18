@@ -259,3 +259,34 @@ PR #3873). With these application changes on that stack, 8192-token prefill
 passes at 214.9 ms (hf-adapters) and 211.8 ms (spyre-inference); batch-8
 decode passes in both, including spyre-inference, which no longer hits the
 indirect-restickify assertion.
+
+## December 18: torch-spyre main and nested tile-copy elision
+
+All compiler dependencies are merged on torch-spyre main; the pin is now `7820cf6e`.
+torch-spyre#7339, still open, elides the nested loop's per-expert weight copies,
+so each expert matmul reads its slice of the pool directly. With it, sparse prefill
+is faster than the current path at every chunk size measured:
+
+- `SPYRE_MOE_SPARSE_MIN_TOKENS` defaults to 64, the shortest chunk measured.
+- The expert tile follows the chunk: the largest power of two at most
+  `tokens / 8`, from 64 to 512 rows (`SPYRE_MOE_SPARSE_GRANULARITY` overrides it).
+
+Gemma 4 26B-A4B layer 0 (TP1, real router), torch-spyre main + #7339, LX relayouts
+on, ms (sparse at that tile):
+
+| Tokens | Current | Sparse | Tile |
+| ---: | ---: | ---: | ---: |
+| 64 | 30.9 | 28.5 | 64 |
+| 256 | 31.4 | 28.7 | 64 |
+| 512 | 32.3 | 29.6 | 64 |
+| 1024 | 40.6 | 32.2 | 128 |
+| 2048 | 61.6 | 35.6 | 256 |
+| 3072 | 91.2 | 38.9 | 256 |
+| 4096 | 124.9 | 50.4 | 512 |
+| 8192 | 370.7 | 74.8 | 512 |
+
+- **Routing ties.** At 512, 3072 and 4096 tokens both paths fail the element-wise gate on the same rows, a shared routing-tie effect.
+- **Decode.**
+  - Since torch-spyre#7172, `non_zero_pos_to_idx` with an integral `padval` returns an index that cannot be converted to int64, so decode packs its routes with `index_put`.
+  - Sparse decode runs 9.2 ms at batch 8 and 1.8 ms at batch 1, against 6.7 and 1.0 ms on the current path, so `sparse_prefill` keeps the current decode.
+- **Gate and up.** The gate|up concat of December 17 failed the FP32 reference at 8192 tokens and is reverted; the separate matmuls pass.

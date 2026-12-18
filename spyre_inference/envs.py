@@ -44,7 +44,7 @@ if TYPE_CHECKING:
     SPYRE_MOE_CHUNKS: int | None = None
     SPYRE_MOE_PREP_THREADS: int = 0
     SPYRE_MOE_IMPL: str = "current"
-    SPYRE_MOE_SPARSE_MIN_TOKENS: int = 2560
+    SPYRE_MOE_SPARSE_MIN_TOKENS: int = 64
     SPYRE_NUM_CPUS: int = 0
     SPYRE_PARALLEL_WARMUP_PRECOMPILE: int = 0
     SPYRE_UPDATE_THREAD_CONFIG: bool = True
@@ -55,10 +55,11 @@ _cache: dict[str, Any] = {}
 
 # --8<-- [start:env-vars-definition]
 def _default_sparse_min_tokens() -> int:
-    """2560 tokens, which needs a torch-spyre in which sparse_moe._token_split_hint takes
-    effect (torch-spyre#7333); with the expert matmuls split along K, sparse only wins
-    from about 4608."""
-    return 2560
+    """64 tokens, the shortest chunk measured: with nested tile-copy elision
+    (torch-spyre#7339) and expert tiles sized to the chunk
+    (sparse_moe.sparse_prefill_granularity), sparse prefill is faster at every chunk
+    size measured, 64 to 8192 tokens."""
+    return 64
 
 
 environment_variables: dict[str, Callable[[], Any]] = {
@@ -141,10 +142,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "SPYRE_MOE_PREP_THREADS": lambda: int(os.getenv("SPYRE_MOE_PREP_THREADS", "0")),
     "SPYRE_MOE_IMPL": lambda: os.getenv("SPYRE_MOE_IMPL", "current"),
     # Smallest prefill chunk SPYRE_MOE_IMPL=sparse/sparse_prefill routes through the
-    # RFC 48 sparse experts. Every expert runs at least one tile at a fixed cost per
-    # tile, so smaller chunks are faster on the current path. Gemma 4 26B-A4B layer 0
-    # (TP1, real router), current/sparse ms: with K-split expert matmuls 124/151 at 4096
-    # tokens and 267/155 at 6144; with the token-split hint 61/67 at 2048, 74/66 at 2560.
+    # RFC 48 sparse experts. Gemma 4 26B-A4B layer 0 (TP1, real router), current/sparse
+    # ms with nested tile-copy elision (torch-spyre#7339): 30.9/28.5 at 64 tokens,
+    # 40.6/32.2 at 1024, 61.6/35.6 at 2048, 124.9/50.4 at 4096, 370.7/74.8 at 8192.
     "SPYRE_MOE_SPARSE_MIN_TOKENS": lambda: int(
         os.getenv("SPYRE_MOE_SPARSE_MIN_TOKENS") or _default_sparse_min_tokens()
     ),

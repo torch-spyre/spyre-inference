@@ -16,6 +16,7 @@
 
 import contextlib
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 import torch
@@ -24,6 +25,7 @@ from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
 from spyre_inference.v1.worker import model_load
 from spyre_inference.v1.worker.spyre import model_runner
+from spyre_inference.v1.worker.spyre.bucketing import SpyreBucketManager
 from spyre_inference.v1.worker.spyre.model_runner import SpyreModelRunnerV2
 
 from .fakes import make_fake_scheduler_output
@@ -51,6 +53,17 @@ def test_a_step_without_block_copies_reaches_upstream(monkeypatch: pytest.Monkey
     runner.update_requests(output)
 
     assert upstream == [output]
+
+
+def test_a_step_is_announced_to_the_bucket_manager(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(GPUModelRunner, "update_requests", lambda self, out: None)
+    runner = SpyreModelRunnerV2.__new__(SpyreModelRunnerV2)
+    runner.cudagraph_manager = MagicMock(spec=SpyreBucketManager)
+    output = make_fake_scheduler_output({"req": 4})
+
+    runner.update_requests(output)
+
+    runner.cudagraph_manager.note_step.assert_called_once_with(output)
 
 
 def test_profile_run_allocates_the_staging_buffers_and_runs_no_forward(

@@ -290,6 +290,7 @@ def test_probs_reduce_in_the_given_dtype_and_return_the_transport_dtype():
 
 
 @pytest.mark.parametrize("tokens", [1, 8])
+@pytest.mark.unit_smoke(rows=["1"])
 def test_promoted_routing_softmax_lowers_on_spyre(tokens):
     """``frontend_pool_allocation`` is the config ``apply_monolithic`` runs the region under;
     a fallback that only manifests there would otherwise escape. One token is the decode
@@ -837,6 +838,7 @@ def test_post_load_builds_the_quant_config_before_the_first_traced_call(monkeypa
 @pytest.mark.parametrize(
     "chunks_override", [None, 1, 2], ids=["derived", "single_chunk", "override"]
 )
+@pytest.mark.unit_smoke(rows=["tp1-single_chunk"])
 def test_gathered_matches_dense_reference(moe_weights, chunks_override):
     """The gathered form matches the dense reference at its derived and override layouts.
 

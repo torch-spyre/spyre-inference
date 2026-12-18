@@ -97,13 +97,15 @@ def _eq(a, b, path):
 @pytest.mark.parametrize(
     "query_lens,seq_lens,max_model_len",
     [
+        # Decode on the shared-slot kernels.
         ([1] * 8, [1030 + 7 * i for i in range(8)], 2048),
         # A one-page sequence below the page range's minimum: padded with its last page.
         ([1] * 4, [100, 700, 1500, 2000], 2048),
         ([1, 1, 300], [900, 1200, 812], 2048),
         ([512], [1536], 2048),
-        # Without a window, jagged decode groups.
-        ([1] * 3, [129, 129, 8191], 8192),
+        # More sequences than the shared-slot kernels take: the batched kernel's layout, and
+        # without a window jagged decode groups on both kernels.
+        ([1] * 73, [8191] * 3 + [129 + i for i in range(70)], 8192),
     ],
 )
 def test_update_block_table_matches_build(

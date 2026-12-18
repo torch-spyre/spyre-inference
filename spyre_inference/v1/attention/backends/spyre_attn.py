@@ -480,6 +480,29 @@ def _chunk_page_ids(
     return block_ids_padded
 
 
+def _shared_slot_page_ids(
+    members: list[int],
+    plan: SharedSlotPlan,
+    slots: int,
+    blocks_per_seq: list[int],
+    block_table: torch.Tensor,
+    active_block_indices: list | None,
+) -> torch.Tensor:
+    """[plan.num_chunks * slots, 1] page IDs: member i's pages fill its plan.slots[i]
+    consecutive slots, chunk by chunk; a spare slot gathers page 0."""
+    page_ids = torch.zeros(plan.num_chunks, slots, dtype=torch.int32)
+    first = 0
+    for m, width in zip(members, plan.slots, strict=True):
+        n_blocks = blocks_per_seq[m]
+        # Position i is the i-th ACTIVE block, matching the mask tiles.
+        cols = slice(n_blocks) if active_block_indices is None else active_block_indices[m]
+        seq_pages = torch.zeros(plan.num_chunks * width, dtype=torch.int32)
+        seq_pages[:n_blocks] = block_table[m, cols]
+        page_ids[:, first : first + width] = seq_pages.reshape(plan.num_chunks, width)
+        first += width
+    return page_ids.reshape(plan.num_chunks * slots, 1)
+
+
 # Until vLLM's V2 runner reuses metadata for every builder that sets
 # supports_update_block_table, not only for Mamba groups (vllm-project/vllm#70132).
 # Then delete this, reuse_metadata_across_groups and SpyreDefaultModelState.prepare_attn.
@@ -1406,21 +1429,15 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
         block_size = self.block_size
         rep_row_ids = torch.zeros(slots, dtype=torch.int32)
         slot_onehot = torch.zeros(slots, rows, dtype=self.model_dtype)
-        page_ids = torch.zeros(num_chunks, slots, dtype=torch.int32)
         mask = torch.full((num_chunks, slots, block_size), float("-inf"), dtype=self.model_dtype)
         first = 0
         for row, (m, width) in enumerate(zip(members, plan.slots, strict=True)):
             n_blocks = blocks_per_seq[m]
             span = num_chunks * width
             assert n_blocks <= span
-            # Position i is the i-th ACTIVE block, matching the mask tiles.
-            cols = slice(n_blocks) if active_block_indices is None else active_block_indices[m]
-            seq_pages = torch.zeros(span, dtype=torch.int32)
-            seq_pages[:n_blocks] = block_table[m, cols]
             seq_mask = mask.new_full((span, block_size), float("-inf"))
             seq_mask[:n_blocks] = attention_mask_stacks[m][:n_blocks, 0]
             own = slice(first, first + width)
-            page_ids[:, own] = seq_pages.reshape(num_chunks, width)
             mask[:, own] = seq_mask.reshape(num_chunks, width, block_size)
             rep_row_ids[own] = int(query_start_loc[m])
             slot_onehot[own, row] = 1
@@ -1437,7 +1454,9 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
             slots,
             num_chunks * slots,
             rep_row_ids,
-            page_ids.reshape(num_chunks * slots, 1),
+            _shared_slot_page_ids(
+                members, plan, slots, blocks_per_seq, block_table, active_block_indices
+            ),
             mask_by_chunk,
         )
         # The carry's rank, so every input of the merge's pointwise ops has it too.
@@ -1674,32 +1693,33 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
             for n in metadata.seq_lens[: metadata.num_seqs].tolist()
         ]
         blocks_per_seq = real_num_blocks if active is None else num_active
+        bucketer = self._attn_bucketer
+
+        def chunk_page_ids(
+            call: SpyreAttentionMetadata | BatchedDecodeGroup, members: list[int]
+        ) -> torch.Tensor:
+            # In the layout build() gave this call.
+            blocks = [blocks_per_seq[m] for m in members]
+            if call.shared_slot_seqs is not None:
+                plan = bucketer.shared_slot_plan(blocks)
+                assert plan is not None
+                return _shared_slot_page_ids(
+                    members, plan, bucketer.shared_slots, blocks_per_seq, blk_table, active
+                )
+            assert call.padded_num_seqs is not None and call.padded_batch_blocks is not None
+            return _chunk_page_ids(
+                members, call.padded_num_seqs, call.padded_batch_blocks, blocks, blk_table, active
+            )
+
         chunk_page_ids_cpu = None
         if metadata.padded_num_seqs is not None:
-            assert metadata.padded_batch_blocks is not None
-            n = metadata.num_decode_seqs
-            chunk_page_ids_cpu = _chunk_page_ids(
-                list(range(n)),
-                metadata.padded_num_seqs,
-                metadata.padded_batch_blocks,
-                blocks_per_seq[:n],
-                blk_table,
-                active,
-            )
+            chunk_page_ids_cpu = chunk_page_ids(metadata, list(range(metadata.num_decode_seqs)))
         decode_groups = None
         if metadata.decode_groups is not None:
-            decode_groups = []
-            for g in metadata.decode_groups:
-                members = g.rows_cpu.tolist()
-                chunk_ids = _chunk_page_ids(
-                    members,
-                    g.padded_num_seqs,
-                    g.padded_batch_blocks,
-                    [blocks_per_seq[m] for m in members],
-                    blk_table,
-                    active,
-                )
-                decode_groups.append(replace(g, chunk_page_ids_cpu=chunk_ids))
+            decode_groups = [
+                replace(g, chunk_page_ids_cpu=chunk_page_ids(g, g.rows_cpu.tolist()))
+                for g in metadata.decode_groups
+            ]
         return replace(
             metadata,
             block_table=blk_table,

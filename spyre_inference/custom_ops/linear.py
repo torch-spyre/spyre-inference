@@ -142,18 +142,27 @@ class SpyreTransposedWeightMethod:
     def _pad_short_rows(self, layer: torch.nn.Module) -> bool:
         return False
 
+    def project_padded(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor,
+        bias: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """``apply`` before it drops the ``ROW_ALIGN`` pad columns."""
+        return spyre_linear_t(
+            x,
+            getattr(layer, self.WEIGHT_T_ATTR),
+            bias,
+            pad_rows=self._pad_short_rows(layer),
+        )
+
     def apply(
         self,
         layer: torch.nn.Module,
         x: torch.Tensor,
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        out = spyre_linear_t(
-            x,
-            getattr(layer, self.WEIGHT_T_ATTR),
-            bias,
-            pad_rows=self._pad_short_rows(layer),
-        )
+        out = self.project_padded(layer, x, bias)
         padding = cast(int, layer.spyre_row_padding)
         if padding:
             # Drop the trailing pad columns; the slice lowers on-device eagerly

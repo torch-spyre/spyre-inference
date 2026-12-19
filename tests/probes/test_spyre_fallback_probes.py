@@ -16,8 +16,9 @@
 
 Each test exercises a single primitive that spyre-inference needs on-device
 (decoder forward, encoder pack, pooling). Strict xfails flag newly working
-primitives so their workarounds can be removed. The one-row matmul timing probe
-is non-strict: an XPASS calls for remeasurement before removing its workaround.
+primitives so their workarounds can be removed. The timing probes (one-row
+matmul, greedy vocab width) are non-strict: an XPASS calls for remeasurement
+before removing their workarounds.
 
 All device tests run against the real Spyre device when available; otherwise
 they skip silently (the same pattern used by attention/test_spyre_attn.py).
@@ -1382,3 +1383,58 @@ def test_spyre_fp8_store_with_sdsc_reuse_faults(spyre_device):
         [sys.executable, str(probe)], capture_output=True, text=True, timeout=900
     )
     assert result.returncode == 0, result.stdout[-2000:] + result.stderr[-4000:]
+
+
+# ---------------------------------------------------------------------------
+# 16. Greedy argmax over the 64-aligned vocab width
+# ---------------------------------------------------------------------------
+
+
+# Non-strict: a wall-clock ratio varies by CI host, so an XPASS reports rather than fails.
+@pytest.mark.xfail(
+    strict=False,
+    reason=(
+        "A masked argmax over Granite's 64-aligned vocab width (49,216, 769 sticks) is "
+        "slower than over the lm_head's 2,048-aligned width (51,200): torch-spyre splits "
+        "a stick dim only by whole sticks, and 769 has no divisor to spread over the "
+        "cores. When this XPASSes, re-measure greedy decode and drop "
+        "SpyreLogitsProcessor._aligned_head_logits and apply_aligned. Tracked by "
+        "torch-spyre#2214."
+    ),
+)
+def test_spyre_greedy_argmax_vocab_width_not_slower_than_aligned_head(spyre_device):
+    """The argmax over the 64-aligned width should not cost more than the wider one."""
+    import time
+
+    from torch_spyre.streams import synchronize
+
+    def masked_argmax(logits, real_columns):
+        return torch.argmax(torch.where(real_columns, logits, float("-inf")), dim=-1)
+
+    argmax = torch.compile(masked_argmax, dynamic=False)
+    real = 49155  # granite-3.3-8b's vocab
+    inputs = {
+        width: (
+            torch.randn(8, width, dtype=torch.float16, device=spyre_device),
+            (torch.arange(width) < real).reshape(1, -1).to(spyre_device),
+        )
+        for width in (49216, 51200)
+    }
+
+    def best_of(width, reps=8):
+        best = float("inf")
+        for _ in range(reps):
+            start = time.perf_counter()
+            argmax(*inputs[width])
+            synchronize()
+            best = min(best, time.perf_counter() - start)
+        return best
+
+    for width in inputs:  # compile and warm both kernels before timing either
+        best_of(width, reps=3)
+    vocab, aligned = best_of(49216), best_of(51200)
+
+    assert vocab <= aligned, (
+        f"49,216 wide {vocab * 1e3:.2f} ms vs 51,200 wide {aligned * 1e3:.2f} ms "
+        f"({100 * (vocab / aligned - 1):.0f}% slower)"
+    )

@@ -18,7 +18,7 @@ runs:
         NFS_RPMS: /storage-1/spyre-inference/.cache/spyre-rpms/x86_64
         KEY: ${{ hashFiles('spyre-rpms.lock') }}
       run: |
-        dir="$(python3 -I .github/scripts/nfs_rpm_cache.py lookup --root "$NFS_RPMS" --key "$KEY")"
+        dir="$(python3 -I .github/scripts/nfs_rpm_cache.py lookup --root "$NFS_RPMS" --key "$KEY" --lock spyre-rpms.lock)"
         if [[ -n "$dir" ]]; then
           echo "Using RPMs from ${dir}"
           echo "dir=${dir}" >> "$GITHUB_OUTPUT"
@@ -58,7 +58,16 @@ runs:
       env:
         NFS_RPMS: /storage-1/spyre-inference/.cache/spyre-rpms/x86_64
         KEY: ${{ hashFiles('spyre-rpms.lock') }}
-      run: python3 -I .github/scripts/nfs_rpm_cache.py publish --root "$NFS_RPMS" --key "$KEY" --src /tmp/spyre-rpms
+      run: python3 -I .github/scripts/nfs_rpm_cache.py publish --root "$NFS_RPMS" --key "$KEY" --src /tmp/spyre-rpms --lock spyre-rpms.lock
+
+    # The GHA cache is not digest-checked either, so re-verify before cpio: a
+    # tampered cache entry or a poisoned NFS dir never reaches the loader.
+    # No-op (warn + pass) on a lock that pins no sha1.
+    - name: Verify RPMs before extract
+      shell: bash
+      env:
+        RPM_DIR: ${{ steps.rpm-nfs.outputs.dir || '/tmp/spyre-rpms' }}
+      run: python3 -I .github/scripts/nfs_rpm_cache.py verify --dir "$RPM_DIR" --lock spyre-rpms.lock
 
     - name: Extract RPMs
       shell: bash

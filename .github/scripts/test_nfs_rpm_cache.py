@@ -115,3 +115,134 @@ def test_gc_keeps_newest_and_current(tmp_path):
     os.utime(root / "cur", (1, 1))
     nrc._gc(root, keep=2, protect="cur")
     assert sorted(p.name for p in root.iterdir()) == ["cur", "k2", "k3"]
+
+
+def _lock(path, entries, bundle="b", version="2"):
+    bundle_json = '"%s"' % bundle
+    lines = [f"version = {version}", "[bundle]", f"id = {bundle_json}", "", "[packages]"]
+    for name, sha1 in entries.items():
+        digest_field = f', sha1 = "{sha1}"' if sha1 is not None else ""
+        lines.append(f'{name} = {{ version = "2.1.0-0.main.1+45.a520f3a_250"{digest_field} }}')
+    path.write_text("\n".join(lines) + "\n")
+    return path
+
+
+def _sha1(name):
+    import hashlib
+    return hashlib.sha1(name.encode()).hexdigest()
+
+
+def _write_rpms(path, *names):
+    path.mkdir(parents=True, exist_ok=True)
+    for name in names:
+        (path / f"{name}-1.0-1.x86_64.rpm").write_bytes(name.encode())
+    return path
+
+
+def _digested_lock(tmp_path, *names):
+    return _lock(tmp_path / "spyre-rpms.lock", {n: _sha1(n) for n in names})
+
+
+def test_lock_sha1s_reads_digests(tmp_path):
+    lock = _digested_lock(tmp_path, "ibm-flex", "ibm-senlib")
+    assert nrc.lock_sha1s(lock) == {n: _sha1(n) for n in ("ibm-flex", "ibm-senlib")}
+
+
+def test_lock_sha1s_absent_digests_is_empty(tmp_path):
+    lock = _lock(tmp_path / "lock", {"ibm-flex": None})
+    assert nrc.lock_sha1s(lock) == {}
+
+
+def test_lock_sha1s_missing_file_is_empty(tmp_path):
+    assert nrc.lock_sha1s(tmp_path / "nope.lock") == {}
+
+
+def test_lock_sha1s_rejects_malformed_digest(tmp_path):
+    lock = _lock(tmp_path / "lock", {"ibm-flex": "nothex"})
+    with pytest.raises(ValueError):
+        nrc.lock_sha1s(lock)
+
+
+def test_verify_dir_accepts_matching_bytes(tmp_path):
+    src = _write_rpms(tmp_path / "src", "ibm-flex", "ibm-senlib")
+    lock = _digested_lock(tmp_path, "ibm-flex", "ibm-senlib")
+    assert nrc.verify_dir(src, nrc.lock_sha1s(lock)) is None
+
+
+def test_verify_dir_rejects_tampered_bytes(tmp_path):
+    src = _write_rpms(tmp_path / "src", "ibm-flex")
+    lock = _digested_lock(tmp_path, "ibm-flex")
+    (src / "ibm-flex-1.0-1.x86_64.rpm").write_bytes(b"evil")
+    assert "ibm-flex" in nrc.verify_dir(src, nrc.lock_sha1s(lock))
+
+
+def test_verify_dir_rejects_missing_package(tmp_path):
+    src = _write_rpms(tmp_path / "src", "ibm-flex")
+    lock = _digested_lock(tmp_path, "ibm-flex", "ibm-senlib")
+    reason = nrc.verify_dir(src, nrc.lock_sha1s(lock))
+    assert "ibm-senlib" in reason
+
+
+def test_verify_dir_rejects_duplicate_builds(tmp_path):
+    src = _write_rpms(tmp_path / "src", "ibm-flex")
+    (src / "ibm-flex-2.0-1.x86_64.rpm").write_bytes(b"ibm-flex")
+    lock = _digested_lock(tmp_path, "ibm-flex")
+    reason = nrc.verify_dir(src, nrc.lock_sha1s(lock))
+    assert "ibm-flex" in reason
+
+
+def test_publish_refuses_tampered_source(tmp_path):
+    src = _write_rpms(tmp_path / "src", "ibm-flex")
+    (src / "ibm-flex-1.0-1.x86_64.rpm").write_bytes(b"evil")
+    lock = _digested_lock(tmp_path, "ibm-flex")
+    with pytest.raises(ValueError):
+        nrc.publish(src, tmp_path / "nfs", "k1", lock=lock)
+    assert nrc.lookup(tmp_path / "nfs", "k1", lock=lock) is None
+
+
+def test_publish_then_lookup_with_digests(tmp_path):
+    src = _write_rpms(tmp_path / "src", "ibm-flex")
+    lock = _digested_lock(tmp_path, "ibm-flex")
+    assert nrc.publish(src, tmp_path / "nfs", "k1", lock=lock)
+    assert nrc.lookup(tmp_path / "nfs", "k1", lock=lock) is not None
+
+
+def test_lookup_ignores_tampered_nfs_dir(tmp_path):
+    src = _write_rpms(tmp_path / "src", "ibm-flex")
+    nrc.publish(src, tmp_path / "nfs", "k1")
+    (tmp_path / "nfs" / "k1" / "ibm-flex-1.0-1.x86_64.rpm").write_bytes(b"evil")
+    lock = _digested_lock(tmp_path, "ibm-flex")
+    assert nrc.lookup(tmp_path / "nfs", "k1", lock=lock) is None
+
+
+def test_publish_without_digests_still_works(tmp_path):
+    src = _write_rpms(tmp_path / "src", "ibm-flex")
+    lock = _lock(tmp_path / "lock", {"ibm-flex": None})
+    assert nrc.publish(src, tmp_path / "nfs", "k1", lock=lock)
+    assert nrc.lookup(tmp_path / "nfs", "k1", lock=lock) is not None
+
+
+def test_verify_subcommand_rejects_tampered_dir(tmp_path, capsys):
+    src = _write_rpms(tmp_path / "src", "ibm-flex")
+    (src / "ibm-flex-1.0-1.x86_64.rpm").write_bytes(b"evil")
+    lock = _digested_lock(tmp_path, "ibm-flex")
+    assert nrc.main(["verify", "--dir", str(src), "--lock", str(lock)]) == 1
+
+
+def test_verify_subcommand_accepts_matching_dir(tmp_path):
+    src = _write_rpms(tmp_path / "src", "ibm-flex")
+    lock = _digested_lock(tmp_path, "ibm-flex")
+    assert nrc.main(["verify", "--dir", str(src), "--lock", str(lock)]) == 0
+
+
+def test_lookup_subcommand_ignores_tampered_nfs(tmp_path, capsys):
+    src = _write_rpms(tmp_path / "src", "ibm-flex")
+    nrc.publish(src, tmp_path / "nfs", "k1")
+    (tmp_path / "nfs" / "k1" / "ibm-flex-1.0-1.x86_64.rpm").write_bytes(b"evil")
+    lock = _digested_lock(tmp_path, "ibm-flex")
+    rc = nrc.main(["lookup", "--root", str(tmp_path / "nfs"), "--key", "k1", "--lock", str(lock)])
+    assert rc == 0
+    out = capsys.readouterr().out
+    printed = [ln for ln in out.splitlines() if not ln.startswith("::warning::")]
+    assert str(tmp_path / "nfs" / "k1") not in printed
+    assert "::warning::" in out

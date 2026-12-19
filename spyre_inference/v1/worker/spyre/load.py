@@ -39,6 +39,7 @@ from vllm.v1.worker.gpu import model_runner as upstream_model_runner
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 from vllm.v1.worker.gpu.sample.prompt_logprob import CHUNK_SIZE as PROMPT_LOGPROBS_CHUNK_SIZE
 
+from spyre_inference import gc_freeze
 from spyre_inference.models import check_spyre_model
 from spyre_inference.moe import prepare_moe_layers_on_threads
 from spyre_inference.multimodal import check_multimodal_towers
@@ -245,6 +246,7 @@ def load_and_wrap(runner: "SpyreModelRunnerV2", *args: Any, **kwargs: Any) -> No
         raise NotImplementedError("Batch-sharded sampling is not supported on the Spyre V2 runner.")
     with _patched(runner):
         GPUModelRunner.load_model(runner, *args, **kwargs)
+    gc_freeze.freeze_early("after the model load")
     # The profiler measures host memory, which Spyre weights don't occupy.
     runner.model_memory_usage = 0
 

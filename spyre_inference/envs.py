@@ -46,6 +46,7 @@ if TYPE_CHECKING:
     SPYRE_MOE_PREP_THREADS: int = 0
     SPYRE_NUM_CPUS: int = 0
     SPYRE_PARALLEL_WARMUP_PRECOMPILE: int = 0
+    SPYRE_EARLY_GC_FREEZE: bool = False
     SPYRE_UPDATE_THREAD_CONFIG: bool = True
     SPYRE_VISION_BLOCKS_PER_STEP: int | None = None
 
@@ -148,6 +149,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # When "1" (default), clamp the CPU threading env vars (OMP_NUM_THREADS and
     # friends) to the detected budget to avoid thread oversubscription in
     # CPU-limited containers. Set to "0" to leave them untouched and only warn.
+    # When "1", the engine collects and freezes the GC heap at the end of device init and
+    # again after the model load, not only after warm-up, so the collections during the
+    # load and warm-up skip the static heap. Default "0".
+    "SPYRE_EARLY_GC_FREEZE": lambda: bool(int(os.getenv("SPYRE_EARLY_GC_FREEZE", "0"))),
     "SPYRE_UPDATE_THREAD_CONFIG": lambda: bool(int(os.getenv("SPYRE_UPDATE_THREAD_CONFIG", "1"))),
     # Vision encoder blocks run per engine step while other requests are
     # running, so an image's encoder pass spreads over several steps instead of stalling

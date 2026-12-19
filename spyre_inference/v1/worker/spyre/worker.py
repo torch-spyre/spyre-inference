@@ -42,7 +42,7 @@ from vllm.v1.worker.gpu_worker import Worker, init_worker_distributed_environmen
 from vllm.v1.worker.utils import request_memory
 from vllm.v1.worker.worker_base import CompilationTimes
 
-from spyre_inference import envs, keep_sigterm_handler
+from spyre_inference import envs, gc_freeze, keep_sigterm_handler
 from spyre_inference.custom_ops import register_all
 from spyre_inference.models import register_models
 from spyre_inference.platform import _raise_dynamo_recompile_limits
@@ -282,6 +282,7 @@ class SpyreWorkerV2(Worker):
             self.vllm_config,
             torch.device("spyre"),
         )
+        gc_freeze.freeze_early("after device init")
 
     def _spyre_memory_device(self) -> torch.device:
         # getMemoryInfo checks the index against the card the runtime opened, which is
@@ -362,6 +363,7 @@ class SpyreWorkerV2(Worker):
         # Arm right after warm-up, at the level init_device already validated.
         compile_guard.arm(self._compile_guard_level)
         # Each gen-2 GC would otherwise rescan the whole static heap, stalling every TP rank.
+        gc_freeze.unfreeze_before_final_freeze()
         freeze_gc_heap()
         maybe_attach_gc_debug_callback()
         return CompilationTimes(

@@ -274,6 +274,26 @@ def test_non_aligned_weight_is_padded(tp_group):
 
 
 @pytest.mark.parallel_lm_head
+def test_apply_aligned_keeps_the_pad_columns(tp_group):
+    """``apply_aligned`` is ``apply`` with the zero-weight pad columns left on."""
+    from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
+
+    layer = ParallelLMHead(128, 64, params_dtype=torch.float16)
+    layer.weight = torch.nn.Parameter(
+        torch.randn(63, 64, dtype=torch.float16) * 0.1, requires_grad=False
+    )
+    layer.quant_method.process_weights_after_loading(layer)
+    x = torch.randn(4, 64, dtype=torch.float16)
+
+    sliced = layer.quant_method.apply(layer, x)
+    aligned = layer.quant_method.apply_aligned(layer, x)
+
+    assert aligned.shape == (4, layer.padded_weight_t.shape[1])
+    torch.testing.assert_close(aligned[:, :63], sliced, atol=0.0, rtol=0.0)
+    assert torch.all(aligned[:, 63:] == 0)
+
+
+@pytest.mark.parallel_lm_head
 @pytest.mark.padding_workaround
 @pytest.mark.unit_smoke
 def test_padded_matmul_and_unpad_slice_run_on_device(spyre_or_cpu_device):
@@ -661,6 +681,9 @@ def _tp_greedy_worker(rank: int, world_size: int, port: int, logits: torch.Tenso
         SpyreLogitsProcessor._shard_argmax.__wrapped__, processor
     )
     processor._real_columns = functools.partial(SpyreLogitsProcessor._real_columns, processor)
+    processor._aligned_head_logits = functools.partial(
+        SpyreLogitsProcessor._aligned_head_logits, processor
+    )
     hidden = torch.zeros(logits.shape[0], 8, dtype=torch.float16)
 
     ids = SpyreLogitsProcessor._tp_greedy_ids(processor, lm_head, hidden, None)
@@ -720,7 +743,10 @@ def _greedy_cases(vocab: int, padded: int) -> torch.Tensor:
 @pytest.mark.parametrize("compiled", [False, True])
 # The real vocab off the 64-column alignment of the padded width (Granite's is 49155),
 # and on it (Qwen2.5's 151936 needs no pad).
-@pytest.mark.parametrize(("vocab", "padded"), [(1000, 1024), (49155, 49216), (1024, 1024)])
+# And Granite's at the head's 2,048-aligned width, which the greedy path reads.
+@pytest.mark.parametrize(
+    ("vocab", "padded"), [(1000, 1024), (49155, 49216), (49155, 51200), (1024, 1024)]
+)
 def test_device_argmax_matches_cpu(tp_group, spyre_or_cpu_device, compiled, vocab, padded):
     """``_argmax`` on the card, eager and as its own graph, matches CPU ``torch.argmax``."""
     import functools

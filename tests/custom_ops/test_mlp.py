@@ -37,6 +37,7 @@ import torch.nn.functional as F
         (7, 2816, 704, False),  # gemma-4-26B-A4B expert
     ],
 )
+@pytest.mark.unit_smoke(rows=["1-64-128-False"])
 def test_merged_column_matches_reference(
     tp_group, num_tokens, hidden_size, intermediate_size, use_bias
 ):
@@ -104,6 +105,7 @@ def test_merged_column_matches_reference(
         (1, 4, 1, 256, False),  # gemma-3 head geometry
     ],
 )
+@pytest.mark.unit_smoke(rows=["1-8-1-64-True"])
 def test_qkv_matches_reference(tp_group, num_tokens, num_heads, num_kv_heads, head_size, use_bias):
     """A fused qkv_proj on Spyre matches the upstream F.linear, and the plain
     `qkv.split(...)` idiom yields correct q/k/v on-device.
@@ -180,6 +182,7 @@ def test_qkv_matches_reference(tp_group, num_tokens, num_heads, num_kv_heads, he
         (7, 704, 2816, False),  # gemma-4-26B-A4B expert down_proj
     ],
 )
+@pytest.mark.unit_smoke(rows=["1-128-64-False"])
 def test_row_parallel_matches_reference(tp_group, num_tokens, input_size, output_size, use_bias):
     """RowParallelLinear (down_proj) output on Spyre matches upstream CPU F.linear.
 

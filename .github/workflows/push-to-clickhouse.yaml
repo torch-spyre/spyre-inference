@@ -72,7 +72,7 @@ jobs:
       TRIGGERING_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
       TRIGGERING_AT: ${{ github.event.workflow_run.created_at || '' }}
       # display_title carries "integration-tests (<test_type>)" via that
-      # workflow's run-name, or the bare tier ("trunk" / "regression") via
+      # workflow's run-name, or the bare tier ("trunk") via
       # test_each_commit's -- the only way this job can recover which tier
       # ran without an extra API call.
       TRIGGERING_DISPLAY_TITLE: ${{ github.event.workflow_run.display_title || inputs.display_title || '' }}
@@ -100,6 +100,17 @@ jobs:
             .github/scripts/group_xml_by_arch.py
           sparse-checkout-cone-mode: false
 
+      # A cross-repo uses: downloads through codeload, which times out on the ingest runners.
+      - name: Checkout torch-spyre composite actions
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          repository: torch-spyre/torch-spyre
+          ref: b7f5b4596e5fad7063a3c21f14b8964a0055aac2 # main pinned 2026-12-15
+          path: .torch-spyre
+          sparse-checkout: |
+            .github/actions/ingest-xml-to-clickhouse
+          sparse-checkout-cone-mode: false
+
       - name: Install uv
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
@@ -121,7 +132,7 @@ jobs:
           # The v2 schema and write path live in torch-spyre's extensions/ so all three
           # product repos share ONE definition of run_id and test_case_id.
           uv pip install \
-            "git+https://github.com/torch-spyre/torch-spyre@main#subdirectory=extensions/clickhouse-ingest"
+            "git+https://github.com/torch-spyre/torch-spyre@b7f5b4596e5fad7063a3c21f14b8964a0055aac2#subdirectory=extensions/clickhouse-ingest"
 
       - name: Install gh CLI
         env:
@@ -211,7 +222,7 @@ jobs:
             # integration-tests: "integration-tests (<inputs.test_type>)".
             TIER=$(echo "${TRIGGERING_DISPLAY_TITLE}" | sed -n 's/.*(\(.*\))\s*$/\1/p')
           else
-            # test_each_commit: the bare tier ("trunk" on push, "regression" otherwise).
+            # test_each_commit: the bare tier ("trunk"; older runs may say "regression").
             TIER="${TRIGGERING_DISPLAY_TITLE}"
           fi
           echo "Resolved test_type: ${TIER:-<none>}"
@@ -225,7 +236,7 @@ jobs:
 
       - name: Ingest XML into shared v2 ClickHouse tables (x86_64)
         if: steps.group-by-arch.outputs.has_x86_64 == 'true'
-        uses: torch-spyre/torch-spyre/.github/actions/ingest-xml-to-clickhouse@e4ff7fe8e86232291d5d57e3099f5dc4b49c0726 # main pinned 2026-11-22
+        uses: ./.torch-spyre/.github/actions/ingest-xml-to-clickhouse
         with:
           # Already holds the ingest library, so the action skips a second install.
           venv: .venv-ingest
@@ -257,7 +268,7 @@ jobs:
 
       - name: Ingest XML into shared v2 ClickHouse tables (ppc64le)
         if: steps.group-by-arch.outputs.has_ppc64le == 'true'
-        uses: torch-spyre/torch-spyre/.github/actions/ingest-xml-to-clickhouse@e4ff7fe8e86232291d5d57e3099f5dc4b49c0726 # main pinned 2026-11-22
+        uses: ./.torch-spyre/.github/actions/ingest-xml-to-clickhouse
         with:
           venv: .venv-ingest
           xml-dir: xml_by_arch/ppc64le
@@ -283,7 +294,7 @@ jobs:
 
       - name: Ingest XML into shared v2 ClickHouse tables (s390x)
         if: steps.group-by-arch.outputs.has_s390x == 'true'
-        uses: torch-spyre/torch-spyre/.github/actions/ingest-xml-to-clickhouse@e4ff7fe8e86232291d5d57e3099f5dc4b49c0726 # main pinned 2026-11-22
+        uses: ./.torch-spyre/.github/actions/ingest-xml-to-clickhouse
         with:
           venv: .venv-ingest
           xml-dir: xml_by_arch/s390x

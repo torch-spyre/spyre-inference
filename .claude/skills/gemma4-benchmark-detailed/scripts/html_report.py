@@ -370,8 +370,10 @@ def auto_checks(runs: list[dict]) -> list[str]:
     main = env.get("spyre-inference-main") or {}
     if main.get("commit") and main.get("github_main") == main["commit"]:
         out.append(f"main was GitHub's main ({main['commit'][:8]}) when the run started.")
-    if not any("libaiupti" in f["message"] for f in env.get("findings", [])):
-        out.append("torch-spyre's _C.so does not link the profiler (libaiupti).")
+    linked = any("libaiupti" in f["message"] for f in env.get("findings", []))
+    out.append(
+        f"torch-spyre's _C.so {'links' if linked else 'does not link'} the profiler (libaiupti)."
+    )
     if threads := sorted({(r["threads"], r.get("workers", 1)) for r in vllm if r.get("threads")}):
         out.append(
             "vLLM threads per run: "

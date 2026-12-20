@@ -79,8 +79,32 @@ pytest --upstream -m "attention"
 ```
 
 `e2e_smoke` and `attention_smoke` are the opt-in subsets that carry e2e and attention
-coverage into the `integration` tier. Adding a test to either is an admission decision; see
+coverage into the `integration` tier, and `regression_extra` is what `regression` adds on
+top. Adding a test to any of them is an admission decision; see
 [The Integration Tier](integration-tier.md).
+
+#### Running the Full Suite on a Multi-Card Host
+
+`make tests TEST_TYPE=regression` (or `trunk`) runs the CI shard jobs one after another. On a
+host with more than one card, `PARALLEL` runs them at once, each with the card count CI gives
+it:
+
+```bash
+make tests TEST_TYPE=trunk PARALLEL=auto   # every card on the host
+make tests TEST_TYPE=trunk PARALLEL=2      # the first 2 cards
+```
+
+It collects every shard first, with the card count that shard runs with and your `PYTEST_ARGS`,
+and stops if a shard is empty or a test is in no shard or in two. Each shard writes its log to
+`RESULTS_DIR/parallel-logs/` and its JUnit file to the same place as a serial run.
+
+Each shard compiles into its own copy of the Inductor and vLLM caches (`<cache>__card_<n>`).
+At the end of the run the new entries go back into your cache and the copies are removed.
+`PARALLEL` is for a developer's multi-card host; the GHA jobs do not use it.
+
+The shards share the host's memory and CPUs. A full `TEST_TYPE=trunk PARALLEL=4` run peaked at
+220 to 480 GB of host memory, as the model-loading shards happened to overlap. On a host with
+less memory, use a smaller `PARALLEL`.
 
 #### Model Output Quality Gate
 

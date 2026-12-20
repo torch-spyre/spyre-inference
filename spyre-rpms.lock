@@ -13,46 +13,46 @@ version = 2
 tree = ""
 
 [bundle]
-id = "main_snap_2026_11_11_09"
+id = "main_snap_2026_12_15_22"
 
 # x86_64
 [packages]
-ibm-aiu-toolbox-e2e   = { version = "2.0.0-0.main.1+42.c95ca64_234" }
-ibm-deeptools         = { version = "2.1.0-0.main.1+3090.29f77d0_578" }
-ibm-deeptools-devel   = { version = "2.1.0-0.main.1+3090.29f77d0_578" }
-ibm-flex              = { version = "2.1.0-0.main.1+796.25d457e_763" }
-ibm-flex-devel        = { version = "2.1.0-0.main.1+796.25d457e_763" }
-ibm-senlib-core       = { version = "2.0.0-0.main.1+365.1612905_558" }
-ibm-senlib-dd2        = { version = "2.0.0-0.main.1+365.1612905_558" }
-ibm-senlib-headers    = { version = "2.0.0-0.main.1+365.1612905_558" }
-ibm-spyre-comms       = { version = "2.0.0-0.main.1+261.4c13c05_414" }
-ibm-spyre-comms-devel = { version = "2.0.0-0.main.1+261.4c13c05_414" }
-ibm-libaiupti         = { version = "2.0.0-0.main.1+56.0fcee39_159" }
+ibm-aiu-toolbox-e2e   = { version = "2.1.0-0.main.1+45.a520f3a_250" }
+ibm-deeptools         = { version = "2.1.0-0.main.1+3438.979f9be_660" }
+ibm-deeptools-devel   = { version = "2.1.0-0.main.1+3438.979f9be_660" }
+ibm-flex              = { version = "2.1.0-0.main.1+906.c7de99f_855" }
+ibm-flex-devel        = { version = "2.1.0-0.main.1+906.c7de99f_855" }
+ibm-senlib-core       = { version = "2.1.0-0.main.1+386.2c1456b_601" }
+ibm-senlib-dd2        = { version = "2.1.0-0.main.1+386.2c1456b_601" }
+ibm-senlib-headers    = { version = "2.1.0-0.main.1+386.2c1456b_601" }
+ibm-spyre-comms       = { version = "2.1.0-0.main.1+299.0545136_452" }
+ibm-spyre-comms-devel = { version = "2.1.0-0.main.1+299.0545136_452" }
+ibm-libaiupti         = { version = "2.1.0-0.main.1+61.14e075e_174" }
 
 # Power
 [overrides.ppc64le]
-ibm-aiu-toolbox-e2e   = { version = "2.0.0-0.main.1+42.c95ca64_*" }
-ibm-deeptools         = { version = "2.1.0-0.main.1+3090.29f77d0_*" }
-ibm-deeptools-devel   = { version = "2.1.0-0.main.1+3090.29f77d0_*" }
-ibm-flex              = { version = "2.1.0-0.main.1+796.25d457e_*" }
-ibm-flex-devel        = { version = "2.1.0-0.main.1+796.25d457e_*" }
-ibm-senlib-core       = { version = "2.0.0-0.main.1+365.1612905_*" }
-ibm-senlib-dd2        = { version = "2.0.0-0.main.1+365.1612905_*" }
-ibm-senlib-headers    = { version = "2.0.0-0.main.1+365.1612905_*" }
-ibm-spyre-comms       = { version = "2.0.0-0.main.1+261.4c13c05_*" }
-ibm-spyre-comms-devel = { version = "2.0.0-0.main.1+261.4c13c05_*" }
-ibm-libaiupti         = { version = "2.0.0-0.main.1+56.0fcee39_*" }
+ibm-aiu-toolbox-e2e   = { version = "2.1.0-0.main.1+45.a520f3a_*" }
+ibm-deeptools         = { version = "2.1.0-0.main.1+3438.979f9be_*" }
+ibm-deeptools-devel   = { version = "2.1.0-0.main.1+3438.979f9be_*" }
+ibm-flex              = { version = "2.1.0-0.main.1+906.c7de99f_*" }
+ibm-flex-devel        = { version = "2.1.0-0.main.1+906.c7de99f_*" }
+ibm-senlib-core       = { version = "2.1.0-0.main.1+386.2c1456b_*" }
+ibm-senlib-dd2        = { version = "2.1.0-0.main.1+386.2c1456b_*" }
+ibm-senlib-headers    = { version = "2.1.0-0.main.1+386.2c1456b_*" }
+ibm-spyre-comms       = { version = "2.1.0-0.main.1+299.0545136_*" }
+ibm-spyre-comms-devel = { version = "2.1.0-0.main.1+299.0545136_*" }
+ibm-libaiupti         = { version = "2.1.0-0.main.1+61.14e075e_*" }
 
 # Z
 [overrides.s390x]
-ibm-aiu-toolbox-e2e   = { version = "2.0.0-0.main.1+42.c95ca64_*" }
-ibm-deeptools         = { version = "2.1.0-0.main.1+3090.29f77d0_*" }
-ibm-deeptools-devel   = { version = "2.1.0-0.main.1+3090.29f77d0_*" }
-ibm-flex              = { version = "2.1.0-0.main.1+796.25d457e_*" }
-ibm-flex-devel        = { version = "2.1.0-0.main.1+796.25d457e_*" }
-ibm-senlib-core       = { version = "2.0.0-0.main.1+365.1612905_*" }
-ibm-senlib-dd2        = { version = "2.0.0-0.main.1+365.1612905_*" }
-ibm-senlib-headers    = { version = "2.0.0-0.main.1+365.1612905_*" }
-ibm-spyre-comms       = { version = "2.0.0-0.main.1+261.4c13c05_*" }
-ibm-spyre-comms-devel = { version = "2.0.0-0.main.1+261.4c13c05_*" }
-ibm-libaiupti         = { version = "2.0.0-0.main.1+56.0fcee39_*" }
+ibm-aiu-toolbox-e2e   = { version = "2.1.0-0.main.1+45.a520f3a_*" }
+ibm-deeptools         = { version = "2.1.0-0.main.1+3438.979f9be_*" }
+ibm-deeptools-devel   = { version = "2.1.0-0.main.1+3438.979f9be_*" }
+ibm-flex              = { version = "2.1.0-0.main.1+906.c7de99f_*" }
+ibm-flex-devel        = { version = "2.1.0-0.main.1+906.c7de99f_*" }
+ibm-senlib-core       = { version = "2.1.0-0.main.1+386.2c1456b_*" }
+ibm-senlib-dd2        = { version = "2.1.0-0.main.1+386.2c1456b_*" }
+ibm-senlib-headers    = { version = "2.1.0-0.main.1+386.2c1456b_*" }
+ibm-spyre-comms       = { version = "2.1.0-0.main.1+299.0545136_*" }
+ibm-spyre-comms-devel = { version = "2.1.0-0.main.1+299.0545136_*" }
+ibm-libaiupti         = { version = "2.1.0-0.main.1+61.14e075e_*" }

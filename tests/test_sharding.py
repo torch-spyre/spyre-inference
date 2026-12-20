@@ -55,7 +55,11 @@ class _FakeItem:
 
 
 class _FakeConfig:
-    """Stands in for pytest.Config: _apply_shard only calls hook.pytest_deselected."""
+    """Stands in for pytest.Config: _apply_shard calls hook.pytest_deselected and writes
+    its partition to the stash."""
+
+    def __init__(self):
+        self.stash = pytest.Stash()
 
     class _Hook:
         def pytest_deselected(self, items):
@@ -458,6 +462,7 @@ class _ShardConfig(_FakeConfig):
     _load_durations) a durations file that _apply_suite makes sure is absent."""
 
     def __init__(self, options: dict, rootpath: Path):
+        super().__init__()
         self._options = options
         self._rootpath = rootpath
 
@@ -569,6 +574,7 @@ def _makefile_shard_counts() -> dict[str, int]:
         ("smoke-unit", "SMOKE_UNIT_SHARDS"),
         ("e2e-smoke", "E2E_SMOKE_SHARDS"),
         ("e2e-smoke-dist", "E2E_SMOKE_DIST_SHARDS"),
+        ("regression-extra", "REGRESSION_EXTRA_SHARDS"),
         ("attention", "ATTN_SHARDS"),
         ("upstream", "UPSTREAM_SHARDS"),
         ("distributed", "DIST_SHARDS"),
@@ -590,6 +596,7 @@ def _matrix_shard_ids() -> dict[str, list[int]]:
             "smoke-unit",
             "e2e-smoke",
             "e2e-smoke-dist",
+            "regression-extra",
             "attention",
             "upstream",
             "distributed",

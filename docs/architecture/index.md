@@ -46,18 +46,21 @@ are built by the plugin itself, as `spyre_inference._C` (see
 
 ## Custom Op Replacement
 
+Why: [ADR 0003](adr/0003-smallest-plug-points.md).
+
 Most layers that require Spyre-specific handling are replaced via vLLM's
 `@ClassName.register_oot()` decorator (a few, like `SiluAndMul`, need no replacement and
 run upstream in the compiled graph). Most replacements are pure class swaps that run
 when the ops package is imported. `register_all()` additionally registers the `spyre_convert`
 custom op — the `convert` helper keeps device transfers invisible to `torch.compile`.
 RoPE registers no op — its rotation-cache gather and rotation (2×2, or split-free for a
-sub-stick half) run directly in the compiled graph (see below).
+sub-stick half or a partial rotary) run directly in the compiled graph (see below).
 
 | vLLM Layer | Spyre Replacement | Device | Notes |
 |---|---|---|---|
-| `GemmaRMSNorm` | `SpyreGemmaRMSNorm` | Spyre | A `maybe_compile(force=True)` `forward_native`, so the fp32 promotion is kept. Plain `RMSNorm` needs no replacement — upstream's fp32 `forward_native` lowers eagerly — but Gemma's trailing fp32 `weight` multiply does not: a STANDARD `[hidden]` operand that torch-spyre can neither broadcast against a staggered-EA activation nor de-stagger, so the kernel has to be compiled even under `enforce_eager`. |
-| `RotaryEmbedding`, `Llama3RotaryEmbedding`, `YaRNScalingRotaryEmbedding`, `Gemma4RotaryEmbedding` | `SpyreRotaryEmbedding`, `SpyreLlama3RotaryEmbedding`, `SpyreYaRNScalingRotaryEmbedding`, `SpyreGemma4RotaryEmbedding` | Spyre | Fully on-device, no opaque op. A `[max_pos, 2, 2, rotary_dim//2]` rotation cache is built from `cos_sin_cache`, flattened to 2-D with the position axis outermost, and **primed on-device in `_apply` before `torch.compile`**; `forward_oot` then gathers this pass's per-token slice with `index_select` and applies the 2×2 rotation-matrix formulation (`_rotate_neox_2x2`) — both traced directly into the enclosing block graph. Priming before compile is the requirement: building the cache lazily inside the traced forward segfaults libsenlib during warmup, whereas a cache already materialized on-device indexes cleanly. Only neox-style full rotary is supported — other configs raise `NotImplementedError` at construction. The 2×2 form views a head as two halves, so it needs a stick-aligned `rotary_dim//2`. A head whose half is sub-stick (`head_size=64`) takes `_rotate_neox_split_free` instead: `x * cos + rotate_half(x) * sin`, with `rotate_half` as a matmul by a fixed signed permutation, so every view is a whole head. Its cache is `[max_pos, 2 * head_size]`, laid out `[cos \| cos \| sin \| sin]`. Head-dim padding then only has to make a head stick-aligned, so the native path pads to the next 64-multiple |
+| `RMSNorm` | `SpyreRMSNorm` | Spyre | Upstream's fp32 `forward_native`, unless the model file builds its norms inside `rms_norms_in_activation_dtype()` (Gemma-4's does). Those run `F.rms_norm`, which torch-spyre decomposes in the activation dtype: six ops (five without a weight) where `forward_native` takes eight. DLFloat16's range (~8.6e9) keeps `x * x` finite, but the reduction accumulates in 16 bits, which costs some models accuracy (Gemma-3-1b), so a model opts in once it has been measured against an fp32 reference. A variance over a channel prefix (`var_hidden_size`) keeps upstream's op. |
+| `GemmaRMSNorm` | `SpyreGemmaRMSNorm` | Spyre | A `maybe_compile` `forward_native`, so the fp32 promotion is kept. Like plain `RMSNorm`, it compiles only in compiled mode: Gemma's trailing fp32 `weight` multiply, a STANDARD `[hidden]` operand against a staggered-EA activation, lowers eagerly since torch-spyre's EA shuffle (torch-spyre#5495). Built inside `rms_norms_in_activation_dtype()`, it runs the same `F.rms_norm` as `SpyreRMSNorm` instead, with Gemma's `1 + w` folded into an fp16 buffer in `process_weights_after_loading` (vLLM runs it after every load and reload). If the fold never ran, the norm raises an error instead of silently normalizing without its weight. That happens when forward runs before the loader, or when the norm sits under a quantized module, whose children `finalize_model_weights` skips. No in-tree model opts a GemmaRMSNorm in yet. |
+| `RotaryEmbedding`, `Llama3RotaryEmbedding`, `YaRNScalingRotaryEmbedding`, `Gemma4RotaryEmbedding` | `SpyreRotaryEmbedding`, `SpyreLlama3RotaryEmbedding`, `SpyreYaRNScalingRotaryEmbedding`, `SpyreGemma4RotaryEmbedding` | Spyre | Fully on-device, no opaque op. A `[max_pos, 2, 2, rotary_dim//2]` rotation cache is built from `cos_sin_cache`, flattened to 2-D with the position axis outermost, and **primed on-device in `_apply` before `torch.compile`**; `forward_oot` then gathers this pass's per-token slice with `index_select` and applies the 2×2 rotation-matrix formulation (`_rotate_neox_2x2`) — both traced directly into the enclosing block graph. Priming before compile is the requirement: building the cache lazily inside the traced forward segfaults libsenlib during warmup, whereas a cache already materialized on-device indexes cleanly. Only neox-style rotary is supported — interleaved (GPT-J style) configs raise `NotImplementedError` at construction. The 2×2 form views a head as two halves, so it needs a stick-aligned `rotary_dim//2`. A head whose half is sub-stick (`head_size=64`) takes `_rotate_neox_split_free` instead: `x * cos + rotate_half(x) * sin`, with `rotate_half` as a matmul by a fixed signed permutation, so every view is a whole head. Its cache is `[max_pos, 2 * head_size]`, laid out `[cos \| cos \| sin \| sin]`. A partial rotary (`rotary_dim < head_size`: GLM-4.x, MiniMax-M3, Qwen3-Next) takes the same split-free form over whole heads: `rotate_half` acts on the first `rotary_dim` dims only, and the cache holds cos 1 and sin 0 past them, so the remaining dims pass through unchanged. Head-dim padding then only has to make a head stick-aligned, so the native path pads to the next 64-multiple |
 | `VocabParallelEmbedding` | `SpyreVocabParallelEmbedding` | Spyre (TP tables built on CPU at load) | The weight moves to Spyre with the model and the embedding gather runs on-device (`aten.embedding` now has a Spyre kernel, torch-spyre#420). TP=1 gathers directly. When TP>1, the per-vocab reindex/keep tables are built once on CPU at load and registered as device buffers; `forward` derives `masked_input`/`keep` from them on-device (`index_select`/`F.embedding`), applies the keep mask, and `all_reduce`s — no per-step CPU round-trip |
 | `ColumnParallelLinear`, `MergedColumnParallelLinear`, `QKVParallelLinear`, `RowParallelLinear`, `ReplicatedLinear` | `SpyreColumnParallelLinear`, `SpyreMergedColumnParallelLinear`, `SpyreQKVParallelLinear`, `SpyreRowParallelLinear`, `SpyreReplicatedLinear` | Spyre | All five swap in `SpyreUnquantizedLinearMethod` (the transposed-weight fast path below). `SpyreQKVParallelLinear` additionally asserts `gather_output=False`; `SpyreRowParallelLinear` (`o_proj`, `down_proj`) inherits upstream's `all_reduce` when `reduce_results=True` under TP>1 |
 | `SiluAndMul` | — (not replaced) | Spyre | No OOT class: vLLM's own `SiluAndMul` is traced into the compiled graph, so `silu(gate)·up` runs on Spyre and slices the fused `[..., 2*d]` on-device. The Spyre-specific piece is `mlp_pad.py`, which zero-pads `intermediate_size` to the 64-element stick at load time so that slice lands at a lowerable offset (inert since `silu(0) = 0`) |
@@ -105,6 +108,8 @@ compiled kernels, and materializes fused K/V views before cache writes (see
 [Attention Backend](#attention-backend)).
 
 ## Model adaptations
+
+Why: [ADR 0003](adr/0003-smallest-plug-points.md).
 
 Some models need more than a swapped-out layer: a different transport for an input, a buffer
 that has to follow `.to("spyre")`, an expert dispatch Spyre can lower. Those live in
@@ -212,6 +217,19 @@ host and copied into its slice of the device tensor. The copy is host-bound (the
 conversion), so the chunking costs no time, and a chunk's transpose stays in cache where a
 whole stack's does not.
 
+On a first start, `SPYRE_PARALLEL_WARMUP_PRECOMPILE=N` traces the warm-up
+buckets once with each graph's Spyre inner compile in one of `N` forked processes (torch-spyre's `fork_inner_compiles`,
+with stand-in graphs that return zeros of the right shape so a bucket's forward runs to its end),
+then resets Dynamo and runs the normal warm-up as a second pass of cache hits. The buckets whose
+token count is off the stick run their experts behind the opaque MoE op, whose compiled regions a
+stand-in block never reaches, so the first pass ends by running those experts itself
+(`moe.warm_opaque_regions`). A restart with warm caches skips it. The warm-up logs a warning
+when a worker's LX planning stops at its time limit, since that plan is kept in the cache, and when a worker's compile fails (each
+worker takes about 1 GB of host memory), and when the second pass compiles any decoder graph,
+since a worker's compile was then not reused. The workers stay off under `--enforce-eager`, with the
+FX graph cache disabled (the second pass could not reuse their work) and under
+`TORCH_CACHING_PRECOMPILE`.
+
 The relayout and copy of one layer's stacks are independent of every other layer's, so loading
 prepares the layers on `SPYRE_MOE_PREP_THREADS` threads (default `min(8, torch threads)`, this
 worker's share of the CPU budget, at most 16; `1` prepares them in order). The pool lives for
@@ -247,6 +265,8 @@ persistent form. Down's output slices are concatenated, not summed.
 
 ## Compilation Granularity
 
+Why: [ADR 0006](adr/0006-compiled-by-default-one-graph-per-block.md).
+
 Under `CompilationMode.STOCK_TORCH_COMPILE`, `compile_for_spyre` compiles each entry of
 the model's block `ModuleList` in place via `block.compile(backend="inductor",
 fullgraph=True, dynamic=False)`. In place matters: rebinding the list entry to the
@@ -267,31 +287,16 @@ Blocks are found structurally — a `ModuleList` whose non-`PPMissingLayer` entr
 hybrid Mamba+attention stacks that mix layer classes in one list. A `ModuleList` of bare
 `Attention` layers (Zamba2's shared `dpa_list`) is skipped: it is not a block stack. So is any list under a vision tower
 (`vision_encoder`, `vision_tower`, `vision_model`, `visual`), which stays eager unless
-marked (below) or compiled per encoder budget (see [Vision encoders](#vision-encoders)). Models whose
+compiled per encoder budget (see [Vision encoders](#vision-encoders)). Models whose
 attention is not a vLLM `Attention` — MLA (DeepSeek, Kimi) — match nothing and fall back to a
 whole-model graph.
 
-A vision tower opts in. A block cannot assemble a constant
-on the host: a CPU-resident buffer has no device layout, and layout propagation rejects
-the graph. So a tower qualifies only once its block body builds nothing there: a
-load-time constant such as a rope permutation becomes a non-persistent buffer on the
-layer, lifted as a graph input, and a per-image one such as the attention mask is built
-once in the encoder forward and passed to each layer as an argument. A multimodal patch
-that has done that marks the layers with `mark_blocks_compilable` (`multimodal/utils.py`),
-and they are discovered like any other block stack; every other tower stays eager. CLIP's
-tower is marked (`multimodal/clip.py`): its attention is vLLM's `MMEncoderAttention`,
-which Spyre replaces out of tree (`custom_ops/vit_attn.py`) with a `padded_sdpa` call that
-traces into the block rather than running behind upstream's opaque SDPA wrapper, and its
-only mask is the key-padding row, which `padded_sdpa` keeps a graph input. Marked tower
-blocks compile beside the decoder blocks but never stand in for them, so a model with no
-decoder blocks still falls back to the whole-model graph. Warmup runs a marked tower at
-every image-batch width up to `mm_max_items_per_batch`, for pooling and generative models
-alike, and the compile guard watches its blocks like the decoder's: a tower compile after
-warmup is a shape warmup missed. A tower whose per-image shape varies beyond the batch
-width (a patch budget, an aspect ratio) has to make that shape enumerable before it is
-marked. Gemma 4's tower is not marked: `SpyreGemma4ForConditionalGeneration`
-(`models/gemma4_mm.py`) runs it on the vision encoder mixin below, compiled per token
-budget, and rejects video. Upstream's doubling covers the engine's `max_soft_tokens`. Larger
+A vision tower is never compiled as a block stack. A block cannot assemble a constant on
+the host: a CPU-resident buffer has no device layout, and layout propagation rejects the
+graph. A tower compiles only on the vision encoder mixin below, per token budget, which
+builds its per-image constants once per encoder call and hands them to the blocks as
+graph inputs. CLIP's tower (`models/clip.py`) runs there, and so does Gemma 4's:
+`SpyreGemma4ForConditionalGeneration` (`models/gemma4_mm.py`) rejects video. Upstream's doubling covers the engine's `max_soft_tokens`. Larger
 per-request sizes get budgets only when listed in `encoder_cudagraph_token_budgets` (see
 [per-request image sizes](../user_guide/configuration.md#gemma-4-per-request-image-sizes));
 `TorchSpyrePlatform.validate_request` rejects an image above the largest budget at the
@@ -318,10 +323,7 @@ runner logs a warning when it detects this. Inductor freezing (enabled by `max_a
 defeats sharing the same way, by folding each block's weights into its own graph.
 
 Embeddings and the final norm sit outside the block list, so no enclosing block graph
-covers them. Both stay eager when compilation is off, except a Gemma final norm:
-`SpyreGemmaRMSNorm` passes `force=True`, so it compiles as its own one-op graph
-in every mode, including `enforce_eager`, because its fp32 weight multiply has no working
-eager form. `lm_head` is never in a block graph either — `compute_logits` is a separate call
+covers them. Both stay eager when compilation is off. `lm_head` is never in a block graph either — `compute_logits` is a separate call
 on the wrapper — so its projection compiles its own graph, over row widths warmup pads onto (see [Decoder compile buckets](../user_guide/configuration.md#decoder-compile-buckets)).
 
 `SPYRE_COMPILE_GRANULARITY=model` restores the whole-model fullgraph, whose compile cost
@@ -354,21 +356,21 @@ upstream: an *image token* is one position of `vision_project`'s output, counted
 budgets and `EncoderItemSpec.output_tokens`, and host inputs hold one entry per *patch*,
 `patches_per_token` per image token.
 
-| Hook | Required | Purpose | Native Pixtral (`models/pixtral.py`) | Gemma 4 (`models/gemma4_mm.py`) |
-|---|---|---|---|---|
-| `vision_buffers`, `patches_per_token`, `out_hidden_size` | yes | host inputs (fp16, or integer indices) and their padding values; patches per image token; output width | patches, key-padding row, positions; `M²`; text hidden size | patches, one-hot segments, x and y positions; `k²` (pooling kernel); text hidden size |
-| `vision_item_tokens(mm_kwargs)` | yes | image tokens per item, for packing into budgets | patches / `M²` per image | valid patches / `k²` per image |
-| `vision_inputs(mm_kwargs)` | yes | host buffers, unpadded; validated against `vision_buffers` | one image's offset-major patches, a zero key-padding row, RoPE positions | valid patches only, offset-major by position; segments; x and y |
-| `vision_embed(values)` | yes | graph 1: patches -> block input embeddings and shared block inputs | patch linear, `ln_pre`, `[1, 1, 1, P]` key-padding mask | patch linear plus position embeddings and RoPE, gathered per axis; image mask |
-| `vision_blocks()` | yes | graph 2: blocks sharing one artifact | `TransformerBlock`s with `SpyrePixtralAttention` | stock encoder layers, their attention and norm instances switched to Spyre subclasses |
-| `vision_project(x, taps)` | yes | graph 3: merge or pool, then project into the text space | projector norm, patch merge, adapter | the `k×k` pool only; the tail runs in `postprocess_encoder_output` |
-| `vision_call_block` | no | block call convention (default `block(x, **kw)`) | default | default |
-| `vision_taps` | no | intermediate hidden states passed to `vision_project` | none | none |
-| `vision_pad_groups`, `vision_patch_multiple` | no | padding layout and alignment (default: one group per merge offset, 64-wide sticks) | default | default (576 patches at `k = 3`) |
-| `vision_max_items_per_call` | no | layout bound on items per encoder call | 1 (so the mask only hides padding) | 63 (one-hot width) |
-| `vision_items_limited_by_tokens` | no | limit items per call by budget tokens and `vision_max_items_per_call` (then required) instead of upstream's smallest budget | `False` | `False` |
-| `vision_pack_tokens` | no | packing stops at the budget covering this; larger items run alone (default `None`: up to the largest budget) | default | the engine's largest image |
-| `vision_modalities` | no | modalities run through the graphs; others go to upstream's `embed_multimodal` | `("image",)` | `("image",)`; video is rejected |
+| Hook | Required | Purpose | Native Pixtral (`models/pixtral.py`) | Gemma 4 (`models/gemma4_mm.py`) | CLIP (`models/clip.py`) |
+|---|---|---|---|---|---|
+| `vision_buffers`, `patches_per_token`, `out_hidden_size` | yes | host inputs (fp16, or integer indices) and their padding values; patches per image token; output width | patches, key-padding row, positions; `M²`; text hidden size | patches, one-hot segments, x and y positions; `k²` (pooling kernel); text hidden size | patches (zero class row), positions, one-hot segments (`full` only); the slot (`class`) or 1 (`full`); `projection_dim` |
+| `vision_item_tokens(mm_kwargs)` | yes | image tokens per item, for packing into budgets | patches / `M²` per image | valid patches / `k²` per image | 1 (`class`) or `grid² + 1` (`full`) per image |
+| `vision_inputs(mm_kwargs)` | yes | host buffers, unpadded; validated against `vision_buffers` | one image's offset-major patches, a zero key-padding row, RoPE positions | valid patches only, offset-major by position; segments; x and y | per image: class row, raster patches, slot padding (`class` only); positions; segments (`full` only) |
+| `vision_embed(values)` | yes | graph 1: patches -> block input embeddings and shared block inputs | patch linear, `ln_pre`, `[1, 1, 1, P]` key-padding mask | patch linear plus position embeddings and RoPE, gathered per axis; image mask | patch linear plus class and position embeddings, gathered; `pre_layrnorm` with fp32 statistics; `class`: slots batched `[images, slot, D]` under one key-padding row, `full`: packed under the image mask |
+| `vision_blocks()` | yes | graph 2: blocks sharing one artifact | `TransformerBlock`s with `SpyrePixtralAttention` | stock encoder layers, their attention and norm instances switched to Spyre subclasses | `SpyreCLIPEncoderLayer`s with `SpyreCLIPAttention` |
+| `vision_project(x, taps)` | yes | graph 3: merge or pool, then project into the text space | projector norm, patch merge, adapter | the `k×k` pool only; the tail runs in `postprocess_encoder_output` | each slot's class row by a one-hot weight (`class` only); `post_layernorm` with fp32 statistics; `visual_projection` |
+| `vision_call_block` | no | block call convention (default `block(x, **kw)`) | default | default | default |
+| `vision_taps` | no | intermediate hidden states passed to `vision_project` | none | none | none |
+| `vision_pad_groups`, `vision_patch_multiple` | no | padding layout and alignment (default: one group per merge offset, 64-wide sticks) | default | default (576 patches at `k = 3`) | 1; the slot (`class`) or 64 (`full`) |
+| `vision_max_items_per_call` | no | layout bound on items per encoder call | 1 (so the mask only hides padding) | 63 (one-hot width) | 63: one-hot width (`full`), bound on the largest budget (`class`) |
+| `vision_items_limited_by_tokens` | no | limit items per call by budget tokens and `vision_max_items_per_call` (then required) instead of upstream's smallest budget | `False` | `True` | `True` |
+| `vision_pack_tokens` | no | packing stops at the budget covering this; larger items run alone (default `None`: up to the largest budget) | default | the engine's largest image | default |
+| `vision_modalities` | no | modalities run through the graphs; others go to upstream's `embed_multimodal` | `("image",)` | `("image",)`; video is rejected | `("image",)` |
 
 Two upstream protocol methods are also the extension points for model-specific shapes, used
 as upstream models use them: override `postprocess_encoder_output` when placeholder embeddings
@@ -377,10 +379,15 @@ host), and `get_encoder_cudagraph_budget_range` when the processor's largest ite
 in the encoder's image tokens. The mixin owns the other protocol methods tied to the layout (replay buffers, item specs,
 capture inputs, forward), so an upstream class's own versions of those are always shadowed. `select_encoder_cudagraph_items` and `get_input_modality` come from the
 upstream class when it implements the protocol (Gemma 3/4, Qwen-VL), else from the model;
-upstream Pixtral does not, so `SpyrePixtralForConditionalGeneration` writes them. Gemma 4
+upstream Pixtral and CLIP do not, so their Spyre subclasses write them. Gemma 4
 overrides `postprocess_encoder_output` to run its tail on the host in fp32, as upstream does:
 the pooler's `sqrt(hidden_size)` scale can leave the fp16 range, so the scale, standardize and
-`embed_vision` never run on the card, and its graphs end at the pooled vision hidden size. The eager
+`embed_vision` never run on the card, and its graphs end at the pooled vision hidden size. It
+also overrides `get_encoder_cudagraph_budget_range` to compile one budget, the largest image's
+(320 at `max_soft_tokens=280`): its processor scales every image to fill `max_soft_tokens`
+(235–276 tokens at 280), so a smaller budget would only spare some images their padding, at
+the cost of another encoder compile at warmup. Pixtral overrides it to start the doubling at
+2048 tokens (`[2048, 3040]` at 1540 px), so smaller images pad up to 2048. The eager
 (`enforce_eager`) path runs the same hooks uncompiled. Upstream's processor, weight mapper,
 placeholders and `embed_input_ids` are inherited unchanged.
 
@@ -410,6 +417,8 @@ Constraints the layout follows:
 - Tensor parallelism only; `mm_encoder_tp_mode="data"` is rejected.
 
 ## Attention Backend
+
+Why: [ADR 0009](adr/0009-one-pytorch-native-paged-attention-backend.md).
 
 `SpyreAttentionBackend` is the decoder attention backend. It implements paged attention
 using pure PyTorch operations (no custom CUDA kernels). The KV cache holds two dense
@@ -449,23 +458,48 @@ leaving the retained config's specs, and so its `page_size_bytes`, physical. YOC
 (`kv_sharing_fast_prefill`) swaps in an attention backend Spyre does not provide and is rejected.
 
 Because attention kernels are `dynamic=False` too, they are pre-compiled during warmup
-rather than lazily on first use: by default (`SPYRE_ATTN_RECORD=1`) warmup records
-per-sequence variants from `SpyreAttnBucketer.variants()`. A query bucket pairs only with
-block counts that fit its smallest real query length; variants exceeding the allocated
-page count are skipped. When the per-sequence page count is dynamic (copied to the device
-with `tensor.to(dynamic=...)`), warmup instead records one per-sequence variant per query
-bucket, at the page count of `max_model_len`, and that kernel runs every page count up to
-it. When prefill gets its own range of multiples of 8 pages from 16, a prefill variant is
-traced at that page count rounded up to a multiple of 8. Failed recordings are logged and
-compile on first use instead.
-When the batched-decode kernel is enabled (`SPYRE_BATCHED_DECODE=1`, the default) warmup
-enumerates its variants, the product of the KV-length (`num_blocks`) and num-sequences
-buckets; combinations that reach or exceed the allocated page count are skipped and
-declined at dispatch. When the chunk count is dynamic too, a num-sequences bucket records
-just two variants: one for a batch that fits in a single chunk, and one dynamic variant,
-recorded at the chunk count of `max_model_len`, that runs every longer batch. A single step can carry a mix of prefill
-and decode sequences; each sequence is padded to its own query bucket (decodes use the
-length-1 bucket) before dispatch. `SPYRE_ATTN_RECORD=0` restores lazy per-variant compilation.
+rather than lazily on first use: warmup records per-sequence variants from
+`SpyreAttnBucketer.variants()`: one per query bucket, at the page count of
+`max_model_len`; variants exceeding the allocated page count are skipped.
+When the per-sequence page count is dynamic (copied to the device with
+`tensor.to(dynamic=...)`), that kernel runs every page count up to it; otherwise every
+sequence pads to it. A sliding-window layer records at the pages its window touches instead,
+fewer for decode than for the widest query bucket. When prefill gets its own range of
+multiples of 8 pages, a prefill variant is traced at that page count rounded up to a
+multiple of 8. Failed recordings are logged and compile on first use instead.
+For the batched-decode kernel, warmup enumerates its variants, one per num-sequences bucket at the page count of `max_model_len`, or
+at the pages a one-token window touches for a sliding-window layer; variants that reach
+or exceed the allocated page count are skipped and declined at dispatch. When the chunk count is dynamic too, a num-sequences bucket records
+one dynamic variant, at the chunk count of `max_model_len`, that runs every batch, a
+single chunk included.
+
+With the shared-slot kernels, the num-sequences buckets up to `S = min(E, max_num_seqs)`
+record nothing of their own. A shared-slot chunk has `E` *block slots*, one page each, and each
+block slot keeps its own running softmax across chunks. `E` is 64, two pages per core, unless
+the layer group's per-card KV heads times head size is too wide for two (`shared_block_slots`),
+then 32; each layer group's builder has its own. The per-bucket kernels give every sequence
+`32 / bucket` block slots. The shared-slot kernels let the host share them out by length at
+every step instead: it picks the fewest chunks `C` that fit the batch and gives each sequence
+at least `ceil(blocks / C)` consecutive block slots; the slots left over are dealt evenly to the
+sequences that take all `C` chunks, at most one per block. At chunk `c`, a sequence's block slot `k` reads
+its block `c * slots + k`. After the last chunk, an `[E, S]` one-hot sums each sequence's
+block slots into its output row, as the per-bucket kernel sums a sequence's block slots.
+Output rows past the batch copy row 0, so they stay finite.
+
+One dynamic variant serves every batch of up to `S` sequences. Its chunk count runs from one
+chunk up to what `S` sequences at `max_model_len` need, or at the pages a one-token window
+touches for a sliding-window layer, so one call serves every such batch.
+`SPYRE_ATTN_SHARED_SLOT_MAX_CHUNKS` (32 by default; `0` or below for none) caps that range, at
+no less than one `max_model_len` sequence needs; a batch past it splits into grouped calls
+by trips: first fit, longest first, against every call count up to one past it with each
+sequence, longest first, joining the call with the fewest pages that still fits it, at the
+fewest chunks plus a dispatch's worth per call. Jagged grouping takes that split too when it
+runs fewer chunks than grouping by power-of-two block count.
+
+A single step can carry a mix of prefill and decode sequences; each sequence is padded to its
+own query bucket (decodes use the length-1 bucket) before dispatch.
+Only `--enforce-eager` skips the recording; each attention variant then compiles on first
+use.
 
 Under `dynamic=False` the Python loop over a sequence's KV pages is unrolled at trace
 time, so a graph holds one copy of the attention body per page and compile time grows
@@ -476,30 +510,22 @@ walk over block chunks. The kernels carry the online softmax as a
 
 ### LX-resident pages
 
-The per-sequence decode kernel (`page_attn_decode`, one query row) keeps a
-gathered page in the LX scratchpad from its gather to its last use instead of
-round-tripping through HBM. A query wider than one row amortises the page transfer over
-every row, so it takes `page_attn_prefill` instead: batched GQA over the unfolded
-cache, one whole page per gather. Two shape choices get the decode kernel to LX residency. The page is gathered on (page, kv_head) with a `[num_kv_heads, 1]` index, so the
-gather's split lands per KV head — an output axis of `probs @ V` the consumer can mirror;
-behind a 1-D index the entry axis instead splits in whole 32-entry sticks. And the query
-groups fold into the query's row axis — a reshape, since heads are KV-major — so each
-matmul carries a single batch dim: the batched GQA form leaves the page with two batch dims
-and Inductor clones it out to a query-group axis it does not have (torch-spyre#4123). The
-cache fold is free too — `[num_blocks, KV, block_size, D]` reshapes to
-`[num_blocks * KV, block_size, D]` — but the cache is allocated with that folded axis at
-device dim 0, which is where an indexed axis has to sit for the gather to cost one page
-rather than the whole tensor.
+Decode rows run the batched decode kernel, even for one sequence. It gathers whole pages,
+which stay in the LX scratchpad from the gather to their last use instead of round-tripping
+through HBM. The per-sequence loop runs `page_attn_prefill`: batched GQA over the cache, one
+whole page per gather, the page transfer amortised over every query row. It also serves the
+decode rows batched decode does not take, at query width 1: a cache too small for the
+gather, or a one-token row behind spec-decode verify rows, which MRV2 sorts first.
 
-Two things follow from those choices. The gather is a 2-D subscript, which lowers to
-`aten.index` and fails eager on Spyre by upcasting its int32 index (torch-spyre#4334,
-tracked by `test_spyre_indirect_page_gather_subscript_needs_compile`), so attention is
-always compiled on Spyre, even under `--enforce-eager` — attention compiles in its own
-domain, so the rest of the model still runs eager. Because the bmm's
-output axes (`num_kv_heads * padded_query_len`) cannot fill 32 cores at decode, and filling
-them would mean K-splitting a reduction a gather cannot mirror, the attention compile alone
-is capped at 8 cores; `SPYRE_ATTN_MAX_CORES` overrides that. The batched decode kernel's
-page index is uploaded one entry per stick, which is what the tiled walk needs.
+Batched decode's page gather is an `[entries, 1]` subscript, which lowers to `aten.index`;
+eager `aten.index` takes only a 1-D index on Spyre (torch-spyre#4334, tracked by
+`test_spyre_indirect_page_gather_2d_index`), so attention is always compiled on Spyre,
+even under `--enforce-eager` — attention compiles in its own domain, so the rest of the
+model still runs eager. Because a narrow query's bmm output axes
+(`num_kv_heads * padded_query_len`) cannot fill 32 cores, and filling them would mean
+K-splitting a reduction a gather cannot mirror, such an attention compile alone is capped
+at 8 cores; `SPYRE_ATTN_MAX_CORES` overrides that. The batched decode kernel's page index is
+uploaded one entry per stick, which is what the tiled walk needs.
 
 Residency is a property of the layout plan, not of a result, so it is measured off the
 planner's own verdicts. Read those from the allocation — `LifetimeBoundBuffer.address`, where
@@ -510,21 +536,27 @@ transpose to a restickify, whose cross-frame barrier bars an LX-resident input w
 that PR's local-read proof. V is read directly by `probs @ V` and stays resident either
 way.
 
-Batched decode needs none of this. Its whole-page gather is LX-resident as it stands, so the
-per-sequence kernel's `(page, kv_head)` fold has nothing to buy there: folding anyway divides
+Folding the cache on `(page, kv_head)` would buy batched decode nothing: it divides
 `blocks_per_chunk` by `num_kv_heads` and multiplies the chunk trips, which measured roughly
 1.5–2x more kernel time across the decode batches and contexts tried.
 
 ### FP8 KV cache
 
 `--kv-cache-dtype fp8` (or `fp8_e4m3`) stores the pages as `float8_e4m3fn`, halving KV
-memory and the bytes each page read moves.
+memory and the bytes each page read moves. An FP8 model gets it by default:
+`TorchSpyrePlatform._resolve_kv_cache_dtype` turns `auto` into `fp8` when the checkpoint's
+linears are FP8 (`_has_fp8_weights`) and the head size fills a float8 stick (128). An
+explicit `float16` is kept, and `bfloat16` becomes `float16`: upstream accepts the
+checkpoint's own 16-bit dtype before the platform forces float16, and the impl only takes
+the model dtype. vLLM runs `check_and_update_config` again after the EngineCore handshake,
+so each result is a fixed point; rewriting `float16` to `auto` would turn into `fp8` on
+that second pass.
 Upstream sizes the cache as `uint8` bytes and `allocate_pages` maps that back to e4m3.
 The store writes `K / k_scale` and `V / v_scale`, clamped to e4m3's range first because
 the float8 cast maps an overflow to NaN, and converts with `spyre.qfp8ch`: a plain `.to`
 has no device lowering and falls back to CPU, which writes bytes in sequential order
 while the fp8 -> fp16 read expects qfp8ch's order — so the pages are tagged `QFP8CH` in
-`head_major_kv_layout`. The three read kernels cast a gathered page back to the model
+`head_major_kv_layout`. The two read kernels cast a gathered page back to the model
 dtype and apply `v_scale` to the output; `k_scale` is folded into the softmax scale the
 impl passes them. The attention math itself stays fp16.
 
@@ -540,15 +572,15 @@ calibrated one.
 
 Key constraints:
 
-- **KV length bucketing**: padded block count on power-of-two buckets from `block_size`
-  to `max_model_len` (avoids per-step recompilation on Spyre); `SPYRE_ATTN_KV_LADDER`
-  selects a denser preset. A layer with one KV head floors the ladder at two blocks: one
-  KV head on one page leaves the decode kernel no spare dim for the stick
+- **KV length**: not bucketed. Each sequence keeps its own block count within a page range
+  up to `max_model_len`, or pads to that count where there is no range (see the
+  configuration guide). A sliding-window layer's range ends at the pages its window touches.
 - **Query length bucketing**: `[1] + multiples of min(512, max_num_batched_tokens)`
   (consistent tensor shapes for compilation)
-- **Num-sequences bucketing** (batched-decode kernel only, `SPYRE_BATCHED_DECODE=1`, the
-  default): powers of two from 1 to `max_num_seqs` (`SPYRE_ATTN_NUM_SEQS_BUCKETS`);
-  eligible `(num_blocks, num_seqs)` combinations are recorded during warmup
+- **Num-sequences bucketing** (batched-decode kernel only): powers of two from 1 to
+  `max_num_seqs`, not configurable; eligible `(num_blocks, num_seqs)` combinations
+  are recorded during warmup. With the shared-slot kernels, only the buckets above `E` (64, or
+  32 for a wide KV row) sequences are, since those kernels serve every batch of up to `E`
 - **Head size**: Must be a multiple of 64 (128-byte Spyre stick ÷ 2-byte float16)
   — of 128 with an FP8 KV cache (1-byte elements)
 - **Block size**: Must be a power of two and a multiple of 64. The default is 128; a
@@ -585,8 +617,9 @@ exactly the extents a request can be assigned):
 
 1. **Rectangular path** — one rectangle per length, `B = R / L`, so a rectangle is exactly the
    body buffer. The runner pads each sequence to `L` and the batch to `B` in `_preprocess`
-   (host-side integer tensors for `input_ids`; multimodal `inputs_embeds` are copied to
-   CPU, padded there and copied back), so Q/K/V *are* the grid: `_encoder_rect_kernel`
+   (host-side integer tensors for `input_ids`; a multimodal pooling model's `inputs_embeds`,
+   CLIP's, are gathered onto the grid on the device with a host-built index, in MRV2's
+   `prepare_inputs_embeds`), so Q/K/V *are* the grid: `_encoder_rect_kernel`
    reshapes, runs one `F.scaled_dot_product_attention`, and stores — no data movement
    inside the layer. For packed-order pooling, `unpad_encoder_grid` compacts the grid
    at a fixed row count so the gather does not specialise per token total. Homogeneous
@@ -629,6 +662,8 @@ the `finfo.min / 2` mask fill and the single attendable key a batch-pad lane get
 
 ## Encoder / embedding models: compile shape axes
 
+Why: [ADR 0004](adr/0004-every-compiled-shape-known-at-startup.md).
+
 The body always runs at `R` rows. Attention adds one rectangle per declared length on the
 rectangular path and one `(width, extent)` pair per group on the ragged one (a *group* being
 the requests that share one padded extent, attended together in one call). With
@@ -655,6 +690,8 @@ attention kernels.
 </figure>
 
 ## Device Placement Strategy
+
+Why: [ADR 0007](adr/0007-runner-on-host-model-on-spyre.md).
 
 `SpyreModelRunnerV2` (`v1/worker/spyre/model_runner.py`) subclasses Model Runner V2's
 `GPUModelRunner` (`vllm/v1/worker/gpu/model_runner.py`) on `device=cpu`: every MRV2 buffer,
@@ -705,6 +742,8 @@ on Spyre. KV-cache writes and any separate write-back copy stay on-device. RoPE'
 rotation-cache gather and the embedding gather also run on-device.
 
 ## Host-side sampling
+
+Why: [ADR 0008](adr/0008-host-side-sampling-in-native-kernels.md).
 
 `SpyreLogitsProcessor` hands the sampler CPU logits, so every sampling step runs on the
 host, serially between device forwards, through MRV2's own sampler. Its Triton kernels
@@ -758,15 +797,15 @@ platform widens `head_dim` to the next 128-multiple, not the native path's 64-mu
 weight passes in `head_pad.py` are shared with the native path and pad Q/K interleaved, so
 this backend only has to rebuild the rotation cache at the pre-pad frequencies.
 
-`RMSNorm` and `GemmaRMSNorm` both run upstream `forward_native`, compiled as their own
-graph wherever no block graph encloses them, which is the final norm after the last
-block; eagerly that norm launches one Spyre program per op. `GemmaRMSNorm` also compiles
-under `--enforce-eager`, because its trailing fp32 `weight` multiply hits a torch-spyre
-gap eagerly: a STANDARD `[hidden]` operand that can neither broadcast against nor
-de-stagger the staggered-EA activation. Because the fusers key on class names, the OOT
-registry covers the fused norms (`SpyreTPAwareRMSNorm`, `SpyreTPAwareGemmaRMSNorm`) too.
+`RMSNorm` and `GemmaRMSNorm` run upstream `forward_native`, or `F.rms_norm` in the
+activation dtype where the model file opts in, compiled as their own graph wherever no
+block graph encloses them, which is the final norm after the last block; eagerly that norm
+launches one Spyre program per op. Because the fusers key on class names, the OOT registry covers the fused norms
+(`SpyreTPAwareRMSNorm`, `SpyreTPAwareGemmaRMSNorm`) too.
 
 ## Distributed (TP)
+
+Why: [ADR 0010](adr/0010-tensor-parallelism-only-lowered-collectives.md).
 
 `TorchSpyrePlatform.get_device_communicator_cls` returns `SpyreCommunicator`, a
 `DeviceCommunicatorBase` override in

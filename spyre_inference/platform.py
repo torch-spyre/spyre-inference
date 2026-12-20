@@ -145,17 +145,6 @@ def _maybe_uniproc(parallel_config, requested_backend) -> None:
     parallel_config.distributed_executor_backend = "uni"
 
 
-# Hosts where `--load-format spyre` is the default. Everywhere else it is opt-in.
-_SPYRE_LOADER_DEFAULT_MACHINES = frozenset({"ppc64le", "ppc64"})
-
-
-def _host_machine() -> str:
-    """CPU architecture of the host (``uname -m``). A function so tests can patch it.
-
-    os.uname() rather than the ``platform`` module: this file is itself named platform.py."""
-    return os.uname().machine
-
-
 # Expert-count attributes used across HF model families (Mixtral, Qwen MoE, Gemma 4,
 # DeepSeek, etc.).
 _MOE_EXPERT_ATTRS = ("num_experts", "num_local_experts", "n_routed_experts")
@@ -199,9 +188,13 @@ def _spyre_loader_supported(vllm_config) -> bool:
     """Return True when SpyreModelLoader is safe to use for this config.
 
     Allow-list: only runner_type="generate", unquantized, dense, non-MoE,
-    non-transformers-backend models are supported. Any config outside that set
-    stays on the stock loader until explicitly validated.
+    non-multimodal, non-transformers-backend models are supported. Any config
+    outside that set stays on the stock loader until explicitly validated.
     Excluded:
+      - multimodal, including language_model_only runs, until the path is validated:
+        Pixtral-architecture checkpoints lose their vision projector (#1886).
+        ``model_loader._get_host_loaded_param_names`` keeps the tower and projector
+        handling for when this is re-enabled.
       - runner_type != "generate": pooling and any future runner types are
         excluded; their host-residency needs are not yet covered (torch-spyre#2971).
       - quantized: FP8 and other quant schemes have their own weight layout logic.
@@ -217,11 +210,11 @@ def _spyre_loader_supported(vllm_config) -> bool:
     Supported, and worth knowing about when touching the loader:
       - TP > 1: linear weights are sharded on read (see
         ``model_loader._iter_tp_sharded_weights``).
-      - multimodal: the language backbone streams direct-to-device; vision-tower and
-        projector parameters stay host-loaded (see ``_get_host_loaded_param_names``).
     """
     model_config = getattr(vllm_config, "model_config", None)
     if model_config is None:
+        return False
+    if getattr(model_config, "multimodal_config", None) is not None:
         return False
     if getattr(model_config, "quantization", None) is not None:
         return False
@@ -238,6 +231,30 @@ def _spyre_loader_supported(vllm_config) -> bool:
         _hf_config_has_moe(getattr(model_config, "hf_text_config", None))
         or _padding_active(vllm_config)
     )
+
+
+def _has_fp8_weights(model_config) -> bool:
+    """True for a checkpoint whose linear layers are FP8: the ``fp8`` method, or a
+    compressed-tensors config group with 8-bit float weights that targets more than the
+    LM head."""
+    if model_config.quantization == "fp8":
+        return True
+    if model_config.quantization != "compressed-tensors":
+        return False
+    quant_cfg = getattr(model_config.hf_config, "quantization_config", None) or getattr(
+        model_config.hf_text_config, "quantization_config", None
+    )
+    if not isinstance(quant_cfg, dict):
+        return False
+    for group in (quant_cfg.get("config_groups") or {}).values():
+        weights = group.get("weights") or {}
+        if (
+            weights.get("type") == "float"
+            and weights.get("num_bits") == 8
+            and any(t != "lm_head" for t in group.get("targets") or [])
+        ):
+            return True
+    return False
 
 
 class TorchSpyrePlatform(CpuPlatform):
@@ -261,10 +278,14 @@ class TorchSpyrePlatform(CpuPlatform):
     # `check_max_model_len` runs only in vLLM's model-derived branch.
     _DEFAULT_DERIVED_MAX_MODEL_LEN = 2048
 
-    # Applied only when the user didn't pass `--max-num-seqs`; vLLM's own
-    # LLM_CLASS default is 256, which is heavy for CI/fixtures. Enforced by
-    # `pre_register_and_update`.
-    _DEFAULT_MAX_NUM_SEQS = 4
+    # Cap on an unset max_num_seqs, applied after upstream's default and its throughput-mode
+    # doubling. Past 32, a wide KV row's decode leaves the shared-slot kernels for far slower
+    # per-bucket ones.
+    _MAX_DEFAULT_MAX_NUM_SEQS = 32
+
+    # Floor of a pooling model's default max_num_seqs, so a long model keeps batching short
+    # documents.
+    _MIN_POOLING_MAX_NUM_SEQS = 4
 
     # A `--max-num-batched-tokens` the user passes (recorded by `pre_register_and_update`) wins.
     _DEFAULT_PREFILL_BUCKET = 512
@@ -281,6 +302,9 @@ class TorchSpyrePlatform(CpuPlatform):
 
     # Largest item a request may carry per vision modality, in tokens.
     _vision_token_limits: ClassVar[dict[str, int]] = {}
+    # Modalities whose encoder passes are spread over steps (SPYRE_VISION_BLOCKS_PER_STEP).
+    _sliced_modalities: ClassVar[tuple[str, ...]] = ()
+    _sliced_pixels_key: ClassVar[str] = "pixel_values"
 
     @classmethod
     def check_max_model_len(cls, max_model_len: int) -> int:
@@ -307,16 +331,23 @@ class TorchSpyrePlatform(CpuPlatform):
             user_supplied = self.max_num_seqs is not None
             cls._user_max_num_batched_tokens = self.max_num_batched_tokens
             original(self, usage_context, model_config, parallel_config)
-            if not user_supplied and self.max_num_seqs is not None:
-                default = cls._DEFAULT_MAX_NUM_SEQS
-                if getattr(model_config, "runner_type", None) == "pooling":
-                    from spyre_inference.v1.worker.spyre_shape_bucketer import (
-                        pooling_default_max_num_seqs,
-                    )
+            if user_supplied or self.max_num_seqs is None:
+                return
+            cap = cls._MAX_DEFAULT_MAX_NUM_SEQS
+            if getattr(model_config, "runner_type", None) == "pooling":
+                from spyre_inference.v1.worker.spyre_shape_bucketer import (
+                    pooling_default_max_num_seqs,
+                )
 
-                    # Only widen: a long model keeps batching short documents.
-                    default = max(default, pooling_default_max_num_seqs(model_config.max_model_len))
-                self.max_num_seqs = min(self.max_num_seqs, default)
+                # Only widen: a long model keeps batching short documents.
+                cap = min(
+                    cap,
+                    max(
+                        cls._MIN_POOLING_MAX_NUM_SEQS,
+                        pooling_default_max_num_seqs(model_config.max_model_len),
+                    ),
+                )
+            self.max_num_seqs = min(self.max_num_seqs, cap)
 
         _spyre_patched._spyre_patched = True
         EngineArgs._set_default_max_num_seqs_and_batched_tokens_args = _spyre_patched  # ty: ignore[invalid-assignment]
@@ -347,6 +378,12 @@ class TorchSpyrePlatform(CpuPlatform):
         # CpuPlatform's overrides target V1 modules and call the absent vllm._C; MRV2's
         # kernels are bound to host ops by kernels.bind() in the worker.
         pass
+
+    @classmethod
+    def uses_standalone_cpu_model_runner(cls) -> bool:
+        # CpuPlatform picks upstream's Triton-free runner on non-x86 hosts without
+        # Triton; Spyre runs its own MRV2 subclass on host kernels everywhere.
+        return False
 
     @classmethod
     def get_device_name(cls, device_id: int = 0) -> str:
@@ -497,14 +534,9 @@ class TorchSpyrePlatform(CpuPlatform):
         # replaces whatever the user asked for, bfloat16 included.
         vllm_config.model_config.dtype = torch.float16
 
-        # On POWER hosts the direct-to-device loader is the default; elsewhere a user opts in
-        # with --load-format spyre.
+        # The direct-to-device loader is the default; --load-format safetensors opts out.
         load_config = getattr(vllm_config, "load_config", None)
-        if (
-            load_config is not None
-            and load_config.load_format == "auto"
-            and _host_machine() in _SPYRE_LOADER_DEFAULT_MACHINES
-        ):
+        if load_config is not None and load_config.load_format == "auto":
             # Padding is normally applied in check_and_update_config, after this hook, so the
             # gate would not see it. The passes are idempotent: run them first so padded
             # models stay on the stock loader.
@@ -600,11 +632,11 @@ class TorchSpyrePlatform(CpuPlatform):
         # Encoder (pooling) layers have no KV cache and run bidirectional SDPA;
         # decoders use the paged backend. vLLM passes attn_type via the selector
         # config, so the choice lives here rather than as a branch in the impl.
-        from vllm.v1.attention.backend import AttentionType
+        from spyre_inference.v1.attention.backends.spyre_attn import ENCODER_ATTN_TYPES
 
         attn_selector_config = kwargs.get("attn_selector_config") or (args[0] if args else None)
         attn_type = getattr(attn_selector_config, "attn_type", None)
-        if attn_type in (AttentionType.ENCODER, AttentionType.ENCODER_ONLY):
+        if attn_type in ENCODER_ATTN_TYPES:
             # Specific Spyre attention for encoder models.
             backend_path = (
                 "spyre_inference.v1.attention.backends.spyre_encoder_attn."
@@ -629,6 +661,33 @@ class TorchSpyrePlatform(CpuPlatform):
     def supports_fp8(cls) -> bool:
         # Linear layers use SpyreFp8LinearKernel (spyre.scaled_mm).
         return True
+
+    @classmethod
+    def _resolve_kv_cache_dtype(cls, vllm_config: VllmConfig) -> None:
+        """Give an FP8 model an FP8 KV cache unless ``--kv-cache-dtype`` says otherwise.
+
+        ``auto`` becomes ``fp8`` for a decoder with FP8 weights whose head size fills
+        float8 sticks (128 elements). Spyre's caches are fp8 or float16, so an explicit
+        ``float16`` is kept and ``bfloat16`` (the flag a bfloat16 checkpoint passes, which
+        upstream accepts before the model dtype is forced to float16) becomes ``float16``.
+        vLLM runs this hook more than once per engine, so every result is a fixed point.
+        """
+        model_config = vllm_config.model_config
+        cache_config = vllm_config.cache_config
+        if cache_config.cache_dtype == "bfloat16":
+            cache_config.cache_dtype = "float16"
+        if (
+            cache_config.cache_dtype != "auto"
+            or not _has_fp8_weights(model_config)
+            or model_config.runner_type == "pooling"
+            or model_config.get_head_size() % 128
+        ):
+            return
+        cache_config.cache_dtype = "fp8"
+        logger.info(
+            "FP8 model: using an FP8 KV cache. Pass --kv-cache-dtype float16 to keep a "
+            "float16 cache."
+        )
 
     @classmethod
     def _maybe_pad_head_dim(cls, vllm_config: VllmConfig) -> None:
@@ -784,9 +843,7 @@ class TorchSpyrePlatform(CpuPlatform):
             )
             cache_config.block_size = aligned
 
-        # Every KV ladder keeps the powers of two starting at block_size; a
-        # non-power-of-two block size makes that ladder start off-grid, so block
-        # counts stop being a clean doubling sequence.
+        # Only power-of-two block sizes are tested on the Spyre paged attention backend.
         if aligned & (aligned - 1):
             raise ValueError(
                 f"Block size must be a power of two for the Spyre paged attention "
@@ -801,7 +858,7 @@ class TorchSpyrePlatform(CpuPlatform):
         unsupported = {
             "speculative decoding other than DFlash/XPress": (
                 vllm_config.speculative_config is not None
-                and not vllm_config.speculative_config.use_dflash()
+                and vllm_config.speculative_config.method != "dflash"
             ),
             # compute_logits_local bypasses the wrapper's H2D copy of the sampled rows.
             "batch-sharded sampling": bool(parallel_config.enable_batch_sharded_sampling),
@@ -818,32 +875,6 @@ class TorchSpyrePlatform(CpuPlatform):
         for feature, requested in unsupported.items():
             if requested:
                 raise ValueError(f"The Spyre V2 model runner does not support {feature}.")
-
-    @classmethod
-    def _warn_if_not_in_registry(cls, vllm_config: VllmConfig) -> None:
-        """Warn when the requested model/tp/max_model_len/platform is not in the registry.
-
-        The registry is not exhaustive — unknown models may still work — so this
-        is a warning, not an error.
-        """
-        from spyre_inference.config import current_platform, lookup_config
-
-        model_id = vllm_config.model_config.model
-        tp_size = vllm_config.parallel_config.tensor_parallel_size
-        max_model_len = vllm_config.model_config.max_model_len
-        machine = current_platform()
-
-        cfg = lookup_config(model_id, tp_size=tp_size, max_model_len=max_model_len, machine=machine)
-        if cfg is None:
-            logger.warning(
-                "Model %r with tp_size=%d max_model_len=%d platform=%s is not in the "
-                "Spyre model registry. The run may still succeed, but this "
-                "configuration has not been validated.",
-                model_id,
-                tp_size,
-                max_model_len,
-                machine,
-            )
 
     @classmethod
     def _set_vision_token_limit(cls, vllm_config: VllmConfig) -> None:
@@ -903,6 +934,28 @@ class TorchSpyrePlatform(CpuPlatform):
             return
         from vllm.exceptions import VLLMValidationError
 
+        # As an encoder cache consumer, vLLM accepts embeddings for every modality, or none.
+        for modality, items in (
+            processed_inputs["mm_kwargs"].items() if cls._sliced_modalities else ()
+        ):
+            sliced = modality in cls._sliced_modalities
+            for item in items:
+                # ``None`` is a processor-cache hit, checked when it was first sent.
+                if item is None:
+                    continue
+                if sliced:
+                    pixels = item.get(cls._sliced_pixels_key)
+                    rejected = pixels is None or pixels.data is None
+                else:
+                    rejected = f"{modality}_embeds" in item
+                if rejected:
+                    raise VLLMValidationError(
+                        f"This engine spreads vision encoder passes over steps, so an "
+                        f"{modality} must come as raw input, not as pre-computed embeddings. "
+                        "Start it with SPYRE_VISION_BLOCKS_PER_STEP=0 to accept embeddings.",
+                        parameter=modality,
+                    )
+
         for modality, limit in cls._vision_token_limits.items():
             for placeholder in processed_inputs["mm_placeholders"].get(modality, ()):
                 tokens = placeholder.get_num_embeds()
@@ -924,8 +977,6 @@ class TorchSpyrePlatform(CpuPlatform):
         # A bare VllmConfig() (no model) reaches this hook too; guard each
         # model_config access like upstream CpuPlatform.
         if vllm_config.model_config is not None:
-            cls._warn_if_not_in_registry(vllm_config)
-
             # From here, not from `hf_overrides`, so a user-supplied override does not skip
             # it; no-op for every other model. Runs again for the nested text config a
             # multimodal model builds its decoder from.
@@ -963,6 +1014,9 @@ class TorchSpyrePlatform(CpuPlatform):
             # Pad gated MLP intermediate_size up to a stick-aligned size on the native path.
             cls._maybe_pad_intermediate_size(vllm_config)
 
+            # After the head_dim pad, which the float8 head-size check reads.
+            cls._resolve_kv_cache_dtype(vllm_config)
+
         parallel_config = vllm_config.parallel_config
 
         # Spyre does not currently support data parallelism. The worker's
@@ -989,7 +1043,7 @@ class TorchSpyrePlatform(CpuPlatform):
         if vllm_config.cache_config.kv_sharing_fast_prefill:
             raise ValueError("Spyre does not support kv_sharing_fast_prefill.")
 
-        # Reject --load-format spyre (explicit, or the POWER default) for configs the loader
+        # Reject --load-format spyre (explicit, or the default) for configs the loader
         # doesn't support, instead of failing later inside the loader. The head_dim /
         # intermediate_size padding above has already run, so it is visible here.
         load_config = getattr(vllm_config, "load_config", None)
@@ -1000,7 +1054,7 @@ class TorchSpyrePlatform(CpuPlatform):
         ):
             raise ValueError(
                 "--load-format spyre is not supported for this configuration. "
-                "Supported: unquantized, dense, non-MoE, generate-only, "
+                "Supported: unquantized, dense, non-MoE, non-multimodal, generate-only, "
                 "non-transformers-backend models without head_dim / "
                 "intermediate_size padding or speculative decoding. "
                 "Use --load-format auto or --load-format safetensors instead."
@@ -1021,11 +1075,6 @@ class TorchSpyrePlatform(CpuPlatform):
                 f"float16-only. Run it at tensor_parallel_size=1 or in float16."
             )
 
-        # Validate the ladder settings now; the bucketer only reads them in the worker.
-        from spyre_inference.v1.attention.spyre_attn_bucketer import validate_kv_ladder_env
-
-        validate_kv_ladder_env()
-
         # Clamp CPU threading env vars before workers fork so they inherit the
         # corrected values. DP is rejected above, so world_size is the worker count.
         from spyre_inference.threading_config import configure_threading
@@ -1033,7 +1082,6 @@ class TorchSpyrePlatform(CpuPlatform):
         configure_threading(parallel_config.world_size)
 
         # ---- worker ----
-        from spyre_inference import pin_model_runner
         from spyre_inference.v1.worker.spyre import triton_gate
 
         # Read fresh, not from envs' cache, so a value set after `import vllm` is caught.
@@ -1047,8 +1095,10 @@ class TorchSpyrePlatform(CpuPlatform):
         if mrv2_kernels not in ("host", "triton"):
             raise ValueError(f"SPYRE_MRV2_KERNELS={mrv2_kernels!r} is not host or triton.")
         triton_gate.check(mrv2_kernels)
-        # Again, for a value set after `import vllm` that child processes would inherit.
-        pin_model_runner()
+        if mrv2_kernels == "host":
+            from spyre_inference.v1.worker.spyre import kernels
+
+            kernels.check_launch_sites()
 
         spec_config = vllm_config.speculative_config
         if spec_config is not None and spec_config.rejection_sample_method == "fly":
@@ -1058,16 +1108,6 @@ class TorchSpyrePlatform(CpuPlatform):
                 "kernels are Triton-only and have no host implementation."
             )
         cls._reject_unsupported_v2_features(vllm_config)
-
-        # The pin holds only if the resolved property agrees; anything new that outranks
-        # the env var must fail here rather than at the first runner-specific code path.
-        # A raise, not an assert: -O would strip the tripwire.
-        if not vllm_config.use_v2_model_runner:
-            raise RuntimeError(
-                "use_v2_model_runner is False although VLLM_USE_V2_MODEL_RUNNER=1 is pinned: "
-                "a config field now forces the V1 model runner, which Spyre no longer has. "
-                "Reject it in TorchSpyrePlatform.check_and_update_config."
-            )
 
         worker_class = "spyre_inference.v1.worker.spyre.worker.SpyreWorkerV2"
         if parallel_config.worker_cls == "auto":
@@ -1104,8 +1144,8 @@ class TorchSpyrePlatform(CpuPlatform):
         # CpuPlatform turns "uni" into "mp"; remember what was asked for (see _maybe_uniproc).
         requested_backend = parallel_config.distributed_executor_backend
 
-        # call CpuPlatform.check_and_update_config()
-        super().check_and_update_config(vllm_config)
+        with triton_gate.cpu_platform_check():
+            super().check_and_update_config(vllm_config)
         _maybe_uniproc(parallel_config, requested_backend)
 
         # Must run after super(), which sets a block_size default of its own.
@@ -1123,6 +1163,30 @@ class TorchSpyrePlatform(CpuPlatform):
 
         if vllm_config.model_config is not None:
             cls._set_vision_token_limit(vllm_config)
+            cls._install_vision_slicing(vllm_config)
+
+    @classmethod
+    def _install_vision_slicing(cls, vllm_config: VllmConfig) -> None:
+        """Install the connector that spreads encoder passes (SPYRE_VISION_BLOCKS_PER_STEP)."""
+        from dataclasses import asdict
+
+        from vllm.config import ECTransferConfig
+
+        from spyre_inference.v1.core.vision_slices import SpyreVisionSliceConnector, vision_slicing
+
+        slicing = vision_slicing(vllm_config)
+        cls._sliced_modalities = slicing.modalities if slicing is not None else ()
+        if slicing is None:
+            return
+        cls._sliced_pixels_key = slicing.pixels_key
+        # As a consumer, vLLM also lets requests carry pre-computed embeddings or none at
+        # all; validate_request turns those away.
+        vllm_config.ec_transfer_config = ECTransferConfig(
+            ec_connector=SpyreVisionSliceConnector.__name__,
+            ec_connector_module_path=SpyreVisionSliceConnector.__module__,
+            ec_role="ec_consumer",
+            ec_connector_extra_config={**asdict(slicing), "modalities": list(slicing.modalities)},
+        )
 
     @staticmethod
     def _is_pooling_model(vllm_config: VllmConfig) -> bool:

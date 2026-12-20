@@ -117,7 +117,7 @@ runs:
     # service: setup-uv's cache keeps compiled wheels but prunes the ~77 PyPI
     # registry wheels, so every job re-downloaded them and starved the uplink.
     - name: Set up uv
-      uses: astral-sh/setup-uv@fac544c07dec837d0ccb6301d7b5580bf5edae39 # v8.2.0
+      uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
       with:
         enable-cache: false
 
@@ -386,8 +386,9 @@ runs:
         CFG: ${{ inputs.cfg }}
         NEW_XML: junit-${{ inputs.test_target }}.xml
         REPLACED_XML: ${{ runner.temp }}/replaced-junit/junit-${{ inputs.test_target }}.xml
-        # Stdlib-only, so fetched by path rather than installed; @main, like the ingest that reads its marks.
-        MARK_RETRIED_URL: https://raw.githubusercontent.com/torch-spyre/torch-spyre/main/extensions/clickhouse-ingest/spyre_clickhouse_ingest/mark_retried.py
+        # Stdlib-only, so fetched by path rather than installed. Pinned with the
+        # ingest installs; test_torch_spyre_pins.py keeps them on one rev (#1541).
+        MARK_RETRIED_URL: https://raw.githubusercontent.com/torch-spyre/torch-spyre/b7f5b4596e5fad7063a3c21f14b8964a0055aac2/extensions/clickhouse-ingest/spyre_clickhouse_ingest/mark_retried.py
       run: |
         warn() {
           echo "::warning::$1"

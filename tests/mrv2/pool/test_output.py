@@ -83,7 +83,7 @@ def test_pool_sync_returns_host_output_directly(monkeypatch) -> None:
 
     result = output.pool_sync(runner)  # ty: ignore[invalid-argument-type]
 
-    assert result.req_id_to_index == {"r0": 0, "r1": 1}
+    assert result.req_ids == ["r0", "r1"]
     assert result.kv_connector_output == "kv-out"
     assert result.pooler_output[1] is None
     assert result.pooler_output[0].device.type == "cpu"
@@ -107,7 +107,6 @@ def test_pool_sync_after_a_failed_step_returns_none() -> None:
     assert output.pool_sync(runner) is None  # ty: ignore[invalid-argument-type]
 
 
-@pytest.mark.spyre_device
 def test_pooled_spyre_tensor_matches_the_cpu_result() -> None:
     """Light hardware test: gather rows of a [4, 64] Spyre tensor and bring them back."""
     if not spyre_available():

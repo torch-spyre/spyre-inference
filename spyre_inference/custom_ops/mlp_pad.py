@@ -48,6 +48,8 @@ from spyre_inference.custom_ops.text_backbone import (
 logger = init_logger(__name__)
 
 BLOCK_SIZE = 64
+# One stick holds 128 one-byte elements, so an FP8 weight's input dim needs twice the fp16 stick.
+FP8_BLOCK_SIZE = 128
 _ORIG_ATTR = "_spyre_orig_intermediate_size"
 
 

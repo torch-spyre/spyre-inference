@@ -21,13 +21,15 @@ from vllm.v1.kv_cache_interface import FullAttentionSpec, SlidingWindowSpec, Uni
 from vllm.v1.worker.utils import AttentionGroup
 
 from spyre_inference.models.gemma4 import SpyreGemma4ForCausalLM
+from spyre_inference.models.gemma4_mm import SpyreGemma4ForConditionalGeneration
 from spyre_inference.models.qwen3_dflash import SpyreDFlashQwen3Model
 from spyre_inference.v1.attention.backends.spyre_attn import SpyreAttentionBackend
 from spyre_inference.v1.worker.kv_cache_setup import split_attn_groups_by_window
 
 
+@pytest.mark.parametrize("model_cls", [SpyreGemma4ForCausalLM, SpyreGemma4ForConditionalGeneration])
 @pytest.mark.parametrize("draft_window", [1024, 2048])
-def test_gemma4_draft_kv_group_preserves_windows_and_head_shapes(draft_window):
+def test_gemma4_draft_kv_group_preserves_windows_and_head_shapes(model_cls, draft_window):
     config = SimpleNamespace(
         speculative_config=SimpleNamespace(method="dflash"),
         scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=True),
@@ -46,7 +48,7 @@ def test_gemma4_draft_kv_group_preserves_windows_and_head_shapes(draft_window):
         "draft.full": FullAttentionSpec(num_kv_heads=8, head_size=128, is_draft=True, **common),
     }
     original = dict(specs)
-    groups = SpyreGemma4ForCausalLM.get_kv_cache_groups(config, specs)
+    groups = model_cls.get_kv_cache_groups(config, specs)
     assert len(groups) == 1
     assert set(groups[0].layer_names) == set(specs)
     grouped = groups[0].kv_cache_spec

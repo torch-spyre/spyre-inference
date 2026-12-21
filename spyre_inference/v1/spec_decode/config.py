@@ -77,10 +77,13 @@ def validate_dflash_config(config) -> None:
         raise ValueError(
             "Disable prefix caching for Spyre DFlash/XPress: draft context needs every target state"
         )
-    if target.model_type not in {"qwen3", "gemma4", "gemma4_text"} or (
-        config.model_config.supports_multimodal_inputs
-    ):
+    if target.model_type not in {"qwen3", "gemma4", "gemma4_text"}:
         raise ValueError("Spyre DFlash/XPress supports Qwen3 and Gemma 4 text targets")
+    if config.model_config.supports_multimodal_inputs:
+        raise ValueError(
+            "Spyre DFlash/XPress supports text targets only: serve a multimodal checkpoint "
+            "with --language-model-only"
+        )
     if spec.draft_sample_method != "greedy":
         raise ValueError("Spyre DFlash/XPress currently uses greedy proposals")
     max_batch = config.scheduler_config.max_num_seqs

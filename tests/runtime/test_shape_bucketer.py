@@ -414,9 +414,58 @@ class TestEncoderGroupShapes:
         cfg = _pooling_vllm_config(max_model_len=512, max_num_seqs=4, max_num_batched_tokens=2048)
         assert encoder_group_shapes(cfg) == []
 
+    def test_ragged_only_declares_groups_and_no_rectangles(self, monkeypatch):
+        monkeypatch.setenv("SPYRE_ENCODER_RAGGED", "1")
+        cfg = _pooling_vllm_config(max_model_len=512, max_num_seqs=4, max_num_batched_tokens=2048)
+        assert encoder_rectangles(cfg) == []
+        assert (4, 512) in encoder_group_shapes(cfg)
+        assert encoder_rectangle_for_batch(4, 512, encoder_rectangles(cfg)) is None
+
     def test_declared_shape_count_matches_the_plan(self):
         cfg = _pooling_vllm_config(max_model_len=512, max_num_seqs=32, max_num_batched_tokens=2048)
         assert 1 + len(encoder_rectangles(cfg)) + len(encoder_group_shapes(cfg)) == 23
+
+
+class TestBinpackTables:
+    """``SPYRE_ENCODER_BINPACK``: rectangles from extent 512 up, at most one packing
+    rectangle per body, no ragged groups."""
+
+    @pytest.fixture(autouse=True)
+    def _binpack(self, monkeypatch):
+        monkeypatch.setenv("SPYRE_ENCODER_BINPACK", "1")
+
+    def test_a_512_token_model_declares_one_rectangle_that_also_packs(self):
+        cfg = _pooling_vllm_config(max_model_len=512, max_num_seqs=32, max_num_batched_tokens=2048)
+        tables = encoder_shape_tables(cfg)
+        assert tables.rectangles == ((512, 4),)
+        assert tables.packed == ((512, 4),)
+        assert encoder_group_shapes(cfg) == []
+        assert all(groups == () for _body, groups in tables.tier_groups)
+
+    def test_a_short_model_packs_at_its_own_length(self):
+        cfg = _pooling_vllm_config(max_model_len=256, max_num_seqs=32, max_num_batched_tokens=2048)
+        tables = encoder_shape_tables(cfg)
+        assert tables.rectangles == tables.packed == ((256, 8),)
+
+    @pytest.mark.parametrize("max_model_len, max_num_seqs", [(64, 32), (512, 4)])
+    def test_no_packing_rectangle_where_every_batch_fits_one_per_lane(
+        self, max_model_len, max_num_seqs
+    ):
+        cfg = _pooling_vllm_config(
+            max_model_len=max_model_len, max_num_seqs=max_num_seqs, max_num_batched_tokens=2048
+        )
+        assert encoder_shape_tables(cfg).packed == ()
+
+    def test_long_context_packs_only_at_512_on_every_body(self):
+        cfg = _pooling_vllm_config(max_model_len=8192, max_num_seqs=32, max_num_batched_tokens=8192)
+        tables = encoder_shape_tables(cfg)
+        assert tables.budgets == (2048, 4096, 8192)
+        assert tables.packed == ((512, 4), (512, 8), (512, 16))
+        assert min(extent for extent, _width in tables.rectangles) == 512
+        assert set(tables.packed) <= set(tables.rectangles)
+
+    def test_default_max_num_seqs_is_the_widest_rectangle(self):
+        assert pooling_default_max_num_seqs(512) == pooling_default_max_num_seqs(8192) == 32
 
 
 class TestEncoderDispatch:

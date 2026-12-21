@@ -154,6 +154,12 @@ def _warm_encoder_inline_paths(runner: "SpyreModelRunnerV2", bodies: set[int]) -
         if extent * width in bodies:
             with forced_plan(rect=(extent, width)):
                 _dummy_run(runner, extent * width, skip_attn=False)
+    # A packing rectangle also runs under its [W, 1, E, E] block mask, a second graph.
+    for extent, width in sorted(tables.packed, reverse=True):
+        if extent * width in bodies:
+            with forced_plan(rect=(extent, width), packed=True):
+                _dummy_run(runner, extent * width, skip_attn=False)
+    # Bin-packing declares no groups: admission keeps every step on a rectangle.
     for body, groups in tables.tier_groups:
         if groups and body in bodies:
             with forced_plan(ragged=True):

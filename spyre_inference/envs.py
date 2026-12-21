@@ -34,6 +34,8 @@ if TYPE_CHECKING:
     SPYRE_ATTN_PROFILING: bool = False
     SPYRE_ATTN_QUERY_BUCKETS: str | None = None
     SPYRE_ENCODER_OWN_ATTN: bool = False
+    SPYRE_ENCODER_RAGGED: bool = False
+    SPYRE_ENCODER_BINPACK: bool = False
     SPYRE_ATTN_MAX_CORES: int = 0
     SPYRE_JAGGED_DECODE: bool = True
     SPYRE_ATTN_SHARED_SLOT_MAX_CHUNKS: int = 32
@@ -88,6 +90,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Encoder rectangles attend with our own kernels instead of torch-spyre's SDPA and its
     # tiling planner, each form chosen by whether the step's scores fit in LX.
     "SPYRE_ENCODER_OWN_ATTN": lambda: bool(int(os.getenv("SPYRE_ENCODER_OWN_ATTN", "0"))),
+    # When "1", pooling steps declare no rectangles and run warmed ragged groups only, to
+    # compare the two paths on one configuration.
+    "SPYRE_ENCODER_RAGGED": lambda: bool(int(os.getenv("SPYRE_ENCODER_RAGGED", "0"))),
+    # When "1", encoder rectangles start at extent 512, a step with more requests than lanes
+    # shares lanes in its body's packing rectangle under a block mask, and admission keeps
+    # each step on a rectangle. No ragged groups are declared.
+    "SPYRE_ENCODER_BINPACK": lambda: bool(int(os.getenv("SPYRE_ENCODER_BINPACK", "0"))),
     # Core cap for the attention compile only, leaving the rest of the model on all 32.
     # "0" (default) lets the LX path pick its own cap and leaves the others uncapped.
     "SPYRE_ATTN_MAX_CORES": lambda: int(os.getenv("SPYRE_ATTN_MAX_CORES", "0")),

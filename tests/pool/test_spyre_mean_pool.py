@@ -199,7 +199,7 @@ def test_rectangular_mean_step_copies_a_slotted_cursor():
     meta.get_pooling_cursor = lambda: meta.pooling_cursor
     hidden = torch.zeros(2, 8, 4)
 
-    assert pool_rows_for(hidden, SpyreMeanPool(), meta, (2, 8, [3, 5])) is hidden
+    assert pool_rows_for(hidden, SpyreMeanPool(), meta, (2, 8, [3, 5], [0, 2])) is hidden
     assert isinstance(meta.pooling_cursor, SpyrePoolingCursor)
     assert meta.pooling_cursor.spyre_grid_extent == 2
     for f in fields:

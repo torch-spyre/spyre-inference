@@ -1216,68 +1216,53 @@ def test_untiled_rule_matches_the_planner(body):
             )
 
 
-# Swept models' forms at main's default max_num_seqs, lanes x rows: a change to torch-spyre's
-# private LX budget that moves one fails here.
-_SHORT_LANES = {(8, 256): "untiled", (16, 128): "untiled", (32, 64): "untiled"}
-
-
+# Swept models' forms under bin-packing (max_num_seqs 32), lanes x rows: a change to
+# torch-spyre's private LX budget that moves one fails here.
 @pytest.mark.parametrize(
-    ("max_model_len", "max_num_batched_tokens", "max_num_seqs", "heads", "head_groups", "forms"),
+    ("max_model_len", "max_num_batched_tokens", "heads", "head_groups", "forms"),
     [
-        (512, 2048, 4, 12, True, {(4, 512): "untiled", **_SHORT_LANES}),  # granite, bert-base-NER
-        (
-            512,
-            2048,
-            4,
-            16,
-            True,
-            {(4, 512): "head_groups", **_SHORT_LANES},
-        ),  # e5-large, roberta-large
+        (512, 2048, 12, True, {(4, 512): "untiled"}),  # granite-embedding, bert-base-NER
+        (512, 2048, 16, True, {(4, 512): "head_groups"}),  # e5-large, roberta-large-*
         (
             2048,
             2048,
-            4,
             16,
             True,
-            {
-                (4, 512): "head_groups",
-                (2, 1024): "head_groups",
-                (1, 2048): "head_map",
-                **_SHORT_LANES,
-            },
+            {(4, 512): "head_groups", (2, 1024): "head_groups", (1, 2048): "head_map"},
         ),  # bge-m3, bge-reranker-v2-m3
-        (256, 2048, 8, 12, True, _SHORT_LANES),  # all-MiniLM-L6-v2
-        (256, 2048, 8, 16, True, _SHORT_LANES),  # all-roberta-large-v1
-        (77, 2048, 16, 8, False, {(16, 128): "untiled", (32, 64): "untiled"}),  # CLIP text
+        (256, 2048, 12, True, {(8, 256): "untiled"}),  # all-MiniLM-L6-v2
+        (256, 2048, 16, True, {(8, 256): "untiled"}),  # all-roberta-large-v1
+        (77, 2048, 8, False, {(16, 128): "untiled"}),  # CLIP text, not BertAttention
         (
             8192,
             8192,
-            4,
             16,
             True,
             {
                 (4, 512): "head_groups",
+                (8, 512): "head_groups",
+                (16, 512): "head_map",
                 (2, 1024): "head_groups",
                 (4, 1024): "head_groups",
+                (8, 1024): "head_map",
                 (1, 2048): "head_map",
                 (2, 2048): "head_groups",
                 (4, 2048): "head_map",
                 (1, 4096): "head_groups",
                 (2, 4096): "head_map",
                 (1, 8192): "head_map",
-                **_SHORT_LANES,
             },
         ),  # bge-m3 at 8K
     ],
     ids=["12h-512", "16h-512", "16h-2048", "12h-256", "16h-256", "clip-77", "16h-8192"],
 )
 def test_swept_models_keep_their_forms(
-    max_model_len, max_num_batched_tokens, max_num_seqs, heads, head_groups, forms
+    max_model_len, max_num_batched_tokens, heads, head_groups, forms
 ):
-    # CLIP's text attention is not BertAttention, so it gets no head groups.
-    tables = _encoder_shape_tables(max_model_len, max_num_batched_tokens, max_num_seqs, None)
+    tables = _encoder_shape_tables(max_model_len, max_num_batched_tokens, 32, None, binpack=True)
+    declared = set(tables.rectangles) | set(tables.packed)
     got = {
         (width, extent): encoder_attn_form(width, extent, heads, heads, 64, head_groups=head_groups)
-        for extent, width in tables.rectangles
+        for extent, width in declared
     }
     assert got == forms

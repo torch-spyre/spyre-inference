@@ -19,6 +19,11 @@ from vllm.v1.core.sched.scheduler import Scheduler
 
 from spyre_inference import envs
 from spyre_inference.v1.core.vision_slices import SpyreVisionSliceConnector
+from spyre_inference.v1.worker.spyre_shape_bucketer import (
+    EncoderShapeTables,
+    encoder_shape_tables,
+    encoder_step_fits,
+)
 
 
 class TorchSpyreScheduler(Scheduler):
@@ -38,6 +43,10 @@ class TorchSpyreScheduler(Scheduler):
             if self.vllm_config.model_config.runner_type == "pooling"
             else envs.SPYRE_MAX_NUM_PARTIAL_PREFILLS
         )
+        # Bin-packing admission (SPYRE_ENCODER_BINPACK), by the tables the worker plans with.
+        self._encoder_tables: EncoderShapeTables | None = None
+        if self.vllm_config.model_config.runner_type == "pooling" and envs.SPYRE_ENCODER_BINPACK:
+            self._encoder_tables = encoder_shape_tables(self.vllm_config)
         # Upstream builds the connector before it has a scheduler to hand it.
         if isinstance(self.ec_connector, SpyreVisionSliceConnector):
             self.ec_connector.bind_scheduler(self)
@@ -49,7 +58,38 @@ class TorchSpyreScheduler(Scheduler):
         if isinstance(self.ec_connector, SpyreVisionSliceConnector):
             self.ec_connector.reset()
 
+    def _packed_admission_cap(self) -> int | None:
+        """Requests the step may hold and still lie on a rectangle, or None for no cap.
+        Upstream admits by token budget alone, which can form a step the worker must split."""
+        tables = self._encoder_tables
+        if tables is None:
+            return None
+        lens = [
+            n
+            for request in self.running
+            if (n := request.num_prompt_tokens - request.num_computed_tokens) > 0
+        ]
+        if len(lens) > 1 and not encoder_step_fits(lens, tables):
+            return None
+        active = len(self.running)
+        for request in self.waiting:
+            if active >= self.max_num_active_reqs:
+                break
+            lens.append(request.num_prompt_tokens - request.num_computed_tokens)
+            if len(lens) > 1 and not encoder_step_fits(lens, tables):
+                return active
+            active += 1
+        return None
+
     def schedule(self, *args, **kwargs) -> SchedulerOutput:
+        cap = self._packed_admission_cap()
+        if cap is not None:
+            max_num_active_reqs = self.max_num_active_reqs
+            self.max_num_active_reqs = min(max_num_active_reqs, cap)
+            try:
+                return super().schedule(*args, **kwargs)
+            finally:
+                self.max_num_active_reqs = max_num_active_reqs
         if self.max_num_partial_prefills <= 0:
             return super().schedule(*args, **kwargs)
 

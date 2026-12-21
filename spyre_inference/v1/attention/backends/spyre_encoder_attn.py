@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import types
 import weakref
+from collections import Counter
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import ClassVar, Literal, cast
@@ -63,6 +64,9 @@ from spyre_inference.v1.attention.backends.spyre_attn import (
 )
 from spyre_inference.v1.worker import compile_guard
 from spyre_inference.v1.worker.spyre_shape_bucketer import (
+    ENCODER_LANE_SEGMENTS,
+    encoder_lane_starts,
+    encoder_pack,
     encoder_rectangle_for_batch,
     encoder_shape_tables,
     group_width_caps,
@@ -146,6 +150,78 @@ def encoder_key_pad_mask(
     if causal:
         return row.view(len(lens), 1, extent, extent).contiguous()
     return row.view(len(lens), 1, 1, extent).contiguous()
+
+
+def encoder_block_mask(
+    extent: int,
+    width: int,
+    query_lens: Sequence[int],
+    row_starts: Sequence[int],
+    dtype: torch.dtype,
+    causal: bool = False,
+) -> torch.Tensor:
+    """Each request attends only its own rows (``causal``: up to its own). A pad row attends
+    its lane's first key, so no softmax row is all-masked."""
+    neg = torch.finfo(dtype).min / 2
+    mask = torch.full((width, 1, extent, extent), neg, dtype=dtype)
+    mask[:, 0, :, 0] = 0
+    for start, n in zip(row_starts, query_lens):
+        lane, off = divmod(start, extent)
+        block = torch.zeros((n, n), dtype=dtype)
+        if causal:
+            block = block.masked_fill(torch.ones(n, n, dtype=torch.bool).triu(1), neg)
+        mask[lane, 0, off : off + n, :] = neg
+        mask[lane, 0, off : off + n, off : off + n] = block
+    return mask
+
+
+_segment_ids: dict[tuple[int, torch.device], torch.Tensor] = {}
+_lower_triangles: dict[tuple[int, torch.device], torch.Tensor] = {}
+
+
+@torch.compile(dynamic=False)
+def _block_mask_from_segments(
+    seg: torch.Tensor, ids: torch.Tensor, tril: torch.Tensor | None
+) -> torch.Tensor:
+    """Its own graph, so the block graph does not rebuild it in every layer. One-hot matmul:
+    a ``seg[..., None] == seg[..., None, :]`` broadcast has no stick layout."""
+    onehot = (seg[:, None, :] == ids[None]).to(seg.dtype)
+    same = torch.bmm(onehot.transpose(1, 2), onehot)
+    if tril is not None:
+        same = same * tril
+    return ((same - 1.0) * -(torch.finfo(seg.dtype).min / 2)).unsqueeze(1)
+
+
+def encoder_block_mask_on(
+    extent: int,
+    width: int,
+    query_lens: Sequence[int],
+    row_starts: Sequence[int],
+    dtype: torch.dtype,
+    device: torch.device,
+    causal: bool = False,
+) -> torch.Tensor:
+    """``encoder_block_mask`` on ``device``. On Spyre the device builds it from one uploaded
+    segment id per row, ``extent`` times less to upload; pad rows attend each other."""
+    if device.type != "spyre":
+        return encoder_block_mask(extent, width, query_lens, row_starts, dtype, causal)
+    seg = torch.full((width, extent), float(ENCODER_LANE_SEGMENTS - 1), dtype=dtype)
+    flat, nth = seg.view(-1), Counter()
+    for start, n in zip(row_starts, query_lens):
+        lane = start // extent
+        flat[start : start + n] = nth[lane]
+        nth[lane] += 1
+    key = (extent, device)
+    if key not in _segment_ids:
+        ids = torch.arange(ENCODER_LANE_SEGMENTS, dtype=dtype)[:, None].expand(-1, extent)
+        _segment_ids[key] = convert(ids.contiguous(), device)
+    tril = None
+    if causal:
+        if key not in _lower_triangles:
+            ones = torch.ones(extent, extent, dtype=dtype)
+            _lower_triangles[key] = convert(ones.tril().contiguous(), device)
+        tril = _lower_triangles[key]
+    return _block_mask_from_segments(convert(seg, device), _segment_ids[key], tril)
 
 
 def _host_pad_head_dim(x: torch.Tensor, padded: int) -> torch.Tensor:
@@ -552,6 +628,7 @@ for _kernel in (
     _encoder_gather_kernel,
     _encoder_sdpa_kernel,
     _encoder_fused_kernel,
+    _block_mask_from_segments,
 ):
     compile_guard.watch(_kernel, f"encoder attention kernel {_kernel.__name__}")
 
@@ -563,12 +640,22 @@ class EncoderRectPlan:
     extent: int
     width: int
     mask: torch.Tensor
-    """``[width, 1, 1, extent]`` additive key-pad (``[width, 1, extent, extent]`` when
-    causal), already on the device."""
+    """Additive, already on the device: key-pad ``[width, 1, 1, extent]`` (``[width, 1,
+    extent, extent]`` when causal) with one request per lane, block-diagonal ``[width, 1,
+    extent, extent]`` when bin-packed."""
     query_lens: list[int]
     """Real length per request. The runner uses it to lay out the grid and, when
     packed-order pooling is needed, to compact hidden states afterwards. The ragged
     lengths were already read off the metadata here."""
+    row_starts: list[int] | None = None
+    """Grid row of each request when the batch is bin-packed (several per lane, the mask
+    block-diagonal); ``None`` for one request per lane, at ``i * extent``."""
+
+    @property
+    def starts(self) -> list[int]:
+        if self.row_starts is not None:
+            return self.row_starts
+        return encoder_lane_starts(len(self.query_lens), self.extent)
 
 
 @dataclass
@@ -597,6 +684,8 @@ def build_encoder_plan(
     device: torch.device,
     dtype: torch.dtype,
     batched: bool,
+    packed_rectangles: Sequence[tuple[int, int]] = (),
+    binpack: bool | None = None,
 ) -> EncoderRectPlan | list[EncoderGroupPlan]:
     """Choose the path for this step and build what its kernels need.
 
@@ -606,8 +695,12 @@ def build_encoder_plan(
     ``query_start_loc``, not ``seq_lens``: query length *is* kv length here, and
     upstream's ``_dummy_run`` puts the whole padded token count in ``seq_lens``.
 
-    The masks are causal iff the metadata's ``apply_causal_mask`` is set.
+    The masks are causal iff the metadata's ``apply_causal_mask`` is set. One request per
+    lane runs under the key-pad mask; with ``binpack`` (default ``SPYRE_ENCODER_BINPACK``) a
+    batch that does not fit packs into one of ``packed_rectangles`` under a block mask.
     """
+    if binpack is None:
+        binpack = envs.SPYRE_ENCODER_BINPACK
     causal = attn_metadata.apply_causal_mask
     query_start_loc = attn_metadata.query_start_loc.cpu().tolist()
     seq_lens = attn_metadata.seq_lens.cpu().tolist()
@@ -624,13 +717,11 @@ def build_encoder_plan(
         members.append((start, query_len, min(int(seq_lens[seq_idx]), query_len)))
 
     max_len = max((m[1] for m in members), default=0)
+    query_lens = [m[1] for m in members]
     # A dropped request shifts every later lane, and the pooler addresses rows by its
     # own cumsum over all requests, so the grid would be misaligned rather than padded.
-    rect = (
-        encoder_rectangle_for_batch(len(members), max_len, rectangles)
-        if len(members) == attn_metadata.num_seqs
-        else None
-    )
+    whole = len(members) == attn_metadata.num_seqs
+    rect = encoder_rectangle_for_batch(len(members), max_len, rectangles) if whole else None
     if rect is not None:
         extent, width = rect
         # Batch-pad lanes get one attendable key, not zero: an all-masked query row
@@ -640,7 +731,28 @@ def build_encoder_plan(
             extent=extent,
             width=width,
             mask=convert(encoder_key_pad_mask(extent, kv_lens, dtype, causal), device),
-            query_lens=[m[1] for m in members],
+            query_lens=query_lens,
+        )
+    # Bin-packing needs attention traced in: the block mask is a shape only the traced
+    # block graph was warmed for.
+    if binpack and encoder_inline_active() and whole and all(m[2] == m[1] for m in members):
+        packed = encoder_pack(query_lens, packed_rectangles)
+        if packed is not None:
+            extent, width, row_starts = packed
+            return EncoderRectPlan(
+                extent=extent,
+                width=width,
+                mask=encoder_block_mask_on(
+                    extent, width, query_lens, row_starts, dtype, device, causal
+                ),
+                query_lens=query_lens,
+                row_starts=row_starts,
+            )
+        # Reached only by a step the worker's split cannot take; these compile on first use.
+        logger.warning_once(
+            "Encoder step of %d requests did not bin-pack; running ragged groups compiled on "
+            "first use.",
+            len(members),
         )
 
     by_extent: dict[int, list[tuple[int, int, int]]] = {}
@@ -704,6 +816,21 @@ def forced_rect_plan(
     )
 
 
+def forced_packed_plan(
+    extent: int, width: int, dtype: torch.dtype, device: torch.device, causal: bool
+) -> EncoderRectPlan:
+    """Warmup's packed variant of a packing rectangle; building it also compiles the mask
+    graph."""
+    lens, starts = [extent] * width, encoder_lane_starts(width, extent)
+    return EncoderRectPlan(
+        extent=extent,
+        width=width,
+        mask=encoder_block_mask_on(extent, width, lens, starts, dtype, device, causal),
+        query_lens=lens,
+        row_starts=starts,
+    )
+
+
 def plan_encoder_step(
     metadatas: Iterable[object],
     *,
@@ -712,7 +839,9 @@ def plan_encoder_step(
     device: torch.device,
     dtype: torch.dtype,
     batched: bool,
+    packed_rectangles: Sequence[tuple[int, int]] = (),
     forced_rect: tuple[int, int] | None = None,
+    forced_packed: bool = False,
 ) -> EncoderRectPlan | list[EncoderGroupPlan] | None:
     """Give each encoder metadata object its own plan, with its own causality; return the last."""
     plan = None
@@ -725,7 +854,9 @@ def plan_encoder_step(
         encoder_md = cast(SpyreAttentionMetadata, md)
         causal.add(encoder_md.apply_causal_mask)
         if encoder_md.encoder_plan is None:
-            if forced_rect is not None:
+            if forced_rect is not None and forced_packed:
+                plan = forced_packed_plan(*forced_rect, dtype, device, encoder_md.apply_causal_mask)
+            elif forced_rect is not None:
                 plan = forced_rect_plan(*forced_rect, dtype, device, encoder_md.apply_causal_mask)
             else:
                 plan = build_encoder_plan(
@@ -735,6 +866,7 @@ def plan_encoder_step(
                     device=device,
                     dtype=dtype,
                     batched=batched,
+                    packed_rectangles=packed_rectangles,
                 )
             encoder_md.encoder_plan = plan
         else:
@@ -1101,9 +1233,9 @@ _ORIG_ATTENTION_FORWARD = Attention.forward
 
 class EncoderGrid:
     """This step's ``[width, 1, 1, extent]`` mask (``[width, 1, extent, extent]`` when
-    causal), or ``None`` off the rectangular path.
+    causal or bin-packed), or ``None`` off the rectangular path.
 
-    ``(width, extent)`` is read from the mask's *shape*, not off the step's plan: ``view``
+    ``(width, extent)`` is read from the tensors' *shape*, not off the step's plan: ``view``
     needs both as trace-time ints, and the plan is a fresh object every step, so Dynamo
     would guard on attributes of an ever-changing identity instead of on a static shape.
     ``attn_metadata[layer_name]`` cannot serve either -- vLLM hoists layer names into
@@ -1115,6 +1247,13 @@ class EncoderGrid:
 
     def publish(self, mask: torch.Tensor | None) -> None:
         self.mask = mask
+
+    @property
+    def shape(self) -> tuple[int, int] | None:
+        """``(width, extent)`` of the rectangle, or ``None`` off the rectangular path."""
+        if self.mask is None:
+            return None
+        return self.mask.shape[0], self.mask.shape[-1]
 
 
 _encoder_grid = EncoderGrid()
@@ -1153,10 +1292,10 @@ def _spyre_encoder_attention_forward(
     the already-compiled kernel inside a traced region. The fallthrough is upstream's own
     ``forward`` rather than a copy, so the ragged path is untouched.
     """
-    mask = _encoder_grid.mask
+    shape = _encoder_grid.shape
     # The inline path returns [tokens, num_heads * head_size], so a caller asking for any
     # other output shape or dtype has to take the fallthrough.
-    if mask is None or output_dtype not in (None, query.dtype) or output_shape is not None:
+    if shape is None or output_dtype not in (None, query.dtype) or output_shape is not None:
         return _ORIG_ATTENTION_FORWARD(self, query, key, value, output_shape, output_dtype)
 
     num_heads, num_kv_heads = self.num_heads, self.num_kv_heads
@@ -1165,10 +1304,9 @@ def _spyre_encoder_attention_forward(
         query.view(-1, num_heads, head_size),
         key.view(-1, num_kv_heads, head_size),
         value.view(-1, num_kv_heads, head_size),
-        mask,
+        _encoder_grid.mask,
         self.impl.scale,
-        mask.shape[0],
-        mask.shape[-1],
+        *shape,
         num_heads,
         num_kv_heads,
         head_size,

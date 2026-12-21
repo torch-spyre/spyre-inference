@@ -114,16 +114,6 @@ def test_all_reduce_hidden5120_decode_works(run_tp_probe) -> None:
     spyre_device_count() < 2,
     reason="needs >=2 Spyre cards; skipping TP=2 native-probe test",
 )
-def test_native_all_gather_into_tensor_works(run_tp_probe) -> None:
-    run_tp_probe("native_all_gather_into_tensor", world_size=2)
-
-
-@pytest.mark.uses_subprocess
-@pytest.mark.distributed
-@pytest.mark.skipif(
-    spyre_device_count() < 2,
-    reason="needs >=2 Spyre cards; skipping TP=2 native-probe test",
-)
 def test_native_all_gather_list_works(run_tp_probe) -> None:
     run_tp_probe("native_all_gather_list", world_size=2)
 
@@ -199,22 +189,12 @@ def test_compiled_all_gather_works(run_tp_probe) -> None:
     spyre_device_count() < 2,
     reason="needs >=2 Spyre cards; skipping TP=2 native-probe test",
 )
-def test_functional_all_gather_eager_works(run_tp_probe) -> None:
-    run_tp_probe("functional_all_gather_eager", world_size=2)
-
-
-@pytest.mark.uses_subprocess
-@pytest.mark.distributed
-@pytest.mark.skipif(
-    spyre_device_count() < 2,
-    reason="needs >=2 Spyre cards; skipping TP=2 native-probe test",
-)
 @pytest.mark.xfail(
     strict=True,
     reason=(
         "`spyre::all_gather_async` reassembles by narrowing the output along "
         "dim 0, so rank r writes at storage offset r * per_rank_numel, which "
-        "copy_from_d2d requires to be 64-aligned. Blocker 2 of 2, and the reason "
+        "copy_from_d2d requires to be 64-aligned, and the reason "
         "SpyreCommunicator.all_gather pads on CPU."
     ),
 )

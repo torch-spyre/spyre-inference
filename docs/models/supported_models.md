@@ -59,6 +59,7 @@ Block-propose draft models for a target decoder; see the
 | --- | --- | --- | --- | --- |
 | DFlash | Qwen3 | ✅ | 🚧 | |
 | XPress | Qwen3 / Gemma 4 26B-A4B | ✅ | 🚧 | |
+| MTP | Gemma 4 26B-A4B | ✅ | 🚧 | Drafter: `google/gemma-4-26B-A4B-it-assistant`. |
 | DSpark | Qwen3 | ⚠️ | 🚧 | Not yet adapted in spyre-inference. |
 | DSpark | Gemma 4 | ⚠️ | 🚧 | Not yet adapted in spyre-inference. |
 

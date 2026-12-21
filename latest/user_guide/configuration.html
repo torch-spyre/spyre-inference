@@ -3848,10 +3848,14 @@ own CPU platform would pick its standalone CPU runner instead.</p>
 <ul>
 <li>Seeded sampling draws a different token sequence for the same seed, because MRV2
   seeds each position rather than one generator per request. Greedy output is unchanged.</li>
-<li>These are refused at startup: speculative decoding other than DFlash/XPress,
-  batch-sharded sampling, <code>cudagraph_mm_encoder</code>, prefill context parallelism, and,
-  untested on Spyre, HiSparse, watermarking and AuxOutput (e.g. returning routed experts).</li>
+<li>These are refused at startup: speculative decoding other than DFlash/XPress and suffix,
+  adaptive draft verification, batch-sharded sampling, <code>cudagraph_mm_encoder</code>, prefill
+  context parallelism, and, untested on Spyre, HiSparse, watermarking and AuxOutput (e.g.
+  returning routed experts).</li>
 </ul>
+<p>Suffix decoding (<code>"method": "suffix"</code>) runs upstream's V2 suffix speculator on host
+kernels. Like upstream, it always verifies all <code>num_speculative_tokens</code> drafts: when it
+finds fewer, the rest repeat the last sampled token.</p>
 <h2 id="multithreaded-weight-loading">Multithreaded weight loading<a class="headerlink" href="#multithreaded-weight-loading" title="Permanent link">&para;</a></h2>
 <p>The direct-to-device weight loader (<code>--load-format spyre</code>) is the default for the models
 it supports; <code>--load-format safetensors</code> goes back to vLLM's loader. It takes vLLM's two

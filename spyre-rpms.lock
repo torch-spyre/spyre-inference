@@ -13,46 +13,46 @@ version = 2
 tree = ""
 
 [bundle]
-id = "main_snap_2026_12_02_00"
+id = "v2.1.0-rc.4"
 
 # x86_64
 [packages]
-ibm-aiu-toolbox-e2e   = { version = "2.1.0-1.rc.3_*" }
-ibm-deeptools         = { version = "2.1.0-1.rc.3_*" }
-ibm-deeptools-devel   = { version = "2.1.0-1.rc.3_*" }
-ibm-flex              = { version = "2.1.0-1.rc.3_*" }
-ibm-flex-devel        = { version = "2.1.0-1.rc.3_*" }
-ibm-senlib-core       = { version = "2.1.0-1.rc.3_*" }
-ibm-senlib-dd2        = { version = "2.1.0-1.rc.3_*" }
-ibm-senlib-headers    = { version = "2.1.0-1.rc.3_*" }
-ibm-spyre-comms       = { version = "2.1.0-1.rc.3_*" }
-ibm-spyre-comms-devel = { version = "2.1.0-1.rc.3_*" }
-ibm-libaiupti         = { version = "2.1.0-1.rc.3_*" }
+ibm-aiu-toolbox-e2e   = { version = "2.1.0-1.rc.4_*" }
+ibm-deeptools         = { version = "2.1.0-1.rc.4_*" }
+ibm-deeptools-devel   = { version = "2.1.0-1.rc.4_*" }
+ibm-flex              = { version = "2.1.0-1.rc.4_*" }
+ibm-flex-devel        = { version = "2.1.0-1.rc.4_*" }
+ibm-senlib-core       = { version = "2.1.0-1.rc.4_*" }
+ibm-senlib-dd2        = { version = "2.1.0-1.rc.4_*" }
+ibm-senlib-headers    = { version = "2.1.0-1.rc.4_*" }
+ibm-spyre-comms       = { version = "2.1.0-1.rc.4_*" }
+ibm-spyre-comms-devel = { version = "2.1.0-1.rc.4_*" }
+ibm-libaiupti         = { version = "2.1.0-1.rc.4_*" }
 
 # Power
 [overrides.ppc64le]
-ibm-aiu-toolbox-e2e   = { version = "2.1.0-1.rc.3_*" }
-ibm-deeptools         = { version = "2.1.0-1.rc.3_*" }
-ibm-deeptools-devel   = { version = "2.1.0-1.rc.3_*" }
-ibm-flex              = { version = "2.1.0-1.rc.3_*" }
-ibm-flex-devel        = { version = "2.1.0-1.rc.3_*" }
-ibm-senlib-core       = { version = "2.1.0-1.rc.3_*" }
-ibm-senlib-dd2        = { version = "2.1.0-1.rc.3_*" }
-ibm-senlib-headers    = { version = "2.1.0-1.rc.3_*" }
-ibm-spyre-comms       = { version = "2.1.0-1.rc.3_*" }
-ibm-spyre-comms-devel = { version = "2.1.0-1.rc.3_*" }
-ibm-libaiupti         = { version = "2.1.0-1.rc.3_*" }
+ibm-aiu-toolbox-e2e   = { version = "2.1.0-1.rc.4_*" }
+ibm-deeptools         = { version = "2.1.0-1.rc.4_*" }
+ibm-deeptools-devel   = { version = "2.1.0-1.rc.4_*" }
+ibm-flex              = { version = "2.1.0-1.rc.4_*" }
+ibm-flex-devel        = { version = "2.1.0-1.rc.4_*" }
+ibm-senlib-core       = { version = "2.1.0-1.rc.4_*" }
+ibm-senlib-dd2        = { version = "2.1.0-1.rc.4_*" }
+ibm-senlib-headers    = { version = "2.1.0-1.rc.4_*" }
+ibm-spyre-comms       = { version = "2.1.0-1.rc.4_*" }
+ibm-spyre-comms-devel = { version = "2.1.0-1.rc.4_*" }
+ibm-libaiupti         = { version = "2.1.0-1.rc.4_*" }
 
 # Z
 [overrides.s390x]
-ibm-aiu-toolbox-e2e   = { version = "2.1.0-1.rc.3_*" }
-ibm-deeptools         = { version = "2.1.0-1.rc.3_*" }
-ibm-deeptools-devel   = { version = "2.1.0-1.rc.3_*" }
-ibm-flex              = { version = "2.1.0-1.rc.3_*" }
-ibm-flex-devel        = { version = "2.1.0-1.rc.3_*" }
-ibm-senlib-core       = { version = "2.1.0-1.rc.3_*" }
-ibm-senlib-dd2        = { version = "2.1.0-1.rc.3_*" }
-ibm-senlib-headers    = { version = "2.1.0-1.rc.3_*" }
-ibm-spyre-comms       = { version = "2.1.0-1.rc.3_*" }
-ibm-spyre-comms-devel = { version = "2.1.0-1.rc.3_*" }
-ibm-libaiupti         = { version = "2.1.0-1.rc.3_*" }
+ibm-aiu-toolbox-e2e   = { version = "2.1.0-1.rc.4_*" }
+ibm-deeptools         = { version = "2.1.0-1.rc.4_*" }
+ibm-deeptools-devel   = { version = "2.1.0-1.rc.4_*" }
+ibm-flex              = { version = "2.1.0-1.rc.4_*" }
+ibm-flex-devel        = { version = "2.1.0-1.rc.4_*" }
+ibm-senlib-core       = { version = "2.1.0-1.rc.4_*" }
+ibm-senlib-dd2        = { version = "2.1.0-1.rc.4_*" }
+ibm-senlib-headers    = { version = "2.1.0-1.rc.4_*" }
+ibm-spyre-comms       = { version = "2.1.0-1.rc.4_*" }
+ibm-spyre-comms-devel = { version = "2.1.0-1.rc.4_*" }
+ibm-libaiupti         = { version = "2.1.0-1.rc.4_*" }

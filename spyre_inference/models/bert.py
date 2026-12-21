@@ -40,6 +40,7 @@ from vllm.model_executor.models.bert import (
     BertSpladeSparseEmbeddingModel,
 )
 
+from spyre_inference import envs
 from spyre_inference.custom_ops.lazy_compile import CompileOutermost
 from spyre_inference.custom_ops.linear import SpyreUnquantizedLinearMethod, spyre_linear_t
 from spyre_inference.models._token_type import (
@@ -47,7 +48,9 @@ from spyre_inference.models._token_type import (
     SpyreTokenTypeModel,
 )
 from spyre_inference.v1.attention.backends.spyre_encoder_attn import (
+    ENCODER_HEAD_GROUPS,
     _encoder_rect_kernel,
+    encoder_attn_form,
     encoder_grid,
     encoder_inline_active,
 )
@@ -121,10 +124,19 @@ def split_bert_qkv(model: nn.Module) -> None:
 # Head groups: where torch-spyre's SDPA planner KV-tiles a rectangle's attention but runs half the
 # heads untiled, two groups with their own Q/K/V matmuls and out-proj rows keep Q, K, V out of HBM.
 # Remove once the planner picks the faster plan itself (torch-spyre/torch-spyre#6567).
-_GROUPS = 2
+_GROUPS = ENCODER_HEAD_GROUPS
 
 
-def _kv_tiled(width: int, extent: int, heads: int, kv_heads: int, head_dim: int) -> bool:
+def sdpa_plan(
+    width: int,
+    extent: int,
+    heads: int,
+    kv_heads: int,
+    head_dim: int,
+    mask_shape: tuple[int, ...] | None = None,
+) -> tuple[int, int, int, int]:
+    """torch-spyre's SDPA tiling for an encoder rectangle: ``(kv_blocks, q_tiles, head_tiles,
+    batch_tiles)``. The mask defaults to the rectangle's key-pad ``[W, 1, 1, E]``."""
     from torch_spyre._inductor import config, decompositions
 
     q, kv = width * heads * extent * head_dim, width * kv_heads * extent * head_dim
@@ -138,11 +150,15 @@ def _kv_tiled(width: int, extent: int, heads: int, kv_heads: int, head_dim: int)
         element_size=2,
         num_cores=config.sencores,
         lx_budget_bytes=decompositions._sdpa_lx_budget_bytes(),
-        mask_shapes=((width, 1, 1, extent),),
+        mask_shapes=(mask_shape or (width, 1, 1, extent),),
         # The view(B, L, H, D).transpose(1, 2) head axis is never dense: head tiles stage via HBM.
         head_tile_staging_bytes=2 * (q + 2 * kv) * 2,
     )
-    return plan.num_kv_blocks * plan.num_q_tiles * plan.num_head_tiles * plan.num_batch_tiles > 1
+    return (plan.num_kv_blocks, plan.num_q_tiles, plan.num_head_tiles, plan.num_batch_tiles)
+
+
+def _kv_tiled(width: int, extent: int, heads: int, kv_heads: int, head_dim: int) -> bool:
+    return sdpa_plan(width, extent, heads, kv_heads, head_dim) != (1, 1, 1, 1)
 
 
 def grouped_rectangles(
@@ -151,12 +167,18 @@ def grouped_rectangles(
     """The ``(width, extent)`` of each ``(extent, width)`` rectangle that head groups untile."""
     if heads % _GROUPS or kv_heads % _GROUPS:
         return frozenset()
-    g = _GROUPS
+    if envs.SPYRE_ENCODER_OWN_ATTN:
+        return frozenset(
+            (width, extent)
+            for extent, width in rectangles
+            if encoder_attn_form(width, extent, heads, kv_heads, head_dim, head_groups=True)
+            == "head_groups"
+        )
     return frozenset(
         (width, extent)
         for extent, width in rectangles
         if _kv_tiled(width, extent, heads, kv_heads, head_dim)
-        and not _kv_tiled(width, extent, heads // g, kv_heads // g, head_dim)
+        and not _kv_tiled(width, extent, heads // _GROUPS, kv_heads // _GROUPS, head_dim)
     )
 
 
@@ -170,16 +192,14 @@ def _plan_head_groups(model: nn.Module, vllm_config: VllmConfig) -> None:
         return
     from spyre_inference.v1.worker.spyre_shape_bucketer import encoder_rectangles
 
-    try:
-        rects = encoder_rectangles(vllm_config)
-        for module in model.modules():
-            if isinstance(module, BertAttention):
-                sa = cast(BertSelfAttention, module.self)
-                module.spyre_group_rects = grouped_rectangles(
-                    rects, sa.num_heads, sa.num_kv_heads, sa.head_dim
-                )
-    except Exception as e:
-        logger.warning_once("Encoder head groups disabled: %r", e)
+    # No fallback on error: a failure here would silently drop these models to slower forms.
+    rects = encoder_rectangles(vllm_config)
+    for module in model.modules():
+        if isinstance(module, BertAttention):
+            sa = cast(BertSelfAttention, module.self)
+            module.spyre_group_rects = grouped_rectangles(
+                rects, sa.num_heads, sa.num_kv_heads, sa.head_dim
+            )
 
 
 def _register_qkv_groups(proj: nn.Module) -> None:

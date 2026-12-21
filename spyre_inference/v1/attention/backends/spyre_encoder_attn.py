@@ -42,7 +42,7 @@ import types
 import weakref
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
-from typing import ClassVar, cast
+from typing import ClassVar, Literal, cast
 
 import torch
 import torch.nn.functional as F
@@ -52,6 +52,7 @@ from vllm.model_executor.layers.attention.attention import Attention
 from vllm.utils.math_utils import cdiv, next_power_of_2
 from vllm.v1.attention.backend import AttentionLayer
 
+from spyre_inference import envs
 from spyre_inference.custom_ops.utils import convert
 from spyre_inference.v1.attention.backends.spyre_attn import (
     ENCODER_ATTN_TYPES,
@@ -227,16 +228,197 @@ def _encoder_rect_kernel(
     q = query.view(width, extent, num_heads, head_size).transpose(1, 2)
     k = key.view(width, extent, num_kv_heads, head_size).transpose(1, 2)
     v = value.view(width, extent, num_kv_heads, head_size).transpose(1, 2)
-    attn = F.scaled_dot_product_attention(
-        q,
-        k,
-        v,
-        attn_mask=mask,
-        scale=scale,
-        is_causal=False,
-        enable_gqa=(num_heads != num_kv_heads),
-    )
+    own = envs.SPYRE_ENCODER_OWN_ATTN and mask is not None
+    form = encoder_attn_form(width, extent, num_heads, num_kv_heads, head_size) if own else "sdpa"
+    if form == "untiled":
+        attn = _untiled_attention(q, k, v, mask, scale)
+    elif form == "head_slices":
+        n = num_heads // cast(int, encoder_attn_head_pieces(width, extent, num_heads, num_kv_heads))
+        attn = torch.cat(
+            [
+                _untiled_attention(q[:, i : i + n], k[:, i : i + n], v[:, i : i + n], mask, scale)
+                for i in range(0, num_heads, n)
+            ],
+            dim=1,
+        )
+    elif form == "key_loop":
+        attn = _tiled_attention(q, k, v, mask, scale)
+    else:
+        attn = F.scaled_dot_product_attention(
+            q,
+            k,
+            v,
+            attn_mask=mask,
+            scale=scale,
+            is_causal=False,
+            enable_gqa=(num_heads != num_kv_heads),
+        )
     return attn.transpose(1, 2).reshape(width * extent, num_heads, head_size)
+
+
+def _lx_score_elements(per_row: int = 0) -> int:
+    """fp16 score elements LX holds across all cores, less ``per_row``, as torch-spyre's SDPA
+    planner counts them."""
+    from torch_spyre._inductor import config
+    from torch_spyre._inductor.scratchpad.allocator import _lx_planning_size
+
+    return config.sencores * _lx_planning_size() // 2 - per_row
+
+
+# Head groups split a layer's projections in two (models/bert.py).
+ENCODER_HEAD_GROUPS = 2
+
+EncoderAttnForm = Literal["untiled", "head_slices", "head_groups", "key_loop", "sdpa"]
+
+
+def encoder_attn_form(
+    width: int,
+    extent: int,
+    num_heads: int,
+    num_kv_heads: int,
+    head_size: int,
+    *,
+    head_groups: bool = False,
+) -> EncoderAttnForm:
+    """First form that holds under ``SPYRE_ENCODER_OWN_ATTN``: untiled, head slices, head groups
+    (only if the layer can split its projections), key loop, else SDPA."""
+    if encoder_attn_fits_untiled(width, extent, num_heads, num_kv_heads):
+        return "untiled"
+    if encoder_attn_head_pieces(width, extent, num_heads, num_kv_heads):
+        return "head_slices"
+    g = ENCODER_HEAD_GROUPS
+    if head_groups and num_heads % g == 0 and num_kv_heads % g == 0:
+        h, kv = num_heads // g, num_kv_heads // g
+        if encoder_attn_fits_untiled(width, extent, h, kv) or encoder_attn_fits_tiled(
+            width, extent, h, kv, head_size
+        ):
+            return "head_groups"
+    if encoder_attn_fits_tiled(1, extent, num_heads, num_kv_heads, head_size):
+        return "key_loop"
+    return "sdpa"
+
+
+def encoder_attn_fits_untiled(width: int, extent: int, num_heads: int, num_kv_heads: int) -> bool:
+    """The step's scores fit on chip: the planner leaves exactly these rectangles untiled
+    (test_untiled_rule_matches_the_planner)."""
+    return (
+        num_heads == num_kv_heads
+        and 2 * width * num_heads * extent * extent <= _lx_score_elements()
+    )
+
+
+def encoder_attn_head_pieces(
+    width: int, extent: int, num_heads: int, num_kv_heads: int
+) -> int | None:
+    """Slices of two heads, else one, for a single lane too big for all heads. Larger slices
+    nearly fill LX and run slower; on several lanes head groups (bert.py) are cheaper."""
+    if width != 1 or encoder_attn_fits_untiled(width, extent, num_heads, num_kv_heads):
+        return None
+    return next(
+        (
+            num_heads // n
+            for n in (2, 1)
+            if num_heads % n == 0
+            and encoder_attn_fits_untiled(1, extent, n, num_kv_heads * n // num_heads)
+        ),
+        None,
+    )
+
+
+def _untiled_attention(q, k, v, mask, scale):
+    """torch-spyre's untiled SDPA sequence as plain ops, so a planner change cannot move it."""
+    scores = torch.matmul(q.contiguous() * scale, k.transpose(-1, -2).contiguous()) + mask
+    probs = torch.exp(scores - torch.amax(scores, dim=-1).unsqueeze(-1)).contiguous()
+    return torch.matmul(probs, v) / probs.sum(dim=-1).unsqueeze(-1)
+
+
+# Smallest key block of the own loop: 128 measured slower than SDPA.
+_MIN_KV_BLOCK = 256
+
+
+def _kv_block(rows: int, extent: int, head_size: int) -> int | None:
+    block = next_power_of_2(extent)
+    while block >= _MIN_KV_BLOCK:
+        if extent % block == 0 and 2 * rows * block <= _lx_score_elements(3 * rows * head_size):
+            return block
+        block //= 2
+    return None
+
+
+def encoder_attn_fits_tiled(
+    width: int, extent: int, num_heads: int, num_kv_heads: int, head_size: int
+) -> bool:
+    """A key block fits for ``width`` lanes at once. Query rows are never split: that re-reads
+    every key per chunk and measured slower than SDPA."""
+    return (
+        num_heads == num_kv_heads
+        and _kv_block(width * extent * num_heads, extent, head_size) is not None
+    )
+
+
+def _tiled_attention(q, k, v, mask, scale):
+    """torch-spyre's KV-tiled SDPA loop at the largest key block that fits, per chunk of lanes
+    when even the smallest block does not fit all of them."""
+    width, heads, extent, head_size = q.shape
+    q = q.contiguous()
+    lanes = max(
+        d
+        for d in range(1, width + 1)
+        if width % d == 0 and _kv_block(d * extent * heads, extent, head_size) is not None
+    )
+    block = cast(int, _kv_block(lanes * extent * heads, extent, head_size))
+    if lanes == width:
+        out = _kv_loop(q, k, v, mask, scale, block)
+    else:
+        out = torch.cat(
+            [
+                _kv_loop(
+                    q[w : w + lanes],
+                    k[w : w + lanes],
+                    v[w : w + lanes],
+                    mask[w : w + lanes],
+                    scale,
+                    block,
+                )
+                for w in range(0, width, lanes)
+            ]
+        )
+    # Materialize [B, L, H, D] as SDPA does: the out-proj cannot read the loop's head-major
+    # result through a [B*L, H*D] view.
+    return out.transpose(1, 2).contiguous().transpose(1, 2)
+
+
+def _kv_loop(q, k, v, mask, scale, block):
+    from torch_spyre._inductor.wsr import for_each_tile
+
+    def body(carry, tiles):
+        run_max, run_den, run_out = carry
+        q_blk, k_blk, v_blk, m_blk = tiles
+        scores = torch.matmul(q_blk, k_blk.transpose(-1, -2).contiguous()) + m_blk
+        block_max = torch.amax(scores, dim=-1)
+        correction = torch.exp(torch.clamp_max(run_max - block_max, 0.0))
+        new_max = torch.maximum(run_max, block_max)
+        probs = torch.exp(scores - new_max.unsqueeze(-1))
+        new_den = run_den * correction + probs.sum(dim=-1)
+        new_out = run_out * correction.unsqueeze(-1) + torch.matmul(probs.contiguous(), v_blk)
+        return (new_max, new_den, new_out), None
+
+    # Head-major q and carries: a carry with q's [B, L, H, D] strides leaves the out-proj an
+    # unreadable view. Reduced [..., L] max/sum carries, built as SDPA does (amax of a 64-wide dim).
+    acc = (*q.shape[:-1], 64)
+    init = (
+        torch.full(acc, float("-inf"), device=q.device, dtype=q.dtype).amax(dim=-1),
+        torch.zeros(acc, device=q.device, dtype=q.dtype).amax(dim=-1),
+        torch.zeros_like(q),
+    )
+    (_, den, out), _ = for_each_tile(
+        body,
+        (q * scale, k, v, mask),
+        dims=(None, -2, -2, -1),
+        tile_size=block,
+        init=init,
+    )
+    return out / den.unsqueeze(-1)
 
 
 def _encoder_rect_kernel_out(

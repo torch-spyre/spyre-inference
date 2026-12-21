@@ -1046,9 +1046,19 @@ def test_cache_counts_are_the_max_across_workers():
     assert runner.cache_state(runner.parse_cache_counts(no_lookup)) == "unknown"
 
 
-def _serve_result(monkeypatch, tmp_path, config, spyre_devices="0"):
+ENGINE_LINE = (
+    "(EngineCore pid=1) INFO Initializing a V1 LLM engine with config: model='org/m', "
+    "dtype=torch.bfloat16, max_seq_len=8192, tensor_parallel_size=4, kv_cache_dtype=auto, "
+    "enable_prefix_caching=True, enable_chunked_prefill=True"
+)
+
+
+def _serve_result(monkeypatch, tmp_path, config, spyre_devices="0", log_line=ENGINE_LINE):
     fake = tmp_path / "fake_vllm.py"
-    fake.write_text(FAKE_VLLM)
+    script = FAKE_VLLM.replace(
+        "args = sys.argv[1:]\n", f"args = sys.argv[1:]\nprint({log_line!r}, flush=True)\n", 1
+    )
+    fake.write_text(script)
     monkeypatch.setattr(runner, "VLLM_CLI", [sys.executable, str(fake)])
     server = {**config["server_parameters"], "port": _free_port()}
     results = tmp_path / "results"
@@ -1056,7 +1066,7 @@ def _serve_result(monkeypatch, tmp_path, config, spyre_devices="0"):
     error = runner.run_serve_benchmark(
         test_name="t",
         server_parameters=server,
-        bench_parameters={"dataset-name": config["parameters"]["dataset-name"]},
+        bench_parameters={},
         env_config=config.get("environment_variables", {}),
         results_dir=results,
         spyre_devices=spyre_devices,
@@ -1067,28 +1077,45 @@ def _serve_result(monkeypatch, tmp_path, config, spyre_devices="0"):
     return json.loads((results / "t.json").read_text())["serve_shape"]
 
 
-def test_gemma_tp4_result_records_four_devices_despite_the_cli_fallback(monkeypatch, tmp_path):
+def _gemma_tp4():
     configs = runner._load_configs(SERVE_TESTS)
-    config = next(c for c in configs if c["test_name"] == "serve_gemma4-26b-a4b_tp4_cics")
-    shape = _serve_result(monkeypatch, tmp_path, config, spyre_devices="0")
+    return next(c for c in configs if c["test_name"] == "serve_gemma4-26b-a4b_tp4_cics")
+
+
+def test_gemma_tp4_result_records_the_config_devices_despite_the_cli_fallback(
+    monkeypatch, tmp_path
+):
+    shape = _serve_result(monkeypatch, tmp_path, _gemma_tp4(), spyre_devices="0")
     assert shape == {
-        "tp": 4,
-        "device_count": 4,
+        "tensor_parallel": 4,
+        "spyre_devices": "0,1,2,3",
         "max_model_len": 8192,
-        "precision_flag": "auto",
-        "kv_cache_dtype_flag": "auto",
-        "prefix_caching": "enabled",
         "speculative_decoding": "none",
-        "dataset": "custom",
+        "dtype": "bf16",
+        "kv_cache_dtype": "auto",
+        "prefix_caching": "true",
     }
 
 
+def test_a_server_log_without_the_engine_line_leaves_the_resolved_keys_out(monkeypatch, tmp_path):
+    shape = _serve_result(monkeypatch, tmp_path, _gemma_tp4(), log_line="")
+    assert shape["tensor_parallel"] == 4
+    assert not {"dtype", "kv_cache_dtype", "prefix_caching"} & set(shape)
+
+
 @pytest.mark.parametrize(
-    "flag, expected", [(True, "enabled"), (False, "default"), (None, "default")]
-)
-def test_prefix_caching_is_enabled_only_when_the_flag_is_passed(flag, expected):
-    server = {} if flag is None else {"enable-prefix-caching": flag}
-    assert runner.serve_shape(server, {}, "0")["prefix_caching"] == expected
+    "text, expected",
+    [
+        (ENGINE_LINE, {"dtype": "bf16", "kv_cache_dtype": "auto", "prefix_caching": "true"}),
+        ("dtype=torch.float16, kv_cache_dtype=fp8_e4m3, enable_prefix_caching=False",
+         {"dtype": "fp16", "kv_cache_dtype": "fp8", "prefix_caching": "false"}),
+        ("kv_cache_dtype=auto", {"kv_cache_dtype": "auto"}),
+        ("dtype=torch.complex64, kv_cache_dtype=weird", {}),
+        ("", {}),
+    ],
+)  # fmt: skip
+def test_engine_config_reads_what_the_engine_resolved(text, expected):
+    assert runner.engine_config(text) == expected
 
 
 @pytest.mark.parametrize(
@@ -1104,11 +1131,9 @@ def test_prefix_caching_is_enabled_only_when_the_flag_is_passed(flag, expected):
 )
 def test_speculative_decoding_records_the_method_only(spec, expected):
     server = {} if spec is None else {"speculative-config": spec}
-    assert runner.serve_shape(server, {}, "0")["speculative_decoding"] == expected
+    assert runner.serve_shape(server, "0")["speculative_decoding"] == expected
 
 
-def test_dtype_flags_are_recorded_as_passed():
-    shape = runner.serve_shape({"dtype": "float16", "kv-cache-dtype": "fp8"}, {}, "0,1")
-    assert (shape["precision_flag"], shape["kv_cache_dtype_flag"]) == ("float16", "fp8")
-    assert shape["device_count"] == 2
-    assert "max_model_len" not in shape and "dataset" not in shape
+def test_shape_keeps_the_raw_device_list():
+    shape = runner.serve_shape({"tensor-parallel-size": 2}, "4,5")
+    assert shape["spyre_devices"] == "4,5" and "device_count" not in shape

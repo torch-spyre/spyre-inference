@@ -679,25 +679,42 @@ def _speculative_method(spec: object) -> str:
     return method if isinstance(method, str) and method else "enabled"
 
 
-def serve_shape(server_parameters: dict, bench_parameters: dict, devices: str) -> dict:
-    """The serving configuration the ingest records as run props; the request-side numbers
-    (tokens, concurrency, prompts) come from vLLM's own result record.
+_ENGINE_DTYPES = {"float16": "fp16", "bfloat16": "bf16", "float32": "fp32"}
+_KV_DTYPES = {"auto": "auto", "float16": "fp16", "bfloat16": "bf16"}
 
-    device_count is the number of device ids the server sees (it says nothing about data
-    parallelism or cards per TP group). The *_flag values are what was passed, 'auto'
-    meaning unresolved, not the dtype the model ran in. prefix_caching is 'enabled' only when
-    the flag is passed; 'default' leaves it to the engine and platform, which can force it off.
+
+def engine_config(log_text: str) -> dict[str, str]:
+    """dtype, kv_cache_dtype and prefix_caching as the engine resolved them, read off the
+    config line vLLM logs at startup; a key the log does not state is left out."""
+    out: dict[str, str] = {}
+    m = re.search(r"(?<![\w])dtype=(?:torch\.)?(\w+)", log_text)
+    if m and m.group(1) in _ENGINE_DTYPES:
+        out["dtype"] = _ENGINE_DTYPES[m.group(1)]
+    if m := re.search(r"kv_cache_dtype=(\w+)", log_text):
+        kv = m.group(1)
+        if kv := "fp8" if kv.startswith("fp8") else _KV_DTYPES.get(kv):
+            out["kv_cache_dtype"] = kv
+    if m := re.search(r"enable_prefix_caching=(True|False)", log_text):
+        out["prefix_caching"] = m.group(1).lower()
+    return out
+
+
+def serve_shape(server_parameters: dict, devices: str, server_log: str = "") -> dict:
+    """The serving configuration the ingest records as run props, under the registered names;
+    the request-side numbers come from vLLM's own result record.
+
+    spyre_devices is the raw device list the server ran with (the config's value, not the
+    Makefile fallback). dtype, kv_cache_dtype and prefix_caching are what the engine logged,
+    so they are absent when the log has no config line. speculative_decoding is the configured
+    method ('enabled' without one, 'invalid' when unparsable, 'none' when unset).
     """
     sp = server_parameters
     shape = {
-        "tp": sp.get("tensor-parallel-size"),
-        "device_count": len([d for d in str(devices).split(",") if d.strip()]),
+        "tensor_parallel": sp.get("tensor-parallel-size"),
+        "spyre_devices": str(devices) or None,
         "max_model_len": sp.get("max-model-len"),
-        "precision_flag": sp.get("dtype", "auto"),
-        "kv_cache_dtype_flag": sp.get("kv-cache-dtype", "auto"),
-        "prefix_caching": "enabled" if sp.get("enable-prefix-caching") is True else "default",
         "speculative_decoding": _speculative_method(sp.get("speculative-config")),
-        "dataset": bench_parameters.get("dataset-name"),
+        **engine_config(server_log),
     }
     return {k: v for k, v in shape.items() if v is not None}
 
@@ -871,7 +888,8 @@ def run_serve_benchmark(
     try:
         data = json.loads(result_file.read_text())
         data["server_startup_sec"] = server_startup_sec
-        data["serve_shape"] = serve_shape(server_parameters, bench_parameters, env["SPYRE_DEVICES"])
+        log_text = server_log.read_text(errors="replace") if server_log.exists() else ""
+        data["serve_shape"] = serve_shape(server_parameters, env["SPYRE_DEVICES"], log_text)
         result_file.write_text(json.dumps(data, indent=2))
     except (OSError, ValueError) as e:
         # The benchmark itself succeeded.

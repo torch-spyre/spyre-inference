@@ -391,3 +391,91 @@ def test_platform_rejects_per_layer_intermediate_sizes():
 
     with pytest.raises(NotImplementedError, match="per-layer intermediate_size values"):
         TorchSpyrePlatform._maybe_pad_intermediate_size(config)
+
+
+class _StreamingLoader:
+    """A loader that streams a fixed (name, tensor) list, like DefaultModelLoader."""
+
+    def __init__(self, weights):
+        self.weights = weights
+
+    def get_all_weights(self, model_config, model):
+        yield from self.weights
+
+
+def _split_config():
+    return SimpleNamespace(hf_config=SimpleNamespace(), hf_text_config=SimpleNamespace())
+
+
+def test_install_wraps_get_all_weights_to_pad_the_mlp_stream():
+    weights = [
+        ("layers.0.mlp.gate_proj.weight", torch.arange(_ORIG * _HIDDEN).reshape(_ORIG, _HIDDEN)),
+        ("layers.0.mlp.down_proj.weight", torch.arange(_HIDDEN * _ORIG).reshape(_HIDDEN, _ORIG)),
+        ("model.embed_tokens.weight", torch.arange(4 * _HIDDEN).reshape(4, _HIDDEN)),
+    ]
+    loader = _StreamingLoader(weights)
+
+    install_mlp_pad_weight_loader(
+        loader, SimpleNamespace(intermediate_size=_PADDED, _spyre_orig_intermediate_size=_ORIG)
+    )
+    stream = loader.get_all_weights(model_config=None, model=object())
+
+    assert iter(stream) is stream, "the wrapper must keep vLLM's lazy generator protocol"
+    out = list(stream)
+    assert [name for name, _ in out] == [name for name, _ in weights]
+    assert out[0][1].shape == (_PADDED, _HIDDEN)
+    assert out[1][1].shape == (_HIDDEN, _PADDED)
+    assert torch.equal(out[2][1], weights[2][1])
+
+
+def test_install_restricts_mlp_padding_to_the_text_backbone():
+    tower = torch.arange(_ORIG * _HIDDEN).reshape(_ORIG, _HIDDEN)
+    text = torch.arange(_ORIG * _HIDDEN, 2 * _ORIG * _HIDDEN).reshape(_ORIG, _HIDDEN)
+    weights = [
+        ("vision_tower.layers.0.mlp.up_proj.weight", tower),
+        ("language_model.layers.0.mlp.up_proj.weight", text),
+    ]
+    loader = _StreamingLoader(weights)
+    model_config = _split_config()
+
+    install_mlp_pad_weight_loader(
+        loader,
+        SimpleNamespace(intermediate_size=_PADDED, _spyre_orig_intermediate_size=_ORIG),
+        model_config,
+    )
+
+    out = dict(loader.get_all_weights(model_config, model=object()))
+    assert torch.equal(out["vision_tower.layers.0.mlp.up_proj.weight"], tower)
+    assert out["language_model.layers.0.mlp.up_proj.weight"].shape == (_PADDED, _HIDDEN)
+
+
+def test_installers_compose_in_the_order_install_pad_loaders_uses():
+    """Head-pad wraps first, MLP pad second; the MLP wrapper must delegate to the head one."""
+    from spyre_inference.custom_ops.head_pad import install_head_pad_weight_loader
+
+    hidden = 8
+    n_heads, n_kv = 4, 2
+    weights = [
+        ("layers.0.self_attn.q_proj.weight", torch.zeros(n_heads * _ORIG, hidden)),
+        ("layers.0.mlp.gate_proj.weight", torch.zeros(_ORIG, hidden)),
+        ("layers.0.mlp.down_proj.weight", torch.zeros(hidden, _ORIG)),
+    ]
+    loader = _StreamingLoader(weights)
+
+    install_head_pad_weight_loader(
+        loader,
+        SimpleNamespace(
+            head_dim=_PADDED,
+            _spyre_orig_head_dim=_ORIG,
+            num_attention_heads=n_heads,
+            num_key_value_heads=n_kv,
+        ),
+    )
+    install_mlp_pad_weight_loader(
+        loader, SimpleNamespace(intermediate_size=_PADDED, _spyre_orig_intermediate_size=_ORIG)
+    )
+
+    out = dict(loader.get_all_weights(model_config=None, model=object()))
+    assert out["layers.0.self_attn.q_proj.weight"].shape == (n_heads * _PADDED, hidden)
+    assert out["layers.0.mlp.gate_proj.weight"].shape == (_PADDED, hidden)
+    assert out["layers.0.mlp.down_proj.weight"].shape == (hidden, _PADDED)

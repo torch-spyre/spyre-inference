@@ -19,6 +19,7 @@ device. The end-to-end check that a padded model produces correct logits is the
 upstream ``test_models`` matrix (Llama, Qwen2 and Granite are all head_dim=64).
 """
 
+import logging
 import sys
 from types import ModuleType, SimpleNamespace
 
@@ -32,6 +33,7 @@ from spyre_inference.custom_ops.head_pad import (
     fix_padded_attention_scale,
     fix_padded_qk_norm_eps,
     fix_padded_rope,
+    install_head_pad_weight_loader,
     install_padded_head_dim,
     verify_padded_head_dim,
     verify_padded_qk_norm_weights,
@@ -814,3 +816,106 @@ def test_pad_weight_bert_attention_output_dense_bias_left_alone():
     )
 
     assert torch.equal(out, bias)
+
+
+class _StreamingLoader:
+    """A loader that streams a fixed (name, tensor) list, like DefaultModelLoader."""
+
+    def __init__(self, weights):
+        self.weights = weights
+
+    def get_all_weights(self, model_config, model):
+        yield from self.weights
+
+
+def _head_config(**overrides):
+    fields = {
+        "head_dim": _PADDED,
+        "_spyre_orig_head_dim": _ORIG,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+    }
+    fields.update(overrides)
+    return SimpleNamespace(**fields)
+
+
+def test_install_wraps_get_all_weights_to_pad_the_attention_stream():
+    hidden = 8
+    n_heads, n_kv = 4, 2
+    weights = [
+        ("layers.0.self_attn.q_proj.weight", torch.zeros(n_heads * _ORIG, hidden)),
+        ("layers.0.self_attn.k_proj.weight", torch.zeros(n_kv * _ORIG, hidden)),
+        ("layers.0.self_attn.v_proj.weight", torch.zeros(n_kv * _ORIG, hidden)),
+        ("layers.0.self_attn.o_proj.weight", torch.zeros(hidden, n_heads * _ORIG)),
+        ("model.embed_tokens.weight", torch.zeros(4, hidden)),
+    ]
+    loader = _StreamingLoader(weights)
+
+    install_head_pad_weight_loader(loader, _head_config())
+    stream = loader.get_all_weights(model_config=None, model=object())
+
+    assert iter(stream) is stream, "the wrapper must keep vLLM's lazy generator protocol"
+    out = list(stream)
+    assert [name for name, _ in out] == [name for name, _ in weights]
+    assert out[0][1].shape == (n_heads * _PADDED, hidden)
+    assert out[1][1].shape == (n_kv * _PADDED, hidden)
+    assert out[2][1].shape == (n_kv * _PADDED, hidden)
+    assert out[3][1].shape == (hidden, n_heads * _PADDED)
+    assert torch.equal(out[4][1], weights[4][1])
+
+
+def test_install_falls_back_to_num_attention_heads_for_the_kv_width():
+    hidden = 4
+    hf_config = SimpleNamespace(
+        head_dim=_PADDED, _spyre_orig_head_dim=_ORIG, num_attention_heads=4
+    )
+    weights = [("layers.0.self_attn.k_proj.weight", torch.zeros(4 * _ORIG, hidden))]
+    loader = _StreamingLoader(weights)
+
+    install_head_pad_weight_loader(loader, hf_config)
+
+    out = dict(loader.get_all_weights(model_config=None, model=object()))
+    assert out["layers.0.self_attn.k_proj.weight"].shape == (4 * _PADDED, hidden)
+
+
+def test_install_noop_without_padding_leaves_the_stream_alone():
+    hidden = 4
+    w = torch.arange(_ORIG * hidden).reshape(_ORIG, hidden)
+    loader = _StreamingLoader([("layers.0.self_attn.q_proj.weight", w)])
+
+    install_head_pad_weight_loader(loader, SimpleNamespace(head_dim=_ORIG))
+
+    out = list(loader.get_all_weights(model_config=None, model=object()))
+    assert torch.equal(out[0][1], w)
+
+
+def test_install_warns_and_leaves_a_loader_without_get_all_weights_alone(caplog):
+    loader = SimpleNamespace()
+    with caplog.at_level(logging.WARNING, logger="spyre_inference.custom_ops.head_pad"):
+        install_head_pad_weight_loader(loader, _head_config())
+
+    assert "no get_all_weights" in caplog.text
+    assert not hasattr(loader, "get_all_weights")
+
+
+def test_install_restricts_padding_to_the_text_backbone():
+    hidden = 8
+    n_heads = 4
+    row = torch.arange(n_heads * _ORIG * hidden).reshape(n_heads * _ORIG, hidden)
+    weights = [
+        ("vision_tower.encoder.layers.0.self_attn.q_proj.weight", row.clone()),
+        ("language_model.model.layers.0.self_attn.q_proj.weight", row.clone()),
+    ]
+    loader = _StreamingLoader(weights)
+    model_config = SimpleNamespace(hf_config=SimpleNamespace(), hf_text_config=SimpleNamespace())
+
+    install_head_pad_weight_loader(
+        loader, _head_config(num_key_value_heads=n_heads), model_config
+    )
+
+    out = dict(loader.get_all_weights(model_config, model=object()))
+    assert torch.equal(out["vision_tower.encoder.layers.0.self_attn.q_proj.weight"], row)
+    assert out["language_model.model.layers.0.self_attn.q_proj.weight"].shape == (
+        n_heads * _PADDED,
+        hidden,
+    )

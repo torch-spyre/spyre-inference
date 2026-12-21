@@ -172,7 +172,7 @@ def test_a_pooling_warmup_warms_the_row_widths_on_the_recompacted_output(monkeyp
     assert len(warmed) == 2 and warmed[0] is hidden and warmed[1] is packed
 
 
-def _mm_runner(*, pooling=False, compiled_tower_blocks=0, encoder_only=False, mm=True):
+def _mm_runner(*, pooling=False, encoder_only=False, mm=True):
     wrapper = SimpleNamespace(embedded=[], encoded=[])
     wrapper.embed_input_ids = lambda ids, *a, **kw: wrapper.embedded.append(ids.shape[0])
     wrapper.embed_multimodal = lambda **kw: wrapper.encoded.append(kw)
@@ -185,69 +185,31 @@ def _mm_runner(*, pooling=False, compiled_tower_blocks=0, encoder_only=False, mm
         model_config=model_config,
         supports_mm_inputs=mm,
         is_pooling_model=pooling,
-        compiled_tower_blocks=compiled_tower_blocks,
-        vllm_config=None,
-        mm_registry=None,
-        device="cpu",
     )
 
 
-@pytest.fixture
-def mm_budget(monkeypatch):
-    """MultiModalBudget with image and video widths, one item per batch."""
-
-    class Budget:
-        mm_max_items_per_batch = {"image": 2, "video": 1}
-
-        def __init__(self, *args, **kwargs):
-            pass
-
-        def get_dummy_encoder_profile_inputs(self, modality, n):
-            return [(modality, n)]
-
-    monkeypatch.setattr(warmup, "MultiModalBudget", Budget)
-    monkeypatch.setattr(
-        warmup,
-        "group_and_batch_mm_kwargs",
-        lambda items, device: [(m, n, {"modality": m, "n": n}) for m, n in items],
-    )
-
-
-def test_a_text_only_model_warms_no_multimodal_path(mm_budget) -> None:
+def test_a_text_only_model_warms_no_multimodal_path() -> None:
     runner = _mm_runner(mm=False)
     warmup._warm_multimodal(runner, [8, 1])
     assert runner.model.embedded == [] and runner.model.encoded == []
 
 
-def test_a_generative_vlm_warms_the_embedding_and_its_compiled_image_tower(mm_budget) -> None:
-    """Only images: a video expands to a frame count the request sets."""
-    runner = _mm_runner(compiled_tower_blocks=4)
+def test_a_vlm_warms_the_embedding_and_leaves_its_tower_alone() -> None:
+    """An eager tower's ops compile per op on first use, which the guard expects."""
+    runner = _mm_runner()
     warmup._warm_multimodal(runner, [8, 1])
-    assert runner.model.embedded == [8, 1]
-    assert [(b["modality"], b["n"]) for b in runner.model.encoded] == [("image", 1), ("image", 2)]
+    assert runner.model.embedded == [8, 1] and runner.model.encoded == []
 
 
-def test_an_eager_tower_on_a_generative_vlm_is_left_alone(mm_budget) -> None:
-    """Its ops compile per op on first use, which the guard expects."""
-    runner = _mm_runner(compiled_tower_blocks=0)
-    warmup._warm_multimodal(runner, [8])
-    assert runner.model.embedded == [8] and runner.model.encoded == []
-
-
-def test_a_pooling_encoder_warms_every_modality_and_no_text_embedding(mm_budget) -> None:
-    """CLIP: an encoder-only model never embeds through embed_input_ids."""
+def test_a_pooling_encoder_warms_no_text_embedding() -> None:
+    """An encoder-only model never embeds through embed_input_ids."""
     runner = _mm_runner(pooling=True, encoder_only=True)
     warmup._warm_multimodal(runner, [128])
-    assert runner.model.embedded == []
-    assert [(b["modality"], b["n"]) for b in runner.model.encoded] == [
-        ("image", 1),
-        ("image", 2),
-        ("video", 1),
-    ]
+    assert runner.model.embedded == [] and runner.model.encoded == []
 
 
-def test_a_multimodal_encoder_forces_no_rectangle(monkeypatch) -> None:
-    """Its body arrives as inputs_embeds, so it always plans ragged."""
+@pytest.mark.parametrize("mm", [False, True], ids=["text", "multimodal"])
+def test_a_pooling_encoder_traces_its_rectangles_multimodal_or_not(monkeypatch, mm) -> None:
     forced = []
 
     def forced_plan(rect=None, ragged=False):
@@ -258,16 +220,37 @@ def test_a_multimodal_encoder_forces_no_rectangle(monkeypatch) -> None:
     monkeypatch.setattr(warmup, "encoder_shape_tables", lambda config: tables)
     monkeypatch.setattr(warmup, "encoder_inline_active", lambda: True)
     monkeypatch.setattr(warmup, "_dummy_run", lambda runner, n, skip_attn: None)
-    runner = SimpleNamespace(model_state=SimpleNamespace(forced_plan=forced_plan), vllm_config=None)
-
-    runner.supports_mm_inputs = True
-    warmup._warm_encoder_inline_paths(runner, {128})
-    assert forced == [(None, True)]
-
-    forced.clear()
-    runner.supports_mm_inputs = False
+    runner = SimpleNamespace(
+        model_state=SimpleNamespace(forced_plan=forced_plan),
+        vllm_config=None,
+        supports_mm_inputs=mm,
+    )
     warmup._warm_encoder_inline_paths(runner, {128})
     assert forced == [((64, 2), False), (None, True)]
+
+
+@pytest.mark.parametrize("mm", [False, True], ids=["text", "multimodal"])
+def test_a_multimodal_encoder_warms_the_embeds_gather_once_per_rectangle_body(
+    monkeypatch, mm
+) -> None:
+    gathers = []
+
+    def select_rows(src, idx):
+        gathers.append((src.shape[0], idx.shape[0]))
+        return src.clone()
+
+    monkeypatch.setattr(warmup, "select_rows", select_rows)
+    tables = SimpleNamespace(rectangles=[(64, 2), (32, 4), (64, 8)])
+    monkeypatch.setattr(warmup, "encoder_shape_tables", lambda config: tables)
+    buffer = torch.zeros(512, 4)
+    runner = SimpleNamespace(
+        model_state=SimpleNamespace(encoder_runner=SimpleNamespace(inputs_embeds=buffer)),
+        vllm_config=None,
+        supports_mm_inputs=mm,
+    )
+    # 512 is not a warmed body, and 64 is no rectangle's.
+    warmup._warm_encoder_embed_gather(runner, {64, 128})
+    assert gathers == ([(128, 128)] if mm else [])
 
 
 def test_run_warms_every_logits_row_bucket_including_the_prompt_logprobs_chunk(
@@ -276,6 +259,7 @@ def test_run_warms_every_logits_row_bucket_including_the_prompt_logprobs_chunk(
     """The sampled rows top out at max_num_reqs, but the prompt-logprobs chunk is wider
     and reaches compute_logits alone; slicing it to the sampled rows left it cold."""
     max_reqs, chunk = 2, 8
+    monkeypatch.setattr(warmup.envs, "SPYRE_DEVICE_GREEDY", False, raising=False)
     monkeypatch.setattr(warmup, "allocate_staging_buffers", lambda *args: None)
     monkeypatch.setattr(
         warmup, "_set_spyre_compilation_settings", lambda config: contextlib.nullcontext()
@@ -307,6 +291,128 @@ def test_run_warms_every_logits_row_bucket_including_the_prompt_logprobs_chunk(
     assert dummies == [chunk, 1]
     assert sampled == [max_reqs, 1]
     assert projected == [chunk]
+
+
+@pytest.mark.parametrize(
+    ("env", "supported", "armed"),
+    [(True, True, True), (False, True, False), (True, False, False)],
+)
+def test_run_arms_device_greedy_for_a_supported_model_and_warms_its_widths(
+    monkeypatch, env: bool, supported: bool, armed: bool
+) -> None:
+    monkeypatch.setattr(warmup.envs, "SPYRE_DEVICE_GREEDY", env, raising=False)
+    monkeypatch.setattr(warmup, "allocate_staging_buffers", lambda *args: None)
+    monkeypatch.setattr(
+        warmup, "_set_spyre_compilation_settings", lambda config: contextlib.nullcontext()
+    )
+    monkeypatch.setattr(
+        warmup,
+        "_dummy_run",
+        lambda runner, num_tokens, skip_attn: (
+            torch.zeros(num_tokens, 4),
+            torch.zeros(min(num_tokens, 2), 4),
+        ),
+    )
+    monkeypatch.setattr(warmup.device_greedy, "model_supported", lambda model: supported)
+    greedy = []
+    runner = _runner(buckets=(1, 2), max_reqs=2, max_tokens=2)
+    runner.compilation_config = SimpleNamespace(static_forward_context={})
+    runner.pooling_runner = None
+    runner.supports_mm_inputs = False
+    runner.get_model = lambda: None
+    runner.spyre_kv_caches = {}
+    runner.spyre_device = torch.device("cpu")
+    runner.model = SimpleNamespace(
+        _logits_row_buckets=[1, 2],
+        compute_logits=lambda h: None,
+        compute_greedy_ids=lambda h: greedy.append(h.shape[0]),
+    )
+    runner._dummy_sampler_run = lambda hidden: None
+
+    warmup.run(runner)
+
+    assert greedy == ([2, 1] if armed else [])
+    assert runner.device_greedy_ready is armed
+
+
+def test_warm_logits_widths_compiles_device_greedy_only_when_asked() -> None:
+    # The precompile pool calls it without `greedy`: at TP > 1 the device path's host
+    # all_gather would meet the pool's stand-ins there.
+    greedy, sampled = [], []
+    runner = SimpleNamespace(
+        model=SimpleNamespace(
+            _logits_row_buckets=[1, 2, 8],
+            compute_logits=lambda h: None,
+            compute_greedy_ids=lambda h: greedy.append(h.shape[0]),
+        ),
+        _dummy_sampler_run=lambda hidden: sampled.append(hidden.shape[0]),
+    )
+    widest = torch.zeros(2, 4)
+
+    warmup._warm_logits_widths(runner, widest)
+    assert sampled == [2, 1] and greedy == []
+    # The prompt-logprobs width never samples, so it never takes the device argmax.
+    warmup._warm_logits_widths(runner, widest, greedy=True)
+    assert greedy == [2, 1]
+
+
+def test_warm_logits_widths_keeps_the_host_sampler_when_device_greedy_fails() -> None:
+    """A device greedy failure is logged, not raised: the engine still starts."""
+    calls = []
+
+    def compute_greedy_ids(hidden):
+        calls.append(hidden.shape[0])
+        raise RuntimeError("DL16_TO_FP32")
+
+    runner = SimpleNamespace(
+        model=SimpleNamespace(
+            _logits_row_buckets=[1, 2],
+            compute_logits=lambda h: None,
+            compute_greedy_ids=compute_greedy_ids,
+        ),
+        _dummy_sampler_run=lambda hidden: None,
+    )
+
+    assert warmup._warm_logits_widths(runner, torch.zeros(2, 4), greedy=True) is False
+    assert calls == [2]  # no further widths once it failed
+
+
+def test_run_does_not_arm_device_greedy_after_a_warmup_failure(monkeypatch) -> None:
+    monkeypatch.setattr(warmup.envs, "SPYRE_DEVICE_GREEDY", True, raising=False)
+    monkeypatch.setattr(warmup, "allocate_staging_buffers", lambda *args: None)
+    monkeypatch.setattr(
+        warmup, "_set_spyre_compilation_settings", lambda config: contextlib.nullcontext()
+    )
+    monkeypatch.setattr(
+        warmup,
+        "_dummy_run",
+        lambda runner, num_tokens, skip_attn: (
+            torch.zeros(num_tokens, 4),
+            torch.zeros(min(num_tokens, 2), 4),
+        ),
+    )
+    monkeypatch.setattr(warmup.device_greedy, "model_supported", lambda model: True)
+
+    def compute_greedy_ids(hidden):
+        raise RuntimeError("DL16_TO_FP32")
+
+    runner = _runner(buckets=(1, 2), max_reqs=2, max_tokens=2)
+    runner.compilation_config = SimpleNamespace(static_forward_context={})
+    runner.pooling_runner = None
+    runner.supports_mm_inputs = False
+    runner.get_model = lambda: None
+    runner.spyre_kv_caches = {}
+    runner.spyre_device = torch.device("cpu")
+    runner.model = SimpleNamespace(
+        _logits_row_buckets=[1, 2],
+        compute_logits=lambda h: None,
+        compute_greedy_ids=compute_greedy_ids,
+    )
+    runner._dummy_sampler_run = lambda hidden: None
+
+    warmup.run(runner)
+
+    assert runner.device_greedy_ready is False
 
 
 def test_run_logs_the_warmup_line_the_bench_tooling_parses(monkeypatch) -> None:
@@ -348,7 +454,9 @@ def test_run_warms_the_sampled_row_gathers_at_every_draft_width(monkeypatch) -> 
     )
     widths = []
     monkeypatch.setattr(
-        warmup, "warm_sample_row_gathers", lambda model, hidden, rows: widths.append(rows)
+        warmup,
+        "warm_sample_row_gathers",
+        lambda model, hidden, rows, greedy=False: widths.append(rows),
     )
     runner = _runner(buckets=(1, 4, 16, 64), max_reqs=4, max_tokens=64)
     runner.num_speculative_steps = 3
@@ -430,3 +538,140 @@ def test_run_warms_the_draft_batches_once(monkeypatch) -> None:
     warmup.run(runner)
 
     assert warmed == [True]
+
+
+def _parallel_runner(monkeypatch, *, cold, max_reqs=2, chunk=8):
+    """run() with the first pass in a fake fork pool: records every dummy run, sampler width
+    and MoE warm-up as ("pool" | "loop", what)."""
+    import sys
+    import types
+
+    from spyre_inference import envs, moe
+
+    monkeypatch.setenv("SPYRE_PARALLEL_WARMUP_PRECOMPILE", "3")
+    # These tests count every compute_logits call; device greedy adds its own
+    # (test_warm_logits_widths_compiles_device_greedy_only_when_asked covers it).
+    monkeypatch.setenv("SPYRE_DEVICE_GREEDY", "0")
+    envs.clear_env_cache()
+    monkeypatch.setattr(torch, "get_num_threads", lambda: 8)
+    monkeypatch.setattr(warmup, "allocate_staging_buffers", lambda *args: None)
+    monkeypatch.setattr(
+        warmup, "_set_spyre_compilation_settings", lambda config: contextlib.nullcontext()
+    )
+    runs, pools, checks, resets, in_pool = [], [], [], [], []
+
+    @contextlib.contextmanager
+    def fork_inner_compiles(n, timeout_s, placeholders):
+        assert placeholders is True
+        pool = SimpleNamespace(submitted=0, ok=0, failed=0, time_limited=0, workers=n)
+        pools.append(pool)
+        in_pool.append(True)
+        try:
+            yield pool
+        finally:
+            in_pool.pop()
+        pool.ok = pool.submitted
+
+    def second_pass_check(expected=None):
+        check = SimpleNamespace(expected=expected, finished=False)
+        check.finish = lambda: setattr(check, "finished", True)
+        checks.append(check)
+        return check
+
+    module = types.SimpleNamespace(
+        fork_inner_compiles=fork_inner_compiles, SecondPassCheck=second_pass_check
+    )
+    monkeypatch.setitem(sys.modules, "torch_spyre._inductor.parallel_precompile", module)
+    monkeypatch.setattr(torch._dynamo, "reset", lambda: resets.append(True))
+
+    def where():
+        return "pool" if in_pool else "loop"
+
+    def dummy_run(runner, num_tokens, skip_attn):
+        runs.append((where(), num_tokens))
+        if cold and in_pool:
+            pools[-1].submitted += 1
+        return torch.zeros(num_tokens, 4), torch.zeros(min(num_tokens, max_reqs), 4)
+
+    monkeypatch.setattr(warmup, "_dummy_run", dummy_run)
+    wrapper = SimpleNamespace(
+        _logits_row_buckets=[1, max_reqs, chunk],
+        compute_logits=lambda hidden: runs.append((where(), f"logits={hidden.shape[0]}")),
+    )
+    runner = _runner(buckets=(1, chunk), max_reqs=max_reqs, max_tokens=chunk)
+    runner.compilation_config = SimpleNamespace(static_forward_context={})
+    runner.pooling_runner = None
+    runner.supports_mm_inputs = False
+    runner.get_model = lambda: None
+    runner.spyre_kv_caches = {}
+    runner.spyre_device = torch.device("cpu")
+    runner.model = wrapper
+    runner._dummy_sampler_run = lambda hidden: runs.append((where(), f"rows={hidden.shape[0]}"))
+
+    def warm_opaque_regions(model, sizes, device):
+        assert model is wrapper and device == runner.spyre_device
+        runs.append((where(), f"moe={sizes}"))
+
+    monkeypatch.setattr(moe, "warm_opaque_regions", warm_opaque_regions)
+    return runner, runs, pools, checks, resets
+
+
+def test_run_precompiles_the_dummies_in_workers_then_runs_the_normal_pass(monkeypatch) -> None:
+    runner, runs, pools, checks, resets = _parallel_runner(monkeypatch, cold=True)
+
+    warmup.run(runner)
+
+    # The pool pass runs what the normal pass runs, every bucket then the logits widths, and
+    # ends with the experts the opaque MoE op hides from the stand-in blocks.
+    one_pass = [8, 1, "logits=8", "rows=2", "rows=1"]
+    assert runs == [("pool", s) for s in one_pass] + [("pool", "moe=[8, 1]")] + [
+        ("loop", s) for s in one_pass
+    ]
+    assert pools[0].workers == 3 and pools[0].submitted == 2
+    assert resets == [True]  # the stand-in graphs are forgotten before the normal pass
+    assert checks[0].expected is None and checks[0].finished  # it warns on misses only
+
+
+def test_run_on_warm_caches_stops_the_pool_pass_after_the_first_bucket(monkeypatch) -> None:
+    runner, runs, pools, checks, resets = _parallel_runner(monkeypatch, cold=False)
+
+    warmup.run(runner)
+
+    one_pass = [8, 1, "logits=8", "rows=2", "rows=1"]
+    assert runs == [("pool", 8)] + [("loop", s) for s in one_pass]  # no MoE warm-up either
+    assert resets == [] and checks == []  # the first bucket's real graphs stay
+
+
+def test_run_finishes_the_second_pass_check_before_the_paths_the_pool_skips(monkeypatch) -> None:
+    runner, runs, pools, checks, resets = _parallel_runner(monkeypatch, cold=True)
+    seen = []
+    monkeypatch.setattr(warmup, "_warm_multimodal", lambda *args: seen.append(checks[0].finished))
+
+    warmup.run(runner)
+
+    assert seen == [True]  # the vision graphs do not count as the pool's misses
+
+
+def test_run_warms_the_logits_widths_after_the_second_pass_check(monkeypatch) -> None:
+    runner, runs, pools, checks, resets = _parallel_runner(monkeypatch, cold=True)
+    seen = []
+    monkeypatch.setattr(
+        warmup,
+        "_warm_logits_widths",
+        lambda *args: seen.append(checks[0].finished if checks else "pool"),
+    )
+
+    warmup.run(runner)
+
+    # At TP > 1 the copies after the logits all-gather compile only in the normal pass.
+    assert seen == ["pool", True]
+
+
+def test_run_with_enforce_eager_starts_no_workers(monkeypatch) -> None:
+    runner, runs, pools, checks, resets = _parallel_runner(monkeypatch, cold=True)
+    runner.model_config.enforce_eager = True
+
+    warmup.run(runner)
+
+    assert pools == [] and checks == [] and resets == []
+    assert all(where == "loop" for where, _ in runs)

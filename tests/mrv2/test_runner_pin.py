@@ -12,11 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""The platform pins vLLM's V2 runner flag, picks the V2 worker, and rejects what V2
-lacks, a mismatched Triton gate, and the removed SPYRE_MODEL_RUNNER=v1."""
+"""The platform picks the V2 worker, and rejects what V2 lacks, a mismatched Triton gate,
+and the removed SPYRE_MODEL_RUNNER=v1."""
 
 import copy
-import os
 from types import SimpleNamespace
 
 import pytest
@@ -31,8 +30,6 @@ from spyre_inference.v1.worker.spyre import triton_gate
 
 @pytest.fixture(scope="session")
 def _base_config() -> VllmConfig:
-    """Session-scoped, so the first VllmConfig()'s lazy imports stay out of the
-    tests/mrv2 per-test budget."""
     return VllmConfig()
 
 
@@ -41,9 +38,8 @@ def vllm_config(monkeypatch: pytest.MonkeyPatch, _base_config: VllmConfig) -> Vl
     """Built under this process's real gate."""
     config = copy.deepcopy(_base_config)
     config.parallel_config.worker_cls = "auto"
-    # setenv first, so teardown also removes a value the platform hook adds.
-    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "")
-    monkeypatch.delenv("VLLM_USE_V2_MODEL_RUNNER")
+    # __post_init__ resolved it; the platform hook sees the user's value or None.
+    config.scheduler_config.disable_hybrid_kv_cache_manager = None
     return config
 
 
@@ -57,7 +53,7 @@ def _set_runner(monkeypatch: pytest.MonkeyPatch, runner: str | None) -> None:
 
 
 @pytest.mark.parametrize("runner", [None, "v2"])
-def test_the_v2_worker_is_picked_and_pinned(
+def test_the_v2_worker_is_picked(
     monkeypatch: pytest.MonkeyPatch, vllm_config: VllmConfig, runner: str | None
 ) -> None:
     _set_runner(monkeypatch, runner)
@@ -68,7 +64,11 @@ def test_the_v2_worker_is_picked_and_pinned(
         vllm_config.parallel_config.worker_cls
         == "spyre_inference.v1.worker.spyre.worker.SpyreWorkerV2"
     )
-    assert os.environ.get("VLLM_USE_V2_MODEL_RUNNER") == "1"
+
+
+def test_upstreams_standalone_cpu_runner_is_never_picked() -> None:
+    """CpuPlatform picks it on Power and Z without Triton, and it rejects spec decode."""
+    assert TorchSpyrePlatform.uses_standalone_cpu_model_runner() is False
 
 
 @pytest.mark.parametrize("runner", ["v1", "v3"])
@@ -81,13 +81,57 @@ def test_any_other_runner_is_rejected(
         TorchSpyrePlatform.check_and_update_config(vllm_config)
 
 
+@pytest.mark.parametrize(("requested", "disabled"), [(None, True), (True, True), (False, False)])
+def test_hybrid_kv_cache_manager_is_opt_in(
+    monkeypatch: pytest.MonkeyPatch,
+    vllm_config: VllmConfig,
+    requested: bool | None,
+    disabled: bool,
+) -> None:
+    _set_runner(monkeypatch, "v2")
+    vllm_config.scheduler_config.disable_hybrid_kv_cache_manager = requested
+
+    TorchSpyrePlatform.check_and_update_config(vllm_config)
+
+    assert vllm_config.scheduler_config.disable_hybrid_kv_cache_manager is disabled
+
+
+@pytest.mark.usefixtures("vllm_config")
+@pytest.mark.parametrize(("requested", "disabled"), [(None, True), (False, False)])
+def test_hybrid_kv_cache_manager_setting_survives_config_init(
+    monkeypatch: pytest.MonkeyPatch, requested: bool | None, disabled: bool
+) -> None:
+    """Through VllmConfig.__post_init__: the default-off rule relies on vLLM resolving its
+    unset default after the platform hook."""
+    from vllm.config import SchedulerConfig
+    from vllm.platforms import current_platform
+
+    assert isinstance(current_platform, TorchSpyrePlatform)
+    _set_runner(monkeypatch, "v2")
+
+    config = VllmConfig(
+        scheduler_config=SchedulerConfig.default_factory(disable_hybrid_kv_cache_manager=requested)
+    )
+
+    assert config.scheduler_config.disable_hybrid_kv_cache_manager is disabled
+
+
 @pytest.mark.parametrize(
     ("feature", "configure"),
     [
         pytest.param(
-            "speculative decoding other than DFlash/XPress",
-            lambda c: setattr(c, "speculative_config", SimpleNamespace(use_dflash=lambda: False)),
-            id="spec-decode-non-dflash",
+            "speculative decoding other than DFlash/XPress and suffix",
+            lambda c: setattr(c, "speculative_config", SimpleNamespace(method="ngram")),
+            id="spec-decode-ngram",
+        ),
+        pytest.param(
+            "adaptive draft verification",
+            lambda c: setattr(
+                c,
+                "speculative_config",
+                SimpleNamespace(method="dflash", enable_adaptive_verification=True),
+            ),
+            id="adaptive-verification",
         ),
         pytest.param(
             "batch-sharded sampling",
@@ -135,6 +179,16 @@ def test_a_plain_v2_config_passes_the_feature_check(
     monkeypatch: pytest.MonkeyPatch, vllm_config: VllmConfig
 ) -> None:
     _set_runner(monkeypatch, "v2")
+    TorchSpyrePlatform._reject_unsupported_v2_features(vllm_config)
+
+
+def test_suffix_decoding_passes_the_v2_feature_check(
+    monkeypatch: pytest.MonkeyPatch, vllm_config: VllmConfig
+) -> None:
+    _set_runner(monkeypatch, "v2")
+    vllm_config.speculative_config = SimpleNamespace(  # ty: ignore[invalid-assignment]
+        method="suffix"
+    )
     TorchSpyrePlatform._reject_unsupported_v2_features(vllm_config)
 
 
@@ -186,28 +240,6 @@ def test_v2_on_triton_needs_triton_cpu(
         TorchSpyrePlatform.check_and_update_config(vllm_config)
 
 
-def test_a_conflicting_vllm_use_v2_model_runner_is_overridden(
-    monkeypatch: pytest.MonkeyPatch, vllm_config: VllmConfig
-) -> None:
-    _set_runner(monkeypatch, None)
-    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "0")
-
-    TorchSpyrePlatform.check_and_update_config(vllm_config)
-
-    assert os.environ["VLLM_USE_V2_MODEL_RUNNER"] == "1"
-    assert vllm_config.use_v2_model_runner is True
-
-
-def test_a_config_that_forces_v1_trips_the_pin(
-    monkeypatch: pytest.MonkeyPatch, vllm_config: VllmConfig
-) -> None:
-    _set_runner(monkeypatch, None)
-    monkeypatch.setattr(VllmConfig, "use_v2_model_runner", property(lambda self: False))
-
-    with pytest.raises(RuntimeError, match="forces the V1 model runner"):
-        TorchSpyrePlatform.check_and_update_config(vllm_config)
-
-
 def test_kernels_changed_after_import_are_rejected(
     monkeypatch: pytest.MonkeyPatch, vllm_config: VllmConfig
 ) -> None:
@@ -240,21 +272,68 @@ def test_register_logs_a_gate_error_and_keeps_the_platform(
         lambda name: type("L", (), {"exception": lambda self, msg: logged.append(msg)})(),
     )
 
-    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "")
-
     assert spyre_inference.register() == "spyre_inference.platform.TorchSpyrePlatform"
     assert logged == ["Spyre Triton gate could not be applied"]
 
 
-@pytest.mark.parametrize("requested", ["", "0"])
-def test_register_pins_v2_before_any_config(
-    monkeypatch: pytest.MonkeyPatch, requested: str
+def test_the_config_hook_sweeps_the_launch_sites(
+    monkeypatch: pytest.MonkeyPatch, vllm_config: VllmConfig
 ) -> None:
-    """VllmConfig.__post_init__ reads use_v2_model_runner before the platform hook runs."""
-    monkeypatch.setattr(triton_gate, "close", lambda: None)
-    monkeypatch.setattr(triton_gate, "open", lambda: None)
-    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", requested)
+    """Once per engine here, rather than parsing vLLM's sources in every worker."""
+    from spyre_inference.v1.worker.spyre import kernels
 
-    spyre_inference.register()
+    _set_runner(monkeypatch, "v2")
 
-    assert os.environ["VLLM_USE_V2_MODEL_RUNNER"] == "1"
+    def swept() -> None:
+        raise RuntimeError("swept")
+
+    monkeypatch.setattr(kernels, "check_launch_sites", swept)
+    with pytest.raises(RuntimeError, match="swept"):
+        TorchSpyrePlatform.check_and_update_config(vllm_config)
+
+
+def test_every_speculator_the_kernel_sweep_skips_is_refused(
+    monkeypatch: pytest.MonkeyPatch, vllm_config: VllmConfig
+) -> None:
+    """The sweep leaves out the kernels of the speculators the platform refuses; one it
+    started accepting would launch kernels nothing binds."""
+    from vllm.utils.import_utils import resolve_obj_by_qualname
+    from vllm.v1.worker.gpu.spec_decode import speculator_config
+
+    from spyre_inference.v1.worker.spyre import kernels
+
+    _set_runner(monkeypatch, "v2")
+    skipped = []
+    for method, qualname in speculator_config._CONFIG_BY_METHOD.items():
+        target = resolve_obj_by_qualname(qualname).speculator_class
+        module = (target or "").rpartition(".")[0].removeprefix("vllm.v1.worker.")
+        if module not in kernels._sweep()[0]:
+            continue
+        skipped.append(method)
+        vllm_config.speculative_config = SimpleNamespace(method=method)  # ty: ignore[invalid-assignment]
+        with pytest.raises(ValueError, match="speculative decoding other than DFlash"):
+            TorchSpyrePlatform._reject_unsupported_v2_features(vllm_config)
+    assert skipped and "dflash" not in skipped
+    # Modules DFlash imports from a refused speculator's package are swept.
+    assert "gpu.spec_decode.eagle.eagle3_utils" not in kernels._sweep()[0]
+
+
+def test_every_accepted_dflash_draft_runs_a_swept_speculator() -> None:
+    """Under method="dflash" the draft's declared config picks the speculator, which the
+    method walk above can't see; the draft allowlist must not admit a skipped one."""
+    from vllm.model_executor.models.registry import _SPECULATIVE_DECODING_MODELS
+    from vllm.utils.import_utils import resolve_obj_by_qualname
+    from vllm.v1.worker.gpu.spec_decode.dflash.config import DFlashSpeculatorConfig
+
+    from spyre_inference.v1.spec_decode.config import SUPPORTED_DRAFTS
+    from spyre_inference.v1.worker.spyre import kernels
+
+    for architecture in sorted(SUPPORTED_DRAFTS):
+        module, name = _SPECULATIVE_DECODING_MODELS[architecture]
+        model = resolve_obj_by_qualname(f"vllm.model_executor.models.{module}.{name}")
+        config = getattr(model, "speculator_config_class", None) or DFlashSpeculatorConfig
+        if isinstance(config, str):
+            config = resolve_obj_by_qualname(config)
+        assert issubclass(config, DFlashSpeculatorConfig), architecture
+        speculator = config.speculator_class.rpartition(".")[0].removeprefix("vllm.v1.worker.")
+        assert speculator not in kernels._sweep()[0], (architecture, speculator)

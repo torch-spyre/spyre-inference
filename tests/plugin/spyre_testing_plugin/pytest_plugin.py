@@ -83,7 +83,7 @@ import yaml
 from _pytest.mark.expression import IDENT_PREFIX, Expression
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
-from spyre_testing_plugin import sharding
+from spyre_testing_plugin import probe_guard, sharding, unit_smoke
 from spyre_testing_plugin.models import (
     AllowEntry,
     BlockEntry,
@@ -574,12 +574,17 @@ def pytest_configure(config):
 
     load_general_plugins()
 
+    # spyre.batched_matmul has no CPU kernel, and CPU tests run the attention kernels.
+    torch.library.register_kernel("spyre::batched_matmul", "cpu", torch.matmul)
+
     _clamp_torch_threads()
 
     # Register sharding for its own trylast pytest_collection_modifyitems, which must
     # land after pytest's -m deselection. Registered here (not via the plugin's -p
     # entry) and before the upstream return so it applies to `not upstream` shard jobs.
     config.pluginmanager.register(sharding, "spyre-sharding")
+    config.pluginmanager.register(probe_guard, "spyre-probe-guard")
+    config.pluginmanager.register(unit_smoke, "spyre-unit-smoke")
 
     config._upstream_tests_base = None
     if not _upstream_requested(config):
@@ -658,22 +663,22 @@ _UNSUPPORTED_ARCH_MODELS: dict[str, tuple[str, ...]] = {
 }
 
 
+def unsupported_on_current_arch(name: str) -> bool:
+    """True if `name` matches a model family excluded on the host architecture."""
+    patterns = _UNSUPPORTED_ARCH_MODELS.get(platform.machine())
+    return bool(patterns) and any(pat in name.lower() for pat in patterns)
+
+
 def _is_unsupported_on_current_platform(item: pytest.Item) -> bool:
     """Return True if the test item matches unsupported model families for the host architecture."""
-    arch = platform.machine()
-    patterns = _UNSUPPORTED_ARCH_MODELS.get(arch)
-    if not patterns:
-        return False
-    path_str = str(item.fspath).lower()
-    nodeid = item.nodeid.lower()
-    if any(pat in path_str or pat in nodeid for pat in patterns):
+    if unsupported_on_current_arch(str(item.fspath)) or unsupported_on_current_arch(item.nodeid):
         return True
     params = getattr(getattr(item, "callspec", None), "params", {})
     # Deliberately sweep all param values, not just a "model" key. The GSM8K gate
     # (test_gsm8k_correctness.py) has no "qwen" in its file path; the match comes
     # from its config_filename param ("qwen2.5-0.5b-instruct.yaml"). Narrowing this
     # to params["model"] would silently re-enable that gate on ppc64le.
-    return any(any(pat in str(v).lower() for pat in patterns) for v in params.values())
+    return any(unsupported_on_current_arch(str(v)) for v in params.values())
 
 
 def _should_skip_params(item: pytest.Item, allow_entry: AllowEntry) -> bool:
@@ -781,8 +786,6 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
 
             if allow_entry.mode == "xfail":
                 item.add_marker(pytest.mark.xfail(strict=False))
-            elif allow_entry.mode == "xfail_strict":
-                item.add_marker(pytest.mark.xfail(strict=True))
 
             # Store tolerances on item for fixture access
             if allow_entry.tolerances:

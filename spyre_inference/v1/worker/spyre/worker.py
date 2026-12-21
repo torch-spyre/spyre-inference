@@ -19,8 +19,10 @@ import os
 from contextlib import AbstractContextManager, nullcontext
 
 import torch
+import torch._functorch.config
 from vllm.config import VllmConfig
 from vllm.logger import init_logger
+from vllm.utils.gc_utils import freeze_gc_heap, maybe_attach_gc_debug_callback
 from vllm.utils.math_utils import cdiv
 from vllm.utils.mem_utils import MemorySnapshot
 from vllm.utils.torch_utils import set_random_seed
@@ -57,25 +59,54 @@ logger = init_logger(__name__)
 _SPYRE_REGION_BYTES = 16 << 30
 
 
+def compile_cache_counts() -> dict[str, tuple[int, int]]:
+    """In-process ``(hits, misses)`` of each compile cache layer so far."""
+    from torch._dynamo.utils import counters
+    from torch_spyre.execution.kernel_cache import get_kernel_registry
+
+    kernels = get_kernel_registry().all_entries().values()
+    return {
+        "fxgraph": (
+            counters["inductor"]["fxgraph_cache_hit"],
+            counters["inductor"]["fxgraph_cache_miss"],
+        ),
+        "aotautograd": (
+            counters["aot_autograd"]["autograd_cache_hit"],
+            counters["aot_autograd"]["autograd_cache_miss"],
+        ),
+        "spyre kernel": (
+            sum(e["hit_count"] for e in kernels),
+            sum(e["miss_count"] for e in kernels),
+        ),
+    }
+
+
+def format_compile_cache_line(
+    before: dict[str, tuple[int, int]], after: dict[str, tuple[int, int]]
+) -> str:
+    """``Compile cache: fxgraph 600 hit 0 miss, ...``, the counts between two snapshots."""
+    parts = [
+        f"{layer} {hits - before[layer][0]} hit {misses - before[layer][1]} miss"
+        for layer, (hits, misses) in after.items()
+    ]
+    return "Compile cache: " + ", ".join(parts)
+
+
 def _kv_block_layout(
     vllm_config: VllmConfig, kv_cache_spec: dict[str, KVCacheSpec]
 ) -> tuple[int, list[int], int] | None:
     """``(pool bytes per block, bytes per block of each Spyre KV tensor, blocks per full
     request)``, or None without a KV cache.
 
-    With ``disable_hybrid_kv_cache_manager`` every layer lands in one group and the pool
-    bytes match the tensors' sum. They differ for a Mamba hybrid, which keeps the hybrid
-    manager: upstream overlays its groups on one buffer and needs ``pool bytes`` per block, while
-    Spyre allocates every layer's own page per block, unpadded where upstream pads (a
-    Mamba state). The per-request count is upstream's grouping, so a Mamba group holds
-    one block and a sliding-window group its window.
+    The tensors are one K and one V per byte range of upstream's placement, as
+    ``allocate_spyre_kv_caches`` allocates them. A model with Mamba layers is sized per
+    layer instead, each layer's own unpadded page, the Mamba state as one tensor.
     """
     if not kv_cache_spec:
         return None
     builder = get_kv_cache_config_builder(vllm_config)
     # The engine groups the same specs in get_global_kv_cache_groups and logs from there;
-    # this replay would repeat its warnings (a hybrid model's disabled hybrid manager) on
-    # every worker.
+    # this replay would repeat its warnings on every worker.
     grouping_logger = logging.getLogger(get_kv_cache_groups_from_builder.__module__)
     was_disabled, grouping_logger.disabled = grouping_logger.disabled, True
     try:
@@ -85,11 +116,24 @@ def _kv_block_layout(
     if not groups:
         return None
     pool_bytes = _pool_bytes_per_block_from_builder(builder, vllm_config, groups)
-    # Attention and Mamba specs pad their page to a shared size; Spyre's pages do not.
-    tensors: list[int] = []
-    for group in groups:
-        for name in group.layer_names:
-            spec = _layer_spec(group, name)
+    layer_specs = [_layer_spec(group, name) for group in groups for name in group.layer_names]
+    if all(isinstance(spec, AttentionSpec) for spec in layer_specs):
+        # Offsets scale with the block count, which num_gpu_blocks_override may set.
+        placement = builder.get_kv_cache_config_from_groups(
+            vllm_config=vllm_config, kv_cache_groups=groups, num_blocks=1
+        )
+        page_bytes_by_offset: dict[int, int] = {}
+        for tensor in placement.kv_cache_tensors:
+            for index in range(len(tensor.layers)):
+                offset = (tensor.offset + index * tensor.layer_stride) // placement.num_blocks
+                if offset not in page_bytes_by_offset:
+                    page_bytes_by_offset[offset] = tensor.block_stride
+        # An attention page holds K and V, which allocate_pages allocates apart.
+        tensors = [page // 2 for page in page_bytes_by_offset.values() for _ in range(2)]
+    else:
+        # Attention and Mamba specs pad their page to a shared size; Spyre's pages do not.
+        tensors = []
+        for spec in layer_specs:
             page = getattr(spec, "real_page_size_bytes", spec.page_size_bytes)
             # An attention page holds K and V, which allocate_pages allocates apart.
             tensors += [page // 2] * 2 if isinstance(spec, AttentionSpec) else [page]
@@ -178,6 +222,10 @@ class SpyreWorkerV2(Worker):
         # torch_spyre's autoload sets cache_size_limit=1024, undoing the limits
         # platform.py raised at import.
         _raise_dynamo_recompile_limits()
+        # The aliasing check runs a graph's first call under a dispatch mode, so a region compiled
+        # inside that call (the MoE region) gets guards no later call matches and compiles again.
+        # Off for the worker's lifetime: off only for warmup, the first request would compile it.
+        torch._functorch.config.check_custom_op_aliasing = False  # ty: ignore[invalid-assignment]
 
         # Pin this worker to its assigned card before the spyreccl
         # backend is constructed in `init_process_group`.
@@ -240,9 +288,7 @@ class SpyreWorkerV2(Worker):
         device_shims.install()  # torch.cuda Stream/Event placeholders
         kernels.bind_or_raise()  # host ops in place of MRV2's Triton kernels
 
-        # Worker.model_runner is typed to V1's GPUModelRunner; upstream's gpu_worker.py
-        # carries the same ignore for its V2 runner.
-        self.model_runner = SpyreModelRunnerV2(  # ty: ignore[invalid-assignment]
+        self.model_runner = SpyreModelRunnerV2(
             self.vllm_config,
             torch.device("spyre"),
         )
@@ -265,11 +311,8 @@ class SpyreWorkerV2(Worker):
         consumed; a forward's activations come out of the 1 - gpu_memory_utilization
         headroom.
 
-        Upstream turns the returned bytes into blocks by its pool's bytes per block,
-        while Spyre gives every layer its own page per block (``allocate_spyre_kv_caches``),
-        which costs more wherever groups would share a page. So the measured device bytes
-        are converted into blocks at Spyre's cost per block and handed back in upstream's
-        units.
+        The allocator never splits a tensor across its regions, so the block count is
+        capped where the KV tensors still fit.
         """
         available = super().determine_available_memory()
         layout = _kv_block_layout(self.vllm_config, self.model_runner.get_kv_cache_spec())
@@ -326,11 +369,17 @@ class SpyreWorkerV2(Worker):
                 )
                 torch._inductor.decomposition.decompositions[op] = impl
 
+        cache_counts = compile_cache_counts()
         warmup_start_time = time.perf_counter()
         self.model_runner.warming_up_model()
         self.compilation_config.compilation_time = time.perf_counter() - warmup_start_time
+        # Tells a warm, cold or partly warm start apart; benchmarks parse this line.
+        logger.info("%s", format_compile_cache_line(cache_counts, compile_cache_counts()))
         # Arm right after warm-up, at the level init_device already validated.
         compile_guard.arm(self._compile_guard_level)
+        # Each gen-2 GC would otherwise rescan the whole static heap, stalling every TP rank.
+        freeze_gc_heap()
+        maybe_attach_gc_debug_callback()
         return CompilationTimes(
             language_model=self.compilation_config.compilation_time,
             encoder=self.compilation_config.encoder_compilation_time,

@@ -1103,19 +1103,84 @@ def test_a_server_log_without_the_engine_line_leaves_the_resolved_keys_out(monke
     assert not {"dtype", "kv_cache_dtype", "prefix_caching"} & set(shape)
 
 
+# The line vLLM v0.34 logs from vllm/v1/engine/core.py:154 ("Initializing a V1 LLM engine (v%s) with
+# config: %s"), the config being VllmConfig.__str__ (vllm/config/vllm.py:2890): same keys and
+# order, with the nested reprs it embeds.
+V034_ENGINE_LINE = (
+    "(EngineCore_DP0 pid=4321) INFO 12-21 10:00:00 [core.py:154] Initializing a V1 LLM engine "
+    "(v0.34.0) with config: model='org/m', speculative_config=SpeculativeConfig(method='ngram', "
+    "model=None, dtype=torch.float16, kv_cache_dtype=fp8), tokenizer='org/m', "
+    "skip_tokenizer_init=False, tokenizer_mode=auto, revision=None, tokenizer_revision=None, "
+    "trust_remote_code=False, dtype=torch.bfloat16, max_seq_len=8192, download_dir=None, "
+    "load_format=auto, tensor_parallel_size=4, pipeline_parallel_size=1, data_parallel_size=1, "
+    "decode_context_parallel_size=1, dcp_comm_backend=ag_rs, disable_custom_all_reduce=False, "
+    "quantization=None, quantization_config=None, enforce_eager=False, aux_output_config=None, "
+    "kv_cache_dtype=auto, device_config=cpu, structured_outputs_config=StructuredOutputsConfig("
+    "backend='auto', dtype='x'), observability_config=ObservabilityConfig(a=1), seed=0, "
+    "served_model_name=org/m, enable_prefix_caching=True, enable_chunked_prefill=True, "
+    "pooler_config=None, compilation_config={'mode': 3, 'dtype': 'float32'}, kernel_config=None"
+)
+BARE = "Initializing a V1 LLM engine with config: "
+RESOLVED = {"dtype": "bf16", "kv_cache_dtype": "auto", "prefix_caching": "true"}
+
+
 @pytest.mark.parametrize(
     "text, expected",
     [
-        (ENGINE_LINE, {"dtype": "bf16", "kv_cache_dtype": "auto", "prefix_caching": "true"}),
-        ("dtype=torch.float16, kv_cache_dtype=fp8_e4m3, enable_prefix_caching=False",
-         {"dtype": "fp16", "kv_cache_dtype": "fp8", "prefix_caching": "false"}),
-        ("kv_cache_dtype=auto", {"kv_cache_dtype": "auto"}),
-        ("dtype=torch.complex64, kv_cache_dtype=weird", {}),
+        (V034_ENGINE_LINE, RESOLVED),
+        (ENGINE_LINE, RESOLVED),
+        # an earlier warning or a worker line must not win over the engine config line
+        ("WARN foo dtype=torch.float32 kv_cache_dtype=fp8\n" + V034_ENGINE_LINE, RESOLVED),
+        (V034_ENGINE_LINE + "\n" + V034_ENGINE_LINE.replace("bfloat16", "float16"), RESOLVED),
+        ("\x1b[36m" + V034_ENGINE_LINE + "\x1b[0m", RESOLVED),
+        (
+            "Initializing a V1 LLM engine (v0.34.0) with config: dtype=torch.float16, "
+            "kv_cache_dtype=fp8_e4m3, enable_prefix_caching=False",
+            {"dtype": "fp16", "kv_cache_dtype": "fp8_e4m3", "prefix_caching": "false"},
+        ),
+        (BARE + "kv_cache_dtype=auto", {"kv_cache_dtype": "auto"}),
+        (BARE + "dtype=torch.complex64, kv_cache_dtype=x", {}),
+        # no engine line: nothing is guessed, even when a dtype appears elsewhere
+        ("INFO dtype=torch.float32 kv_cache_dtype=auto enable_prefix_caching=True", {}),
         ("", {}),
     ],
 )  # fmt: skip
 def test_engine_config_reads_what_the_engine_resolved(text, expected):
     assert runner.engine_config(text) == expected
+
+
+def test_a_nested_speculative_config_dtype_cannot_win():
+    line = (
+        "Initializing a V1 LLM engine (v0.34.0) with config: speculative_config="
+        "SpeculativeConfig(dtype=torch.float32), dtype=torch.bfloat16"
+    )
+    assert runner.engine_config(line) == {"dtype": "bf16"}
+
+
+def test_a_shape_failure_never_fails_a_passed_benchmark(monkeypatch, tmp_path, caplog):
+    def boom(*a, **k):
+        raise TypeError("odd server parameter")
+
+    monkeypatch.setattr(runner, "serve_shape", boom)
+    fake = tmp_path / "fake_vllm.py"
+    fake.write_text(FAKE_VLLM)
+    monkeypatch.setattr(runner, "VLLM_CLI", [sys.executable, str(fake)])
+    results = tmp_path / "results"
+    results.mkdir()
+    error = runner.run_serve_benchmark(
+        test_name="t",
+        server_parameters={"model": "m", "port": _free_port()},
+        bench_parameters={},
+        env_config={},
+        results_dir=results,
+        spyre_devices="0",
+        aiu_world_size="1",
+        health_timeout=30,
+    )
+    data = json.loads((results / "t.json").read_text())
+    assert error is None
+    assert "server_startup_sec" in data and "serve_shape" not in data
+    assert "Could not compute serve_shape" in caplog.text
 
 
 @pytest.mark.parametrize(

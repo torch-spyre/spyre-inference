@@ -680,22 +680,59 @@ def _speculative_method(spec: object) -> str:
 
 
 _ENGINE_DTYPES = {"float16": "fp16", "bfloat16": "bf16", "float32": "fp32"}
-_KV_DTYPES = {"auto": "auto", "float16": "fp16", "bfloat16": "bf16"}
+_KV_DTYPES = {
+    "auto": "auto",
+    "float16": "fp16",
+    "bfloat16": "bf16",
+    "fp8": "fp8",
+    "fp8_e4m3": "fp8_e4m3",
+    "fp8_e5m2": "fp8_e5m2",
+}
+
+
+_ANSI = re.compile(r"\x1b\[[0-9;]*m")
+_ENGINE_LINE = re.compile(r"Initializing a V1 LLM engine .*?with config: (.*)")
+
+
+def _top_level_fields(text: str) -> dict[str, str]:
+    """key=value pairs of a VllmConfig string split on top-level commas only, so the
+    nested reprs (speculative_config=SpeculativeConfig(... dtype=...)) cannot leak a key."""
+    fields: dict[str, str] = {}
+    depth, quote, start = 0, "", 0
+    for i, ch in enumerate([*text, ","]):
+        if quote:
+            quote = "" if ch == quote else quote
+        elif ch in "'\"":
+            quote = ch
+        elif ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        elif ch == "," and depth == 0:
+            key, sep, value = text[start:i].strip().partition("=")
+            if sep:
+                fields.setdefault(key, value)
+            start = i + 1
+    return fields
 
 
 def engine_config(log_text: str) -> dict[str, str]:
     """dtype, kv_cache_dtype and prefix_caching as the engine resolved them, read off the
-    config line vLLM logs at startup; a key the log does not state is left out."""
+    first engine config line vLLM core logs at startup (VllmConfig.__str__); a key that
+    line does not state, or a log without it, leaves the key out."""
+    for line in _ANSI.sub("", log_text).splitlines():
+        if m := _ENGINE_LINE.search(line):
+            fields = _top_level_fields(m.group(1))
+            break
+    else:
+        return {}
     out: dict[str, str] = {}
-    m = re.search(r"(?<![\w])dtype=(?:torch\.)?(\w+)", log_text)
-    if m and m.group(1) in _ENGINE_DTYPES:
-        out["dtype"] = _ENGINE_DTYPES[m.group(1)]
-    if m := re.search(r"kv_cache_dtype=(\w+)", log_text):
-        kv = m.group(1)
-        if kv := "fp8" if kv.startswith("fp8") else _KV_DTYPES.get(kv):
-            out["kv_cache_dtype"] = kv
-    if m := re.search(r"enable_prefix_caching=(True|False)", log_text):
-        out["prefix_caching"] = m.group(1).lower()
+    if (dtype := _ENGINE_DTYPES.get(fields.get("dtype", "").removeprefix("torch."))) is not None:
+        out["dtype"] = dtype
+    if kv := _KV_DTYPES.get(fields.get("kv_cache_dtype", "")):
+        out["kv_cache_dtype"] = kv
+    if (prefix := fields.get("enable_prefix_caching")) in ("True", "False"):
+        out["prefix_caching"] = prefix.lower()
     return out
 
 
@@ -888,8 +925,11 @@ def run_serve_benchmark(
     try:
         data = json.loads(result_file.read_text())
         data["server_startup_sec"] = server_startup_sec
-        log_text = server_log.read_text(errors="replace") if server_log.exists() else ""
-        data["serve_shape"] = serve_shape(server_parameters, env["SPYRE_DEVICES"], log_text)
+        try:
+            log_text = server_log.read_text(errors="replace") if server_log.exists() else ""
+            data["serve_shape"] = serve_shape(server_parameters, env["SPYRE_DEVICES"], log_text)
+        except Exception as e:  # noqa: BLE001 -- the shape is advisory; never fail a passed run
+            log.warning("Could not compute serve_shape for %s: %s", test_name, e)
         result_file.write_text(json.dumps(data, indent=2))
     except (OSError, ValueError) as e:
         # The benchmark itself succeeded.

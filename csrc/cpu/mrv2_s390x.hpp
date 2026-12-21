@@ -98,6 +98,19 @@ inline int64_t first_nan_or_max(const float* row, int64_t begin, int64_t end) {
   return first_equal(row, begin, end, row_max(row, begin, end));
 }
 
+// True if every row[v], v in [begin, end), is -inf (NaN is not), 8 lanes a step; stops at
+// the first step that has any other value.
+inline bool all_neg_inf(const float* row, int64_t begin, int64_t end) {
+  const vf32 ninf = vec_splats(kLaneNegInf);
+  int64_t v = begin;
+  for (; v + 8 <= end; v += 8)
+    if (!(vec_all_eq(vec_xl(0, row + v), ninf) && vec_all_eq(vec_xl(0, row + v + 4), ninf)))
+      return false;
+  for (; v < end; ++v)
+    if (row[v] != kLaneNegInf) return false;
+  return true;
+}
+
 // Lane i of a 4-token step is allowed by bit i of `bits`.
 inline vb32 lane_bits_set(uint32_t bits) {
   const vu32 lane_bit = {1u, 2u, 4u, 8u};

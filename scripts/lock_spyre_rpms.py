@@ -51,6 +51,9 @@ BUNDLE_ARCH = "x86_64"
 # `+<count>.<sha7>_<build>` ends every version this tool can pin.
 COMMIT_BUILD = re.compile(r"\+(\d+)\.([0-9a-f]{7,40})_(\d+)$")
 STALE_COMMIT = re.compile(r"\+(\d+)\.[0-9a-f]{7,40}$")
+# A release cut pins tag versions instead (`2.1.0-1.rc.4_*`), with no commit/build suffix to
+# verify against a bundle. x86_64 keeps the `*` build wildcard like the other arches.
+RELEASE_TAG = re.compile(r"^\d+\.\d+\.\d+-\d+\.(rc|pre|alpha|beta|final)\.\d+(_\*|_\d+)?$")
 
 
 class LockError(Exception):
@@ -186,6 +189,17 @@ def resolve(cfg, client, bundle_path, rpm_repo):
     return {name: versions[name] for name in cfg["packages"]}
 
 
+def _release_tag_lock(versions):
+    """True when every package pins the same release tag (`2.1.0-1.rc.4_*` etc.).
+
+    Release cuts pin the RPMs to their tag instead of a bundle's commit build, so there is
+    no bundle to render from and the x86_64 `<build>` wildcard matches the other arches.
+    The shared-tag requirement keeps a partially hand-edited lock out of this path.
+    """
+    tags = list(versions.values())
+    return bool(tags) and all(RELEASE_TAG.match(v) for v in tags) and len(set(tags)) == 1
+
+
 def verify(cfg, lock_text):
     """Offline: the lock is exactly what this tool renders for `cfg`."""
     data = tomllib.loads(lock_text)
@@ -200,17 +214,37 @@ def verify(cfg, lock_text):
         errors.append(
             f"lock packages {list(versions)} differ from pyproject.toml {cfg['packages']}"
         )
-    errors += [
-        f"{name} {version} has no `.<commit>_<build>` suffix"
-        for name, version in versions.items()
-        if not COMMIT_BUILD.search(version)
-    ]
+    release = _release_tag_lock(versions)
+    if release:
+        # A release lock carries no per-arch provenance to check beyond the shared tag,
+        # devel parity and table shape (below); there is no bundle to render from.
+        pass
+    else:
+        errors += [
+            f"{name} {version} has no `.<commit>_<build>` suffix"
+            for name, version in versions.items()
+            if not COMMIT_BUILD.search(version)
+        ]
     errors += [
         f"{name} {versions.get(name)} differs from its base {base} {versions.get(base)}"
         for name, base in cfg.get("devel", {}).items()
         if versions.get(name) != versions.get(base)
     ]
-    if not errors and lock_text != render(cfg, versions):
+    if release:
+        for arch in ("ppc64le", "s390x"):
+            pins = data.get("overrides", {}).get(arch, {})
+            if list(pins) != cfg["packages"]:
+                errors.append(
+                    f"overrides.{arch} packages differ from pyproject.toml: {list(pins)}"
+                )
+            else:
+                for name, spec in pins.items():
+                    if spec.get("version") != versions[name]:
+                        errors.append(
+                            f"overrides.{arch} {name} {spec.get('version')} "
+                            f"differs from packages {versions[name]}"
+                        )
+    elif not errors and lock_text != render(cfg, versions):
         errors.append("lock differs from what this tool renders for it (edited by hand?)")
     if errors:
         raise LockError("\n".join(errors))

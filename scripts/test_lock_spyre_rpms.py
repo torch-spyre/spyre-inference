@@ -287,3 +287,69 @@ def test_verify_rejects(cfg, edit, match):
         text = text.replace(edit[0], edit[1], 1)
     with pytest.raises(lock.LockError, match=match):
         lock.verify(cfg, text)
+
+
+RC_CFG = {
+    "bundle": "v2.1.0-rc.4",
+    "packages": ["ibm-flex", "ibm-flex-devel", "ibm-senlib-core"],
+    "devel": {"ibm-flex-devel": "ibm-flex"},
+}
+RC_LINE = '2.1.0-1.rc.4_*'
+
+
+def rc_lock_text():
+    def table(header, marked=False):
+        width = max(map(len, RC_CFG["packages"]))
+        rows = [f'{n:<{width}} = {{ version = "{RC_LINE}" }}' for n in RC_CFG["packages"]]
+        return "\n".join([header, *rows])
+
+    return f"""version = 2
+
+[defaults]
+tree = ""
+
+[bundle]
+id = "v2.1.0-rc.4"
+
+{table("[packages]")}
+
+{table("[overrides.ppc64le]")}
+
+{table("[overrides.s390x]")}
+"""
+
+
+def test_verify_accepts_release_tag_lock():
+    lock.verify(RC_CFG, rc_lock_text())
+
+
+def test_verify_rejects_release_tag_with_mismatched_arch_build():
+    text = rc_lock_text().replace(f'"{RC_LINE}"', '"2.1.0-1.rc.4_1"', 1)
+    # packages moved to _1 build but arches still _*: release path needs identical versions
+    with pytest.raises(lock.LockError, match="differs from packages|no `.<commit>_<build>`"):
+        lock.verify(RC_CFG, text)
+
+
+def test_verify_rejects_release_tag_with_arch_override_drift():
+    text = rc_lock_text().replace('[overrides.s390x]', '[overrides.s390x]', 1)
+    head, sep, tail = text.rpartition("[overrides.s390x]")
+    tail = tail.replace(RC_LINE, "2.1.0-1.rc.3_*", 1)
+    with pytest.raises(lock.LockError, match=r"overrides.s390x .* differs from packages"):
+        lock.verify(RC_CFG, head + sep + tail)
+
+
+def test_verify_rejects_release_tag_with_wrong_bundle_id():
+    text = rc_lock_text().replace('id = "v2.1.0-rc.4"', 'id = "v2.1.0-rc.5"')
+    with pytest.raises(lock.LockError, match="lock is from bundle"):
+        lock.verify(RC_CFG, text)
+
+
+def test_verify_rejects_mixed_tag_and_commit_lock():
+    text = rc_lock_text().replace(
+        '"2.1.0-1.rc.4_*"',
+        '"2.0.0-0.main.1+700.e066296_608"',
+        1,
+    )
+    assert "2.0.0-0.main.1+700.e066296_608" in text
+    with pytest.raises(lock.LockError):
+        lock.verify(RC_CFG, text)

@@ -969,6 +969,8 @@ void mrv2_suffix_finalize(
   std::vector<int64_t> draft(K), g_chain(K);
   std::vector<char> draft_ok(K);
   SuffixDraftScratch draft_scratch(HAS_CORPUS ? 2 * SLOTS : 0, HAS_CORPUS ? K : 0);
+  // The rows are independent, but stay on one thread: they take 1-2 us each, less in
+  // total than waking a passive OpenMP team at up to about 64 requests.
   for (int64_t b = 0; b < grid[0]; ++b) {
     const int64_t req = idx[b];
     const int64_t seq_len = total_len[req];

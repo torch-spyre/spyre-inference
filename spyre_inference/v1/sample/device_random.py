@@ -44,6 +44,9 @@ logger = init_logger(__name__)
 
 _active: ContextVar[bool] = ContextVar("spyre_device_random", default=False)
 _compiled: Callable[..., torch.Tensor] | None = None
+# The last temperature vector sent to the card: (rows, device, bytes) -> device tensor.
+# A request's temperature does not change, so it only differs when the batch does.
+_temperature_cache: tuple[tuple[int, torch.device, bytes], torch.Tensor] | None = None
 
 
 def sampling_active() -> bool:
@@ -304,10 +307,31 @@ def sample(
 
     ``keys`` (host, from ``row_keys``) become a graph input, so a new seed or offset does
     not recompile. Warmup compiles the draw at each row width.
+
+    Both uploads go through ``convert``, which does not wait for the copy, so they overlap
+    with the launch of the draw. The temperature is sent only when it differs from the
+    last call's.
     """
+    from spyre_inference.custom_ops.utils import convert
+
     device = logits.device
-    temperature = temperature.to(device=device, dtype=torch.float32)
-    return _kernel(compile_kernel)(logits, pad_mask, temperature, keys.to(device=device))
+    return _kernel(compile_kernel)(
+        logits,
+        pad_mask,
+        _device_temperature(temperature, device),
+        convert(keys, device=device),
+    )
+
+
+def _device_temperature(temperature: torch.Tensor, device: torch.device) -> torch.Tensor:
+    from spyre_inference.custom_ops.utils import convert
+
+    global _temperature_cache
+    host = temperature.to(torch.float32)
+    key = (host.shape[0], device, host.numpy().tobytes())
+    if _temperature_cache is None or _temperature_cache[0] != key:
+        _temperature_cache = (key, convert(host, device=device))
+    return _temperature_cache[1]
 
 
 def _kernel(compile_kernel: bool) -> Callable[..., torch.Tensor]:

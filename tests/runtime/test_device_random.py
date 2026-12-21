@@ -193,3 +193,19 @@ def test_argmax_skips_the_nan_pass_only_on_the_card() -> None:
         assert int(dr._argmax(scores)) == 1  # a CPU tensor still takes torch.argmax
     finally:
         dr._NAN_FIRST = True
+
+
+def test_temperature_is_uploaded_only_when_it_changes(monkeypatch) -> None:
+    sent = []
+    monkeypatch.setattr(dr, "_temperature_cache", None)
+    from spyre_inference.custom_ops import utils
+
+    monkeypatch.setattr(utils, "convert", lambda t, device=None, **_: sent.append(t) or t)
+    device = torch.device("cpu")
+    first = dr._device_temperature(torch.full((4,), 0.8), device)
+    assert dr._device_temperature(torch.full((4,), 0.8), device) is first
+    assert len(sent) == 1
+    changed = dr._device_temperature(torch.tensor([0.8, 0.8, 0.8, 0.5]), device)
+    assert changed is not first and len(sent) == 2
+    assert dr._device_temperature(torch.full((8,), 0.8), device) is not changed  # new row count
+    assert len(sent) == 3

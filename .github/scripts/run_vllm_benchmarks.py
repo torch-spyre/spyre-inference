@@ -665,26 +665,38 @@ def _warn_unless_full_hit(test_name: str, warm: dict) -> None:
         )
 
 
-def serve_shape(server_parameters: dict, bench_parameters: dict, spyre_devices: str) -> dict:
-    """The serving configuration the ingest records as run props; the request-side numbers
-    (tokens, concurrency, prompts) come from vLLM's own result record. An unset server flag
-    is spelled with the engine's default so a reader never has to guess."""
-    sp = server_parameters
-    spec = sp.get("speculative-config")
+def _speculative_method(spec: object) -> str:
     if isinstance(spec, str):
         try:
             spec = json.loads(spec)
         except ValueError:
-            spec = {}
-    prefix = sp.get("enable-prefix-caching")
+            return "invalid"
+    if not spec:
+        return "none"
+    if not isinstance(spec, dict):
+        return "invalid"
+    method = spec.get("method")
+    return method if isinstance(method, str) and method else "enabled"
+
+
+def serve_shape(server_parameters: dict, bench_parameters: dict, devices: str) -> dict:
+    """The serving configuration the ingest records as run props; the request-side numbers
+    (tokens, concurrency, prompts) come from vLLM's own result record.
+
+    device_count is the number of device ids the server sees (it says nothing about data
+    parallelism or cards per TP group). The *_flag values are what was passed, 'auto'
+    meaning unresolved, not the dtype the model ran in. prefix_caching is 'enabled' only when
+    the flag is passed; 'default' leaves it to the engine and platform, which can force it off.
+    """
+    sp = server_parameters
     shape = {
         "tp": sp.get("tensor-parallel-size"),
-        "device_count": len([d for d in str(spyre_devices).split(",") if d.strip()]),
+        "device_count": len([d for d in str(devices).split(",") if d.strip()]),
         "max_model_len": sp.get("max-model-len"),
-        "precision": sp.get("dtype", "auto"),
-        "kv_cache_dtype": sp.get("kv-cache-dtype", "auto"),
-        "prefix_caching": "default" if prefix is None else str(bool(prefix)).lower(),
-        "speculative_decoding": (spec or {}).get("method", "enabled") if spec else "none",
+        "precision_flag": sp.get("dtype", "auto"),
+        "kv_cache_dtype_flag": sp.get("kv-cache-dtype", "auto"),
+        "prefix_caching": "enabled" if sp.get("enable-prefix-caching") is True else "default",
+        "speculative_decoding": _speculative_method(sp.get("speculative-config")),
         "dataset": bench_parameters.get("dataset-name"),
     }
     return {k: v for k, v in shape.items() if v is not None}
@@ -859,7 +871,7 @@ def run_serve_benchmark(
     try:
         data = json.loads(result_file.read_text())
         data["server_startup_sec"] = server_startup_sec
-        data["serve_shape"] = serve_shape(server_parameters, bench_parameters, spyre_devices)
+        data["serve_shape"] = serve_shape(server_parameters, bench_parameters, env["SPYRE_DEVICES"])
         result_file.write_text(json.dumps(data, indent=2))
     except (OSError, ValueError) as e:
         # The benchmark itself succeeded.

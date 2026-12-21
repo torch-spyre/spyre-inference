@@ -100,6 +100,17 @@ jobs:
             .github/scripts/group_xml_by_arch.py
           sparse-checkout-cone-mode: false
 
+      # A cross-repo uses: downloads through codeload, which times out on the ingest runners.
+      - name: Checkout torch-spyre composite actions
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          repository: torch-spyre/torch-spyre
+          ref: b7f5b4596e5fad7063a3c21f14b8964a0055aac2 # main pinned 2026-12-15
+          path: .torch-spyre
+          sparse-checkout: |
+            .github/actions/ingest-xml-to-clickhouse
+          sparse-checkout-cone-mode: false
+
       - name: Install uv
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
@@ -225,7 +236,7 @@ jobs:
 
       - name: Ingest XML into shared v2 ClickHouse tables (x86_64)
         if: steps.group-by-arch.outputs.has_x86_64 == 'true'
-        uses: torch-spyre/torch-spyre/.github/actions/ingest-xml-to-clickhouse@b7f5b4596e5fad7063a3c21f14b8964a0055aac2 # main pinned 2026-12-15
+        uses: ./.torch-spyre/.github/actions/ingest-xml-to-clickhouse
         with:
           # Already holds the ingest library, so the action skips a second install.
           venv: .venv-ingest
@@ -257,7 +268,7 @@ jobs:
 
       - name: Ingest XML into shared v2 ClickHouse tables (ppc64le)
         if: steps.group-by-arch.outputs.has_ppc64le == 'true'
-        uses: torch-spyre/torch-spyre/.github/actions/ingest-xml-to-clickhouse@b7f5b4596e5fad7063a3c21f14b8964a0055aac2 # main pinned 2026-12-15
+        uses: ./.torch-spyre/.github/actions/ingest-xml-to-clickhouse
         with:
           venv: .venv-ingest
           xml-dir: xml_by_arch/ppc64le
@@ -283,7 +294,7 @@ jobs:
 
       - name: Ingest XML into shared v2 ClickHouse tables (s390x)
         if: steps.group-by-arch.outputs.has_s390x == 'true'
-        uses: torch-spyre/torch-spyre/.github/actions/ingest-xml-to-clickhouse@b7f5b4596e5fad7063a3c21f14b8964a0055aac2 # main pinned 2026-12-15
+        uses: ./.torch-spyre/.github/actions/ingest-xml-to-clickhouse
         with:
           venv: .venv-ingest
           xml-dir: xml_by_arch/s390x

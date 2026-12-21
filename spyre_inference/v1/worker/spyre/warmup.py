@@ -48,11 +48,13 @@ from spyre_inference.v1.attention.warmup import record_attention_graphs
 from spyre_inference.v1.core.vision_slices import SpyreVisionSliceConnector
 from spyre_inference.v1.pool import select_rows
 from spyre_inference.v1.pool.warmup import warm_pooler_row_widths
+from spyre_inference.v1.sample import device_greedy
 from spyre_inference.v1.worker.compile_granularity import compile_granularity
 from spyre_inference.v1.worker.parallel_precompile import precompile_in_workers
 from spyre_inference.v1.worker.spyre.model_wrapper import (
     _SpyreModelWrapper,
     unwrap_model,
+    warm_greedy_ids,
     warm_sample_row_gathers,
 )
 from spyre_inference.v1.worker.spyre.spec_decode import SpyreDFlashSpeculator
@@ -256,17 +258,26 @@ def _record_attention(runner: "SpyreModelRunnerV2") -> None:
     )
 
 
-def _warm_logits_widths(runner: "SpyreModelRunnerV2", widest: torch.Tensor) -> None:
+def _warm_logits_widths(
+    runner: "SpyreModelRunnerV2", widest: torch.Tensor, greedy: bool = False
+) -> bool:
     """The wrapper pads compute_logits onto these widths, so the lm_head and the sampler
-    compile one graph per width here instead of on first use."""
+    compile one graph per width here instead of on first use.
+
+    With ``greedy``, the device argmax compiles per width too. Only the main process passes
+    it: at TP > 1 the device path runs a host all_gather, which the precompile pool replaces
+    with stand-ins. Returns whether device greedy is still usable."""
     wrapper = cast(_SpyreModelWrapper, runner.model)
     for rows in sorted(wrapper._logits_row_buckets, reverse=True):
         if rows <= widest.shape[0]:
             runner._dummy_sampler_run(widest[:rows])
+            if greedy:
+                greedy = warm_greedy_ids(wrapper, widest[:rows])
         else:
             # Wider than any sampled batch: the prompt-logprobs chunk, which only goes
             # through compute_logits, never the sampler.
             wrapper.compute_logits(widest.new_zeros(rows, widest.shape[1]))
+    return greedy
 
 
 def _precompile_in_workers(runner: "SpyreModelRunnerV2", calls: list[DummyCall], row_widths):
@@ -326,6 +337,12 @@ def _set_spyre_compilation_settings(config: VllmConfig):
 def run(runner: "SpyreModelRunnerV2") -> None:
     """Execute plan(runner), then record attention and the sampler dummy."""
     allocate_staging_buffers(runner.compilation_config.static_forward_context, runner.spyre_device)
+    runner.device_greedy_ready = False
+    greedy = (
+        envs.SPYRE_DEVICE_GREEDY
+        and runner.pooling_runner is None
+        and device_greedy.model_supported(unwrap_model(runner.model))
+    )
     calls = plan(runner)
     logger.info("MRV2 warmup: %d dummy runs %s", len(calls), [c.num_tokens for c in calls])
     t0 = time.time()
@@ -355,8 +372,8 @@ def run(runner: "SpyreModelRunnerV2") -> None:
             if runner.pooling_runner is not None:
                 _warm_pooling(runner, hidden_states)
                 continue
-            warm_sample_row_gathers(
-                cast(_SpyreModelWrapper, runner.model), hidden_states, row_widths
+            greedy = warm_sample_row_gathers(
+                cast(_SpyreModelWrapper, runner.model), hidden_states, row_widths, greedy
             )
             if widest is None:
                 widest = sample_hidden_states
@@ -367,7 +384,7 @@ def run(runner: "SpyreModelRunnerV2") -> None:
             # them.
             check.finish()
         if widest is not None:
-            _warm_logits_widths(runner, widest)
+            greedy = _warm_logits_widths(runner, widest, greedy)
         if isinstance(runner.speculator, SpyreDFlashSpeculator):
             runner.speculator.warm_draft_batches()
         if runner.pooling_runner is not None and not runner.model_config.enforce_eager:
@@ -381,4 +398,5 @@ def run(runner: "SpyreModelRunnerV2") -> None:
             _record_attention(runner)
         if not runner.model_config.enforce_eager:
             _record_vision_graphs(runner, [c.num_tokens for c in calls])
+    runner.device_greedy_ready = bool(greedy) and widest is not None
     logger.info("MRV2 warmup done in %.3fs.", time.time() - t0)

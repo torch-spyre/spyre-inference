@@ -1,2 +1,2 @@
-requests>=2.32.4
+requests>=2.33.0
 slack-sdk>=3.31.0

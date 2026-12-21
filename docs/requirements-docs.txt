@@ -1,7 +1,7 @@
 mkdocs>=1.6.0
 mike>=2.0.0
-mkdocs-material>=9.5.0
+mkdocs-material>=9.7.7
 mkdocs-awesome-nav>=1.0.0
 mkdocstrings[python]>=0.25.0
-pymdown-extensions>=10.0
+pymdown-extensions>=11.0.1
 regex>=2024.0.0

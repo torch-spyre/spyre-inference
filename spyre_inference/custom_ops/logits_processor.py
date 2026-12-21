@@ -91,8 +91,11 @@ class SpyreLogitsProcessor(CompileOutermost, LogitsProcessor):
         # TODO(torch-spyre#2214): drop once a stick dim can pad by whole sticks; the
         # 64-aligned width (Granite: 769 sticks) splits over the cores only along the rows.
         method = lm_head.quant_method
-        if isinstance(method, SpyreUnquantizedLMHeadMethod) and (
-            self.head_dtype is None or self.head_dtype == hidden_states.dtype
+        # A head with no pad columns shares the host path's graph.
+        if (
+            isinstance(method, SpyreUnquantizedLMHeadMethod)
+            and getattr(lm_head, "spyre_row_padding", 0)
+            and (self.head_dtype is None or self.head_dtype == hidden_states.dtype)
         ):
             return method.apply_aligned(lm_head, hidden_states, bias=embedding_bias)
         return LogitsProcessor._apply_head(self, lm_head, hidden_states, embedding_bias)

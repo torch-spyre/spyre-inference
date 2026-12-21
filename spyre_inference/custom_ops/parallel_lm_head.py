@@ -176,6 +176,8 @@ class SpyreFp8LMHeadMethod(SpyreUnquantizedLMHeadMethod):
         x: torch.Tensor,
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        if bias is not None:
+            raise NotImplementedError("SpyreFp8LMHeadMethod does not yet support embedding_bias.")
         scale_a = getattr(layer, "padded_input_scale", None)
         if scale_a is None:
             scale_a = torch.ops.spyre.quantscalepertokenfp8(

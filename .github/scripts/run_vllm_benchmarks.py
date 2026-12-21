@@ -665,6 +665,31 @@ def _warn_unless_full_hit(test_name: str, warm: dict) -> None:
         )
 
 
+def serve_shape(server_parameters: dict, bench_parameters: dict, spyre_devices: str) -> dict:
+    """The serving configuration the ingest records as run props; the request-side numbers
+    (tokens, concurrency, prompts) come from vLLM's own result record. An unset server flag
+    is spelled with the engine's default so a reader never has to guess."""
+    sp = server_parameters
+    spec = sp.get("speculative-config")
+    if isinstance(spec, str):
+        try:
+            spec = json.loads(spec)
+        except ValueError:
+            spec = {}
+    prefix = sp.get("enable-prefix-caching")
+    shape = {
+        "tp": sp.get("tensor-parallel-size"),
+        "device_count": len([d for d in str(spyre_devices).split(",") if d.strip()]),
+        "max_model_len": sp.get("max-model-len"),
+        "precision": sp.get("dtype", "auto"),
+        "kv_cache_dtype": sp.get("kv-cache-dtype", "auto"),
+        "prefix_caching": "default" if prefix is None else str(bool(prefix)).lower(),
+        "speculative_decoding": (spec or {}).get("method", "enabled") if spec else "none",
+        "dataset": bench_parameters.get("dataset-name"),
+    }
+    return {k: v for k, v in shape.items() if v is not None}
+
+
 def run_serve_benchmark(
     test_name: str,
     server_parameters: dict,
@@ -834,6 +859,7 @@ def run_serve_benchmark(
     try:
         data = json.loads(result_file.read_text())
         data["server_startup_sec"] = server_startup_sec
+        data["serve_shape"] = serve_shape(server_parameters, bench_parameters, spyre_devices)
         result_file.write_text(json.dumps(data, indent=2))
     except (OSError, ValueError) as e:
         # The benchmark itself succeeded.

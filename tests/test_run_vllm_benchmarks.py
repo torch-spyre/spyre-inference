@@ -1044,3 +1044,44 @@ def test_cache_counts_are_the_max_across_workers():
         "Compile cache: fxgraph 0 hit 0 miss, aotautograd 0 hit 0 miss, spyre kernel 0 hit 0 miss"
     )
     assert runner.cache_state(runner.parse_cache_counts(no_lookup)) == "unknown"
+
+
+def test_serve_shape_of_the_gemma_tp4_case():
+    configs = runner._load_configs(SERVE_TESTS)
+    config = next(c for c in configs if c["test_name"] == "serve_gemma4-26b-a4b_tp4_cics")
+    shape = runner.serve_shape(
+        config["server_parameters"], config["parameters"], runner._spyre_devices_for_tp(4)
+    )
+    assert shape == {
+        "tp": 4,
+        "device_count": 4,
+        "max_model_len": 8192,
+        "precision": "auto",
+        "kv_cache_dtype": "auto",
+        "prefix_caching": "true",
+        "speculative_decoding": "none",
+        "dataset": "custom",
+    }
+
+
+def test_serve_shape_spells_unset_flags_as_engine_defaults():
+    shape = runner.serve_shape(
+        {
+            "tensor-parallel-size": 1,
+            "dtype": "float16",
+            "speculative-config": '{"method": "ngram"}',
+        },
+        {},
+        "0",
+    )
+    assert shape["prefix_caching"] == "default"
+    assert shape["precision"] == "float16"
+    assert shape["speculative_decoding"] == "ngram"
+    assert "max_model_len" not in shape and "dataset" not in shape
+
+
+def test_serve_result_carries_the_shape(monkeypatch, tmp_path):
+    _run_fake_serve(monkeypatch, tmp_path, "default")
+    data = json.loads((tmp_path / "results" / "t.json").read_text())
+    assert data["serve_shape"]["device_count"] == 1
+    assert data["serve_shape"]["precision"] == "auto"

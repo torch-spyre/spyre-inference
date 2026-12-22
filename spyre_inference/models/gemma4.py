@@ -280,7 +280,12 @@ def fuse_gemma4_ffn_allreduce(layers: Iterable[nn.Module]) -> int:
 
 
 class SpyreGemma4ForCausalLM(Gemma4ForCausalLM):
-    """Gemma-4 on Spyre with Spyre MoE expert dispatch."""
+    """Gemma-4 on Spyre with Spyre MoE expert dispatch.
+
+    DFlash's full-allocation KV cache group is no longer enforced here: on the
+    hybrid-manager-off path (Spyre's default) upstream unify_hybrid_kv_cache_specs
+    promotes the sliding-window specs to full allocation (or raises). With the hybrid
+    manager explicitly enabled, gemma-4 DFlash is unverified and has no setup-time guard."""
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         # Measured as close to an fp32 reference with 2-byte norms, which shorten start-up.

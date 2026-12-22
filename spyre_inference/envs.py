@@ -40,6 +40,7 @@ if TYPE_CHECKING:
     SPYRE_KERNEL_CACHE: bool = False
     SPYRE_LOGITS_CPU_GATHER: bool = False
     SPYRE_DEVICE_GREEDY: bool = True
+    SPYRE_DEVICE_REDUCTIONS: bool = True
     SPYRE_MAX_NUM_PARTIAL_PREFILLS: int = 1
     SPYRE_MOE_GATHERED_MAX_TOKENS: int = 8
     SPYRE_MOE_CHUNKS: int | None = None
@@ -118,6 +119,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # models device_greedy.model_supported lists. "0" turns it off. With tensor parallel each
     # card takes the argmax over its vocab shard and only the [B] values and ids are gathered.
     "SPYRE_DEVICE_GREEDY": lambda: os.getenv("SPYRE_DEVICE_GREEDY", "1") == "1",
+    # On by default: with speculative decoding, each TP card reduces its vocab shard of
+    # the verify-step logits to the top-k (value, id) pairs and the row log-sum-exp on
+    # card, instead of gathering the full logits on the host. "0" turns it off.
+    "SPYRE_DEVICE_REDUCTIONS": lambda: os.getenv("SPYRE_DEVICE_REDUCTIONS", "1") == "1",
     # Maximum number of sequences allowed to prefill in the same batch. "1" (default)
     # serialises prefills, so a batch spends the whole token budget on one prompt
     # instead of topping itself up with a short chunk of the next. Any non-positive

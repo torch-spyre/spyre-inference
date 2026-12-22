@@ -33,10 +33,12 @@ import torch
 from vllm.config import CompilationMode, VllmConfig
 from vllm.distributed.ec_transfer import get_ec_transfer, has_ec_transfer
 from vllm.logger import init_logger
+from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.models.interfaces_base import VllmModelForPooling
 from vllm.multimodal.encoder_budget import MultiModalBudget
 
 from spyre_inference import envs
+from spyre_inference.custom_ops.vocab_parallel_embedding import promote_tied_lm_head
 from spyre_inference.models._vision_encoder import SpyreVisionEncoderMixin
 from spyre_inference.v1.attention import attn_layer
 from spyre_inference.v1.attention.backends.spyre_attn import (
@@ -48,7 +50,7 @@ from spyre_inference.v1.attention.warmup import record_attention_graphs
 from spyre_inference.v1.core.vision_slices import SpyreVisionSliceConnector
 from spyre_inference.v1.pool import select_rows
 from spyre_inference.v1.pool.warmup import warm_pooler_row_widths
-from spyre_inference.v1.sample import device_greedy
+from spyre_inference.v1.sample import device_greedy, device_reductions
 from spyre_inference.v1.worker.compile_granularity import compile_granularity
 from spyre_inference.v1.worker.parallel_precompile import precompile_in_workers
 from spyre_inference.v1.worker.spyre.model_wrapper import (
@@ -258,21 +260,57 @@ def _record_attention(runner: "SpyreModelRunnerV2") -> None:
     )
 
 
+def _warm_shard_reductions(wrapper: _SpyreModelWrapper, hidden_states: torch.Tensor) -> bool:
+    """Run ``shard_reductions`` once over the lm_head's logits for these rows, compiling
+    it. False, logged, when it fails: the device reductions are an optimization, so the
+    host path serves instead of the engine failing to start."""
+    try:
+        model = unwrap_model(wrapper)
+        lm_head = model.lm_head
+        processor = model.logits_processor
+        promote_tied_lm_head(lm_head)
+        # The padded, relaid-out rows compute_logits serves the head; a plain view of
+        # the body output would compile a second head graph.
+        padded = wrapper._padded_logits_rows(hidden_states)
+        logits = LogitsProcessor._apply_head(processor, lm_head, padded, None)
+        shard = lm_head.shard_indices
+        num_real = (
+            min(shard.org_vocab_end_index, processor.org_vocab_size) - shard.org_vocab_start_index
+        )
+        device_reductions.shard_reductions(logits, processor._real_columns(logits, num_real))
+    except Exception:
+        logger.warning(
+            "Device verify reductions failed during warmup; the host path serves.",
+            exc_info=True,
+        )
+        return False
+    return True
+
+
 def _warm_logits_widths(
-    runner: "SpyreModelRunnerV2", widest: torch.Tensor, greedy: bool = False
+    runner: "SpyreModelRunnerV2",
+    widest: torch.Tensor,
+    greedy: bool = False,
+    reductions: bool = False,
 ) -> bool:
     """The wrapper pads compute_logits onto these widths, so the lm_head and the sampler
     compile one graph per width here instead of on first use.
 
     With ``greedy``, the device argmax compiles per width too. Only the main process passes
     it: at TP > 1 the device path runs a host all_gather, which the precompile pool replaces
-    with stand-ins. Returns whether device greedy is still usable."""
+    with stand-ins. With ``reductions``, the verify step's ``shard_reductions`` compiles per
+    width too. Returns whether device greedy is still usable."""
     wrapper = cast(_SpyreModelWrapper, runner.model)
     for rows in sorted(wrapper._logits_row_buckets, reverse=True):
         if rows <= widest.shape[0]:
             runner._dummy_sampler_run(widest[:rows])
             if greedy:
                 greedy = warm_greedy_ids(wrapper, widest[:rows])
+            if reductions:
+                # One compiled graph per logits width: every row bucket a sampled batch
+                # reaches, at this rank's lm_head width; the serving path must never
+                # compile mid-step.
+                reductions = _warm_shard_reductions(wrapper, widest[:rows])
         else:
             # Wider than any sampled batch: the prompt-logprobs chunk, which only goes
             # through compute_logits, never the sampler.
@@ -343,6 +381,11 @@ def run(runner: "SpyreModelRunnerV2") -> None:
         and runner.pooling_runner is None
         and device_greedy.model_supported(unwrap_model(runner.model))
     )
+    reductions = (
+        device_reductions.enabled()
+        and runner.pooling_runner is None
+        and isinstance(runner.speculator, SpyreDFlashSpeculator)
+    )
     calls = plan(runner)
     logger.info("MRV2 warmup: %d dummy runs %s", len(calls), [c.num_tokens for c in calls])
     t0 = time.time()
@@ -384,7 +427,7 @@ def run(runner: "SpyreModelRunnerV2") -> None:
             # them.
             check.finish()
         if widest is not None:
-            greedy = _warm_logits_widths(runner, widest, greedy)
+            greedy = _warm_logits_widths(runner, widest, greedy, reductions)
         if isinstance(runner.speculator, SpyreDFlashSpeculator):
             runner.speculator.warm_draft_batches()
         if runner.pooling_runner is not None and not runner.model_config.enforce_eager:

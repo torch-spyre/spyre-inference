@@ -335,6 +335,57 @@ def test_run_arms_device_greedy_for_a_supported_model_and_warms_its_widths(
     assert runner.device_greedy_ready is armed
 
 
+@pytest.mark.parametrize(
+    ("env", "draft", "armed"),
+    [(True, True, True), (False, True, False), (True, False, False)],
+)
+def test_run_warms_device_reductions_only_for_a_spec_decode_model(
+    monkeypatch, env: bool, draft: bool, armed: bool
+) -> None:
+    class _Speculator:
+        def warm_draft_batches(self) -> None:
+            pass
+
+    monkeypatch.setattr(warmup, "SpyreDFlashSpeculator", _Speculator)
+    monkeypatch.setattr(warmup.envs, "SPYRE_DEVICE_REDUCTIONS", env, raising=False)
+    monkeypatch.setattr(warmup.envs, "SPYRE_DEVICE_GREEDY", False, raising=False)
+    monkeypatch.setattr(warmup, "allocate_staging_buffers", lambda *args: None)
+    monkeypatch.setattr(
+        warmup, "_set_spyre_compilation_settings", lambda config: contextlib.nullcontext()
+    )
+    monkeypatch.setattr(
+        warmup,
+        "_dummy_run",
+        lambda runner, num_tokens, skip_attn: (
+            torch.zeros(num_tokens, 4),
+            torch.zeros(min(num_tokens, 2), 4),
+        ),
+    )
+    warmed = []
+    monkeypatch.setattr(
+        warmup,
+        "_warm_shard_reductions",
+        lambda wrapper, hidden_states: warmed.append(hidden_states.shape[0]) or True,
+    )
+    runner = _runner(buckets=(1, 2), max_reqs=2, max_tokens=2)
+    runner.compilation_config = SimpleNamespace(static_forward_context={})
+    runner.pooling_runner = None
+    runner.supports_mm_inputs = False
+    runner.get_model = lambda: None
+    runner.spyre_kv_caches = {}
+    runner.spyre_device = torch.device("cpu")
+    runner.model = SimpleNamespace(
+        _logits_row_buckets=[1, 2],
+        compute_logits=lambda h: None,
+    )
+    runner._dummy_sampler_run = lambda hidden: None
+    runner.speculator = _Speculator() if draft else None
+
+    warmup.run(runner)
+
+    assert warmed == ([2, 1] if armed else [])
+
+
 def test_warm_logits_widths_compiles_device_greedy_only_when_asked() -> None:
     # The precompile pool calls it without `greedy`: at TP > 1 the device path's host
     # all_gather would meet the pool's stand-ins there.

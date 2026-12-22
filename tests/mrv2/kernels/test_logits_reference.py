@@ -448,6 +448,39 @@ def test_local_logits_stats(vocab: int) -> None:
 
 
 @pytest.mark.parametrize("vocab", VOCABS)
+def test_local_logits_stats_greedy_fp16(vocab: int) -> None:
+    # Greedy rows skip sampling-param processing, so the logits reach the kernel fp16.
+    # Only s390x runs the z15 fp16 path (first_nan_or_max_f16); elsewhere, x86 CI
+    # included, this covers the scalar fallback.
+    target = _logits(6, vocab, 14).half()
+    target[1] = -target[1].abs() - 1  # all negative
+    target[2] = 0.0
+    target[2, ::3] = -0.0  # a zero max: the first zero, of either sign
+    target[3, vocab // 3 :] = float("nan")
+    target[4] = float("-inf")
+    req = torch.zeros(7, dtype=torch.int32)
+    local_pos = torch.arange(7, dtype=torch.int32)
+    target = torch.cat([target, target[:1]])  # the bonus row
+    block = 1024
+    nb = math.ceil(vocab / block)
+    t_arg = torch.full((7, nb), -1, dtype=torch.int64)
+    t_max, t_sum, d_max, d_sum = (torch.full((7, nb), 7.0) for _ in range(4))
+    torch.ops._spyre_C.mrv2_compute_local_logits_stats(
+        [7, nb], t_arg, nb, t_max, nb, t_sum, nb, d_max, nb, d_sum, nb, target, vocab,
+        None, 0, 0, None, req, local_pos, torch.zeros(1), vocab, 7, block, False,
+    )  # fmt: skip
+    for i in range(6):
+        for b in range(nb):
+            lo = b * block
+            t = target[i, lo : lo + block].float()
+            at = _nan_first_max(t)
+            if not t.isnan().any() and t[at] == 0:
+                at = int((t == 0).nonzero()[0])
+            assert int(t_arg[i, b]) == lo + at, (i, b)
+            _same(t_max[i, b], t[at])
+
+
+@pytest.mark.parametrize("vocab", VOCABS)
 def test_resample(vocab: int) -> None:
     # Request 0 rejected draft 1 (residual of target over draft); request 1 took
     # every draft and samples its bonus token from the target.

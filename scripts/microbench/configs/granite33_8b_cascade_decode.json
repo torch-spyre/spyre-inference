@@ -1,0 +1,106 @@
+{
+  "run_label": "granite33_8b_cascade_decode",
+  "model": "granite-3.3-8b-instruct",
+  "num_query_heads": 32,
+  "num_kv_heads": 8,
+  "head_size": 128,
+  "block_size": 128,
+  "num_blocks": 2080,
+  "seed": 0,
+  "warmup": 2,
+  "iterations": 10,
+  "atol": 0.3,
+  "rtol": 0.2,
+  "variants": [
+    "batched_decode_compiled"
+  ],
+  "capture_batches": [
+    {
+      "name": "cascade_b4_share0",
+      "capture_type": "decode",
+      "query_lens_rle": [[1, 4]],
+      "seq_lens_rle": [[16384, 4]],
+      "shared_prefix_blocks": 0
+    },
+    {
+      "name": "cascade_b4_share50",
+      "capture_type": "decode",
+      "query_lens_rle": [[1, 4]],
+      "seq_lens_rle": [[16384, 4]],
+      "shared_prefix_blocks": 64
+    },
+    {
+      "name": "cascade_b4_share75",
+      "capture_type": "decode",
+      "query_lens_rle": [[1, 4]],
+      "seq_lens_rle": [[16384, 4]],
+      "shared_prefix_blocks": 96
+    },
+    {
+      "name": "cascade_b4_share90",
+      "capture_type": "decode",
+      "query_lens_rle": [[1, 4]],
+      "seq_lens_rle": [[16384, 4]],
+      "shared_prefix_blocks": 115
+    },
+    {
+      "name": "cascade_b8_share0",
+      "capture_type": "decode",
+      "query_lens_rle": [[1, 8]],
+      "seq_lens_rle": [[16384, 8]],
+      "shared_prefix_blocks": 0
+    },
+    {
+      "name": "cascade_b8_share50",
+      "capture_type": "decode",
+      "query_lens_rle": [[1, 8]],
+      "seq_lens_rle": [[16384, 8]],
+      "shared_prefix_blocks": 64
+    },
+    {
+      "name": "cascade_b8_share75",
+      "capture_type": "decode",
+      "query_lens_rle": [[1, 8]],
+      "seq_lens_rle": [[16384, 8]],
+      "shared_prefix_blocks": 96
+    },
+    {
+      "name": "cascade_b8_share90",
+      "capture_type": "decode",
+      "query_lens_rle": [[1, 8]],
+      "seq_lens_rle": [[16384, 8]],
+      "shared_prefix_blocks": 115
+    },
+    {
+      "name": "cascade_b16_share75",
+      "capture_type": "decode",
+      "query_lens_rle": [[1, 16]],
+      "seq_lens_rle": [[16384, 16]],
+      "shared_prefix_blocks": 96
+    },
+    {
+      "name": "cascade_b16_share90",
+      "capture_type": "decode",
+      "query_lens_rle": [[1, 16]],
+      "seq_lens_rle": [[16384, 16]],
+      "shared_prefix_blocks": 115
+    },
+    {
+      "name": "cascade_b4_4k_share75",
+      "capture_type": "decode",
+      "query_lens_rle": [[1, 4]],
+      "seq_lens_rle": [[4096, 4]],
+      "shared_prefix_blocks": 24
+    },
+    {
+      "name": "cascade_b8_4k_share75",
+      "capture_type": "decode",
+      "query_lens_rle": [[1, 8]],
+      "seq_lens_rle": [[4096, 8]],
+      "shared_prefix_blocks": 24
+    }
+  ],
+  "block_sizes": [
+    128
+  ]
+}

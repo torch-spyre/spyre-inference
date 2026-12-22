@@ -1642,8 +1642,10 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
                 indexing="ij",
             )
             kv, g = h_idx // gqa, h_idx % gqa
-            rows = (s_idx * (self.num_kv_heads * q) + kv * q + g * width + t_idx).reshape(-1).to(
-                torch.int32
+            rows = (
+                (s_idx * (self.num_kv_heads * q) + kv * q + g * width + t_idx)
+                .reshape(-1)
+                .to(torch.int32)
             )
             self._verify_unpack_rows_cache[key] = rows
         return rows

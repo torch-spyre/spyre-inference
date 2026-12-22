@@ -229,9 +229,9 @@ def _build_query_row_tables(
 ) -> list[torch.Tensor]:
     """Build query gather/dest row tables for the whole batch.
 
-    Each row is converted on its own rather than as a row of one 2-D table
-    (torch-spyre#3851); slicing a batched device tensor instead hits
-    spyre::copy_from_d2d, which recompiles per (shape, src_off, dst_off).
+    Each row is converted on its own rather than as a row of one 2-D table:
+    slicing a batched device tensor hits spyre::copy_from_d2d, which recompiles
+    per (shape, src_off, dst_off).
     """
     num_seqs = attn_metadata.num_seqs
     starts = attn_metadata.query_start_loc[:num_seqs].cpu()
@@ -2463,21 +2463,13 @@ class SpyreAttentionImpl(AttentionImpl[SpyreAttentionMetadata]):
         assert k_scale is not None
         return self.scale * k_scale, v_scale
 
-    def kv_write_index(
-        self, slot_mapping: torch.Tensor, device: torch.device
-    ) -> list[torch.Tensor]:
-        """Head h of the token at ``block * block_size + offset`` lives at row
-        ``(block * num_kv_heads + h) * block_size + offset``.
-
-        One tensor per head, not rows of one ``[KV, T]`` tensor: a row of a 2-D index is
-        followed for its first int32 stick only (torch-spyre#3851), so every head drops the
-        tokens past it -- a short-token test passes while long prefill corrupts.
-        """
+    def kv_write_index(self, slot_mapping: torch.Tensor, device: torch.device) -> torch.Tensor:
+        """``[KV, T]``: head h of the token at ``block * block_size + offset`` lives at row
+        ``(block * num_kv_heads + h) * block_size + offset``."""
         block = torch.div(slot_mapping, self.block_size, rounding_mode="floor")
         base = block * self.num_kv_heads * self.block_size + slot_mapping % self.block_size
-        return [
-            convert(base + h * self.block_size, device=device) for h in range(self.num_kv_heads)
-        ]
+        heads = torch.arange(self.num_kv_heads).unsqueeze(1) * self.block_size
+        return convert(base.unsqueeze(0) + heads, device=device)
 
     def kv_slot_views(self, kv_cache: SpyrePagedKVCache) -> SpyrePagedKVCache:
         """One row per (block, kv_head, token), which is what ``kv_write_index`` indexes.
@@ -2508,9 +2500,10 @@ class SpyreAttentionImpl(AttentionImpl[SpyreAttentionMetadata]):
         key: torch.Tensor,
         value: torch.Tensor,
         kv_cache: SpyrePagedKVCache,
-        slot_mapping: list[torch.Tensor],
+        slot_mapping: torch.Tensor,
     ) -> torch.Tensor:
-        """Scatter new K/V tokens into their cache rows, one index tensor per KV head.
+        """Scatter new K/V tokens into their cache rows; ``slot_mapping`` is the ``[KV, T]``
+        index from ``kv_write_index``.
 
         Returns the mutated K row view, which the caller hands to the attention op to
         order the scatter before the read.

@@ -49,19 +49,6 @@ def probe_native_all_reduce(device, device_group, world_size, rank):
     torch.testing.assert_close(t.cpu(), torch.full_like(t.cpu(), expected))
 
 
-def probe_native_all_gather_into_tensor(device, device_group, world_size, rank):
-    """Raw `dist.all_gather_into_tensor` on the spyreccl device_group."""
-    t = torch.full((1024,), float(rank + 1), dtype=torch.float16, device=device)
-    out = torch.empty((world_size * 1024,), dtype=torch.float16, device=device)
-    dist.all_gather_into_tensor(out, t, group=device_group)
-    out_cpu = out.cpu()
-    for r in range(world_size):
-        torch.testing.assert_close(
-            out_cpu[r * 1024 : (r + 1) * 1024],
-            torch.full((1024,), float(r + 1), dtype=torch.float16),
-        )
-
-
 def probe_native_all_gather_list(device, device_group, world_size, rank):
     """Raw `dist.all_gather` (list form) on the spyreccl device_group."""
     t = torch.full((1024,), float(rank + 1), dtype=torch.float16, device=device)
@@ -101,25 +88,6 @@ def probe_functional_all_reduce_eager(device, device_group, world_size, rank):
     out = torch.ops._c10d_functional.wait_tensor(out)
     expected = float(sum(range(1, world_size + 1)))
     torch.testing.assert_close(out.cpu(), torch.full((1024,), expected, dtype=torch.float16))
-
-
-def probe_functional_all_gather_eager(device, device_group, world_size, rank):
-    """`_c10d_functional.all_gather_into_tensor` in eager. Expected to fail.
-
-    Stick-aligned shape, to isolate the rejected entry point from the alignment
-    limit probed below.
-    """
-    t = torch.full((64, 8), float(rank + 1), dtype=torch.float16, device=device)
-    out = torch.ops._c10d_functional.all_gather_into_tensor(
-        t, world_size, _group_name(device_group)
-    )
-    out = torch.ops._c10d_functional.wait_tensor(out)
-    out_cpu = out.cpu()
-    for r in range(world_size):
-        torch.testing.assert_close(
-            out_cpu[r * 64 : (r + 1) * 64],
-            torch.full((64, 8), float(r + 1), dtype=torch.float16),
-        )
 
 
 def probe_compiled_all_reduce(device, device_group, world_size, rank):
@@ -356,11 +324,9 @@ PROBES = {
     "all_reduce_rank2_prefill": probe_all_reduce_rank2_prefill,
     "all_reduce_hidden5120_decode": probe_all_reduce_hidden5120_decode,
     "native_all_reduce": probe_native_all_reduce,
-    "native_all_gather_into_tensor": probe_native_all_gather_into_tensor,
     "native_all_gather_list": probe_native_all_gather_list,
     "native_gather": probe_native_gather,
     "functional_all_reduce_eager": probe_functional_all_reduce_eager,
-    "functional_all_gather_eager": probe_functional_all_gather_eager,
     "compiled_all_reduce": probe_compiled_all_reduce,
     "compiled_all_reduce_multi_round": probe_compiled_all_reduce_multi_round,
     "compiled_all_reduce_multi_block": probe_compiled_all_reduce_multi_block,

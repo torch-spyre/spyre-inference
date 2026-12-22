@@ -320,6 +320,7 @@ def prepare_dflash_inputs_kernel_block_stride(g):
     """A packed KV cache strides blocks past their own tokens."""
     return _prepare_dflash(g, 4, chunked=False, stride_blocks=2)
 
+
 _SUF = "gpu.spec_decode.suffix.speculator"
 _SCAN = f"{_SUF}._suffix_local_scan_kernel"
 _FINALIZE = f"{_SUF}._suffix_finalize_kernel"

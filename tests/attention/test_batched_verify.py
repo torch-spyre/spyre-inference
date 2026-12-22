@@ -74,7 +74,7 @@ def _uniform_batch(qls, bases):
     for ql in qls:
         starts.append(starts[-1] + ql)
     query_start_loc = torch.tensor(starts, dtype=torch.int32)
-    pages = [(int(l) + BLOCK - 1) // BLOCK for l in seq_lens]
+    pages = [(int(sl) + BLOCK - 1) // BLOCK for sl in seq_lens]
     block_table = torch.zeros(len(qls), max(pages), dtype=torch.int32)
     for s, p in enumerate(pages):
         block_table[s, :p] = torch.arange(p) + s * max(pages)
@@ -91,7 +91,7 @@ def test_verify_planned_for_uniform_group(default_vllm_config):
     assert md.verify_padded_num_seqs is not None, "uniform verify group was declined"
     assert md.verify_query_len == WIDTH
     assert md.verify_num_seqs == 5
-    b, bpc = md.verify_padded_num_seqs, md.verify_blocks_per_chunk
+    b = md.verify_padded_num_seqs
     pbb = md.verify_chunk_page_ids_cpu.shape[0]
     assert md.verify_band_cpu.shape[0] == pbb
     # The band matches the cutoff formula, including the short sequence's clamp.
@@ -144,9 +144,7 @@ def test_verify_planned_for_uniform_group(default_vllm_config):
                     base = kvh * (GQA * WIDTH) + g * WIDTH
                     attn[s, base + ql : base + WIDTH] = attn[s, base + ql - 1]
     dst = torch.full((int(qsl[-1]) + 1, HEADS, HEAD), 1024.0)
-    out = unpack_multi_query(
-        attn, unpack, md.verify_scatter_rows_cpu.long(), dst, head_size=HEAD
-    )
+    out = unpack_multi_query(attn, unpack, md.verify_scatter_rows_cpu.long(), dst, head_size=HEAD)
     flat_src = attn.reshape(-1, HEAD)
     flat_dst = out.reshape(-1, HEAD)
     for s in range(5):
@@ -155,9 +153,11 @@ def test_verify_planned_for_uniform_group(default_vllm_config):
             for h in range(HEADS):
                 kvh, g = divmod(h, GQA)
                 src = s * (KV * GQA * WIDTH) + kvh * (GQA * WIDTH) + g * WIDTH + tt
-                assert torch.equal(
-                    flat_dst[(int(qsl[s]) + tt) * HEADS + h], flat_src[src]
-                ), (s, t, h)
+                assert torch.equal(flat_dst[(int(qsl[s]) + tt) * HEADS + h], flat_src[src]), (
+                    s,
+                    t,
+                    h,
+                )
 
 
 def test_verify_declined_without_spec_config(default_vllm_config):
@@ -177,11 +177,12 @@ def test_verify_declined_without_spec_config(default_vllm_config):
 
 def test_verify_declined_for_draft_groups(default_vllm_config):
     """A draft sets causal_override; the verify path is target-side only."""
-    from spyre_inference.v1.attention.backends.spyre_attn import SpyreAttentionMetadataBuilder
+    from spyre_testing_plugin.attn_helpers import register_attn_layer
     from vllm.config import get_current_vllm_config
     from vllm.v1.attention.backend import CommonAttentionMetadata
     from vllm.v1.kv_cache_interface import AttentionSpec
-    from spyre_testing_plugin.attn_helpers import register_attn_layer
+
+    from spyre_inference.v1.attention.backends.spyre_attn import SpyreAttentionMetadataBuilder
 
     vllm_config = get_current_vllm_config()
     vllm_config.speculative_config = SimpleNamespace(num_speculative_tokens=WIDTH - 1)
@@ -286,7 +287,9 @@ def test_unpack_rows_reorder_into_token_major():
     assert all(torch.equal(flat_dst[r], torch.full((HEAD,), 1024.0)) for r in untouched)
 
 
-def _reference(query, k_pages, v_pages, block_ids, starts, qls, bases, n_real, width, kv, gqa, head):
+def _reference(
+    query, k_pages, v_pages, block_ids, starts, qls, bases, n_real, width, kv, gqa, head
+):
     """Independent per-(sequence, token, head) softmax over the visible positions."""
     out = torch.empty(n_real, width, kv * gqa, head)
     for s in range(n_real):
@@ -345,8 +348,13 @@ def test_assembled_pipeline_matches_reference(monkeypatch, default_vllm_config):
             base = (j * b + s) * width
             gather[base : base + width] = row
     q_packed = pack_multi_query(
-        query, gather, entries=bpc * b, query_len=width,
-        num_heads=heads, num_kv_heads=kv, head_size=head,
+        query,
+        gather,
+        entries=bpc * b,
+        query_len=width,
+        num_heads=heads,
+        num_kv_heads=kv,
+        head_size=head,
     )
 
     def cutoff(s, t):
@@ -358,9 +366,9 @@ def test_assembled_pipeline_matches_reference(monkeypatch, default_vllm_config):
     for s in range(n_real):
         for t in range(width):
             cutoffs[s, t::width] = cutoff(s, t)
-    pos = torch.arange(j_total).reshape(j_total, 1, 1, 1, 1) * block + torch.arange(
-        block
-    ).reshape(1, 1, 1, 1, -1)
+    pos = torch.arange(j_total).reshape(j_total, 1, 1, 1, 1) * block + torch.arange(block).reshape(
+        1, 1, 1, 1, -1
+    )
     band = torch.where(pos < cutoffs.reshape(1, b, 1, q_axis, 1), 0.0, float("-inf"))
 
     page_ids_c, band_c = split_by_chunk(block_ids, band, bpc)
@@ -386,12 +394,12 @@ def test_assembled_pipeline_matches_reference(monkeypatch, default_vllm_config):
         for t in range(width):
             for h in range(heads):
                 kvh, g = divmod(h, gqa)
-                unpack[(s * width + t) * heads + h] = s * (kv * q_axis) + kvh * q_axis + g * width + t
+                unpack[(s * width + t) * heads + h] = (
+                    s * (kv * q_axis) + kvh * q_axis + g * width + t
+                )
     scatter = torch.cat(
         [
-            (
-                (starts[s] + torch.arange(width).clamp(max=qls[s] - 1)) * heads
-            )
+            ((starts[s] + torch.arange(width).clamp(max=qls[s] - 1)) * heads)
             .repeat_interleave(heads)
             .add(torch.arange(heads).repeat(width))
             .to(torch.int32)
@@ -407,6 +415,4 @@ def test_assembled_pipeline_matches_reference(monkeypatch, default_vllm_config):
     for s in range(n_real):
         for t in range(width):
             tt = min(t, qls[s] - 1)
-            torch.testing.assert_close(
-                dst[starts[s] + tt], ref[s, tt], atol=1e-4, rtol=1e-4
-            )
+            torch.testing.assert_close(dst[starts[s] + tt], ref[s, tt], atol=1e-4, rtol=1e-4)

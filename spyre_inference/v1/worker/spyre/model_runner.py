@@ -35,7 +35,7 @@ from spyre_inference.v1.attention.backends.spyre_attn import (
     SpyrePagedKVCache,
     allocate_staging_buffers,
 )
-from spyre_inference.v1.sample import device_greedy
+from spyre_inference.v1.sample import device_greedy, device_verify
 from spyre_inference.v1.spec_decode.config import validate_dflash_config
 from spyre_inference.v1.worker.model_load import rewarm_after_reload
 from spyre_inference.v1.worker.spyre import bucketing, kv_cache, load, warmup
@@ -64,6 +64,8 @@ class SpyreModelRunnerV2(GPUModelRunner):
         self.pooling_on_spyre = False
         # Armed at the end of warmup, so the dummy sampler still sees [B, V] logits.
         self.device_greedy_ready = False
+        # Same arming: the spec-decode verify reductions the dummy sampler skips.
+        self.device_reductions_ready = False
 
     def load_model(self, *args: Any, **kwargs: Any) -> None:
         load.load_and_wrap(self, *args, **kwargs)
@@ -121,6 +123,9 @@ class SpyreModelRunnerV2(GPUModelRunner):
     ):
         if device_greedy.eligible(self, input_batch, grammar_output):
             return device_greedy.sample(self, hidden_states, input_batch)
+        # The spec-decode counterpart: greedy never serves a verify step.
+        if device_verify.eligible(self, input_batch, grammar_output):
+            return device_verify.sample(self, hidden_states, input_batch)
         return super().sample(hidden_states, input_batch, grammar_output)
 
     def pool(self) -> ModelRunnerOutput | None:

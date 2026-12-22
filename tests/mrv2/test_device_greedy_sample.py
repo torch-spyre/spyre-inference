@@ -21,6 +21,7 @@ import torch
 import vllm.v1.worker.gpu.input_batch as vllm_input_batch
 
 from spyre_inference.v1.sample import device_greedy as dg
+from spyre_inference.v1.sample import device_verify as dv
 from spyre_inference.v1.worker.spyre.model_runner import SpyreModelRunnerV2
 
 
@@ -86,6 +87,9 @@ def test_runner_takes_the_device_path_only_when_eligible(
 
     host = (object(), object(), object())
     monkeypatch.setattr(dg, "eligible", lambda *args: False)
+    # The verify path's gate would read a bare runner's flags; this test isolates
+    # greedy's routing, so it stays off.
+    monkeypatch.setattr(dv, "eligible", lambda *args: False)
     monkeypatch.setattr(
         SpyreModelRunnerV2.__mro__[1], "sample", lambda self, *args: host, raising=False
     )

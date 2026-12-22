@@ -46,6 +46,8 @@ def split_attn_groups_by_window(
             for layer_name in group.layer_names:
                 window = getattr(layers.get(layer_name), "sliding_window", None)
                 windows.setdefault(window, []).append(layer_name)
+            # 0.35 folds Full/SlidingWindowSpec into AttentionSpec, so this only keeps
+            # non-attention groups (MambaSpec in hybrid mamba/attention) out of the split.
             if not isinstance(spec, AttentionSpec) or len(windows) <= 1:
                 split_groups.append(group)
                 continue

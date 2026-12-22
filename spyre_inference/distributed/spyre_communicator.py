@@ -18,8 +18,8 @@
 lowers to `spyre::{all_reduce,all_gather}_async` inside a compiled graph, so the
 collective compiles into the model graph as a native device op. `all_reduce`'s
 functional form also falls through to eager spyreccl, so it needs no separate
-eager path; `all_gather`'s does not (see the method), so eager keeps a list-form
-path alongside the compiled one.
+eager path; `all_gather`'s rejects the logits (see the method), so eager keeps a
+list-form path alongside the compiled one.
 
 `reduce_scatter` raises; `broadcast`, `send` and `recv` are inherited unchanged.
 """
@@ -75,9 +75,10 @@ class SpyreCommunicator(DeviceCommunicatorBase):
         if input_.device.type == "cpu":
             return super().all_gather(input_, dim)
 
-        # Compiled, the functional collective lowers to `spyre::all_gather_async`; eager
-        # can't (its entry point hits `allgather_into_tensor_coalesced`, which spyreccl
-        # rejects), so eager keeps the list-form `dist.all_gather` path below.
+        # Compiled, the functional collective lowers to `spyre::all_gather_async`. Eager
+        # keeps the list-form `dist.all_gather` below: the logits are a prefix view of the
+        # head's padded output, which only spyreccl's list-form allgather borrows; its
+        # single-buffer path (`all_gather_into_tensor`) rejects that view.
         if torch.compiler.is_compiling() and self._group_name is not None:
             return self._all_gather_compiled(input_, dim)
 

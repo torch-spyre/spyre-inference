@@ -188,13 +188,9 @@ def _spyre_loader_supported(vllm_config) -> bool:
     """Return True when SpyreModelLoader is safe to use for this config.
 
     Allow-list: only runner_type="generate", unquantized, dense, non-MoE,
-    non-multimodal, non-transformers-backend models are supported. Any config
-    outside that set stays on the stock loader until explicitly validated.
+    non-transformers-backend models are supported. Any config outside that set
+    stays on the stock loader until explicitly validated.
     Excluded:
-      - multimodal, including language_model_only runs, until the path is validated:
-        Pixtral-architecture checkpoints lose their vision projector (#1886).
-        ``model_loader._get_host_loaded_param_names`` keeps the tower and projector
-        handling for when this is re-enabled.
       - runner_type != "generate": pooling and any future runner types are
         excluded; their host-residency needs are not yet covered (torch-spyre#2971).
       - quantized: FP8 and other quant schemes have their own weight layout logic.
@@ -210,11 +206,11 @@ def _spyre_loader_supported(vllm_config) -> bool:
     Supported, and worth knowing about when touching the loader:
       - TP > 1: linear weights are sharded on read (see
         ``model_loader._iter_tp_sharded_weights``).
+      - multimodal: the language backbone streams direct-to-device; vision-tower and
+        projector parameters stay host-loaded (see ``_get_host_loaded_param_names``).
     """
     model_config = getattr(vllm_config, "model_config", None)
     if model_config is None:
-        return False
-    if getattr(model_config, "multimodal_config", None) is not None:
         return False
     if getattr(model_config, "quantization", None) is not None:
         return False
@@ -489,6 +485,11 @@ class TorchSpyrePlatform(CpuPlatform):
             elif vllm_config.compilation_config.compile_sizes is not None:
                 compile_sizes = vllm_config.compilation_config.compile_sizes
             else:
+                from vllm.utils.math_utils import next_power_of_2
+                from vllm.v1.attention.backend import max_decode_query_len
+
+                from spyre_inference.v1.worker.spyre_shape_bucketer import powers_of_two_up_to
+
                 # Decode packs one token per running sequence; prefill lands on
                 # the largest bucket. Denser sizes only cost warmup time. The budget
                 # is the user's only if it still equals what they passed: a config
@@ -509,14 +510,19 @@ class TorchSpyrePlatform(CpuPlatform):
                         max_capture_size,
                     )
                 num_seqs = min(vllm_config.scheduler_config.max_num_seqs, max_capture_size)
-                sizes = {max_capture_size, num_seqs}
+                seq_ladder = powers_of_two_up_to(num_seqs)
+                sizes = {max_capture_size, *seq_ladder}
                 # Short prefills keep a default-size bucket instead of padding up.
                 if max_capture_size > prefill:
                     sizes.add(prefill)
-                size = 1
-                while size < num_seqs:
-                    sizes.add(size)
-                    size *= 2
+                # A verification step packs up to 1 + k tokens per sequence; without these
+                # it pads up to the prefill bucket. Rounded to powers of two, most of them
+                # are already in the ladder, so warmup compiles fewer extra body graphs.
+                verify_len = max_decode_query_len(vllm_config)
+                if verify_len > 1:
+                    sizes |= {
+                        min(next_power_of_2(n * verify_len), max_capture_size) for n in seq_ladder
+                    }
                 compile_sizes = sorted(sizes)
                 vllm_config.compilation_config.compile_sizes = compile_sizes
 
@@ -860,9 +866,13 @@ class TorchSpyrePlatform(CpuPlatform):
         than at their first, silently wrong, use."""
         parallel_config = vllm_config.parallel_config
         unsupported = {
-            "speculative decoding other than DFlash/XPress": (
+            "speculative decoding other than DFlash/XPress and suffix": (
                 vllm_config.speculative_config is not None
-                and vllm_config.speculative_config.method != "dflash"
+                and vllm_config.speculative_config.method not in ("dflash", "suffix")
+            ),
+            # The suffix speculator's acceptance-statistics kernel has no host implementation.
+            "adaptive draft verification": bool(
+                getattr(vllm_config.speculative_config, "enable_adaptive_verification", False)
             ),
             # compute_logits_local bypasses the wrapper's H2D copy of the sampled rows.
             "batch-sharded sampling": bool(parallel_config.enable_batch_sharded_sampling),
@@ -1058,7 +1068,7 @@ class TorchSpyrePlatform(CpuPlatform):
         ):
             raise ValueError(
                 "--load-format spyre is not supported for this configuration. "
-                "Supported: unquantized, dense, non-MoE, non-multimodal, generate-only, "
+                "Supported: unquantized, dense, non-MoE, generate-only, "
                 "non-transformers-backend models without head_dim / "
                 "intermediate_size padding or speculative decoding. "
                 "Use --load-format auto or --load-format safetensors instead."

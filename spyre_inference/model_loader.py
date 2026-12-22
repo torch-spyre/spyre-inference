@@ -196,11 +196,12 @@ class SpyreModelLoader(BaseModelLoader):
         model_config: ModelConfig,
         prefix: str = "",
     ) -> nn.Module:
-        # `auto` reads *.bin when a repo has no safetensors; this loader streams
-        # safetensors only, so such repos load exactly as they do on the stock path.
+        # `auto` reads *.bin when a repo has no safetensors, and Mistral-format (consolidated*)
+        # checkpoints need an on-load wq/wk permute the card can't run: both take the stock path.
         if not _has_safetensors_checkpoint(model_config, self.load_config):
             logger.info(
-                "SpyreModelLoader: %s has no safetensors checkpoint; using DefaultModelLoader.",
+                "SpyreModelLoader: %s has no HF-format safetensors checkpoint; "
+                "using DefaultModelLoader.",
                 model_config.model,
             )
             stock_config = copy.copy(self.load_config)
@@ -549,7 +550,7 @@ def _iter_tp_sharded_weights(
 
 
 def _has_safetensors_checkpoint(model_config: ModelConfig, load_config) -> bool:
-    """Whether the checkpoint has safetensors shards (fetched first when remote)."""
+    """Whether the checkpoint has HF-format safetensors shards (fetched first when remote)."""
     try:
         _resolve_checkpoint_files(model_config, load_config)
     except FileNotFoundError:
@@ -584,10 +585,15 @@ def _resolve_checkpoint_files(
             ignore_patterns=load_config.ignore_patterns,
         )
 
-    shard_files = glob_mod.glob(os.path.join(model_path, "*.safetensors"))
+    # A both-format repo's Mistral-format copy (consolidated*) repeats the HF shards.
+    shard_files = [
+        f
+        for f in glob_mod.glob(os.path.join(model_path, "*.safetensors"))
+        if not os.path.basename(f).startswith("consolidated")
+    ]
     if not shard_files:
         raise FileNotFoundError(
-            f"No safetensors checkpoint shards found in {model_path}. SpyreModelLoader "
+            f"No HF-format safetensors checkpoint shards found in {model_path}. SpyreModelLoader "
             "reads safetensors only; for .bin checkpoints pass the necessary "
             "--load-format pt."
         )

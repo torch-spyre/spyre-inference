@@ -3497,6 +3497,10 @@ carries the same 🚧 in that column until it lands.</p>
 </tr>
 </tbody>
 </table>
+<p>Suffix decoding (<code>"method": "suffix"</code>) is also supported on the V2 runner for any
+generative model above: it drafts from the request's own history and a cross-request
+corpus instead of a trained drafter, so it has no row in this table. See the
+<a href="../user_guide/speculative_decoding.html#suffix-decoding">speculative decoding guide</a>.</p>
 <h2 id="multimodal-language-models">Multimodal language models<a class="headerlink" href="#multimodal-language-models" title="Permanent link">&para;</a></h2>
 <h3 id="generative-models-image-text">Generative models (image → text)<a class="headerlink" href="#generative-models-image-text" title="Permanent link">&para;</a></h3>
 <table>
@@ -3523,9 +3527,9 @@ carries the same 🚧 in that column until it lands.</p>
 <td>Mistral3 Vision / Pixtral</td>
 <td>—</td>
 <td><code>mistralai/Ministral-3-14B-Instruct-2512-BF16</code></td>
-<td>⚠️</td>
+<td>✅</td>
 <td>🚧</td>
-<td></td>
+<td>Vision weight loading under <code>--load-format spyre</code> validated against the stock loader (GSM8K parity).</td>
 </tr>
 <tr>
 <td>Gemma 4 (encoder-free + full-vision + MoE)</td>

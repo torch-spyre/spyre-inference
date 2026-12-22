@@ -23,9 +23,11 @@ handler is also unreachable on Spyre: computing the diagnostic message calls
 ``is_multimodal.sum()``, whose bool->int64 promotion torch-spyre's Inductor
 backend can't lower either.
 
-Fix: do the placement on CPU (index_put is fine there) and combine with the
-Spyre-resident text embeddings via ``torch.where``, the same broadcast-select
-pattern already used for attention masking (see ``spyre_attn.py``).
+Fix: do the placement on CPU (index_put is fine there) and combine there too.
+``torch.where`` with a Spyre bool mask has no working kernel on the pinned
+torch-spyre (the standalone senlib kernel SIGSEGVs, eager and compiled alike),
+and the previous device-side combine round-tripped through CPU anyway; a single
+layout-aware upload of the host-combined tensor is strictly cheaper.
 """
 
 from __future__ import annotations
@@ -82,15 +84,18 @@ def _spyre_merge_multimodal_embeddings(
 
         raise ValueError("Error during index put operation") from e
 
-    scattered = convert(scattered_cpu, device=inputs_embeds.device)
-    mask = convert(is_multimodal_cpu, device=inputs_embeds.device).unsqueeze(-1)
-    merged = torch.where(mask, scattered, inputs_embeds)
+    merged_cpu = torch.where(
+        is_multimodal_cpu.unsqueeze(-1),
+        scattered_cpu,
+        convert(inputs_embeds, device="cpu"),
+    )
     # Upstream's copy into inputs_embeds.gpu is a single row on a one-token step, which
-    # torch-spyre cannot restickify from the merge's own layout (torch-spyre#4883).
+    # torch-spyre cannot restickify from the merge's own layout (torch-spyre#4883), so
+    # the upload is placed row-outermost.
     return convert(
-        convert(merged, device="cpu"),
+        merged_cpu,
         device=inputs_embeds.device,
-        device_layout=row_outermost_layout(merged.shape, merged.dtype),
+        device_layout=row_outermost_layout(merged_cpu.shape, merged_cpu.dtype),
     )
 
 

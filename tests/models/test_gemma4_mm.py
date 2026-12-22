@@ -544,6 +544,7 @@ def test_ple_lookup_sees_image_tokens_as_token_zero(has_image):
 
 
 @pytest.mark.parametrize("num_tokens", [33, 64, 2048])
+@pytest.mark.unit_smoke(rows=["33"])
 def test_ids_outside_mask_on_spyre(num_tokens):
     """The PLE image-token mask on the card, as ``vision_embed_text`` calls it: an unaligned,
     a stick-aligned and a serving-bucket length, and a second mask through the same kernels."""
@@ -1098,6 +1099,7 @@ def test_pipeline_matches_stock_on_spyre():
         assert _cosine(got, want) > 0.99
 
 
+@pytest.mark.unit_smoke
 def test_compiled_pipeline_matches_stock_on_spyre():
     """The compiled graphs at one budget, fed as the manager feeds them, then the host tail."""
     if not spyre_available():

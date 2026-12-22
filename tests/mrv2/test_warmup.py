@@ -286,6 +286,7 @@ def test_run_warms_every_logits_row_bucket_including_the_prompt_logprobs_chunk(
     """The sampled rows top out at max_num_reqs, but the prompt-logprobs chunk is wider
     and reaches compute_logits alone; slicing it to the sampled rows left it cold."""
     max_reqs, chunk = 2, 8
+    monkeypatch.setattr(warmup.envs, "SPYRE_DEVICE_GREEDY", False, raising=False)
     monkeypatch.setattr(warmup, "allocate_staging_buffers", lambda *args: None)
     monkeypatch.setattr(
         warmup, "_set_spyre_compilation_settings", lambda config: contextlib.nullcontext()
@@ -317,6 +318,128 @@ def test_run_warms_every_logits_row_bucket_including_the_prompt_logprobs_chunk(
     assert dummies == [chunk, 1]
     assert sampled == [max_reqs, 1]
     assert projected == [chunk]
+
+
+@pytest.mark.parametrize(
+    ("env", "supported", "armed"),
+    [(True, True, True), (False, True, False), (True, False, False)],
+)
+def test_run_arms_device_greedy_for_a_supported_model_and_warms_its_widths(
+    monkeypatch, env: bool, supported: bool, armed: bool
+) -> None:
+    monkeypatch.setattr(warmup.envs, "SPYRE_DEVICE_GREEDY", env, raising=False)
+    monkeypatch.setattr(warmup, "allocate_staging_buffers", lambda *args: None)
+    monkeypatch.setattr(
+        warmup, "_set_spyre_compilation_settings", lambda config: contextlib.nullcontext()
+    )
+    monkeypatch.setattr(
+        warmup,
+        "_dummy_run",
+        lambda runner, num_tokens, skip_attn: (
+            torch.zeros(num_tokens, 4),
+            torch.zeros(min(num_tokens, 2), 4),
+        ),
+    )
+    monkeypatch.setattr(warmup.device_greedy, "model_supported", lambda model: supported)
+    greedy = []
+    runner = _runner(buckets=(1, 2), max_reqs=2, max_tokens=2)
+    runner.compilation_config = SimpleNamespace(static_forward_context={})
+    runner.pooling_runner = None
+    runner.supports_mm_inputs = False
+    runner.get_model = lambda: None
+    runner.spyre_kv_caches = {}
+    runner.spyre_device = torch.device("cpu")
+    runner.model = SimpleNamespace(
+        _logits_row_buckets=[1, 2],
+        compute_logits=lambda h: None,
+        compute_greedy_ids=lambda h: greedy.append(h.shape[0]),
+    )
+    runner._dummy_sampler_run = lambda hidden: None
+
+    warmup.run(runner)
+
+    assert greedy == ([2, 1] if armed else [])
+    assert runner.device_greedy_ready is armed
+
+
+def test_warm_logits_widths_compiles_device_greedy_only_when_asked() -> None:
+    # The precompile pool calls it without `greedy`: at TP > 1 the device path's host
+    # all_gather would meet the pool's stand-ins there.
+    greedy, sampled = [], []
+    runner = SimpleNamespace(
+        model=SimpleNamespace(
+            _logits_row_buckets=[1, 2, 8],
+            compute_logits=lambda h: None,
+            compute_greedy_ids=lambda h: greedy.append(h.shape[0]),
+        ),
+        _dummy_sampler_run=lambda hidden: sampled.append(hidden.shape[0]),
+    )
+    widest = torch.zeros(2, 4)
+
+    warmup._warm_logits_widths(runner, widest)
+    assert sampled == [2, 1] and greedy == []
+    # The prompt-logprobs width never samples, so it never takes the device argmax.
+    warmup._warm_logits_widths(runner, widest, greedy=True)
+    assert greedy == [2, 1]
+
+
+def test_warm_logits_widths_keeps_the_host_sampler_when_device_greedy_fails() -> None:
+    """A device greedy failure is logged, not raised: the engine still starts."""
+    calls = []
+
+    def compute_greedy_ids(hidden):
+        calls.append(hidden.shape[0])
+        raise RuntimeError("DL16_TO_FP32")
+
+    runner = SimpleNamespace(
+        model=SimpleNamespace(
+            _logits_row_buckets=[1, 2],
+            compute_logits=lambda h: None,
+            compute_greedy_ids=compute_greedy_ids,
+        ),
+        _dummy_sampler_run=lambda hidden: None,
+    )
+
+    assert warmup._warm_logits_widths(runner, torch.zeros(2, 4), greedy=True) is False
+    assert calls == [2]  # no further widths once it failed
+
+
+def test_run_does_not_arm_device_greedy_after_a_warmup_failure(monkeypatch) -> None:
+    monkeypatch.setattr(warmup.envs, "SPYRE_DEVICE_GREEDY", True, raising=False)
+    monkeypatch.setattr(warmup, "allocate_staging_buffers", lambda *args: None)
+    monkeypatch.setattr(
+        warmup, "_set_spyre_compilation_settings", lambda config: contextlib.nullcontext()
+    )
+    monkeypatch.setattr(
+        warmup,
+        "_dummy_run",
+        lambda runner, num_tokens, skip_attn: (
+            torch.zeros(num_tokens, 4),
+            torch.zeros(min(num_tokens, 2), 4),
+        ),
+    )
+    monkeypatch.setattr(warmup.device_greedy, "model_supported", lambda model: True)
+
+    def compute_greedy_ids(hidden):
+        raise RuntimeError("DL16_TO_FP32")
+
+    runner = _runner(buckets=(1, 2), max_reqs=2, max_tokens=2)
+    runner.compilation_config = SimpleNamespace(static_forward_context={})
+    runner.pooling_runner = None
+    runner.supports_mm_inputs = False
+    runner.get_model = lambda: None
+    runner.spyre_kv_caches = {}
+    runner.spyre_device = torch.device("cpu")
+    runner.model = SimpleNamespace(
+        _logits_row_buckets=[1, 2],
+        compute_logits=lambda h: None,
+        compute_greedy_ids=compute_greedy_ids,
+    )
+    runner._dummy_sampler_run = lambda hidden: None
+
+    warmup.run(runner)
+
+    assert runner.device_greedy_ready is False
 
 
 def test_run_logs_the_warmup_line_the_bench_tooling_parses(monkeypatch) -> None:
@@ -358,7 +481,9 @@ def test_run_warms_the_sampled_row_gathers_at_every_draft_width(monkeypatch) -> 
     )
     widths = []
     monkeypatch.setattr(
-        warmup, "warm_sample_row_gathers", lambda model, hidden, rows: widths.append(rows)
+        warmup,
+        "warm_sample_row_gathers",
+        lambda model, hidden, rows, greedy=False: widths.append(rows),
     )
     runner = _runner(buckets=(1, 4, 16, 64), max_reqs=4, max_tokens=64)
     runner.num_speculative_steps = 3
@@ -451,6 +576,9 @@ def _parallel_runner(monkeypatch, *, cold, max_reqs=2, chunk=8):
     from spyre_inference import envs, moe
 
     monkeypatch.setenv("SPYRE_PARALLEL_WARMUP_PRECOMPILE", "3")
+    # These tests count every compute_logits call; device greedy adds its own
+    # (test_warm_logits_widths_compiles_device_greedy_only_when_asked covers it).
+    monkeypatch.setenv("SPYRE_DEVICE_GREEDY", "0")
     envs.clear_env_cache()
     monkeypatch.setattr(torch, "get_num_threads", lambda: 8)
     monkeypatch.setattr(warmup, "allocate_staging_buffers", lambda *args: None)

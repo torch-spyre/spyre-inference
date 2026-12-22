@@ -39,6 +39,7 @@ if TYPE_CHECKING:
     SPYRE_BLOCKED_TRANSPOSE: bool = True
     SPYRE_KERNEL_CACHE: bool = False
     SPYRE_LOGITS_CPU_GATHER: bool = False
+    SPYRE_DEVICE_GREEDY: bool = True
     SPYRE_MAX_NUM_PARTIAL_PREFILLS: int = 1
     SPYRE_MOE_GATHERED_MAX_TOKENS: int = 8
     SPYRE_MOE_CHUNKS: int | None = None
@@ -46,7 +47,7 @@ if TYPE_CHECKING:
     SPYRE_NUM_CPUS: int = 0
     SPYRE_PARALLEL_WARMUP_PRECOMPILE: int = 0
     SPYRE_UPDATE_THREAD_CONFIG: bool = True
-    SPYRE_VISION_BLOCKS_PER_STEP: int = 0
+    SPYRE_VISION_BLOCKS_PER_STEP: int | None = None
 
 _cache: dict[str, Any] = {}
 
@@ -112,6 +113,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # shards are gathered on the CPU. Needs OMP_WAIT_POLICY=PASSIVE (spinning OpenMP
     # threads otherwise slow the next step).
     "SPYRE_LOGITS_CPU_GATHER": lambda: os.getenv("SPYRE_LOGITS_CPU_GATHER", "0") == "1",
+    # On by default: an all-greedy batch with no penalties, masks, logprobs or structured
+    # outputs takes torch.argmax on the card and copies back only the token ids, for the
+    # models device_greedy.model_supported lists. "0" turns it off. With tensor parallel each
+    # card takes the argmax over its vocab shard and only the [B] values and ids are gathered.
+    "SPYRE_DEVICE_GREEDY": lambda: os.getenv("SPYRE_DEVICE_GREEDY", "1") == "1",
     # Maximum number of sequences allowed to prefill in the same batch. "1" (default)
     # serialises prefills, so a batch spends the whole token budget on one prompt
     # instead of topping itself up with a short chunk of the next. Any non-positive
@@ -143,12 +149,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # friends) to the detected budget to avoid thread oversubscription in
     # CPU-limited containers. Set to "0" to leave them untouched and only warn.
     "SPYRE_UPDATE_THREAD_CONFIG": lambda: bool(int(os.getenv("SPYRE_UPDATE_THREAD_CONFIG", "1"))),
-    # Experimental. Vision encoder blocks run per engine step while other requests are
+    # Vision encoder blocks run per engine step while other requests are
     # running, so an image's encoder pass spreads over several steps instead of stalling
     # every running decode for its whole length. The image's prefill waits until its pass
-    # completes. "0" (default) encodes each image in one step. Compiled vision towers
-    # (SpyreVisionEncoderMixin) only.
-    "SPYRE_VISION_BLOCKS_PER_STEP": lambda: int(os.getenv("SPYRE_VISION_BLOCKS_PER_STEP", "0")),
+    # completes. Unset (default): 10 for Gemma 4, 8 for Ministral, 7 for Granite Vision, off
+    # otherwise; an empty value counts as unset. "0" encodes each image in one step. Compiled
+    # vision towers only.
+    "SPYRE_VISION_BLOCKS_PER_STEP": lambda: (
+        int(value) if (value := os.getenv("SPYRE_VISION_BLOCKS_PER_STEP")) else None
+    ),
 }
 # --8<-- [end:env-vars-definition]
 

@@ -274,6 +274,7 @@ def test_large_weights_not_padded(tp_group, monkeypatch):
 )
 @pytest.mark.parametrize("use_bias", [False, True])
 @pytest.mark.parametrize("mode", ["compile", "eager"])
+@pytest.mark.unit_smoke(rows=["eager-False-2-64"])
 def test_transposed_linear_3d_matches_reference_on_spyre(tp_group, batch, seq, use_bias, mode):
     """A 3-D `[B, T, hidden]` input through the layer on-card matches `F.linear`.
 

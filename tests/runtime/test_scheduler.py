@@ -493,7 +493,11 @@ def slicing_config(monkeypatch):
             runner_type="generate",
             is_multimodal_model=True,
             architecture="SlicedVisionModel",
-            multimodal_config=SimpleNamespace(mm_processor_cache_type="lru"),
+            multimodal_config=SimpleNamespace(
+                mm_processor_cache_type="lru",
+                enable_mm_embeds=False,
+                get_limit_per_prompt=lambda modality: 1,
+            ),
             hf_config=SimpleNamespace(vision_config=SimpleNamespace(num_hidden_layers=24)),
         ),
         compilation_config=SimpleNamespace(mode=CompilationMode.STOCK_TORCH_COMPILE),
@@ -508,7 +512,7 @@ def test_vision_slicing_spreads_the_tower_over_ceil_depth_by_k_steps(slicing_con
     assert vision_slicing(slicing_config) == VisionSlicing(6, 4, ("image",))
 
 
-@pytest.mark.parametrize(
+_CONFLICTS = pytest.mark.parametrize(
     ("feature", "turn_on"),
     [
         ("async scheduling", lambda c: setattr(c.scheduler_config, "async_scheduling", True)),
@@ -517,6 +521,10 @@ def test_vision_slicing_spreads_the_tower_over_ceil_depth_by_k_steps(slicing_con
             lambda c: setattr(c.model_config.multimodal_config, "mm_processor_cache_type", "shm"),
         ),
         ("LoRA", lambda c: setattr(c, "lora_config", object())),
+        (
+            "--enable-mm-embeds",
+            lambda c: setattr(c.model_config.multimodal_config, "enable_mm_embeds", True),
+        ),
         (
             "another encoder cache connector",
             lambda c: setattr(c, "ec_transfer_config", SimpleNamespace(ec_connector="Other")),
@@ -527,10 +535,42 @@ def test_vision_slicing_spreads_the_tower_over_ceil_depth_by_k_steps(slicing_con
         ),
     ],
 )
+
+
+@_CONFLICTS
 def test_vision_slicing_refuses_features_that_break_the_plan(slicing_config, feature, turn_on):
     turn_on(slicing_config)
     with pytest.raises(ValueError, match=feature):
         vision_slicing(slicing_config)
+
+
+@_CONFLICTS
+def test_a_models_default_k_turns_off_instead_of_refusing(
+    slicing_config, monkeypatch, feature, turn_on
+):
+    monkeypatch.setattr(envs, "SPYRE_VISION_BLOCKS_PER_STEP", None, raising=False)
+    monkeypatch.setattr(_SlicedVisionModel, "vision_blocks_per_step", 8)
+    turn_on(slicing_config)
+    assert vision_slicing(slicing_config) is None
+
+
+def test_unset_k_takes_the_models_default(slicing_config, monkeypatch):
+    monkeypatch.setattr(envs, "SPYRE_VISION_BLOCKS_PER_STEP", None, raising=False)
+    assert vision_slicing(slicing_config) is None
+    monkeypatch.setattr(_SlicedVisionModel, "vision_blocks_per_step", 8)
+    assert vision_slicing(slicing_config) == VisionSlicing(8, 3, ("image",))
+    monkeypatch.setattr(envs, "SPYRE_VISION_BLOCKS_PER_STEP", 0, raising=False)
+    assert vision_slicing(slicing_config) is None
+    monkeypatch.setattr(envs, "SPYRE_VISION_BLOCKS_PER_STEP", 6, raising=False)
+    assert vision_slicing(slicing_config) == VisionSlicing(6, 4, ("image",))
+
+
+def test_an_empty_k_counts_as_unset(monkeypatch):
+    monkeypatch.setenv("SPYRE_VISION_BLOCKS_PER_STEP", "")
+    assert envs.SPYRE_VISION_BLOCKS_PER_STEP is None
+    envs.clear_env_cache()
+    monkeypatch.setenv("SPYRE_VISION_BLOCKS_PER_STEP", "0")
+    assert envs.SPYRE_VISION_BLOCKS_PER_STEP == 0
 
 
 def test_vision_slicing_accepts_its_own_connector(slicing_config):
@@ -538,13 +578,18 @@ def test_vision_slicing_accepts_its_own_connector(slicing_config):
     slicing_config.ec_transfer_config = SimpleNamespace(
         ec_connector=SpyreVisionSliceConnector.__name__
     )
+    # As a consumer, vLLM turned this on after the first run.
+    slicing_config.model_config.multimodal_config.enable_mm_embeds = True
     assert vision_slicing(slicing_config) == VisionSlicing(6, 4, ("image",))
 
 
-def test_vision_slicing_needs_the_tower_depth(slicing_config):
+def test_vision_slicing_needs_the_tower_depth(slicing_config, monkeypatch):
     slicing_config.model_config.hf_config.vision_config = SimpleNamespace()
     with pytest.raises(ValueError, match="num_hidden_layers"):
         vision_slicing(slicing_config)
+    monkeypatch.setattr(envs, "SPYRE_VISION_BLOCKS_PER_STEP", None, raising=False)
+    monkeypatch.setattr(_SlicedVisionModel, "vision_blocks_per_step", 8)
+    assert vision_slicing(slicing_config) is None
 
 
 def test_vision_slicing_is_off_for_an_eager_tower_or_a_one_step_k(slicing_config, monkeypatch):
@@ -552,4 +597,13 @@ def test_vision_slicing_is_off_for_an_eager_tower_or_a_one_step_k(slicing_config
     assert vision_slicing(slicing_config) is None
     slicing_config.compilation_config.mode = CompilationMode.STOCK_TORCH_COMPILE
     monkeypatch.setattr(envs, "SPYRE_VISION_BLOCKS_PER_STEP", 24, raising=False)
+    assert vision_slicing(slicing_config) is None
+
+
+def test_vision_slicing_is_off_without_a_tower(slicing_config, monkeypatch):
+    """An image limit of 0 leaves a placeholder in place of the tower."""
+    slicing_config.model_config.multimodal_config.get_limit_per_prompt = lambda modality: 0
+    assert vision_slicing(slicing_config) is None
+    monkeypatch.setattr(envs, "SPYRE_VISION_BLOCKS_PER_STEP", None, raising=False)
+    monkeypatch.setattr(_SlicedVisionModel, "vision_blocks_per_step", 8)
     assert vision_slicing(slicing_config) is None

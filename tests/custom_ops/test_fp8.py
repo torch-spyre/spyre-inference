@@ -76,6 +76,7 @@ def test_quantize_applies_scale_before_clamp():
 
 
 @pytest.mark.fp8
+@pytest.mark.unit_smoke
 def test_spyre_fp8_roundtrip_smoke():
     """FP8 quantize->dequantize runs end-to-end on Spyre with no silent fallback."""
     if not spyre_available():

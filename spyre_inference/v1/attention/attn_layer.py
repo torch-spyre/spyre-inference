@@ -44,8 +44,8 @@ class SlotMapping:
     def __init__(self, layers: list[Attention]) -> None:
         self._layers = layers
         self._device: torch.device | None = None
-        # One tensor, or one per KV head: whatever the impl's KV store indexes by.
-        self.slots: torch.Tensor | list[torch.Tensor] | None = None
+        # The impl's KV store index (``kv_write_index``).
+        self.slots: torch.Tensor | None = None
 
     def _resolve_device(self) -> torch.device | None:
         if self._device is None:

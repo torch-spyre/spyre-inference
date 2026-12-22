@@ -1288,8 +1288,8 @@ def patch_backend_list(request, monkeypatch):
 
     monkeypatch.setattr(test_module, "run_attention_backend", patched_run_attention_backend)
 
-    # Upstream hands the store its raw slot mapping; attn_layer publishes the impl's own
-    # write index instead, one tensor per KV head. It also skips the load-time read of
+    # Upstream hands the store its raw [T] slot mapping; attn_layer publishes the impl's
+    # own [KV, T] write index instead. It also skips the load-time read of
     # the layer's fp8 KV scales (resolve_kv_scales), which the store needs first.
     from spyre_inference.v1.attention.backends.spyre_attn import SpyreAttentionImpl
 
@@ -1298,7 +1298,7 @@ def patch_backend_list(request, monkeypatch):
     def do_kv_cache_update(self, layer, key, value, kv_cache, slot_mapping):
         if self.kv_cache_fp8 and self._kv_scales is None:
             self.prepare_kv_scales(layer)
-        if isinstance(slot_mapping, torch.Tensor):
+        if slot_mapping.dim() == 1:
             slot_mapping = self.kv_write_index(slot_mapping.cpu(), kv_cache[0].device)
         return orig_update(self, layer, key, value, kv_cache, slot_mapping)
 

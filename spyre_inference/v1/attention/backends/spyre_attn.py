@@ -535,7 +535,7 @@ def _reuses_metadata_across_groups(build: _F) -> _F:
             return build(
                 self, common_prefix_len, common_attn_metadata, fast_build, per_seq_only, **kwargs
             )
-        key = (self.kv_cache_spec, type(self))
+        key = (self.kv_cache_spec, type(self), self.sliding_window)
         if key in reused:
             return self.update_block_table(
                 reused[key],

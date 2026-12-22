@@ -213,8 +213,8 @@ def _mirror_mask_stack(
             layout = row_outermost_layout(
                 (page_range["max"], query_rows, block_size), stack_cpu.dtype
             )
-            stack_device = stack_cpu.to(  # ty: ignore[no-matching-overload]
-                device, dynamic={0: page_range}, device_layout=layout
+            stack_device = convert(
+                stack_cpu, device=device, device_layout=layout, dynamic={0: page_range}
             )
         else:
             # `convert` copies, so even a nonzero-offset host view arrives contiguous at
@@ -2493,11 +2493,11 @@ class SpyreAttentionImpl(AttentionImpl[SpyreAttentionMetadata]):
             # The mask's last dim is block_size, a multiple of 64, so it is whole sticks.
             assert mask_layout is not None
             dynamic = {0: chunk_range}
-            attn_metadata.chunk_page_ids_dev = idx.to(  # ty: ignore[no-matching-overload]
-                device, dynamic=dynamic, device_layout=idx_layout
+            attn_metadata.chunk_page_ids_dev = convert(
+                idx, device=device, device_layout=idx_layout, dynamic=dynamic
             )
-            attn_metadata.mask_by_chunk_dev = mask.to(  # ty: ignore[no-matching-overload]
-                device, dynamic=dynamic, device_layout=mask_layout
+            attn_metadata.mask_by_chunk_dev = convert(
+                mask, device=device, device_layout=mask_layout, dynamic=dynamic
             )
             return
         attn_metadata.chunk_page_ids_dev = convert(

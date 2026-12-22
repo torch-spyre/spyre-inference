@@ -717,7 +717,7 @@ def _top_level_fields(text: str) -> dict[str, str]:
 
 
 def engine_config(log_text: str) -> dict[str, str]:
-    """dtype, kv_cache_dtype and prefix_caching as the engine resolved them, read off the
+    """dtype, kv_cache_dtype and prefix_caching_enabled as the engine resolved them, read off the
     first engine config line vLLM core logs at startup (VllmConfig.__str__); a key that
     line does not state, or a log without it, leaves the key out."""
     for line in _ANSI.sub("", log_text).splitlines():
@@ -732,7 +732,7 @@ def engine_config(log_text: str) -> dict[str, str]:
     if kv := _KV_DTYPES.get(fields.get("kv_cache_dtype", "")):
         out["kv_cache_dtype"] = kv
     if (prefix := fields.get("enable_prefix_caching")) in ("True", "False"):
-        out["prefix_caching"] = prefix.lower()
+        out["prefix_caching_enabled"] = prefix.lower()
     return out
 
 
@@ -741,7 +741,7 @@ def serve_shape(server_parameters: dict, devices: str, server_log: str = "") -> 
     the request-side numbers come from vLLM's own result record.
 
     spyre_devices is the raw device list the server ran with (the config's value, not the
-    Makefile fallback). dtype, kv_cache_dtype and prefix_caching are what the engine logged,
+    Makefile fallback). dtype, kv_cache_dtype and prefix_caching_enabled are what the engine logged,
     so they are absent when the log has no config line. speculative_decoding is the configured
     method ('enabled' without one, 'invalid' when unparsable, 'none' when unset).
     """

@@ -1093,14 +1093,14 @@ def test_gemma_tp4_result_records_the_config_devices_despite_the_cli_fallback(
         "speculative_decoding": "none",
         "dtype": "bf16",
         "kv_cache_dtype": "auto",
-        "prefix_caching": "true",
+        "prefix_caching_enabled": "true",
     }
 
 
 def test_a_server_log_without_the_engine_line_leaves_the_resolved_keys_out(monkeypatch, tmp_path):
     shape = _serve_result(monkeypatch, tmp_path, _gemma_tp4(), log_line="")
     assert shape["tensor_parallel"] == 4
-    assert not {"dtype", "kv_cache_dtype", "prefix_caching"} & set(shape)
+    assert not {"dtype", "kv_cache_dtype", "prefix_caching_enabled"} & set(shape)
 
 
 # The line vLLM v0.34 logs from vllm/v1/engine/core.py:154 ("Initializing a V1 LLM engine (v%s) with
@@ -1121,7 +1121,7 @@ V034_ENGINE_LINE = (
     "pooler_config=None, compilation_config={'mode': 3, 'dtype': 'float32'}, kernel_config=None"
 )
 BARE = "Initializing a V1 LLM engine with config: "
-RESOLVED = {"dtype": "bf16", "kv_cache_dtype": "auto", "prefix_caching": "true"}
+RESOLVED = {"dtype": "bf16", "kv_cache_dtype": "auto", "prefix_caching_enabled": "true"}
 
 
 @pytest.mark.parametrize(
@@ -1136,7 +1136,7 @@ RESOLVED = {"dtype": "bf16", "kv_cache_dtype": "auto", "prefix_caching": "true"}
         (
             "Initializing a V1 LLM engine (v0.34.0) with config: dtype=torch.float16, "
             "kv_cache_dtype=fp8_e4m3, enable_prefix_caching=False",
-            {"dtype": "fp16", "kv_cache_dtype": "fp8_e4m3", "prefix_caching": "false"},
+            {"dtype": "fp16", "kv_cache_dtype": "fp8_e4m3", "prefix_caching_enabled": "false"},
         ),
         (BARE + "kv_cache_dtype=auto", {"kv_cache_dtype": "auto"}),
         (BARE + "dtype=torch.complex64, kv_cache_dtype=x", {}),

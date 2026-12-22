@@ -65,7 +65,7 @@ from vllm.logger import init_logger
 from vllm.v1.attention.backend import max_decode_query_len
 
 from spyre_inference import envs
-from spyre_inference.v1.worker.spyre_shape_bucketer import _align_up_pow2
+from spyre_inference.v1.worker.spyre_shape_bucketer import _align_up_pow2, powers_of_two_up_to
 
 logger = init_logger(__name__)
 
@@ -239,21 +239,6 @@ def _parse_buckets(raw: str | None) -> list[int] | None:
     if not values or values[0] < 1:
         raise ValueError(f"bucket entries must be >= 1, got {raw!r}")
     return values
-
-
-def _powers_of_two_up_to(n: int, start: int = 1) -> tuple[int, ...]:
-    """Powers of 2 in [start, n] (start rounded up to a power of 2), plus n itself."""
-    if n < 1:
-        return ()
-    v = 1
-    while v < start:
-        v *= 2
-    result = []
-    while v < n:
-        result.append(v)
-        v *= 2
-    result.append(n)
-    return tuple(result)
 
 
 def _window_pages(sliding_window: int, query_len: int, block_size: int) -> int:
@@ -451,7 +436,7 @@ class SpyreAttnBucketer:
         # Powers of two up to max_num_seqs, the batch sizes the batched decode kernel can
         # be asked for.
         max_num_seqs = vllm_config.scheduler_config.max_num_seqs
-        self._num_seqs_buckets: list[int] = list(_powers_of_two_up_to(max_num_seqs))
+        self._num_seqs_buckets: list[int] = list(powers_of_two_up_to(max_num_seqs))
         if os.environ.get("SPYRE_ATTN_NUM_SEQS_BUCKETS"):
             logger.warning_once(
                 "SPYRE_ATTN_NUM_SEQS_BUCKETS is no longer read (#1896); the num_seqs buckets "

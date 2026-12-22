@@ -1023,7 +1023,30 @@ def test_compile_sizes_default_adds_verification_ladder_for_speculative_decoding
     vllm_config = _speculative_defaults_config(num_speculative_tokens=3, max_num_seqs=5)
     TorchSpyrePlatform.apply_config_platform_defaults(vllm_config)
 
-    assert vllm_config.compilation_config.compile_sizes == [1, 2, 4, 5, 8, 16, 20, 512]
+    assert vllm_config.compilation_config.compile_sizes == [1, 2, 4, 5, 8, 16, 32, 512]
+
+
+@pytest.mark.parametrize("k", [5, 8])
+def test_compile_sizes_verification_ladder_rounds_up_to_powers_of_two(k):
+    """An exact n x (1+k) ladder would add six sizes here instead of three."""
+    from spyre_inference.platform import TorchSpyrePlatform
+
+    vllm_config = _speculative_defaults_config(num_speculative_tokens=k, max_num_seqs=32)
+    TorchSpyrePlatform.apply_config_platform_defaults(vllm_config)
+
+    sizes = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512]
+    assert vllm_config.compilation_config.compile_sizes == sizes
+
+
+def test_compile_sizes_are_not_rounded_without_speculative_decoding():
+    from spyre_inference.platform import TorchSpyrePlatform
+
+    vllm_config = _defaults_config(enforce_eager=False, mode=None)
+    vllm_config.compilation_config.compile_sizes = None
+    vllm_config.scheduler_config.max_num_seqs = 5
+    TorchSpyrePlatform.apply_config_platform_defaults(vllm_config)
+
+    assert vllm_config.compilation_config.compile_sizes == [1, 2, 4, 5, 512]
 
 
 def test_compile_sizes_verification_ladder_adapts_to_num_speculative_tokens():
@@ -1043,9 +1066,9 @@ def test_compile_sizes_verification_ladder_is_clamped_to_the_prefill_bucket():
     vllm_config.scheduler_config.max_num_batched_tokens = 512
     TorchSpyrePlatform.apply_config_platform_defaults(vllm_config)
 
-    sizes = vllm_config.compilation_config.compile_sizes
-    assert max(sizes) == 512
-    assert sizes == sorted(set(sizes))
+    # 128 x 4 and 256 x 4 both land on the 512 cap and add nothing.
+    sizes = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512]
+    assert vllm_config.compilation_config.compile_sizes == sizes
 
 
 def test_compile_sizes_user_provided_wins_over_the_verification_ladder():

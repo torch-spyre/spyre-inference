@@ -3604,6 +3604,7 @@ def test_spyre_attn_warmup_records_a_batched_decode_variant(
         bucket.num_chunks,
         bucket.dynamic_chunks,
         bucket.shared_slots,
+        bucket.query_len,
     )
     assert (mode == "bucketed") == (not bucket.dynamic_chunks)
     assert batched_decode_calls, "the recorder traced the per-seq loop, not the batched kernel"

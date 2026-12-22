@@ -276,7 +276,7 @@ jobs:
         uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
         with:
           repository: torch-spyre/torch-spyre
-          ref: b7f5b4596e5fad7063a3c21f14b8964a0055aac2 # main pinned 2026-12-15
+          ref: e96632b3368712b5baf4580c40fb70372bba904e # main pinned 2026-12-22
           path: .torch-spyre-identity
           sparse-checkout: |
             .github/actions/derive-gha-artifact-id

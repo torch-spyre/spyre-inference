@@ -29,7 +29,7 @@ import gc
 import sys
 from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -190,12 +190,17 @@ def record_uploads(uploads: Uploads) -> Iterator[Uploads]:
     def copy_tensor(src: torch.Tensor, dst: torch.Tensor, *args: Any, **kwargs: Any) -> Any:
         out = original(src, dst, *args, **kwargs)
         if dst.device.type == "spyre":
-            uploads.add(src, dst)
+            with suppress(RuntimeError):  # no storage (traced tensor): nothing to record
+                uploads.add(src, dst)
         return out
 
     def copy_(self: torch.Tensor, src: torch.Tensor, *args: Any, **kwargs: Any) -> Any:
         out = original_copy_(self, src, *args, **kwargs)
         if self.device.type == "spyre" and src.device.type == "spyre":
+            try:
+                self.untyped_storage().data_ptr(), src.untyped_storage().data_ptr()
+            except RuntimeError:  # no storage (traced tensor): nothing to record
+                return out
             host = uploads.take(src)
             if host is not None and host.size() == self.size():
                 uploads.add(host, self)

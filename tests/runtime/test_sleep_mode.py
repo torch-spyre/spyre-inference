@@ -19,7 +19,7 @@ import torch
 
 from spyre_inference.platform import TorchSpyrePlatform
 from spyre_inference.v1.attention.backends.spyre_attn import SpyrePagedKVCache
-from spyre_inference.v1.worker.spyre.sleep_mode import SleepMode, Uploads
+from spyre_inference.v1.worker.spyre.sleep_mode import SleepMode, Uploads, record_uploads
 
 CPU = torch.device("cpu")
 
@@ -180,6 +180,21 @@ def test_reused_host_buffer_is_read_back():
     sleeper.sleep(model, kv)
     sleeper.wake_up()
     assert torch.equal(model.proj.bias, bias)
+
+
+def test_copy_without_storage_is_not_recorded():
+    """A copy traced while the model loads (a compiled device copy writing back a mutated
+    input) runs on tensors without storage: it is skipped, not recorded."""
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    from torch._subclasses.functional_tensor import FunctionalTensor, FunctionalTensorMode
+
+    uploads = Uploads()
+    with record_uploads(uploads), FakeTensorMode():
+        src = torch.empty(4, 8, device="spyre")
+        dst = torch.empty(4, 8, device="spyre")
+        with FunctionalTensorMode():
+            FunctionalTensor.to_functional(dst).copy_(FunctionalTensor.to_functional(src))
+    assert uploads.writes == []
 
 
 def test_platform_reports_sleep_mode():

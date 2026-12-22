@@ -864,6 +864,34 @@ def test_greedy_token_ids_match_the_argmax_of_the_logits(tp_group, spyre_or_cpu_
     assert ids.tolist() == logits.cpu().float().argmax(dim=-1).tolist()
 
 
+@pytest.mark.parallel_lm_head
+@pytest.mark.parametrize("vocab", [63, 2048], ids=["padded", "unpadded"])
+def test_greedy_token_ids_through_a_parallel_lm_head(tp_group, spyre_or_cpu_device, vocab):
+    """Through a real ``ParallelLMHead``, ``greedy_token_ids`` is the argmax of ``forward``'s
+    logits, taken over the head's aligned width when it has pad columns and over the
+    vocab otherwise."""
+    from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
+
+    embedding_dim = 64
+    torch.manual_seed(7)
+    layer = ParallelLMHead(vocab, embedding_dim, params_dtype=torch.float16)
+    layer.weight = torch.nn.Parameter(
+        torch.randn(vocab, embedding_dim, dtype=torch.float16) * 0.1, requires_grad=False
+    )
+    layer.quant_method.process_weights_after_loading(layer)
+    layer.to(spyre_or_cpu_device)
+    hidden = (torch.randn(6, embedding_dim) * 0.5).half().to(spyre_or_cpu_device)
+    processor = _greedy_processor(vocab)
+    assert processor.greedy_supported()
+
+    width = processor._aligned_head_logits(layer, hidden, None).shape[-1]
+    ids = processor.greedy_token_ids(layer, hidden)
+    logits = processor(layer, hidden, embedding_bias=None)
+
+    assert width == (layer.padded_weight_t.shape[1] if vocab % 2048 else vocab)
+    assert ids.tolist() == logits.cpu().float()[:, :vocab].argmax(dim=-1).tolist()
+
+
 @pytest.fixture
 def spyre_or_cpu_device():
     """Use Spyre if available, otherwise CPU."""

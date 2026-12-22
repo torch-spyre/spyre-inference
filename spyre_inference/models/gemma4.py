@@ -29,6 +29,7 @@ from vllm.logger import init_logger
 from vllm.model_executor.models.gemma4 import (
     Gemma4DecoderLayer,
     Gemma4ForCausalLM,
+    Gemma4Model,
     Gemma4Router,
     Gemma4SelfDecoderLayers,
 )
@@ -41,9 +42,11 @@ from vllm.v1.kv_cache_interface import KVCacheGroup, KVCacheLayerConfig
 
 from spyre_inference.custom_ops.lazy_compile import CompileOutermost, maybe_compile
 from spyre_inference.custom_ops.rms_norm import rms_norms_in_activation_dtype
+from spyre_inference.custom_ops.utils import convert
 from spyre_inference.models._prelaunch import disable_modalities
 from spyre_inference.models._retype import retype
 from spyre_inference.moe import SpyreMoERecipe, configure_spyre_moe_layer
+from spyre_inference.v1.attention import fast_prefill
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -285,6 +288,77 @@ def fuse_gemma4_ffn_allreduce(layers: Iterable[nn.Module]) -> int:
     return fused
 
 
+class _GatheredLayerRows:
+    """The cross-decoder's PLE rows, read as ``per_layer_inputs[:, layer_idx, :]``."""
+
+    def __init__(self, rows: dict[int, torch.Tensor]) -> None:
+        self.rows = rows
+
+    def __getitem__(self, index: tuple[slice, int, slice]) -> torch.Tensor:
+        return self.rows[index[1]]
+
+
+def _row_index(indices: torch.Tensor, device: torch.device) -> torch.Tensor:
+    # Fresh, so no stride-0 index guards the compiled gather on a layout serving never has.
+    index = torch.empty(indices.numel(), dtype=torch.int32, device=device)
+    index.copy_(indices.to(torch.int32))
+    return index
+
+
+class SpyreGemma4Model(CompileOutermost, Gemma4Model):
+    """YOCO fast prefill returning only the logits rows; the model wrapper remaps them."""
+
+    @classmethod
+    def adopt(cls, model: Gemma4Model) -> SpyreGemma4Model:
+        model = retype(model, cls)
+        # Upstream's eager-gather buffers, sized to the token budget.
+        model.positions = model.hidden_states = model.per_layer_inputs = None
+        # Retyped, so CompileOutermost.__init__ never ran for it.
+        model.arm_outer_compile()
+        return model
+
+    @maybe_compile
+    def gather_rows(
+        self, hidden_states: torch.Tensor, indices: torch.Tensor, *ple_rows: torch.Tensor
+    ) -> tuple[torch.Tensor, ...]:
+        return tuple(torch.index_select(t, 0, indices) for t in (hidden_states, *ple_rows))
+
+    def fast_prefill_forward(
+        self,
+        input_ids: torch.Tensor | None,
+        positions: torch.Tensor,
+        inputs_embeds: torch.Tensor | None = None,
+        per_layer_inputs: torch.Tensor | None = None,
+        **kwargs,
+    ) -> torch.Tensor:
+        hidden_states, per_layer_inputs = self.self_decoder(
+            input_ids=input_ids,
+            positions=positions,
+            inputs_embeds=inputs_embeds,
+            per_layer_inputs=per_layer_inputs,
+            **kwargs,
+        )
+        rows = fast_prefill.logits_rows()
+        if rows is None:
+            return self.cross_decoder(positions, hidden_states, per_layer_inputs, **kwargs)
+
+        start = self.cross_decoder.layer_idx_start
+        layers = range(start, start + len(self.cross_decoder.decoder_layers))
+        ple_rows = (
+            tuple(per_layer_inputs.spyre_rows[i] for i in layers)
+            if per_layer_inputs is not None
+            else ()
+        )
+        index = _row_index(rows.indices, hidden_states.device)
+        hidden_states, *gathered_ple = self.gather_rows(hidden_states, index, *ple_rows)
+        if ple_rows:
+            per_layer_inputs = cast(
+                torch.Tensor, _GatheredLayerRows(dict(zip(layers, gathered_ple)))
+            )
+        positions = convert(rows.positions, device=positions.device, dtype=positions.dtype)
+        return self.cross_decoder(positions, hidden_states, per_layer_inputs, **kwargs)
+
+
 class SpyreGemma4ForCausalLM(Gemma4ForCausalLM):
     """Gemma-4 on Spyre with Spyre MoE expert dispatch.
 
@@ -319,10 +393,20 @@ class SpyreGemma4ForCausalLM(Gemma4ForCausalLM):
             raise ValueError("Gemma 4 DFlash requires one full-allocation KV cache group")
         return [KVCacheGroup.from_layers(promoted)]
 
+    @classmethod
+    def verify_kv_sharing_fast_prefill(cls, vllm_config: VllmConfig) -> None:
+        text_config = vllm_config.model_config.hf_config.get_text_config()
+        if not getattr(text_config, "num_kv_shared_layers", 0):
+            raise ValueError(
+                "kv_sharing_fast_prefill needs a Gemma 4 with KV-shared layers (E2B, E4B)."
+            )
+
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         # Measured as close to an fp32 reference with 2-byte norms, which shorten start-up.
         with rms_norms_in_activation_dtype():
             super().__init__(vllm_config=vllm_config, prefix=prefix)
+        if vllm_config.cache_config.kv_sharing_fast_prefill:
+            SpyreGemma4Model.adopt(self.model)
         decoder = self.model.self_decoder
         if decoder.embed_tokens_per_layer is not None:
             retype(decoder, SpyreGemma4SelfDecoderLayers).arm_outer_compile()

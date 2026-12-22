@@ -47,6 +47,7 @@ def _runner(*, pooling=False, eager=False, buckets=(1, 2, 4, 64, 512), max_reqs=
         max_num_tokens=max_tokens,
         num_speculative_steps=0,
         speculator=None,
+        fast_prefill=None,
     )
 
 
@@ -318,6 +319,118 @@ def test_run_warms_every_logits_row_bucket_including_the_prompt_logprobs_chunk(
     assert dummies == [chunk, 1]
     assert sampled == [max_reqs, 1]
     assert projected == [chunk]
+
+
+class _StubInputBatch:
+    """``InputBatch.make_dummy`` stand-in: a batch carrying only what arming reads."""
+
+    made: list = []
+
+    @classmethod
+    def make_dummy(cls, num_reqs, num_tokens, input_buffers, **kwargs):
+        batch = SimpleNamespace(logits_indices=torch.arange(num_reqs), fast_prefill=None)
+        cls.made.append(batch)
+        return batch
+
+
+def _ladder_bucket(ladder):
+    return lambda n: next(b for b in ladder if b >= n)
+
+
+def test_the_fast_prefill_grid_covers_every_reachable_shape() -> None:
+    """A short prefill next to decodes dispatches to a small body (T=16, 32), which a
+    grid built only from the widest body missed on the card; padding can also bring the
+    logits rows up to the body's bucket (20 decodes and a 5-token prefill: (32, 32))."""
+    ladder = [1, 2, 4, 8, 16, 32, 512]
+    bucket = _ladder_bucket(ladder)
+    grid = warmup._fast_prefill_grid(ladder, bucket, 32)
+    shapes = {(t, bucket(n)) for t, n in grid}
+
+    assert {(16, 1), (32, 2), (16, 4), (32, 8), (32, 32), (4, 4)} <= shapes
+    assert (2, 2) not in shapes
+    assert all(n < t for t, n in grid)
+    assert len(shapes) == len(grid) == 25
+
+
+def test_run_traces_the_fast_prefill_path_at_every_reachable_shape(monkeypatch) -> None:
+    """A fast-prefill step gathers the logits rows before the cross-decoder, a shape no
+    plain dummy batch produces, so warmup runs one armed step per reachable (T, P)."""
+    monkeypatch.setattr(warmup.envs, "SPYRE_DEVICE_GREEDY", False, raising=False)
+    monkeypatch.setattr(warmup, "allocate_staging_buffers", lambda *args: None)
+    monkeypatch.setattr(
+        warmup, "_set_spyre_compilation_settings", lambda config: contextlib.nullcontext()
+    )
+    calls = []
+
+    def dummy_run(runner, num_tokens, skip_attn):
+        calls.append((runner.max_num_reqs, num_tokens, skip_attn))
+        if not skip_attn:
+            # execute_model builds the dummy batch through InputBatch.make_dummy.
+            warmup.InputBatch.make_dummy(runner.max_num_reqs, num_tokens, None)
+        return torch.zeros(num_tokens, 4), torch.zeros(min(num_tokens, 2), 4)
+
+    monkeypatch.setattr(warmup, "_dummy_run", dummy_run)
+    _StubInputBatch.made = []
+    monkeypatch.setattr(warmup, "InputBatch", _StubInputBatch)
+    wrapper = SimpleNamespace(_logits_row_buckets=[1, 2, 4], compute_logits=lambda h: None)
+    runner = _runner(buckets=(1, 2, 4, 8), max_reqs=4, max_tokens=8)
+    runner.compilation_config = SimpleNamespace(static_forward_context={})
+    runner.pooling_runner = None
+    runner.supports_mm_inputs = False
+    runner.get_model = lambda: None
+    runner.spyre_kv_caches = {}
+    runner.spyre_device = torch.device("cpu")
+    runner.model = wrapper
+    runner._dummy_sampler_run = lambda hidden: None
+    runner.fast_prefill = SimpleNamespace()
+    runner.cudagraph_manager = SimpleNamespace(bucket=_ladder_bucket((1, 2, 4, 8)))
+
+    warmup.run(runner)
+
+    # Body buckets first, then one armed step per reachable (T, P) of the grid.
+    assert calls == [
+        (4, 8, True),
+        (4, 4, True),
+        (4, 2, True),
+        (4, 1, True),
+        (1, 2, False),
+        (1, 4, False),
+        (2, 4, False),
+        (3, 4, False),
+        (1, 8, False),
+        (2, 8, False),
+        (4, 8, False),
+    ]
+    assert runner.max_num_reqs == 4
+    # Each armed step staged one logit row per request, padded by repeating the last.
+    staged = [b.fast_prefill for b in _StubInputBatch.made]
+    assert [s.num_logits_indices for s in staged] == [1, 1, 2, 3, 1, 2, 4]
+    assert [s.logits_indices_padded.tolist() for s in staged] == [
+        [0],
+        [0],
+        [0, 1],
+        [0, 1, 2, 2],
+        [0],
+        [0, 1],
+        [0, 1, 2, 3],
+    ]
+    assert all(s.max_logits_per_req == 1 for s in staged)
+
+
+def test_armed_dummies_restore_make_dummy(monkeypatch) -> None:
+    """The upstream classmethod comes back even when a dummy raises."""
+    runner = SimpleNamespace(cudagraph_manager=SimpleNamespace(bucket=lambda n: n))
+    boom = RuntimeError("boom")
+
+    def exploding(cls, num_reqs, num_tokens, input_buffers, **kwargs):
+        raise boom
+
+    entry = classmethod(exploding)
+    monkeypatch.setattr(warmup.InputBatch, "make_dummy", entry)
+    with pytest.raises(RuntimeError, match="boom"), warmup._fast_prefill_armed_dummies(runner):
+        warmup.InputBatch.make_dummy(2, 4, None)
+    # The classmethod itself comes back, not a method bound to InputBatch.
+    assert vars(warmup.InputBatch)["make_dummy"] is entry
 
 
 @pytest.mark.parametrize(

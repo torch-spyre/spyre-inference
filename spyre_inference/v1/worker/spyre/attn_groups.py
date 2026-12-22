@@ -30,6 +30,7 @@ from vllm.v1.worker.ubatch_utils import get_num_ubatches
 from vllm.v1.worker.utils import AttentionGroup
 
 from spyre_inference.v1.attention.backends.spyre_attn import SpyreAttentionMetadataBuilder
+from spyre_inference.v1.attention.fast_prefill import spyre_fast_prefill_backends
 from spyre_inference.v1.worker.kv_cache_setup import split_attn_groups_by_window
 
 
@@ -41,9 +42,10 @@ def init(
     *args: Any,
     **kwargs: Any,
 ) -> tuple[list[list[AttentionGroup]], Any, list[int]]:
-    attn_groups, attn_cg_support, kernel_block_sizes = upstream_init_attn_backend(
-        kv_cache_config, vllm_config, device, *args, **kwargs
-    )
+    with spyre_fast_prefill_backends():
+        attn_groups, attn_cg_support, kernel_block_sizes = upstream_init_attn_backend(
+            kv_cache_config, vllm_config, device, *args, **kwargs
+        )
     if split_by_window(attn_groups, kv_cache_config, vllm_config, device, kernel_block_sizes):
         # Upstream computed it over the pre-split groups.
         attn_cg_support = get_attn_cg_support(attn_groups, vllm_config)

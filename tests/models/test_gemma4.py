@@ -271,7 +271,10 @@ def test_moe_checkpoint_without_experts_raises(monkeypatch, flag, raises):
         self.model = SimpleNamespace(self_decoder=decoder, layers=[SimpleNamespace(experts=None)])
 
     monkeypatch.setattr(Gemma4ForCausalLM, "__init__", parent_init)
-    vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(tensor_parallel_size=1))
+    vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(tensor_parallel_size=1),
+        cache_config=SimpleNamespace(kv_sharing_fast_prefill=False),
+    )
     if raises:
         with pytest.raises(RuntimeError, match="no decoder layer exposes"):
             gemma4.SpyreGemma4ForCausalLM(vllm_config=vllm_config)
@@ -386,7 +389,10 @@ def test_ffn_allreduce_is_fused_only_under_tensor_parallelism(monkeypatch, tp, f
     monkeypatch.setattr(Gemma4ForCausalLM, "__init__", parent_init)
     monkeypatch.setattr(gemma4, "configure_gemma4_moe_layers", lambda layers: 1)
     monkeypatch.setattr(gemma4, "fuse_gemma4_ffn_allreduce", calls.append)
-    vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(tensor_parallel_size=tp))
+    vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(tensor_parallel_size=tp),
+        cache_config=SimpleNamespace(kv_sharing_fast_prefill=False),
+    )
 
     gemma4.SpyreGemma4ForCausalLM(vllm_config=vllm_config)
 

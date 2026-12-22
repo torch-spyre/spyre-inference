@@ -83,6 +83,7 @@ if TYPE_CHECKING:
         EncoderGroupPlan,
         EncoderRectPlan,
     )
+    from spyre_inference.v1.attention.fast_prefill import FastPrefillRows
 
 logger = init_logger(__name__)
 
@@ -520,6 +521,17 @@ def reuse_metadata_across_groups() -> Iterator[None]:
         _reused_metadata.reset(token)
 
 
+def _same_pages(a: CommonAttentionMetadata, b: CommonAttentionMetadata) -> bool:
+    # vLLM hands each group its own copy of the block table.
+    return all(
+        x is y or (x.shape == y.shape and torch.equal(x, y))
+        for x, y in (
+            (a.block_table_tensor, b.block_table_tensor),
+            (a.slot_mapping, b.slot_mapping),
+        )
+    )
+
+
 def _reuses_metadata_across_groups(build: _F) -> _F:
     @functools.wraps(build)
     def wrapper(
@@ -531,19 +543,29 @@ def _reuses_metadata_across_groups(build: _F) -> _F:
         **kwargs: Any,
     ) -> "SpyreAttentionMetadata":
         reused = _reused_metadata.get()
-        if reused is None or per_seq_only or not self.supports_update_block_table:
+        # The key holds the window, so only a draft's causal_override opts out here;
+        # supports_update_block_table keeps window_split out of vLLM's own spec-keyed reuse.
+        if reused is None or per_seq_only or self.causal_override is not None:
             return build(
                 self, common_prefix_len, common_attn_metadata, fast_build, per_seq_only, **kwargs
             )
-        key = (self.kv_cache_spec, type(self), self.sliding_window)
+        # A fast prefill builder (fast_prefill.py) shares its base group's builds.
+        builder_cls = getattr(type(self), "spyre_underlying_builder", type(self))
+        key = (self.kv_cache_spec, builder_cls, self.sliding_window)
         if key in reused:
+            owner, owner_common, metadata = reused[key]
+            if _same_pages(owner_common, common_attn_metadata):
+                # One KV cache group (a fast prefill group and its base): nothing to rebind.
+                self._slot_mapping.mirror(owner._slot_mapping)
+                return metadata
             return self.update_block_table(
-                reused[key],
+                metadata,
                 common_attn_metadata.block_table_tensor,
                 common_attn_metadata.slot_mapping,
             )
-        reused[key] = build(self, common_prefix_len, common_attn_metadata, fast_build, **kwargs)
-        return reused[key]
+        metadata = build(self, common_prefix_len, common_attn_metadata, fast_build, **kwargs)
+        reused[key] = (self, common_attn_metadata, metadata)
+        return metadata
 
     return cast(_F, wrapper)
 
@@ -686,6 +708,9 @@ class SpyreAttentionMetadata(AttentionMetadata):
     # of groups for the ragged one. Imported under TYPE_CHECKING only -- the encoder
     # backend imports from this module, not the other way round.
     encoder_plan: "EncoderRectPlan | list[EncoderGroupPlan] | None" = None
+
+    # Set by the fast prefill builder (fast_prefill.py) on a step with a prefill.
+    fast_prefill_rows: "FastPrefillRows | None" = None
 
     @property
     def query_lens(self) -> torch.Tensor:

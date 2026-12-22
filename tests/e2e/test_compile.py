@@ -194,6 +194,22 @@ def test_transformers_backend_compile(monkeypatch: pytest.MonkeyPatch) -> None:
     )
 
 
+def test_kv_sharing_fast_prefill(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``--kv-sharing-fast-prefill`` compiled: the row gather, the cross-decoder on the logits
+    rows and the armed warmup, under the compile guard. Greedy output matches the flag-off
+    gemma-4-E2B-text case of ``test_basic_llm_inference``. With compile sizes [1, 8], warmup
+    also arms (8, 8): two logits rows pad to the body's bucket."""
+    monkeypatch.setenv("SPYRE_COMPILE_GUARD", "error")
+    _assert_compiled_output(
+        "google/gemma-4-E2B",
+        "A, B, C, D, E, F,",
+        " G, H, I, J, K, L, M, N,",
+        monkeypatch,
+        hf_overrides=GEMMA4_TEXT_BACKBONE_OVERRIDE,
+        kv_sharing_fast_prefill=True,
+    )
+
+
 def test_compile_guard_with_prompt_logprobs(monkeypatch: pytest.MonkeyPatch) -> None:
     """A prompt-logprobs request's chunk is the one lm_head width wider than any sampled
     batch, which warmup once left cold."""
@@ -298,6 +314,7 @@ def _assert_compiled_output(
     hf_overrides=None,
     model_impl: str | None = None,
     prompt_logprobs: int | None = None,
+    kv_sharing_fast_prefill: bool = False,
 ) -> None:
     from vllm import LLM, SamplingParams
     from vllm.config import CompilationConfig
@@ -318,6 +335,8 @@ def _assert_compiled_output(
     )
     if model_impl is not None:
         kwargs["model_impl"] = model_impl
+    if kv_sharing_fast_prefill:
+        kwargs["kv_sharing_fast_prefill"] = True
 
     engine = LLM(**kwargs)
 

@@ -19,7 +19,7 @@ from __future__ import annotations
 import bisect
 import time
 from contextlib import contextmanager
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
 import torch.nn as nn
@@ -30,8 +30,12 @@ from vllm.logger import init_logger
 from spyre_inference.custom_ops.utils import convert, convert_tensor_tree
 from spyre_inference.models._vision_encoder import SpyreVisionEncoderMixin
 from spyre_inference.models.mistral import reset_llama4_scale_cache
+from spyre_inference.v1.attention import fast_prefill
 from spyre_inference.v1.pool import select_rows
 from spyre_inference.v1.worker.spyre_shape_bucketer import SpyreShapeBucketer
+
+if TYPE_CHECKING:
+    from spyre_inference.v1.attention.fast_prefill import FastPrefillRows
 
 logger = init_logger(__name__)
 
@@ -61,11 +65,19 @@ class _SpyreHiddenStates(torch.Tensor):
     """
 
     _row_buckets: list[int]
+    # Set when the body returned only the logits rows (KV-sharing fast prefill).
+    _logits_rows: FastPrefillRows | None = None
 
     @classmethod
-    def wrap(cls, hidden_states: torch.Tensor, row_buckets: list[int]) -> torch.Tensor:
+    def wrap(
+        cls,
+        hidden_states: torch.Tensor,
+        row_buckets: list[int],
+        logits_rows: FastPrefillRows | None = None,
+    ) -> torch.Tensor:
         out = hidden_states.as_subclass(cls)
         out._row_buckets = row_buckets
+        out._logits_rows = logits_rows
         return out
 
     @classmethod
@@ -86,6 +98,15 @@ class _SpyreHiddenStates(torch.Tensor):
         source = self.as_subclass(torch.Tensor)
         idx = row_indices.long()
         num_rows = idx.numel()
+        logits_rows = self._logits_rows
+        if logits_rows is not None:
+            # Row i of the body output is the token at logits_rows.indices[i].
+            if not torch.equal(idx.cpu(), logits_rows.logits_indices):
+                raise RuntimeError(
+                    "KV-sharing fast prefill computed only the logits rows, but a different "
+                    "set of rows was asked for."
+                )
+            idx = torch.arange(num_rows)
         buckets = self._row_buckets
         pos = bisect.bisect_left(buckets, num_rows)
         padded_rows = buckets[pos] if pos < len(buckets) else num_rows
@@ -105,6 +126,13 @@ class _SpyreHiddenStates(torch.Tensor):
         out = cast(Any, rows[:num_rows])
         out._spyre_padded_rows = rows
         return out
+
+
+def _scatter_logits_rows(rows: torch.Tensor, logits_rows: FastPrefillRows) -> torch.Tensor:
+    n = logits_rows.num_rows
+    out = rows.new_zeros(logits_rows.num_tokens, *rows.shape[1:])
+    out[logits_rows.logits_indices] = rows[:n]
+    return out
 
 
 def warm_greedy_ids(model: _SpyreModelWrapper, hidden_states: torch.Tensor) -> bool:
@@ -236,6 +264,7 @@ class _SpyreModelWrapper:
 
         t0 = time.time()
         result = self._model(*args_converted, **kwargs_converted)
+        logits_rows = fast_prefill.logits_rows()
 
         # Device poolers keep their outputs; only generation opts into sampled-row gathering.
         if not self._keep_outputs_on_device:
@@ -247,9 +276,11 @@ class _SpyreModelWrapper:
                 and result.device.type == "spyre"
                 and self._sample_rows_on_device
             ):
-                result = _SpyreHiddenStates.wrap(result, self._logits_row_buckets)
+                result = _SpyreHiddenStates.wrap(result, self._logits_row_buckets, logits_rows)
             else:
                 result = convert_tensor_tree(result, device="cpu")
+                if logits_rows is not None:
+                    result = _scatter_logits_rows(result, logits_rows)
 
         input_ids = kwargs_converted.get("input_ids")
         num_tokens = input_ids.shape[0] if input_ids is not None else -1

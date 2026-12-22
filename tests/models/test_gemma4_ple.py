@@ -82,7 +82,10 @@ def _build(monkeypatch, *, per_layer_vocab: int, vocab: int = 16, ple: bool = Tr
     monkeypatch.setattr(
         lazy_compile, "get_cached_compilation_config", lambda: SimpleNamespace(mode=None)
     )
-    vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(tensor_parallel_size=1))
+    vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(tensor_parallel_size=1),
+        cache_config=SimpleNamespace(kv_sharing_fast_prefill=False),
+    )
     return gemma4.SpyreGemma4ForCausalLM(vllm_config=vllm_config)
 
 

@@ -25,6 +25,7 @@ already-bucketed token counts itself.
 """
 
 import time
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast
@@ -35,6 +36,8 @@ from vllm.distributed.ec_transfer import get_ec_transfer, has_ec_transfer
 from vllm.logger import init_logger
 from vllm.model_executor.models.interfaces_base import VllmModelForPooling
 from vllm.multimodal.encoder_budget import MultiModalBudget
+from vllm.v1.worker.gpu.attn_utils import FastPrefillBatchMetadata
+from vllm.v1.worker.gpu.input_batch import InputBatch
 
 from spyre_inference import envs
 from spyre_inference.models._vision_encoder import SpyreVisionEncoderMixin
@@ -293,6 +296,58 @@ def _warm_logits_widths(
     return greedy
 
 
+@contextmanager
+def _fast_prefill_armed_dummies(runner: "SpyreModelRunnerV2") -> Iterator[None]:
+    """Arm the dummy batches as ``FastPrefillHelper.prepare`` arms real ones: upstream's
+    ``make_dummy`` leaves them unarmed, so no dummy reaches the reduced cross-decoder."""
+    original = vars(InputBatch)["make_dummy"]
+
+    def make_dummy_armed(cls, num_reqs, num_tokens, input_buffers, **kwargs):
+        batch = original.__func__(cls, num_reqs, num_tokens, input_buffers, **kwargs)
+        indices = batch.logits_indices.cpu()
+        padded = runner.cudagraph_manager.bucket(num_reqs)
+        buf = indices[-1].expand(max(padded, num_reqs)).clone()
+        buf[:num_reqs] = indices
+        batch.fast_prefill = FastPrefillBatchMetadata(
+            logits_indices_padded=buf,
+            num_logits_indices=num_reqs,
+            max_logits_per_req=1,
+        )
+        return batch
+
+    InputBatch.make_dummy = classmethod(make_dummy_armed)  # ty: ignore[invalid-assignment]
+    try:
+        yield
+    finally:
+        InputBatch.make_dummy = original
+
+
+def _fast_prefill_grid(
+    body_buckets: list[int], bucket: Callable[[int], int], max_num_reqs: int
+) -> list[tuple[int, int]]:
+    """(T, requests) for one armed step per reachable (T, P)."""
+    # An armed step has a prefill, so at most T - 1 logits rows; P is their bucket and can
+    # reach T (20 decodes and a 5-token prefill: T = 25 -> 32, P = 21 -> 32).
+    grid = []
+    for t in body_buckets:
+        reqs_per_rows = {bucket(n): n for n in range(1, min(max_num_reqs, t - 1) + 1)}
+        grid += [(t, n) for n in reqs_per_rows.values()]
+    return grid
+
+
+def _warm_fast_prefill(runner: "SpyreModelRunnerV2", body_buckets: list[int]) -> None:
+    # A dummy batch has min(tokens, max_num_reqs) requests, so the cap sets P.
+    prev_max_reqs = runner.max_num_reqs
+    grid = _fast_prefill_grid(body_buckets, runner.cudagraph_manager.bucket, prev_max_reqs)
+    try:
+        with _fast_prefill_armed_dummies(runner):
+            for tokens, num_reqs in grid:
+                runner.max_num_reqs = num_reqs
+                _dummy_run(runner, tokens, skip_attn=False)
+    finally:
+        runner.max_num_reqs = prev_max_reqs
+
+
 def _precompile_in_workers(runner: "SpyreModelRunnerV2", calls: list[DummyCall], row_widths):
     """The dummy runs once more, first, with their graphs compiled in forked workers."""
     wrapper = cast(_SpyreModelWrapper, runner.model)
@@ -398,6 +453,9 @@ def run(runner: "SpyreModelRunnerV2") -> None:
             check.finish()
         if widest is not None:
             greedy = _warm_logits_widths(runner, widest, greedy)
+        if row_widths and runner.fast_prefill is not None:
+            # row_widths is empty without a bucketer.
+            _warm_fast_prefill(runner, cast(SpyreShapeBucketer, bucketer).bucket_sizes)
         if isinstance(runner.speculator, SpyreDFlashSpeculator):
             runner.speculator.warm_draft_batches()
         if runner.pooling_runner is not None and not runner.model_config.enforce_eager:

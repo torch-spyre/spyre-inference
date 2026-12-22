@@ -56,6 +56,7 @@ logger = init_logger(__name__)
 # --dtype bfloat16 included, so only a config edited after construction reaches it. Both are
 # 2 bytes wide, so every stick-alignment constant in this plugin holds for either.
 _SUPPORTED_DTYPES = frozenset({torch.float16, torch.bfloat16})
+_FAST_PREFILL_ARCHITECTURES = frozenset({"Gemma4ForCausalLM", "Gemma4ForConditionalGeneration"})
 
 
 def _disable_torch_accelerator() -> None:
@@ -301,6 +302,7 @@ class TorchSpyrePlatform(CpuPlatform):
     # Modalities whose encoder passes are spread over steps (SPYRE_VISION_BLOCKS_PER_STEP).
     _sliced_modalities: ClassVar[tuple[str, ...]] = ()
     _sliced_pixels_key: ClassVar[str] = "pixel_values"
+    _kv_sharing_fast_prefill: ClassVar[bool] = False
 
     @classmethod
     def check_max_model_len(cls, max_model_len: int) -> int:
@@ -857,6 +859,20 @@ class TorchSpyrePlatform(CpuPlatform):
             )
 
     @classmethod
+    def _check_kv_sharing_fast_prefill(cls, vllm_config: VllmConfig) -> None:
+        model_config = vllm_config.model_config
+        architecture = model_config.architecture if model_config is not None else None
+        if architecture not in _FAST_PREFILL_ARCHITECTURES:
+            raise ValueError(
+                f"Spyre supports kv_sharing_fast_prefill for Gemma 4 only, not {architecture}."
+            )
+        # Drafters read every token's hidden state; fast prefill computes only the logits rows.
+        if vllm_config.speculative_config is not None:
+            raise ValueError(
+                "Spyre does not support kv_sharing_fast_prefill with speculative decoding."
+            )
+
+    @classmethod
     def _reject_unsupported_v2_features(cls, vllm_config: VllmConfig) -> None:
         """MRV2 features the Spyre V2 runner does not implement, refused at startup rather
         than at their first, silently wrong, use."""
@@ -940,9 +956,17 @@ class TorchSpyrePlatform(CpuPlatform):
     def validate_request(
         cls, processed_inputs: "EngineInput", params: "SamplingParams | PoolingParams"
     ) -> None:
+        from vllm.exceptions import VLLMValidationError
+
+        # The shared layers run only on the logits rows, so the other prompt rows have no
+        # hidden states. Upstream checks this in AsyncLLM only, and not for 0.
+        if cls._kv_sharing_fast_prefill and getattr(params, "prompt_logprobs", None) is not None:
+            raise VLLMValidationError(
+                "prompt_logprobs is not supported with --kv-sharing-fast-prefill.",
+                parameter="prompt_logprobs",
+            )
         if processed_inputs["type"] != "multimodal":
             return
-        from vllm.exceptions import VLLMValidationError
 
         # As an encoder cache consumer, vLLM accepts embeddings for every modality, or none.
         for modality, items in (
@@ -1048,10 +1072,9 @@ class TorchSpyrePlatform(CpuPlatform):
                 f"(got {parallel_config.pipeline_parallel_size})."
             )
 
-        # YOCO fast prefill swaps in its own attention backend and metadata, which the
-        # Spyre backend does not provide.
-        if vllm_config.cache_config.kv_sharing_fast_prefill:
-            raise ValueError("Spyre does not support kv_sharing_fast_prefill.")
+        cls._kv_sharing_fast_prefill = vllm_config.cache_config.kv_sharing_fast_prefill
+        if cls._kv_sharing_fast_prefill:
+            cls._check_kv_sharing_fast_prefill(vllm_config)
 
         # Reject --load-format spyre (explicit, or the default) for configs the loader
         # doesn't support, instead of failing later inside the loader. The head_dim /

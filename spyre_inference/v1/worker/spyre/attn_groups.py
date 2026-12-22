@@ -23,6 +23,7 @@ from typing import Any, cast
 
 import torch
 from vllm.config import VllmConfig, get_layers_from_vllm_config
+from vllm.logger import init_logger
 from vllm.model_executor.layers.attention.attention import Attention
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu.attn_utils import get_attn_cg_support
@@ -30,7 +31,13 @@ from vllm.v1.worker.ubatch_utils import get_num_ubatches
 from vllm.v1.worker.utils import AttentionGroup
 
 from spyre_inference.v1.attention.backends.spyre_attn import SpyreAttentionMetadataBuilder
+from spyre_inference.v1.attention.fast_prefill import (
+    pair_with_base_builders,
+    spyre_fast_prefill_backends,
+)
 from spyre_inference.v1.worker.kv_cache_setup import split_attn_groups_by_window
+
+logger = init_logger(__name__)
 
 
 def init(
@@ -41,12 +48,16 @@ def init(
     *args: Any,
     **kwargs: Any,
 ) -> tuple[list[list[AttentionGroup]], Any, list[int]]:
-    attn_groups, attn_cg_support, kernel_block_sizes = upstream_init_attn_backend(
-        kv_cache_config, vllm_config, device, *args, **kwargs
-    )
+    with spyre_fast_prefill_backends():
+        attn_groups, attn_cg_support, kernel_block_sizes = upstream_init_attn_backend(
+            kv_cache_config, vllm_config, device, *args, **kwargs
+        )
     if split_by_window(attn_groups, kv_cache_config, vllm_config, device, kernel_block_sizes):
         # Upstream computed it over the pre-split groups.
         attn_cg_support = get_attn_cg_support(attn_groups, vllm_config)
+    if vllm_config.cache_config.kv_sharing_fast_prefill:
+        paired = pair_with_base_builders(attn_groups)
+        logger.info("KV-sharing fast prefill: %d attention groups reuse a base build.", paired)
     return attn_groups, attn_cg_support, kernel_block_sizes
 
 

@@ -203,7 +203,7 @@ def test_a_cpu_kv_cache_space_next_to_kv_cache_memory_bytes(
     assert "VLLM_CPU_KVCACHE_SPACE" not in os.environ
 
 
-def test_rejects_kv_sharing_fast_prefill():
+def test_rejects_kv_sharing_fast_prefill_outside_gemma4():
     model_config = ModelConfig(
         model="Qwen/Qwen3-0.6B",
         max_model_len=128,
@@ -212,12 +212,44 @@ def test_rejects_kv_sharing_fast_prefill():
     )
     cache_config = CacheConfig(block_size=64, kv_sharing_fast_prefill=True)
 
-    with pytest.raises(ValueError, match="kv_sharing_fast_prefill"):
+    with pytest.raises(ValueError, match="kv_sharing_fast_prefill for Gemma 4 only"):
         VllmConfig(
             model_config=model_config,
             cache_config=cache_config,
             compilation_config=CompilationConfig(custom_ops=["all"]),
         )
+
+
+@pytest.mark.parametrize("architecture", ["Gemma4ForCausalLM", "Gemma4ForConditionalGeneration"])
+def test_kv_sharing_fast_prefill_check(architecture):
+    from spyre_inference.platform import TorchSpyrePlatform
+
+    def config(speculative_config=None):
+        return SimpleNamespace(
+            model_config=SimpleNamespace(architecture=architecture),
+            speculative_config=speculative_config,
+        )
+
+    TorchSpyrePlatform._check_kv_sharing_fast_prefill(config())
+    with pytest.raises(ValueError, match="speculative decoding"):
+        TorchSpyrePlatform._check_kv_sharing_fast_prefill(config(SimpleNamespace(method="dflash")))
+
+
+def test_validate_request_rejects_prompt_logprobs_with_fast_prefill(monkeypatch):
+    """Fast prefill computes only the logits rows, so prompt logprobs would come back wrong
+    without an error; upstream's AsyncLLM check misses offline runs and prompt_logprobs=0."""
+    from vllm import SamplingParams
+    from vllm.exceptions import VLLMValidationError
+
+    from spyre_inference.platform import TorchSpyrePlatform
+
+    text = {"type": "token", "prompt_token_ids": [1, 2]}
+    monkeypatch.setattr(TorchSpyrePlatform, "_kv_sharing_fast_prefill", True)
+    TorchSpyrePlatform.validate_request(text, SamplingParams())
+    with pytest.raises(VLLMValidationError, match="prompt_logprobs"):
+        TorchSpyrePlatform.validate_request(text, SamplingParams(prompt_logprobs=0))
+    monkeypatch.setattr(TorchSpyrePlatform, "_kv_sharing_fast_prefill", False)
+    TorchSpyrePlatform.validate_request(text, SamplingParams(prompt_logprobs=0))
 
 
 def _pooling_platform_config(*, max_model_len=512, max_num_seqs=32, max_num_batched_tokens=512):

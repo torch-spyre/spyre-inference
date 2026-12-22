@@ -1243,7 +1243,7 @@ def test_batched_decode_chunking_covers_every_block(
 
     blocks_per_chunk is capped, not chosen as a divisor, so the block axis has to
     be padded up to a multiple of it. Neither bucket lattice is all powers of two
-    -- _powers_of_two_up_to appends n itself -- so an uneven pair is reachable
+    -- powers_of_two_up_to appends n itself -- so an uneven pair is reachable
     from ordinary engine args (max_model_len=1536 gives 12 blocks, and 8 does not
     divide 12). Getting this wrong drops the tail blocks and then raises on the
     mask reshape, i.e. crashes a decode step. Card-free on purpose: the
@@ -3380,6 +3380,55 @@ def test_dispatch_declines_a_gather_spanning_the_cache(default_vllm_config, conf
     for num_pages, reachable in ((entries + 1, True), (entries, False), (entries - 1, False)):
         pages = torch.empty(num_pages)
         assert impl._batched_decode_preconditions_met(attn_metadata, pages) is reachable
+
+
+@pytest.mark.parametrize("k", [2, 5, 8])
+@pytest.mark.parametrize(
+    "layout",
+    [
+        pytest.param({}, id="gqa"),
+        # gpt-oss: sinks, and a window that starts mid-block.
+        pytest.param(
+            dict(
+                sliding_window=128, use_sinks=True, num_query_heads=64, num_kv_heads=8, head_size=64
+            ),
+            id="window128_sinks",
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    "configure_compilation",
+    [pytest.param("STOCK_TORCH_COMPILE", id="compiled")],
+    indirect=True,
+)
+@pytest.mark.parametrize(
+    "configure_device", [pytest.param("spyre", id="device_spyre")], indirect=True
+)
+def test_spyre_attn_verification_widths(
+    default_vllm_config,
+    speculative_decoding,
+    k,
+    layout,
+    configure_compilation,
+    configure_device,
+):
+    """Speculative verification on the per-sequence kernel, at its own 1 + k query bucket.
+
+    None of these widths is a power of two, and the kernel's int32 query-row index ends
+    mid-stick at each.
+    """
+    speculative_decoding(k)
+    _run_spyre_attn_test(
+        # Distinct first query rows, one verification across a page boundary, and one short of
+        # its k drafts, which pads up to the bucket.
+        seq_lens=[(1 + k, 256), (1 + k, 130), (2, 300), (1 + k, 388)],
+        block_size=128,
+        configure_compilation=configure_compilation,
+        configure_device=configure_device,
+        tolerance=(0.05, 0.05),
+        expect_query_widths={1 + k},
+        **{"sliding_window": None, **layout},
+    )
 
 
 @pytest.fixture()

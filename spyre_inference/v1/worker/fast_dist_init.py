@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Opt-in: start the card of a one-card worker while its weights are read.
+"""Opt-in: start the card of a one-card worker while its model is built.
 
 At world size 1 nothing uses the spyreccl process group, but building it is what
 starts the card (torch-spyre's runtime), and the seed and the memory snapshot on the
@@ -24,8 +24,11 @@ critical path. With ``SPYRE_FAST_DIST_INIT=1`` the worker instead:
    keeps it, so a side thread calling it would stop the main thread);
 2. builds the process groups with gloo only;
 3. seeds the host generators at once and the card's generators later;
-4. waits for the card, seeds it and takes the memory snapshot after the weights are
-   read and before the first upload (``join_after_weight_read``).
+4. waits for the card, seeds it and takes the memory snapshot right before the model
+   first takes card memory (``join_before_first_upload``): for the Spyre loader, once
+   the model is built on the host and before its parameters are placed on the card;
+   for a loader that reads to the host first, after the read and before
+   ``process_weights_after_loading``.
 
 Nothing touches the card's memory before step 4, so the snapshot sees the same card as
 it does today. ``SPYRE_FAST_DIST_INIT=gloo`` does step 2 only: a diagnostic that
@@ -205,13 +208,15 @@ def defers_card_work(card: CardStart | None) -> bool:
 
 
 @contextmanager
-def join_after_weight_read(worker: Any) -> Iterator[None]:
-    """Around ``load_model``: join the card start once the weights are read.
+def join_before_first_upload(worker: Any) -> Iterator[None]:
+    """Around ``load_model``: join the card start right before the model takes card memory.
 
-    The join runs in front of vLLM's ``process_weights_after_loading``, which follows
-    the weight read in ``BaseModelLoader.load_model`` and comes before any upload. A
-    loader that skips it gets the join after the load, where the snapshot check fails
-    loudly instead of undercounting.
+    The Spyre loader builds the model on the host, then places its parameters on the
+    card and streams the weights into them as it reads: the join runs once the host
+    build returns. Any other loader reads to the host first: the join then runs in
+    front of vLLM's ``process_weights_after_loading``, which follows the read and comes
+    before any upload. A loader that does neither gets the join after the load, where
+    the snapshot check fails loudly instead of undercounting.
     """
     card = getattr(worker, "_fast_card_start", None)
     if card is None or card.joined or not card.defers_card_work:
@@ -219,20 +224,27 @@ def join_after_weight_read(worker: Any) -> Iterator[None]:
         return
     from vllm.model_executor.model_loader import base_loader
 
-    original = getattr(base_loader, "process_weights_after_loading", None)
-    if original is None:
-        logger.warning("%s=1: no hook after the weight read; joining before it.", _ENV)
-        card.join()
-        yield
-        return
+    from spyre_inference import model_loader
 
-    def join_first(*args: Any, **kwargs: Any) -> Any:
-        card.join()
-        return original(*args, **kwargs)
+    original_hook = getattr(base_loader, "process_weights_after_loading", None)
+    original_build = model_loader.initialize_model
 
-    base_loader.process_weights_after_loading = join_first  # ty: ignore[invalid-assignment]
+    def build_then_join(*args: Any, **kwargs: Any) -> Any:
+        model = original_build(*args, **kwargs)
+        card.join()
+        return model
+
+    def join_then_hook(*args: Any, **kwargs: Any) -> Any:
+        card.join()
+        return original_hook(*args, **kwargs)  # ty: ignore[call-non-callable]
+
+    model_loader.initialize_model = build_then_join
+    if original_hook is not None:
+        base_loader.process_weights_after_loading = join_then_hook  # ty: ignore[invalid-assignment]
     try:
         yield
     finally:
-        base_loader.process_weights_after_loading = original
+        model_loader.initialize_model = original_build
+        if original_hook is not None:
+            base_loader.process_weights_after_loading = original_hook  # ty: ignore[invalid-assignment]
     card.join()

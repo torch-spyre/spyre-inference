@@ -239,7 +239,7 @@ class SpyreWorkerV2(Worker):
         )
 
         # Opt-in (SPYRE_FAST_DIST_INIT): at world size 1, start the card on a side
-        # thread so it comes up while the weights are read. None otherwise.
+        # thread so it comes up while the model is built. None otherwise.
         self._fast_card_start = fast_dist_init.start(self)
 
         # Parsed here rather than at the arm() call below: a typo raises, and after
@@ -295,8 +295,8 @@ class SpyreWorkerV2(Worker):
 
     def load_model(self, *args, **kwargs) -> None:
         # With SPYRE_FAST_DIST_INIT, init_device left the card starting: finish that
-        # between the weight read and the first upload. A plain call otherwise.
-        with fast_dist_init.join_after_weight_read(self):
+        # right before the first upload. A plain call otherwise.
+        with fast_dist_init.join_before_first_upload(self):
             super().load_model(*args, **kwargs)
 
     def _spyre_memory_device(self) -> torch.device:

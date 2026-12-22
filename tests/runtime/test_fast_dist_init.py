@@ -26,7 +26,7 @@ from types import SimpleNamespace
 import pytest
 from vllm.model_executor.model_loader import base_loader
 
-from spyre_inference import envs
+from spyre_inference import envs, model_loader
 from spyre_inference.v1.worker import fast_dist_init
 
 _DEFAULT_BACKEND = "cpu:gloo,spyre:spyreccl"
@@ -73,8 +73,10 @@ def _assert_no_change(worker):
     assert not fast_dist_init.defers_card_work(card)
     worker._fast_card_start = card
     hook = base_loader.process_weights_after_loading
-    with fast_dist_init.join_after_weight_read(worker):
+    build = model_loader.initialize_model
+    with fast_dist_init.join_before_first_upload(worker):
         assert base_loader.process_weights_after_loading is hook
+        assert model_loader.initialize_model is build
     assert base_loader.process_weights_after_loading is hook
 
 
@@ -137,8 +139,30 @@ def test_the_join_runs_before_process_weights_after_loading(flag, monkeypatch):
     assert fast_dist_init.dist_backend(card, _DEFAULT_BACKEND) == "gloo"
     assert fast_dist_init.defers_card_work(card)
     worker._fast_card_start = card
-    with fast_dist_init.join_after_weight_read(worker):
+    with fast_dist_init.join_before_first_upload(worker):
         base_loader.process_weights_after_loading()
     assert order[:2] == ["join", "hook"]
     assert base_loader.process_weights_after_loading is patched_hook
     assert hook is not None
+
+
+def test_the_join_runs_after_the_host_build_and_before_card_placement(flag, monkeypatch):
+    # The Spyre loader places every parameter on the card right after the host build
+    # and streams the weights into them, so the snapshot has to come in between.
+    flag("1")
+    monkeypatch.setattr(fast_dist_init.CardStart, "start", lambda self: None)
+    order = []
+    monkeypatch.setattr(fast_dist_init.CardStart, "join", lambda self: order.append("join"))
+    monkeypatch.setattr(
+        model_loader, "initialize_model", lambda **kwargs: order.append("build") or "model"
+    )
+    build = model_loader.initialize_model
+    hook = base_loader.process_weights_after_loading
+
+    worker = _worker()
+    worker._fast_card_start = fast_dist_init.start(worker)
+    with fast_dist_init.join_before_first_upload(worker):
+        assert model_loader.initialize_model(vllm_config=None) == "model"
+    assert order[:2] == ["build", "join"]
+    assert model_loader.initialize_model is build
+    assert base_loader.process_weights_after_loading is hook

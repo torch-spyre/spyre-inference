@@ -38,6 +38,7 @@ from vllm.multimodal.encoder_budget import MultiModalBudget
 
 from spyre_inference import envs
 from spyre_inference.models._vision_encoder import SpyreVisionEncoderMixin
+from spyre_inference.moe import finish_moe_upload, moe_upload_pending
 from spyre_inference.v1.attention import attn_layer
 from spyre_inference.v1.attention.backends.spyre_attn import (
     SpyreAttentionMetadataBuilder,
@@ -335,7 +336,12 @@ def _set_spyre_compilation_settings(config: VllmConfig):
 
 
 def run(runner: "SpyreModelRunnerV2") -> None:
-    """Execute plan(runner), then record attention and the sampler dummy."""
+    """Execute plan(runner), then record attention and the sampler dummy.
+
+    While the routed experts still upload (SPYRE_MOE_UPLOAD_OVERLAP), attention records
+    first, since it reads no expert weight, and the upload is waited for before any
+    block runs.
+    """
     allocate_staging_buffers(runner.compilation_config.static_forward_context, runner.spyre_device)
     runner.device_greedy_ready = False
     greedy = (
@@ -356,8 +362,16 @@ def run(runner: "SpyreModelRunnerV2") -> None:
             bucketer.bucket_sizes, runner.max_num_reqs, runner.num_speculative_steps
         )
     )
-    check = None
+    attention_first = (
+        moe_upload_pending() and runner.pooling_runner is None and bool(runner.spyre_kv_caches)
+    )
     with _set_spyre_compilation_settings(runner.vllm_config), torch.inference_mode():
+        try:
+            if attention_first:
+                _record_attention(runner)
+        finally:
+            finish_moe_upload()
+        check = None
         if (
             envs.SPYRE_PARALLEL_WARMUP_PRECOMPILE > 0
             and runner.pooling_runner is None
@@ -394,7 +408,9 @@ def run(runner: "SpyreModelRunnerV2") -> None:
             _warm_multimodal(runner, [c.num_tokens for c in calls])
         # The bench tooling (vllm-bench-serve's collect.py) parses this line.
         logger.info("Warmup complete in %.3fs for %d buckets.", time.time() - t0, len(calls))
-        if runner.spyre_kv_caches:
+        # A check means the precompile compiled in workers and then reset Dynamo, which
+        # drops an early recording too, so attention records again.
+        if runner.spyre_kv_caches and (not attention_first or check is not None):
             _record_attention(runner)
         if not runner.model_config.enforce_eager:
             _record_vision_graphs(runner, [c.num_tokens for c in calls])

@@ -39,6 +39,7 @@ from vllm.v1.worker.gpu import model_runner as upstream_model_runner
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 from vllm.v1.worker.gpu.sample.prompt_logprob import CHUNK_SIZE as PROMPT_LOGPROBS_CHUNK_SIZE
 
+from spyre_inference import envs
 from spyre_inference.models import check_spyre_model
 from spyre_inference.moe import prepare_moe_layers_on_threads
 from spyre_inference.multimodal import check_multimodal_towers
@@ -101,7 +102,9 @@ class _SpyreModelLoaderWrapper:
     def load_model(self, *, vllm_config: VllmConfig, model_config: ModelConfig) -> nn.Module:
         runner = self._runner
         install_pad_loaders(self._loader, model_config)
-        with prepare_moe_layers_on_threads():
+        # With SPYRE_MOE_UPLOAD_OVERLAP the expert copies go on past this block; warmup
+        # waits for them (finish_moe_upload) before the first block runs.
+        with prepare_moe_layers_on_threads(overlap=envs.SPYRE_MOE_UPLOAD_OVERLAP):
             model = self._loader.load_model(vllm_config=vllm_config, model_config=model_config)
         check_spyre_model(model, get_model_architecture(model_config)[1])
         fix_padded_model(model, model_config)

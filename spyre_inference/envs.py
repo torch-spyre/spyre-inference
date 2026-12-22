@@ -44,6 +44,7 @@ if TYPE_CHECKING:
     SPYRE_MOE_GATHERED_MAX_TOKENS: int = 8
     SPYRE_MOE_CHUNKS: int | None = None
     SPYRE_MOE_PREP_THREADS: int = 0
+    SPYRE_MOE_UPLOAD_OVERLAP: bool = False
     SPYRE_NUM_CPUS: int = 0
     SPYRE_PARALLEL_WARMUP_PRECOMPILE: int = 0
     SPYRE_UPDATE_THREAD_CONFIG: bool = True
@@ -142,6 +143,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "SPYRE_PARALLEL_WARMUP_PRECOMPILE": lambda: int(
         os.getenv("SPYRE_PARALLEL_WARMUP_PRECOMPILE", "0")
     ),
+    # When "1", the routed-expert stacks keep uploading in the background after the model
+    # loads: KV cache sizing and attention recording run meanwhile, and warmup waits for
+    # the upload before the first block runs. "0" (default) waits at the end of the load.
+    "SPYRE_MOE_UPLOAD_OVERLAP": lambda: bool(int(os.getenv("SPYRE_MOE_UPLOAD_OVERLAP", "0"))),
     # CPU budget used to size thread pools. "0" (default) auto-detects the budget
     # (cgroup CPU quota, then physical core count).
     "SPYRE_NUM_CPUS": lambda: int(os.getenv("SPYRE_NUM_CPUS", "0")),

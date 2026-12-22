@@ -675,3 +675,96 @@ def test_run_with_enforce_eager_starts_no_workers(monkeypatch) -> None:
 
     assert pools == [] and checks == [] and resets == []
     assert all(where == "loop" for where, _ in runs)
+
+
+def _upload_runner(monkeypatch, *, pending, kv_caches, fail_attention=False):
+    """run() with a background MoE upload ``pending``; returns the runner and the order of
+    attention recording, upload waits and dummy runs."""
+    monkeypatch.setattr(warmup.envs, "SPYRE_DEVICE_GREEDY", False, raising=False)
+    monkeypatch.setattr(warmup, "allocate_staging_buffers", lambda *args: None)
+    monkeypatch.setattr(
+        warmup, "_set_spyre_compilation_settings", lambda config: contextlib.nullcontext()
+    )
+    events = []
+    upload = {"pending": pending}
+
+    def finish():
+        if upload["pending"]:
+            events.append("finish")
+        upload["pending"] = False
+
+    def record(runner, **kwargs):
+        events.append("attention")
+        if fail_attention:
+            raise RuntimeError("recording failed")
+
+    def dummy_run(runner, num_tokens, skip_attn):
+        assert not upload["pending"], "a block ran while the experts still uploaded"
+        events.append(f"dummy={num_tokens}")
+        return torch.zeros(num_tokens, 4), torch.zeros(1, 4)
+
+    monkeypatch.setattr(warmup, "moe_upload_pending", lambda: upload["pending"])
+    monkeypatch.setattr(warmup, "finish_moe_upload", finish)
+    monkeypatch.setattr(warmup, "_record_attention", record)
+    monkeypatch.setattr(warmup, "_dummy_run", dummy_run)
+    runner = _runner(buckets=(1, 4), max_reqs=1, max_tokens=4)
+    runner.compilation_config = SimpleNamespace(static_forward_context={})
+    runner.pooling_runner = None
+    runner.supports_mm_inputs = False
+    runner.get_model = lambda: None
+    runner.spyre_kv_caches = kv_caches
+    runner.spyre_device = torch.device("cpu")
+    runner.model = SimpleNamespace(_logits_row_buckets=[], compute_logits=lambda h: None)
+    runner._dummy_sampler_run = lambda hidden: None
+    return runner, events
+
+
+def test_run_records_attention_while_the_experts_upload(monkeypatch) -> None:
+    """Attention reads no expert weight, so it records first; the upload is waited for
+    before the first block, and attention does not record twice."""
+    runner, events = _upload_runner(monkeypatch, pending=True, kv_caches={"layer": object()})
+
+    warmup.run(runner)
+
+    assert events == ["attention", "finish", "dummy=4", "dummy=1"]
+
+
+def test_run_without_an_upload_keeps_the_old_order(monkeypatch) -> None:
+    runner, events = _upload_runner(monkeypatch, pending=False, kv_caches={"layer": object()})
+
+    warmup.run(runner)
+
+    assert events == ["dummy=4", "dummy=1", "attention"]
+
+
+def test_run_without_kv_caches_waits_for_the_upload_before_the_blocks(monkeypatch) -> None:
+    runner, events = _upload_runner(monkeypatch, pending=True, kv_caches={})
+
+    warmup.run(runner)
+
+    assert events == ["finish", "dummy=4", "dummy=1"]
+
+
+def test_run_waits_for_the_upload_when_attention_recording_fails(monkeypatch) -> None:
+    """No upload thread is left copying behind a failed warm-up."""
+    runner, events = _upload_runner(
+        monkeypatch, pending=True, kv_caches={"layer": object()}, fail_attention=True
+    )
+
+    with pytest.raises(RuntimeError, match="recording failed"):
+        warmup.run(runner)
+
+    assert events == ["attention", "finish"]
+
+
+def test_run_records_attention_again_after_a_cold_precompile(monkeypatch) -> None:
+    """A cold precompile resets Dynamo after the early recording, so attention records
+    again after the blocks."""
+    runner, events = _upload_runner(monkeypatch, pending=True, kv_caches={"layer": object()})
+    check = SimpleNamespace(finish=lambda: events.append("check"))
+    monkeypatch.setattr(warmup.envs, "SPYRE_PARALLEL_WARMUP_PRECOMPILE", 2, raising=False)
+    monkeypatch.setattr(warmup, "_precompile_in_workers", lambda *args: check)
+
+    warmup.run(runner)
+
+    assert events == ["attention", "finish", "dummy=4", "dummy=1", "check", "attention"]

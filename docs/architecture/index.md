@@ -234,7 +234,10 @@ The relayout and copy of one layer's stacks are independent of every other layer
 prepares the layers on `SPYRE_MOE_PREP_THREADS` threads (default `min(8, torch threads)`, this
 worker's share of the CPU budget, at most 16; `1` prepares them in order). The pool lives for
 one load: the loader waits for every layer before anything reads the model, and a load that
-fails joins its threads. A recipe's down-weight transform (Gemma folds its expert scale
+fails joins its threads. With `SPYRE_MOE_UPLOAD_OVERLAP=1` the loader allocates every
+stack on the device first and leaves only the copies to the threads, which go on after the
+load: KV cache sizing sees the stacks' memory, attention records while they copy, and the
+warm-up waits for the copies before the first block runs (a forked process waits too). A recipe's down-weight transform (Gemma folds its expert scale
 there) runs per chunk too, and a `swigluoai` stack's gate and up rows are read as strided
 views, so no recipe builds a whole stack either: a load's transient host memory is the
 threads times one chunk, or two chunks for a recipe with a down transform, whose output is

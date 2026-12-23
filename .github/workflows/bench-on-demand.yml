@@ -84,12 +84,12 @@ on:
         required: false
         type: boolean
         default: false
-      # On by default, as every dispatch of vllm-benchmark.yml ingests.
+      # Off by default: writing to the shared store is opt-in.
       ingest:
         description: Write the results to ClickHouse (off = run and verdict only)
         required: false
         type: boolean
-        default: true
+        default: false
 
 concurrency:
   group: bench-on-demand-${{ github.run_id }}
@@ -128,6 +128,8 @@ jobs:
           CH_IN: ${{ inputs.clickhouse_env }}
           SELECTION_IN: ${{ inputs.selection }}
           CASES_IN: ${{ inputs.cases }}
+          INGEST_IN: ${{ inputs.ingest }}
+          SUBJECT_IN: ${{ inputs.prebaked_image }}
         run: |
           set -eu
           bad_ref() {
@@ -139,6 +141,8 @@ jobs:
           [[ -z "${REPO_IN}" || "${REPO_IN}" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || { echo "::error::repository is owner/name."; exit 1; }
           [[ "${CASES_IN}" =~ ^[A-Za-z0-9._,-]*$ ]] || { echo "::error::cases is a comma-separated list of case names."; exit 1; }
           case "${CH_IN,,}" in dev|prod|"") ;; *) echo "::error::clickhouse_env must be dev or prod."; exit 1 ;; esac
+          # Without it every leg installs its stack and then refuses to run.
+          [[ "${INGEST_IN}" != "true" || -n "${SUBJECT_IN}" ]] || { echo "::error::ingest needs prebaked_image: it is the subject the stored rows are attributed to. Pass the image, or dispatch with ingest=false."; exit 1; }
           if [ -z "${CASES_IN}" ]; then
             case "${SELECTION_IN}" in
               smoke|nightly-f1|perf-core|weekly-full|parity-serving|rag-sweep|"") ;;
@@ -310,11 +314,12 @@ jobs:
         run: |
           set -eu
           BENCH="${GITHUB_WORKSPACE}/.bench-venv/bin/spyre-bench"
+          # A dispatched boolean is a string; 'false' is truthy (actions/runner#1483).
           make bench-run BENCH_REQUIRED=1 BENCH="${BENCH}" BENCH_MK="${BENCH}" \
             BENCH_SELECTION= BENCH_CASES="${CASE}" BENCH_REUSE=never \
             BENCH_CARDS='${{ matrix.accelerators }}' \
             BENCH_SUBJECT_ID="${SUBJECT}" \
-            BENCH_INGEST="${{ inputs.ingest && '1' || '0' }}" \
+            BENCH_INGEST="${{ (inputs.ingest == true || inputs.ingest == 'true') && '1' || '0' }}" \
             BENCH_RESULTS_DIR="${GITHUB_WORKSPACE}/bench-results"
 
       - name: Collect the case reports

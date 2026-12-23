@@ -1058,15 +1058,20 @@ def test_compile_sizes_verification_ladder_adapts_to_num_speculative_tokens(
     TorchSpyrePlatform.apply_config_platform_defaults(vllm_config)
 
     assert vllm_config.compilation_config.compile_sizes == sizes
+    # A decode step never carries fewer than 1 + k tokens.
+    assert min(sizes) >= 1 + num_speculative_tokens
 
 
-def test_compile_sizes_with_speculation_has_no_size_below_one_plus_k():
+def test_compile_sizes_keep_the_plain_ladder_with_a_per_batch_size_k():
+    """A per-batch-size k drops at larger batches, so a step can carry fewer than n * (1 + k)."""
     from spyre_inference.platform import TorchSpyrePlatform
 
     vllm_config = _speculative_defaults_config(num_speculative_tokens=8, max_num_seqs=32)
+    vllm_config.speculative_config.num_speculative_tokens_per_batch_size = [(1, 8, 8), (9, 32, 3)]
     TorchSpyrePlatform.apply_config_platform_defaults(vllm_config)
 
-    assert min(vllm_config.compilation_config.compile_sizes) >= 1 + 8
+    sizes = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512]
+    assert vllm_config.compilation_config.compile_sizes == sizes
 
 
 def test_compile_sizes_verification_ladder_is_clamped_to_the_prefill_bucket():

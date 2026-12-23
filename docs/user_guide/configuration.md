@@ -247,8 +247,10 @@ they are left to compile on first use (torch-spyre#5250 makes that limit configu
 tokens per sequence, so the default query buckets also get that width (e.g. `[1, 4, 512]`
 at `num_speculative_tokens=3`). The default `compile_sizes` replace the one-token-per-sequence
 sizes with each sequence-count bucket times that width, rounded up to a power of two, since
-every decode step verifies that many tokens. An explicit `SPYRE_ATTN_QUERY_BUCKETS` or
-`compile_sizes` wins and must cover those widths itself.
+every decode step verifies that many tokens. With `num_speculative_tokens_per_batch_size`
+set, `k` drops at larger batches, so the one-token-per-sequence sizes are kept as well. An
+explicit `SPYRE_ATTN_QUERY_BUCKETS` or `compile_sizes` wins and must cover those widths
+itself.
 
 **Attention (query length).** Set the query buckets as a comma-separated list. Entries
 above `--max-num-batched-tokens` are dropped, and that limit is appended if missing, so every

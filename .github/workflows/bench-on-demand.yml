@@ -229,31 +229,45 @@ jobs:
         ${{ steps.derive.outputs.artifact_id != '' && format('{0}|{1}|{2}',
         steps.derive.outputs.artifact_id, steps.derive.outputs.base_artifact_id, steps.delta.outputs.installed) || '' }}
     steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          repository: ${{ inputs.repository || github.repository }}
+          ref: ${{ inputs.ref || github.sha }}
+          sparse-checkout: spyre-rpms.lock
+          sparse-checkout-cone-mode: false
+
+      # Same SHA the v2 ingest steps call, so both use one id formula.
       - name: Checkout the identity library
         uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
         with:
           repository: torch-spyre/torch-spyre
-          ref: ${{ inputs.engine_ref || 'main' }}
+          ref: b7f5b4596e5fad7063a3c21f14b8964a0055aac2 # main pinned 2026-12-15
           path: .torch-spyre-identity
           sparse-checkout: |
+            .github/actions/derive-gha-artifact-id
             .github/scripts/derive_artifact_id.py
             extensions/clickhouse-ingest
           sparse-checkout-cone-mode: false
 
+      # Same token set as _test_matrix.yaml and the perf ingest's leg_installed(), so a leg's
+      # functional and performance verdicts land on one artifact.
       - name: Describe what this run installs on top of the image
         id: delta
         env:
-          HEAD_SHA: ${{ inputs.ref || github.sha }}
+          PREBAKED: ${{ inputs.use_prebaked_image }}
         run: |
-          case "${HEAD_SHA}" in
-            [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]*) label="${HEAD_SHA:0:12}" ;;
-            *) label="${HEAD_SHA}" ;;
-          esac
-          echo "installed=spyre-inference@${label}" >> "$GITHUB_OUTPUT"
+          SHA="$(git rev-parse HEAD)"
+          TOKENS="spyre-inference@${SHA:0:12}"
+          if [[ "${PREBAKED}" != "true" ]]; then
+            TOKENS="${TOKENS} spyre-rpms.lock@$(sha256sum spyre-rpms.lock | cut -c1-12)"
+          fi
+          echo "installed on top: ${TOKENS}"
+          echo "installed=${TOKENS}" >> "$GITHUB_OUTPUT"
 
+      # Local path: a cross-repo uses: downloads through codeload, which times out on these runners.
       - name: Derive and upload the artifact identity
         id: derive
-        uses: torch-spyre/torch-spyre/.github/actions/derive-gha-artifact-id@main
+        uses: ./.torch-spyre-identity/.github/actions/derive-gha-artifact-id
         with:
           component: spyre-inference
           arch: x86_64

@@ -214,9 +214,55 @@ jobs:
           echo "::error::the plan has no case to run: check the selection or the cases input"
           exit 1
 
+  # The image under test, so the rows name a real subject. No card; never fails the run.
+  artifact-identity:
+    name: Derive artifact identity
+    runs-on:
+      - x86_64
+      - spyre_pf_x0
+      - linux
+      - ${{ inputs.runner_label }}
+    timeout-minutes: 10
+    continue-on-error: true
+    outputs:
+      record: >-
+        ${{ steps.derive.outputs.artifact_id != '' && format('{0}|{1}|{2}',
+        steps.derive.outputs.artifact_id, steps.derive.outputs.base_artifact_id, steps.delta.outputs.installed) || '' }}
+    steps:
+      - name: Checkout the identity library
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          repository: torch-spyre/torch-spyre
+          ref: ${{ inputs.engine_ref || 'main' }}
+          path: .torch-spyre-identity
+          sparse-checkout: |
+            .github/scripts/derive_artifact_id.py
+            extensions/clickhouse-ingest
+          sparse-checkout-cone-mode: false
+
+      - name: Describe what this run installs on top of the image
+        id: delta
+        env:
+          HEAD_SHA: ${{ inputs.ref || github.sha }}
+        run: |
+          case "${HEAD_SHA}" in
+            [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]*) label="${HEAD_SHA:0:12}" ;;
+            *) label="${HEAD_SHA}" ;;
+          esac
+          echo "installed=spyre-inference@${label}" >> "$GITHUB_OUTPUT"
+
+      - name: Derive and upload the artifact identity
+        id: derive
+        uses: torch-spyre/torch-spyre/.github/actions/derive-gha-artifact-id@main
+        with:
+          component: spyre-inference
+          arch: x86_64
+          installed: ${{ steps.delta.outputs.installed }}
+          library-dir: ${{ github.workspace }}/.torch-spyre-identity
+
   bench:
     name: ${{ matrix.case }} (${{ matrix.accelerators }} card)
-    needs: plan
+    needs: [plan, artifact-identity]
     if: ${{ !cancelled() && needs.plan.result == 'success' }}
     strategy:
       fail-fast: false
@@ -306,31 +352,62 @@ jobs:
             "spyre-bench[jsonschema] @ git+https://github.com/torch-spyre/torch-spyre@${ENGINE_REF}#subdirectory=extensions/spyre-bench" \
             "spyre-clickhouse-ingest @ git+https://github.com/torch-spyre/torch-spyre@b7f5b4596e5fad7063a3c21f14b8964a0055aac2#subdirectory=extensions/clickhouse-ingest"
 
-      - name: Run the case
-        id: bench
+      # Cleanliness, node and subject for the run below. The engine reads these from the
+      # ENVIRONMENT, not as make variables, so they go to $GITHUB_ENV once here.
+      - name: Describe the runner and the subject
         env:
-          CASE: ${{ matrix.case }}
-          SUBJECT: ${{ inputs.prebaked_image }}
+          ARTIFACT_RECORD: ${{ needs.artifact-identity.outputs.record }}
+          PREBAKED_IMAGE: ${{ inputs.prebaked_image }}
+          REF_IN: ${{ inputs.ref }}
+          BRANCH_IN: ${{ github.ref_name }}
         run: |
           set -eu
-          BENCH="${GITHUB_WORKSPACE}/.bench-venv/bin/spyre-bench"
-          # Without it every repeat records an unknown node and cleanliness, which lowers validity.
-          "${GITHUB_WORKSPACE}/.bench-venv/bin/python" - "${GITHUB_WORKSPACE}/bench-results/bench-env.json" <<'PY'
-          import json, os, socket, sys
+          # The commit actually checked out, so a branch ref still records a sha.
+          TARGET_SHA="$(git -C "${GITHUB_WORKSPACE}" rev-parse HEAD 2>/dev/null || true)"
+          export TARGET_SHA
+          python3 - "${GITHUB_WORKSPACE}/bench-env.json" <<'PY'
+          import json, os, re, socket, sys
+
+          # Shared node: cleanliness `none` is a value, not a gap.
           node = os.environ.get("RUNNER_NAME") or socket.gethostname()
           os.makedirs(os.path.dirname(sys.argv[1]), exist_ok=True)
           with open(sys.argv[1], "w") as f:
               json.dump({"fingerprint": {}, "observations": {}, "node": node, "qualified": False,
                          "clean": {"exclusive": "none", "co_tenants": "unknown", "node": node}},
                         f, indent=2, sort_keys=True)
+
+          # The derived id when the identity job produced one, else the image the caller named.
+          fields = (os.environ.get("ARTIFACT_RECORD") or "").split("|")
+          subject_id = fields[0] or os.environ.get("PREBAKED_IMAGE", "")
+
+          # That id names the IMAGE; subject.dep.<component> and subject.lineage name the
+          # spyre-inference commit riding on it, spelled as the orchestrator spells them
+          # (spyre-frameworks bench_nightly.py).
+          ref = os.environ.get("REF_IN", "")
+          lineage = ref if ref and not re.fullmatch(r"[0-9a-f]{7,40}", ref) else os.environ.get("BRANCH_IN", "")
+          attrs = {"subject.dep.spyre-inference": os.environ.get("TARGET_SHA", ""), "subject.lineage": lineage}
+          # One KEY=VALUE,... string: a value holding a comma, an equals sign or a space reads
+          # back as a different attribute, so drop it rather than record a wrong one.
+          attrs = {k: v for k, v in sorted(attrs.items()) if v and not re.search(r"[,=\s]", v)}
+
+          with open(os.environ["GITHUB_ENV"], "a") as f:
+              f.write(f"BENCH_ENV_FILE={sys.argv[1]}\n")
+              f.write(f"BENCH_SUBJECT_ID={subject_id}\n")
+              f.write("BENCH_SUBJECT_ATTRS=" + ",".join(f"{k}={v}" for k, v in attrs.items()) + "\n")
+          print(f"node={node}; subject={subject_id or '(none)'}; attrs={attrs}")
           PY
-          # Exported: the engine reads it from the environment, not as a make variable.
-          export BENCH_ENV_FILE="${GITHUB_WORKSPACE}/bench-results/bench-env.json"
+
+      - name: Run the case
+        id: bench
+        env:
+          CASE: ${{ matrix.case }}
+        run: |
+          set -eu
+          BENCH="${GITHUB_WORKSPACE}/.bench-venv/bin/spyre-bench"
           # A dispatched boolean is a string; 'false' is truthy (actions/runner#1483).
           make bench-run BENCH_REQUIRED=1 BENCH="${BENCH}" BENCH_MK="${BENCH}" \
             BENCH_SELECTION= BENCH_CASES="${CASE}" BENCH_REUSE=never \
             BENCH_CARDS='${{ matrix.accelerators }}' \
-            BENCH_SUBJECT_ID="${SUBJECT}" \
             BENCH_INGEST="${{ (inputs.ingest == true || inputs.ingest == 'true') && '1' || '0' }}" \
             BENCH_RESULTS_DIR="${GITHUB_WORKSPACE}/bench-results"
 

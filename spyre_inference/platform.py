@@ -1158,6 +1158,23 @@ class TorchSpyrePlatform(CpuPlatform):
             super().check_and_update_config(vllm_config)
         _maybe_uniproc(parallel_config, requested_backend)
 
+        # super() above forces CompilationMode.NONE whenever lora_config is set; eager
+        # skips attention warmup here, and the compile guard then fails the first request.
+        if vllm_config.lora_config is not None:
+            inductor_compile_config = vllm_config.compilation_config.inductor_compile_config
+            if inductor_compile_config.get("max_autotune") or inductor_compile_config.get(
+                "freezing"
+            ):
+                raise ValueError(
+                    "Spyre does not support LoRA together with Inductor max_autotune or "
+                    "freezing: freezing breaks the LoRA graph with "
+                    "'ConstantBuffer ... does not have FixedTiledLayout'."
+                )
+            if not vllm_config.model_config.enforce_eager:
+                from vllm.config import CompilationMode
+
+                vllm_config.compilation_config.mode = CompilationMode.STOCK_TORCH_COMPILE
+
         # Must run after super(), which sets a block_size default of its own.
         cls._align_block_size(vllm_config)
 

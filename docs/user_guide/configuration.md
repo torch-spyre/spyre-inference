@@ -49,9 +49,7 @@ llm = LLM(
 )
 ```
 
-The tensor-parallel and compile e2e tests instead pin the decoder architecture,
-`hf_overrides={"architectures": ["Gemma4ForCausalLM"]}`, which loads the decoder alone
-without the multimodal wrapper. A repository with no vision tower gets that override by
+A repository with no vision tower loads its decoder alone, as `Gemma4ForCausalLM`, by
 default.
 
 ## Gemma-4: per-request image sizes

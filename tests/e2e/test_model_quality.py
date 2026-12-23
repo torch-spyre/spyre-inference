@@ -49,8 +49,7 @@ REGRESSION_EXTRA_MODELS = {
 }
 
 # Every gemma-4 checkpoint carries a vision tower this decoder test does not need. Every
-# modality at 0 keeps the default Gemma4ForConditionalGeneration load and stage-skips the
-# tower; test_compile.py pins the text backbone instead, so both text-only loads are covered.
+# modality at 0 stage-skips it.
 TEXT_ONLY_MM_LIMITS = {"image": 0, "video": 0, "audio": 0}
 MM_LIMITS = {
     "google/gemma-4-31B": TEXT_ONLY_MM_LIMITS,

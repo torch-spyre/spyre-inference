@@ -26,7 +26,6 @@ import torch
 
 from spyre_inference.models import gemma4
 from spyre_inference.models.gemma4 import (
-    GEMMA4_TEXT_BACKBONE_OVERRIDE,
     configure_gemma4_moe_layers,
     force_text_backbone,
     repair_head_dim_access,
@@ -56,7 +55,7 @@ def test_force_text_backbone_applies_for_pure_text_checkpoint(model_type):
     engine_args = _engine_args()
     force_text_backbone(engine_args, hf_config)
 
-    assert engine_args.hf_overrides == GEMMA4_TEXT_BACKBONE_OVERRIDE
+    assert engine_args.hf_overrides == {"architectures": ["Gemma4ForCausalLM"]}
 
 
 def test_force_text_backbone_skips_for_vlm_checkpoint_with_vision_config():
@@ -214,8 +213,7 @@ def test_multimodal_gemma4_delegates_its_text_half_through_the_model_registry():
 def test_force_text_backbone_respects_user_supplied_hf_overrides():
     """A user's hf_overrides wins over the text-backbone default. Safe because the head-dim
     repair no longer rides on this override: `repair_head_dim_access` runs from the
-    platform hook, so a user override -- a dict such as GEMMA4_TEXT_BACKBONE_OVERRIDE
-    included -- still gets it.
+    platform hook, so a user override of any shape still gets it.
     """
     hf_config = SimpleNamespace(model_type="gemma4_text", vision_config=None, audio_config=None)
 

@@ -28,8 +28,6 @@ import pytest
 from spyre_testing_plugin.greedy_checks import Trace, assert_greedy_runs_agree, logprob_trace
 from spyre_testing_plugin.vfio_reaper import wait_until_card_free
 
-from spyre_inference.models.gemma4 import GEMMA4_TEXT_BACKBONE_OVERRIDE
-
 # enforce_eager=False spawns an EngineCore subprocess, which cannot claim the Spyre card if
 # an in-process test already has.
 pytestmark = pytest.mark.uses_subprocess
@@ -65,7 +63,7 @@ def _run(disable_hybrid_kv_cache_manager: bool) -> tuple[int, Trace]:
 
     llm = LLM(
         model=_MODEL,
-        hf_overrides=GEMMA4_TEXT_BACKBONE_OVERRIDE,
+        language_model_only=True,
         enforce_eager=False,
         max_model_len=_MAX_MODEL_LEN,
         max_num_seqs=2,

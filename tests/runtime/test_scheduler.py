@@ -491,7 +491,7 @@ def slicing_config(monkeypatch):
     return SimpleNamespace(
         model_config=SimpleNamespace(
             runner_type="generate",
-            is_multimodal_model=True,
+            supports_multimodal_inputs=True,
             architecture="SlicedVisionModel",
             multimodal_config=SimpleNamespace(
                 mm_processor_cache_type="lru",

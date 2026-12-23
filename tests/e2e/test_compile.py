@@ -24,8 +24,6 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from spyre_inference.models.gemma4 import GEMMA4_TEXT_BACKBONE_OVERRIDE
-
 # enforce_eager=False builds a subprocess EngineCore, so uses_subprocess runs these
 # before any in-process test initializes the Spyre device (a subprocess cannot open
 # the VFIO device once the main pytest process holds it).
@@ -53,7 +51,7 @@ _TRANSFORMERS_NER_PROMPTS = [
             "ibm-ai-platform/micro-g3.3-8b-instruct-1b",
             "1, 2, 3, 4, 5, 6,",
             " 7, 8, 9, 10, 11",
-            None,
+            False,
         ),
         # FP8 checkpoint of the same model: QFP8WT weights and FP8 linears traced into the
         # block graph.
@@ -62,7 +60,7 @@ _TRANSFORMERS_NER_PROMPTS = [
                 "ibm-ai-platform/micro-g3.3-8b-instruct-1b-FP8",
                 "1, 2, 3, 4, 5, 6,",
                 " 7, 8, 9, 10, 11",
-                None,
+                False,
             ),
             marks=[pytest.mark.fp8, pytest.mark.e2e_smoke],
         ),
@@ -70,17 +68,14 @@ _TRANSFORMERS_NER_PROMPTS = [
             "google/gemma-3-1b-it",
             "January, February, March,",
             " April, May, June, July, August, September, October, November,",
-            None,
+            False,
         ),
-        # Both gemma-4 checkpoints carry a vision_config, so an unpinned run resolves
-        # Gemma4ForConditionalGeneration and builds the tower. This test is about the
-        # compiled decoder -- pin the backbone rather than pay for the tower; the vision
-        # path is covered by tests/models/test_gemma4_mm.py.
+        # Text only: the tower is covered by tests/models/test_gemma4_mm.py.
         (
             "google/gemma-4-31B",
             "A, B, C, D, E, F,",
             " G, H, I, J, K, L, M, N,",
-            GEMMA4_TEXT_BACKBONE_OVERRIDE,
+            True,
         ),
         # The 26B-A4B layout (MoE, sliding + full attention) at 6 layers, real weights;
         # the full 26B-A4B is compiled by the quality gate (test_model_quality.py).
@@ -91,7 +86,7 @@ _TRANSFORMERS_NER_PROMPTS = [
                 "Call me Ishmael.",
                 " Some years ago never mind how long precisely having little or no money in"
                 " my purse",
-                GEMMA4_TEXT_BACKBONE_OVERRIDE,
+                True,
             ),
             # Its cold compile runs close to the 1800 s default timeout.
             marks=[pytest.mark.e2e_smoke, pytest.mark.timeout(3600)],
@@ -101,7 +96,7 @@ _TRANSFORMERS_NER_PROMPTS = [
             "google/gemma-4-E2B",
             "A, B, C, D, E, F,",
             " G, H, I, J, K, L, M, N,",
-            GEMMA4_TEXT_BACKBONE_OVERRIDE,
+            True,
         ),
     ],
     ids=[
@@ -125,8 +120,10 @@ def test_basic_llm_inference(model_ref_output, monkeypatch: pytest.MonkeyPatch) 
     warmup really compiles everything a request needs, arming changes nothing.
     """
     monkeypatch.setenv("SPYRE_COMPILE_GUARD", "error")
-    model, prompt, ref_output, hf_overrides = model_ref_output
-    _assert_compiled_output(model, prompt, ref_output, monkeypatch, hf_overrides=hf_overrides)
+    model, prompt, ref_output, language_model_only = model_ref_output
+    _assert_compiled_output(
+        model, prompt, ref_output, monkeypatch, language_model_only=language_model_only
+    )
 
 
 def test_whole_model_granularity(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -287,7 +284,7 @@ def _assert_compiled_output(
     ref_output: str,
     monkeypatch: pytest.MonkeyPatch,
     *,
-    hf_overrides=None,
+    language_model_only: bool = False,
     model_impl: str | None = None,
     prompt_logprobs: int | None = None,
 ) -> None:
@@ -303,7 +300,7 @@ def _assert_compiled_output(
         max_num_seqs=2,
         max_num_batched_tokens=8,
         compilation_config=CompilationConfig(compile_sizes=[1, 8]),
-        **({"hf_overrides": hf_overrides} if hf_overrides is not None else {}),
+        language_model_only=language_model_only,
     )
     if model_impl is not None:
         kwargs["model_impl"] = model_impl

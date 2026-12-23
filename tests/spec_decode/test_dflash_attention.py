@@ -22,6 +22,7 @@ from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayerConfig
 from vllm.v1.worker.utils import AttentionGroup
 
 from spyre_inference.models.gemma4 import SpyreGemma4ForCausalLM
+from spyre_inference.models.gemma4_mm import SpyreGemma4ForConditionalGeneration
 from spyre_inference.models.qwen3_dflash import SpyreDFlashQwen3Model
 from spyre_inference.v1.attention.backends.spyre_attn import SpyreAttentionBackend
 from spyre_inference.v1.worker.kv_cache_setup import split_attn_groups_by_window
@@ -69,7 +70,8 @@ def test_gemma4_draft_kv_group_preserves_head_shapes(draft_window):
         assert (spec.num_kv_heads, spec.head_size) == (before.num_kv_heads, before.head_size)
 
 
-def test_gemma4_dflash_forces_one_full_allocation_group_with_hma_on():
+@pytest.mark.parametrize("model_cls", [SpyreGemma4ForCausalLM, SpyreGemma4ForConditionalGeneration])
+def test_gemma4_dflash_forces_one_full_allocation_group_with_hma_on(model_cls):
     """Model-declared grouping overrides upstream's multi-group HMA plan for dflash."""
     config = _config(manager_disabled=False)
     layer_configs = {
@@ -78,7 +80,7 @@ def test_gemma4_dflash_forces_one_full_allocation_group_with_hma_on():
         "draft.sliding": _layer(2048, is_draft=True, num_kv_heads=8, head_size=128),
         "draft.full": _layer(None, is_draft=True, num_kv_heads=8, head_size=128),
     }
-    (group,) = SpyreGemma4ForCausalLM.get_kv_cache_groups(config, dict(layer_configs))
+    (group,) = model_cls.get_kv_cache_groups(config, dict(layer_configs))
     assert group.manager_cls is FullAttentionManager
     assert set(group.layer_names) == set(layer_configs)
 

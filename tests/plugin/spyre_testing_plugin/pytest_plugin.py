@@ -913,6 +913,12 @@ def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
                 po.param_name, new_values
             ).mark
             break
+        else:
+            # Upstream changed the parametrize: the override would silently run its cases.
+            raise pytest.UsageError(
+                f"{test_name}: params.override {po.param_name!r} matches no parametrize of "
+                "the upstream test; update upstream_tests.yaml"
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -987,6 +993,30 @@ def _spyre_default_vllm_config(monkeypatch):
 @pytest.fixture()
 def default_vllm_config(monkeypatch):
     yield from _spyre_default_vllm_config(monkeypatch)
+
+
+@pytest.fixture()
+def speculative_decoding(default_vllm_config, monkeypatch):
+    """Return a setter giving the current VllmConfig ``k`` speculative tokens. Call it
+    before building the metadata builder, whose decode width it sets."""
+    from types import SimpleNamespace
+
+    from vllm.config import get_current_vllm_config
+
+    def enable(num_speculative_tokens: int) -> None:
+        monkeypatch.setattr(
+            get_current_vllm_config(),
+            "speculative_config",
+            SimpleNamespace(
+                method="suffix",
+                num_speculative_tokens=num_speculative_tokens,
+                num_speculative_tokens_per_batch_size=None,
+                max_num_new_slots_for_drafting=0,
+                parallel_drafting=False,
+            ),
+        )
+
+    return enable
 
 
 def _force_eager_vllm_runner(fixturedef):
@@ -1264,8 +1294,8 @@ def patch_backend_list(request, monkeypatch):
 
     monkeypatch.setattr(test_module, "run_attention_backend", patched_run_attention_backend)
 
-    # Upstream hands the store its raw slot mapping; attn_layer publishes the impl's own
-    # write index instead, one tensor per KV head. It also skips the load-time read of
+    # Upstream hands the store its raw [T] slot mapping; attn_layer publishes the impl's
+    # own [KV, T] write index instead. It also skips the load-time read of
     # the layer's fp8 KV scales (resolve_kv_scales), which the store needs first.
     from spyre_inference.v1.attention.backends.spyre_attn import SpyreAttentionImpl
 
@@ -1274,7 +1304,7 @@ def patch_backend_list(request, monkeypatch):
     def do_kv_cache_update(self, layer, key, value, kv_cache, slot_mapping):
         if self.kv_cache_fp8 and self._kv_scales is None:
             self.prepare_kv_scales(layer)
-        if isinstance(slot_mapping, torch.Tensor):
+        if slot_mapping.dim() == 1:
             slot_mapping = self.kv_write_index(slot_mapping.cpu(), kv_cache[0].device)
         return orig_update(self, layer, key, value, kv_cache, slot_mapping)
 

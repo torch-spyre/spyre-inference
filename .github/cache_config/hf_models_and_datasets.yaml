@@ -48,11 +48,15 @@ public_models:
     revision: 4ab61ffd423be45cd932b21a7c696063d82bf45f
   - repo: ibm-granite/granite-embedding-278m-multilingual
     revision: a9cb5338491faf32b73dd17b714a31821c021bbf
-  # Upstream test_pooling's classifier and the Transformers-backend NER compile test.
-  - repo: vllm-project/xlm-roberta-base-language-detection
-    revision: a8925cf2a489c238ed5c27945aff17b2735d36a6
-  - repo: dslim/bert-base-NER
-    revision: d1a3e8f13f8c3566299d95fcfc9a8d2382a9affc
+  # Upstream test_pooling's classifier and the Transformers-backend NER compile test;
+  # both load the default revision, so they stay unpinned - a revision pin writes no
+  # refs/main, which the offline lookup for revision=main needs. The hub renamed the
+  # vllm-project org and the offline snapshot_download lookup keys on the requested
+  # repo id, so list the vllm/ id. (The pinned vllm-project/ entry from #2094 is
+  # dropped: no suite requests the old id, and the pin does not serve these two
+  # default-revision legs.)
+  - vllm/xlm-roberta-base-language-detection
+  - dslim/bert-base-NER
   - repo: intfloat/multilingual-e5-large
     revision: 3d7cfbdacd47fdda877c5cd8a79fbcc4f2a574f3
   - repo: sentence-transformers/all-roberta-large-v1
@@ -98,3 +102,9 @@ public_models:
     revision: 0838545005645c02abbc8b7184add582760d8501
   - repo: qwrt/Swedish0.1M
     revision: c1170477ad2b10d8b9b21bcf80b1d1d7f96703c1
+  # Upstream Transformers test_backend / test_common allow-lists and the TP probe
+  # suite (tests/probes/); both load the default revision, so keep them unpinned.
+  # Qwen/Qwen3-0.6B is also the ModelConfig used across the attention, MRV2 and
+  # runtime test suites.
+  - facebook/opt-125m
+  - Qwen/Qwen3-0.6B

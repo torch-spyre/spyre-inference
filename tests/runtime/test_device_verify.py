@@ -743,16 +743,20 @@ def test_the_fallback_transfers_clone_backed_row_spans(
     # copy would read as a transfer.
     step.runner.model.compute_verify_reductions(step.hidden[step.batch.logits_indices])
 
-    # Record every D2H the fallback performs: each must be a device-fresh clone
+    # Record every D2H the step performs: each must be a device-fresh clone
     # (storage offset 0), same-dtype -- a cast riding a view copy is silently wrong
     # (probe P7/P8) and an offset view's copy, while bitwise right, is far slower
-    # than a fresh tensor's (P1-P6).
+    # than a fresh tensor's (P1-P6). The fallback's own transfers also land in
+    # spans (dv.convert is only its entry point; the reductions transfer through
+    # their own convert).
     transfers: list[tuple[int, torch.dtype, Any, int]] = []
+    spans: list[int] = []
     real_convert = dv.convert
 
     def _record(t, device=None, dtype=None, **kwargs):
         if t.device.type == "spyre" and str(device) == "cpu":
             transfers.append((t.storage_offset(), t.dtype, dtype, t.numel()))
+            spans.append(t.numel())
         return real_convert(t, device=device, dtype=dtype, **kwargs)
 
     monkeypatch.setattr(dv, "convert", _record)
@@ -772,10 +776,17 @@ def test_the_fallback_transfers_clone_backed_row_spans(
     _assert_parity(output, num_sampled, num_rejected, ref)
 
     large = [t for t in transfers if t[3] >= VOCAB]
-    assert large, "the fallback transferred no row span"
     for offset, src, dst, _ in large:
         assert offset == 0
         assert dst is None or dst == src
     # Request 1's whole span (the card cannot decide it) plus request 2's single
-    # resample row: never the full logits.
-    assert sum(t[3] for t in large) == (STEPS + 1 + 1) * VOCAB
+    # resample row: never the full logits. Each range is cloned from the stick
+    # boundary below its start, so it carries less than one stick of padding
+    # ahead of the span.
+    from torch_spyre._C import get_elem_in_stick
+
+    stick = get_elem_in_stick(torch.float16)
+    assert spans, "the fallback transferred no row span"
+    assert len(spans) == 2
+    exact = (STEPS + 1 + 1) * VOCAB
+    assert exact <= sum(spans) < exact + 2 * stick

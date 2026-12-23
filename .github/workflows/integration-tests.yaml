@@ -2,8 +2,8 @@ name: integration-tests
 run-name: integration-tests (${{ inputs.test_type || 'integration' }})
 # NOTE: run-name intentionally shows the RAW, user-facing input -- unit/
 # integration/regression/trunk/perf are literal, first-class values (no
-# alias-resolution layer; see _test_matrix.yaml's "Decide whether to run"
-# step, which only applies the shared empty->regression default -- that
+# alias-resolution layer; see _test_matrix.yaml's resolve job,
+# which only applies the shared empty->regression default -- that
 # default is for OTHER callers of the reusable workflow, e.g.
 # test_each_commit.yaml; this entrypoint always overrides it below) -- this
 # is also what push-to-clickhouse.yaml's trigger_type ends up recording, so

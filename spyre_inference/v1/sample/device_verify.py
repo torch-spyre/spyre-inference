@@ -445,8 +445,16 @@ def _transfer(
     to). Each range is cloned on the device first: an offset view's D2H is
     bitwise right but ~200x slower than a fresh tensor's (probes/probe_row_d2h.py
     P1-P6), and a cast riding a view copy is silently wrong (P7/P8), so the copy
-    stays same-dtype and any cast happens on the host. After a torch-spyre bump,
-    re-probe: a view D2H that is both fast and right would drop the clones.
+    stays same-dtype and any cast happens on the host. The clone's source must
+    also start on a stick boundary (a storage offset that is a multiple of
+    elems_per_stick, 64 at fp16): any other offset cannot run as a device d2d
+    copy, so torch-spyre stages the clone through the host and the recorded D2H
+    still carries the view's offset. A span starting off a boundary is cloned
+    from the stick below it (at most one stick of extra data) and the padding
+    sliced off on the host -- P6 passed only because its offset (7 x 262144) was
+    aligned, while a production span starts at cu[r] x vocab, arbitrarily
+    aligned. After a torch-spyre bump, re-probe: a view D2H that is both fast
+    and right would drop the clones.
 
     At TP > 1 every rank copies its shard of the ranges and the shards meet in
     the host all_gather, concatenated in rank order as _cpu_all_gather_logits
@@ -456,13 +464,26 @@ def _transfer(
     falls back on all ranks, never a hang."""
     tp_size = runner.vllm_config.parallel_config.tensor_parallel_size
     tp = get_tp_group() if tp_size > 1 else None
+    eps = None
+    if logits.device.type == "spyre":
+        from torch_spyre._C import get_elem_in_stick
+
+        eps = get_elem_in_stick(logits.dtype)
+    width = logits.shape[-1]
     blocks = []
     failed = False
     for start, rows in ranges:
         # A region copy, never an index gather: the gather form is what
         # torch-spyre#4327 breaks.
         try:
-            shard = convert(logits[start : start + rows].clone(), device="cpu")
+            view = logits[start : start + rows]
+            rel = view.storage_offset() - logits.storage_offset()
+            pad = view.storage_offset() % eps if eps else 0
+            if pad and rel >= pad:
+                fresh = logits.view(-1)[rel - pad : rel + view.numel()].clone()
+                shard = convert(fresh, device="cpu")[pad:].view(rows, width)
+            else:
+                shard = convert(view.clone(), device="cpu")
         except Exception:
             if tp is None:
                 raise

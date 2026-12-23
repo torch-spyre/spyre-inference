@@ -16,7 +16,9 @@
 size: items pad to 24 frames with a 2-frame halo, as the real model pads to 600 with 7."""
 
 import copy
+import io
 import math
+import platform
 from types import SimpleNamespace
 
 import numpy as np
@@ -331,3 +333,19 @@ def test_mel_spectrogram_matches_torchaudio():
     audio = torch.rand(2, 16000 * 2) - 0.5
     want = torchaudio.transforms.MelSpectrogram(**fe.melspec_kwargs)(audio)
     torch.testing.assert_close(fe.mel_filters(audio), want, rtol=1e-4, atol=1e-5)
+
+
+@pytest.mark.skipif(
+    platform.machine() in ("s390x", "ppc64le"), reason="soundfile is pre-installed on Power/Z"
+)
+def test_http_audio_decodes():
+    """``input_audio`` and ``audio_url`` need a decoder in the runtime dependencies."""
+    from scipy.io import wavfile
+    from vllm.multimodal.media.audio import AudioMediaIO
+
+    want = 0.5 * np.sin(np.linspace(0, 100, 16000)).astype(np.float32)
+    wav = io.BytesIO()
+    wavfile.write(wav, 16000, want)  # IEEE float, like the checkpoint's own sample
+    audio, rate = AudioMediaIO().load_bytes(wav.getvalue())
+    assert rate == 16000
+    np.testing.assert_allclose(audio, want, atol=1e-6)

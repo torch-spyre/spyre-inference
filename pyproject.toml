@@ -37,6 +37,10 @@ dependencies = [
 
     # Granite Speech resamples audio to 16 kHz with it; vLLM has it only in its `audio` extra.
     "scipy",
+
+    # Decodes HTTP audio (`input_audio`, `audio_url`). Power/Z wheels lack libsndfile, and a
+    # missing one raises OSError past vLLM's ImportError guard: pre-installed there.
+    "soundfile; platform_machine not in 's390x, ppc64le'",
 ]
 requires-python = ">=3.11,<3.15"
 dynamic = ["version"]

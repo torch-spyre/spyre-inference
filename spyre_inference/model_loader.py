@@ -231,7 +231,7 @@ class SpyreModelLoader(BaseModelLoader):
                         continue
                     spyre_param = torch.Tensor._make_subclass(
                         type(param),
-                        torch.empty(param.shape, dtype=param.dtype, device="spyre"),
+                        _spyre_placeholder(module, param_name, param),
                         param.requires_grad,
                     )
                     spyre_param.__dict__.update(param.__dict__)
@@ -241,6 +241,31 @@ class SpyreModelLoader(BaseModelLoader):
             process_weights_after_loading(model, model_config, torch.device("cpu"))
 
         return model.eval()
+
+
+def _spyre_placeholder(module: nn.Module, param_name: str, param: torch.Tensor) -> torch.Tensor:
+    """Empty Spyre tensor to load ``param`` into; a weight that SpyreTransposedWeightMethod
+    transposes is allocated as the transpose of an ``[in, out]`` tensor, so no copy is made."""
+    from torch_spyre._C import get_elem_in_stick
+
+    from spyre_inference.custom_ops.linear import SpyreTransposedWeightMethod
+
+    method = getattr(module, "quant_method", None)
+    if (
+        param_name == "weight"
+        and param.dim() == 2
+        and isinstance(method, SpyreTransposedWeightMethod)
+        and method.WEIGHT_T_ATTR == "weight"
+        and not (method.ROW_ALIGN and param.shape[0] % method.ROW_ALIGN)
+        # The weight loaders copy each output shard into a column slice of the [in, out]
+        # tensor, which a Spyre copy can only address at a whole stick.
+        and all(
+            size % get_elem_in_stick(param.dtype) == 0
+            for size in getattr(module, "output_partition_sizes", [param.shape[0]])
+        )
+    ):
+        return torch.empty(param.shape[::-1], dtype=param.dtype, device="spyre").t()
+    return torch.empty(param.shape, dtype=param.dtype, device="spyre")
 
 
 def _get_host_loaded_param_names(model: nn.Module) -> set[str]:

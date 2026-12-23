@@ -84,12 +84,12 @@ on:
         required: false
         type: boolean
         default: false
-      # On by default, as every dispatch of vllm-benchmark.yml ingests.
+      # Off by default: writing to the shared store is opt-in.
       ingest:
         description: Write the results to ClickHouse (off = run and verdict only)
         required: false
         type: boolean
-        default: true
+        default: false
 
 concurrency:
   group: bench-on-demand-${{ github.run_id }}
@@ -310,11 +310,12 @@ jobs:
         run: |
           set -eu
           BENCH="${GITHUB_WORKSPACE}/.bench-venv/bin/spyre-bench"
+          # A dispatched boolean is a string; 'false' is truthy (actions/runner#1483).
           make bench-run BENCH_REQUIRED=1 BENCH="${BENCH}" BENCH_MK="${BENCH}" \
             BENCH_SELECTION= BENCH_CASES="${CASE}" BENCH_REUSE=never \
             BENCH_CARDS='${{ matrix.accelerators }}' \
             BENCH_SUBJECT_ID="${SUBJECT}" \
-            BENCH_INGEST="${{ inputs.ingest && '1' || '0' }}" \
+            BENCH_INGEST="${{ (inputs.ingest == true || inputs.ingest == 'true') && '1' || '0' }}" \
             BENCH_RESULTS_DIR="${GITHUB_WORKSPACE}/bench-results"
 
       - name: Collect the case reports

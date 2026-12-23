@@ -14,11 +14,12 @@
 
 """MRV2: attention-group construction (vllm/v1/worker/gpu/attn_utils.py:init_attn_backend).
 
-Upstream's init_attn_backend, then the sliding-window split (kv_cache_setup.py).
+Upstream's init_attn_backend — which folds KV-sharing layers into their target's
+specs and group — then the sliding-window split (kv_cache_setup.py).
 """
 
 from collections.abc import Callable
-from typing import Any
+from typing import Any, cast
 
 import torch
 from vllm.config import VllmConfig, get_layers_from_vllm_config
@@ -28,6 +29,7 @@ from vllm.v1.worker.gpu.attn_utils import get_attn_cg_support
 from vllm.v1.worker.ubatch_utils import get_num_ubatches
 from vllm.v1.worker.utils import AttentionGroup
 
+from spyre_inference.v1.attention.backends.spyre_attn import SpyreAttentionMetadataBuilder
 from spyre_inference.v1.worker.kv_cache_setup import split_attn_groups_by_window
 
 
@@ -69,4 +71,6 @@ def split_by_window(
             num_metadata_builders=get_num_ubatches(vllm_config.parallel_config),
             kv_cache_group=kv_cache_config.kv_cache_groups[gid],
         )
+        for builder in group.metadata_builders:
+            cast(SpyreAttentionMetadataBuilder, builder).window_split = True
     return bool(created)

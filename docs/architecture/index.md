@@ -427,8 +427,8 @@ page by indexing the dense tensor with an int32 device tensor (an indirect acces
 compiled bundle carries a real index rather than a constant slice). A page arrives in the
 shape the matmuls want, so no per-page permute runs before them. The transpose moves to
 the write instead: a token's KV heads are `block_size` rows apart, so the store is one
-`index_copy_` per KV head (`kv_write_index` publishes one index per head) over a source
-materialized contiguously first.
+`index_copy_` per KV head (`kv_write_index` publishes a `[KV, T]` index, a row per
+head) over a source materialized contiguously first.
 
 | Step | Device | Operation |
 |---|---|---|
@@ -812,8 +812,7 @@ Why: [ADR 0010](adr/0010-tensor-parallelism-only-lowered-collectives.md).
 `DeviceCommunicatorBase` override in
 `spyre_inference/distributed/spyre_communicator.py`. The installed `libspyre_comms.so`
 now implements `barrier`, `broadcast`, `send`/`recv`, list-form `allgather`, `gather`,
-and `allreduce`; only `reduce` remains a throw-stub, and torch-spyre's spyreccl
-backend still stubs `_allgather_base` (so `dist.all_gather_into_tensor` doesn't work).
+and `allreduce`; only `reduce` remains a throw-stub.
 
 `SpyreCommunicator` therefore overrides:
 
@@ -822,9 +821,11 @@ backend still stubs `_allgather_base` (so `dist.all_gather_into_tensor` doesn't 
   `libspyre_comms` outside one, so one code path serves both modes.
 - **`all_gather`** — inside a compiled graph the functional collective lowers to
   `spyre::all_gather_async` and stays on device; eager keeps native list-form
-  `dist.all_gather`, because the functional entry point (`allgather_into_tensor_coalesced`)
-  is rejected outside a graph. CPU tensors route through the gloo half of the multi-backend
-  `cpu:gloo,spyre:spyreccl` group.
+  `dist.all_gather`, because the logits are a prefix view of the head's padded output,
+  which spyreccl's list-form allgather borrows and its single-buffer path
+  (`dist.all_gather_into_tensor`, and the functional op outside a graph) rejects. CPU
+  tensors route through the gloo half of the multi-backend `cpu:gloo,spyre:spyreccl`
+  group.
 - **`reduce_scatter`** — raises; it is not on the TP forward path.
 
 `gather` is not overridden — it works natively via `libspyre_comms`. The

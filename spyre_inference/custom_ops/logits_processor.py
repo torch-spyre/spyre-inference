@@ -29,6 +29,20 @@ from .vocab_parallel_embedding import promote_tied_lm_head
 
 @LogitsProcessor.register_oot(name="LogitsProcessor")
 class SpyreLogitsProcessor(CompileOutermost, LogitsProcessor):
+    def unsupported_reason(self, reductions: bool) -> str | None:
+        """Why the device sampling paths cannot decide on this processor's logits,
+        or None when they can: the named form of the two gates below, so a refused
+        arming says why in the warmup log instead of staying silent."""
+        if self.logits_as_input:
+            return "the logits are an input"
+        if self.soft_cap is not None:
+            return f"the logits are soft-capped ({self.soft_cap})"
+        if not 0 < self.scale <= 1 or math.frexp(self.scale)[0] != 0.5:
+            return f"the logit scale is {self.scale}"
+        if reductions and self.scale != 1.0:
+            return f"the logit scale is {self.scale}"
+        return None
+
     def greedy_supported(self) -> bool:
         """Whether the argmax of the head's raw logits is the argmax of ``forward``'s.
 
@@ -38,12 +52,7 @@ class SpyreLogitsProcessor(CompileOutermost, LogitsProcessor):
         two below it: the fp16 multiply rounds, and can tie distinct logits too. A power of
         two below 1 is exact down to fp16's normal range, and cannot overflow.
         """
-        return (
-            not self.logits_as_input
-            and self.soft_cap is None
-            and 0 < self.scale <= 1
-            and math.frexp(self.scale)[0] == 0.5
-        )
+        return self.unsupported_reason(False) is None
 
     def reductions_supported(self) -> bool:
         """Whether the verify reductions see exactly the logits ``forward`` returns.
@@ -51,7 +60,7 @@ class SpyreLogitsProcessor(CompileOutermost, LogitsProcessor):
         ``greedy_supported``'s power-of-two scale keeps every argmax, but it moves
         every logprob -- the rejection test compares them -- so the reduced path
         needs the raw logits to be the final ones: scale 1 and no soft-cap."""
-        return self.greedy_supported() and self.scale == 1.0
+        return self.unsupported_reason(True) is None
 
     def verify_reductions(self, lm_head, hidden_states, embedding_bias=None):
         """``(values, ids, lse, logits)``: unit 1's on-card verify reductions per row

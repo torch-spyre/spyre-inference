@@ -55,6 +55,18 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
+def unsupported_reason(model: Any) -> str | None:
+    """Why ``model_supported`` refuses, or None when it does not: warmup names a
+    refused arming in its log instead of leaving the device path silently off."""
+    reason = device_greedy.unsupported_reason(model)
+    if reason is not None:
+        return reason
+    processor = getattr(model, "logits_processor", None)
+    if processor is None:
+        return f"{type(model).__name__} has no logits processor"
+    return processor.unsupported_reason(True)
+
+
 def model_supported(model: Any) -> bool:
     """Whether the model's verify reductions can come from the card: a listed
     architecture (its ``compute_logits`` is exactly the logits processor over the
@@ -130,22 +142,31 @@ def eligible(runner: "SpyreModelRunnerV2", input_batch: Any, grammar_output: Any
     )
 
 
+_first_step_logged = False
+
+
 def sample(runner: "SpyreModelRunnerV2", hidden_states: torch.Tensor, input_batch: "InputBatch"):
     """The ``(sampler_output, num_sampled, num_rejected)`` that
     ``GPUModelRunner.sample`` returns, with the verify decisions taken on the
     card. Any failure inside falls back to the host path for the step, logged:
-    the reduced path is an optimization, not a dependency. Imported here as in
+    the reduced path is an optimization, not a dependency. The first served step
+    logs once, so a serving run shows the path engaged. Imported here as in
     device_greedy.sample: the MRV2 modules need the Triton gate."""
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
+    global _first_step_logged
     try:
-        return _sample(runner, hidden_states, input_batch)
+        output = _sample(runner, hidden_states, input_batch)
     except Exception:
         logger.warning(
             "Device verify sampling failed; the host path serves this step.", exc_info=True
         )
         # eligible() already ruled out grammar, so the host path needs no bitmask.
         return GPUModelRunner.sample(runner, hidden_states, input_batch, None)
+    if not _first_step_logged:
+        _first_step_logged = True
+        logger.info("Device verify sampling served its first step.")
+    return output
 
 
 def _sample(runner: "SpyreModelRunnerV2", hidden_states: torch.Tensor, input_batch: Any):

@@ -237,6 +237,31 @@ def test_model_supported_fails_closed(model: Any) -> None:
     assert not dv.model_supported(model)
 
 
+def test_unsupported_reason_agrees_with_model_supported() -> None:
+    """The named gate and the boolean gate read the same conditions, and the
+    Gemma soft-cap -- the refusal the warmup log must name -- comes through."""
+    supported = _model(processor=_Processor())
+    assert dv.unsupported_reason(supported) is None
+    assert dv.model_supported(supported)
+    scaled = _model(processor=_Processor(scale=0.5))
+    assert dv.unsupported_reason(scaled) == "the logit scale is 0.5"
+    assert not dv.model_supported(scaled)
+    capped = _model(processor=_Processor())
+    capped.logits_processor.soft_cap = 30.0
+    assert dv.unsupported_reason(capped) == "the logits are soft-capped (30.0)"
+    assert not dv.model_supported(capped)
+
+
+def test_sample_announces_its_first_served_step(monkeypatch) -> None:
+    monkeypatch.setattr(dv, "_first_step_logged", False)
+    monkeypatch.setattr(dv, "_sample", lambda runner, hidden, batch: "sampled")
+    lines: list[str] = []
+    monkeypatch.setattr(dv.logger, "info", lambda msg, *args: lines.append(msg % args))
+    assert dv.sample(object(), torch.zeros(1), None) == "sampled"
+    assert dv.sample(object(), torch.zeros(1), None) == "sampled"
+    assert lines == ["Device verify sampling served its first step."]
+
+
 def test_a_batch_sharder_stays_on_the_host() -> None:
     assert not dv.eligible(_gate_runner(batch_sharder=object()), _gate_batch(), None)
 

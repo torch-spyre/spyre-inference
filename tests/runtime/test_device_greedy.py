@@ -277,26 +277,43 @@ def test_tp_failure_on_one_rank_fails_every_rank() -> None:
         (1.0, None, True, False),
     ],
 )
-def test_greedy_supported_only_when_forward_keeps_every_order(
+def test_unsupported_reason_names_what_keeps_the_device_paths_off(
     scale: float, soft_cap: float | None, logits_as_input: bool, supported: bool
 ) -> None:
     processor = SimpleNamespace(scale=scale, soft_cap=soft_cap, logits_as_input=logits_as_input)
-    assert SpyreLogitsProcessor.greedy_supported(processor) is supported
+    assert (SpyreLogitsProcessor.unsupported_reason(processor, False) is None) is supported
+    # The verify reductions additionally need the raw logits to be the final ones.
+    assert (SpyreLogitsProcessor.unsupported_reason(processor, True) is None) is (
+        supported and scale == 1.0
+    )
+
+
+def test_the_supported_gates_read_the_named_reason() -> None:
+    """One source: flipping the reason flips both gates with it."""
+    processor = object.__new__(SpyreLogitsProcessor)
+    processor.logits_as_input = False
+    processor.soft_cap = None
+    processor.scale = 1.0
+    assert processor.greedy_supported() and processor.reductions_supported()
+    processor.soft_cap = 30.0
+    assert not processor.greedy_supported() and not processor.reductions_supported()
+    processor.soft_cap = None
+    processor.scale = 0.5
+    assert processor.greedy_supported() and not processor.reductions_supported()
 
 
 class _Processor(SpyreLogitsProcessor):
     """A processor built without the vLLM config context, for ``model_supported``."""
 
-    def __init__(self, supported: bool) -> None:
-        self.supported = supported
-
-    def greedy_supported(self) -> bool:
-        return self.supported
+    def __init__(self, *, soft_cap: float | None = None) -> None:
+        self.scale = 1.0
+        self.soft_cap = soft_cap
+        self.logits_as_input = False
 
 
 def _model(name: str = "LlamaForCausalLM", supported: bool = True, **attrs) -> object:
     attrs.setdefault("lm_head", object())
-    attrs.setdefault("logits_processor", _Processor(supported))
+    attrs.setdefault("logits_processor", _Processor() if supported else _Processor(soft_cap=30.0))
     return type(name, (), attrs)()
 
 
@@ -316,3 +333,22 @@ def test_model_supported_for_listed_architectures() -> None:
 )
 def test_model_supported_fails_closed(model: object) -> None:
     assert not dg.model_supported(model)
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        _model(),
+        _model("SpyreGemma4ForCausalLM"),
+        _model("SomeOtherForCausalLM"),
+        _model(supported=False),
+        _model(lm_head=None),
+        _model(logits_processor=SimpleNamespace(greedy_supported=lambda: True)),
+    ],
+)
+def test_unsupported_reason_agrees_with_model_supported(model: object) -> None:
+    """The named gate and the boolean gate read the same conditions."""
+    reason = dg.unsupported_reason(model)
+    assert (reason is None) is dg.model_supported(model)
+    if not dg.model_supported(model):
+        assert isinstance(reason, str) and reason

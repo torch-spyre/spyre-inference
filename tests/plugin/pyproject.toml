@@ -14,7 +14,7 @@ dependencies = [
     # from ALLOW_LIST. Do not hand-edit; edit the allow-list and re-run.
     # Versions/extras track vLLM cuda.in.
     "buildkite-test-collector==0.1.9",
-    "datasets>=3.3.0,<=3.6.0",
+    "datasets>=5.0.0",
     "pytest-asyncio",
     "pytest-cov",
     "pytest-forked",

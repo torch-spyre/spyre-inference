@@ -373,7 +373,9 @@ def _untiled_attention(q, k, v, mask, scale):
     """torch-spyre's untiled SDPA sequence as plain ops, so a planner change cannot move it."""
     scores = torch.matmul(q.contiguous() * scale, k.transpose(-1, -2).contiguous()) + mask
     probs = torch.exp(scores - torch.amax(scores, dim=-1).unsqueeze(-1)).contiguous()
-    return torch.matmul(probs, v) / probs.sum(dim=-1).unsqueeze(-1)
+    # Sum before the PV matmul, in SDPA's order: the other order fuses into a slower block.
+    den = probs.sum(dim=-1)
+    return torch.matmul(probs, v) / den.unsqueeze(-1)
 
 
 # Smallest key block of the own loop: 128 measured slower than SDPA.

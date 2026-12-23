@@ -105,7 +105,7 @@ jobs:
         uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
         with:
           repository: torch-spyre/torch-spyre
-          ref: b7f5b4596e5fad7063a3c21f14b8964a0055aac2 # main pinned 2026-12-15
+          ref: c67778f6c3229193592851c6963bca49c00f4976 # main pinned 2026-12-23
           path: .torch-spyre
           sparse-checkout: |
             .github/actions/ingest-xml-to-clickhouse
@@ -132,7 +132,7 @@ jobs:
           # The v2 schema and write path live in torch-spyre's extensions/ so all three
           # product repos share ONE definition of run_id and test_case_id.
           uv pip install \
-            "git+https://github.com/torch-spyre/torch-spyre@b7f5b4596e5fad7063a3c21f14b8964a0055aac2#subdirectory=extensions/clickhouse-ingest"
+            "git+https://github.com/torch-spyre/torch-spyre@c67778f6c3229193592851c6963bca49c00f4976#subdirectory=extensions/clickhouse-ingest"
 
       - name: Install gh CLI
         env:

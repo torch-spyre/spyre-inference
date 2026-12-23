@@ -28,7 +28,12 @@ from spyre_testing_plugin.attn_helpers import register_attn_layer
 from vllm.config import get_current_vllm_config
 from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.attention.backend import CommonAttentionMetadata
-from vllm.v1.kv_cache_interface import FullAttentionSpec, SlidingWindowSpec
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
+    KVCacheConfig,
+    KVCacheGroup,
+)
 from vllm.v1.worker.gpu import attn_utils
 from vllm.v1.worker.utils import AttentionGroup
 
@@ -60,13 +65,9 @@ def _config(max_model_len=2048):
 
 def _builder(window, max_model_len=2048):
     cfg = _config(max_model_len)
-    if window is None:
-        spec = FullAttentionSpec(block_size=BS, num_kv_heads=1, head_size=256, dtype=torch.float16)
-    else:
-        spec = SlidingWindowSpec(
-            block_size=BS, num_kv_heads=1, head_size=256, dtype=torch.float16, sliding_window=window
-        )
-    # The builder reads its window from its layers, not the spec.
+    spec = AttentionSpec(block_size=BS, num_kv_heads=1, head_size=256, dtype=torch.float16)
+    # The builder reads its window from its layers, not the spec (0.35 folded
+    # Full/SlidingWindowSpec into AttentionSpec).
     register_attn_layer(cfg, "layers.0.self_attn", sliding_window=window)
     return SpyreAttentionMetadataBuilder(spec, ["layers.0.self_attn"], cfg, torch.device("cpu"))
 
@@ -248,11 +249,18 @@ def test_window_split_groups_share_no_metadata(default_vllm_config, monkeypatch)
         register_attn_layer(cfg, name, sliding_window=window)
     layers = {name: cfg.compilation_config.static_forward_context[name] for name in windows}
     monkeypatch.setattr(attn_groups, "get_layers_from_vllm_config", lambda *a: layers)
-    spec = FullAttentionSpec(
-        block_size=BS, num_kv_heads=1, head_size=256, dtype=torch.float16, sliding_window=512
+    spec = AttentionSpec(block_size=BS, num_kv_heads=1, head_size=256, dtype=torch.float16)
+    kv_cache_config = KVCacheConfig(
+        num_blocks=2,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroup.from_layers(
+                {name: FullAttentionManager.layer_config(spec) for name in windows}
+            )
+        ],
     )
     groups = [[AttentionGroup(SpyreAttentionBackend, list(windows), spec, 0)]]
-    assert attn_groups.split_by_window(groups, cfg, torch.device("cpu"), [None])
+    assert attn_groups.split_by_window(groups, kv_cache_config, cfg, torch.device("cpu"), [])
     builders = [group.metadata_builders[0] for group in groups[0]]
     c = _common([1, 1], [1100, 1300], torch.randint(1, 5000, (2, 16), dtype=torch.int32))
     with reuse_metadata_across_groups():
@@ -299,7 +307,7 @@ def _prepare_attn(builders, batch, block_tables):
 _CASES = [([1, 1, 300], [899, 1199, 512])]
 
 
-def _check_prepare_attn_shares(window, query_lens, num_computed):
+def _check_prepare_attn_shares(window, query_lens, num_computed, windows=None):
     g = torch.Generator().manual_seed(2)
     block_tables = tuple(
         torch.randint(1, 5000, (len(query_lens), 16), dtype=torch.int32, generator=g)
@@ -307,10 +315,14 @@ def _check_prepare_attn_shares(window, query_lens, num_computed):
     )
     batch = make_input_batch(query_lens, num_computed=num_computed)
     # Groups 0 and 2 share a spec; group 1's window differs from theirs.
-    windows = [window, 256 if window is not None else 1024, window]
+    if windows is None:
+        windows = [window, 256 if window is not None else 1024, window]
     md = _prepare_attn([_builder(w) for w in windows], batch, block_tables)
     assert md["layer.2"].attention_mask_stacks is md["layer.0"].attention_mask_stacks
-    assert md["layer.1"].attention_mask_stacks is not md["layer.0"].attention_mask_stacks
+    if windows[1] == windows[0]:
+        assert md["layer.1"].attention_mask_stacks is md["layer.0"].attention_mask_stacks
+    else:
+        assert md["layer.1"].attention_mask_stacks is not md["layer.0"].attention_mask_stacks
     seq_lens = [c + q for c, q in zip(num_computed, query_lens)]
     for i, layer in enumerate(md):
         ref = _builder(windows[i]).build(0, _common(query_lens, seq_lens, block_tables[i]))
@@ -327,9 +339,13 @@ def test_runner_shares_metadata_across_same_spec_groups(
 ):
     # A runner that gates the reuse on supports_update_block_table alone, as after
     # vllm-project/vllm#70132; before it, the reuse also requires a Mamba spec.
+    # 0.35 carries no window on the spec, so a spec-only reuse key cannot tell a
+    # windowed group from a full-attention group of the same spec — the simulation
+    # uses one window throughout. Cross-window isolation is Spyre's own scope's job,
+    # asserted by test_prepare_attn_shares_as_the_runner_would.
     monkeypatch.setattr(attn_utils, "MambaSpec", object, raising=False)
     monkeypatch.delattr(SpyreDefaultModelState, "prepare_attn", raising=False)
-    _check_prepare_attn_shares(window, query_lens, num_computed)
+    _check_prepare_attn_shares(window, query_lens, num_computed, windows=[window, window, window])
 
 
 @pytest.mark.parametrize("window", [None, 512])

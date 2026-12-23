@@ -227,6 +227,41 @@ def test_lm_head_apply_skips_dead_weight(tp_group):
 
 
 @pytest.mark.parallel_lm_head
+def test_process_weights_after_loading_skips_meta_lm_head_weight(tp_group):
+    """A meta `weight` (StageMissingLayer-dropped head) must not materialize `padded_weight_t`."""
+    from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
+
+    layer = ParallelLMHead(128, 64, params_dtype=torch.float16)
+    layer.weight = torch.nn.Parameter(
+        torch.empty(layer.weight.shape, dtype=torch.float16, device="meta"),
+        requires_grad=False,
+    )
+
+    layer.quant_method.process_weights_after_loading(layer)
+
+    assert not hasattr(layer, "padded_weight_t")
+
+
+@pytest.mark.parallel_lm_head
+def test_lm_head_apply_skips_meta_weight(tp_group):
+    """Without `padded_weight_t`, `_apply` must not hand a still-meta `weight` to the default
+    move."""
+    from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
+
+    layer = ParallelLMHead(128, 64, params_dtype=torch.float16)
+    layer.weight = torch.nn.Parameter(
+        torch.empty(layer.weight.shape, dtype=torch.float16, device="meta"),
+        requires_grad=False,
+    )
+    assert not hasattr(layer, "padded_weight_t")
+
+    seen = _apply_tracked(layer)
+
+    assert seen == [], "a meta weight has nothing to move and must not reach `fn`"
+    assert layer.weight.is_meta
+
+
+@pytest.mark.parallel_lm_head
 def test_lm_head_weight_stays_on_cpu_after_to_spyre(tp_group):
     """Real device move: the dead `weight` stays on CPU; `padded_weight_t` goes to Spyre.
     Skipped on CPU-only hosts, where off-device placement is not observable."""

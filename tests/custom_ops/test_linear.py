@@ -137,6 +137,23 @@ def test_weight_stored_transposed(tp_group):
 
 
 @pytest.mark.mlp
+def test_process_weights_after_loading_skips_meta_weight(tp_group):
+    """A meta weight (StageMissingLayer-dropped head) must not be transposed."""
+    hidden, inter = 128, 256
+    mlp = _make_mlp_module(hidden, inter)
+    mlp.down_proj.weight = torch.nn.Parameter(
+        torch.empty(hidden, inter, dtype=torch.float16, device="meta"), requires_grad=False
+    )
+    original = mlp.down_proj.weight
+
+    mlp.down_proj.quant_method.process_weights_after_loading(mlp.down_proj)
+
+    assert mlp.down_proj.weight.is_meta
+    # WEIGHT_T_ATTR is "weight" here, so the fix is observable only as "untouched".
+    assert mlp.down_proj.weight is original
+
+
+@pytest.mark.mlp
 def test_unquantized_layers_get_spyre_method(tp_group):
     """Unquantized linears get `SpyreUnquantizedLinearMethod` swapped in.
 

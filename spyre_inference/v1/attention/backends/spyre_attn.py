@@ -25,8 +25,6 @@ import functools
 import math
 import time
 from collections import Counter
-from collections.abc import Callable
-from contextvars import copy_context
 from collections.abc import Callable, Iterator
 from contextvars import ContextVar, copy_context
 from dataclasses import dataclass, field, replace
@@ -453,6 +451,8 @@ def _decode_query_rows(
     lens = query_start_loc[m + 1].to(torch.int32).unsqueeze(1) - starts
     offsets = torch.arange(verify_len, dtype=torch.int32).unsqueeze(0)
     return starts + torch.minimum(offsets, (lens - 1).clamp(min=0))
+
+
 def _page_index_tables(
     block_table: torch.Tensor,
     num_active: list[int],

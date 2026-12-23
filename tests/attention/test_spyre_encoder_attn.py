@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -34,13 +35,23 @@ from spyre_inference.v1.attention.backends.spyre_encoder_attn import (
     SpyreEncoderAttentionImpl,
     _alignment_units_for,
     _encoder_gather_kernel,
+    _encoder_rect_kernel,
     _encoder_sdpa_kernel,
+    _kv_block,
+    _kv_loop,
+    _untiled_attention,
     build_encoder_plan,
+    encoder_attn_fits_tiled,
+    encoder_attn_fits_untiled,
+    encoder_attn_form,
     encoder_index_dtype,
     encoder_key_pad_mask,
     encoder_row_table,
 )
-from spyre_inference.v1.worker.spyre_shape_bucketer import encoder_dense_row_indices
+from spyre_inference.v1.worker.spyre_shape_bucketer import (
+    _encoder_shape_tables,
+    encoder_dense_row_indices,
+)
 
 
 def encoder_mask(extent: int, kv_len: int, dtype: torch.dtype) -> torch.Tensor:
@@ -1055,3 +1066,203 @@ def test_fast_and_ragged_paths_agree(
         outlier_atol=0.6,
         outlier_rtol=0.4,
     )
+
+
+def test_untiled_attention_matches_sdpa():
+    torch.manual_seed(0)
+    width, extent, heads = 2, 128, 4
+    q, k, v = (torch.randn(width, heads, extent, 64) for _ in range(3))
+    mask = encoder_key_pad_mask(extent, [100, 64], torch.float32)
+    ref = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, scale=0.125)
+    torch.testing.assert_close(_untiled_attention(q, k, v, mask, 0.125), ref)
+
+
+def test_kv_loop_matches_sdpa_over_several_key_blocks():
+    torch.manual_seed(0)
+    width, extent, heads = 2, 512, 4
+    q, k, v = (torch.randn(width, extent, heads, 64).transpose(1, 2) for _ in range(3))
+    mask = encoder_key_pad_mask(extent, [500, 260], torch.float32)
+    ref = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, scale=0.125)
+    out = _kv_loop(q.contiguous(), k, v, mask, 0.125, 128)
+    torch.testing.assert_close(out, ref, atol=1e-5, rtol=1e-4)
+
+
+def test_key_block_is_the_largest_that_fits():
+    assert _kv_block(2 * 1024 * 8, 1024, 64) == 512  # body 2048, half of 16 heads
+    assert _kv_block(4 * 1024 * 8, 1024, 64) == 256  # body 4096: rows double, block halves
+    assert (
+        _kv_block(4096 * 16, 4096, 64) is None
+    )  # would split query rows: one head at a time instead
+    assert encoder_attn_fits_tiled(1, 2048, 16, 16, 64)
+    assert not encoder_attn_fits_tiled(1, 4096, 16, 16, 64)
+    assert encoder_attn_fits_tiled(1, 4096, 8, 8, 64)  # one head group of the same lane
+
+
+def test_head_map_takes_every_lane_one_head_fits():
+    from spyre_inference.v1.attention.backends.spyre_encoder_attn import _head_map_lanes
+
+    assert _head_map_lanes(4, 2048, 64) == 4
+    assert _head_map_lanes(1, 8192, 64) == 1
+
+
+def test_head_map_kernel_matches_sdpa(monkeypatch):
+    from spyre_inference import envs
+
+    monkeypatch.setattr(envs, "SPYRE_ENCODER_OWN_ATTN", True)
+    torch.manual_seed(0)
+    extent, heads = 2048, 12
+    q, k, v = (torch.randn(extent, heads, 64) for _ in range(3))
+    mask = encoder_key_pad_mask(extent, [1900], torch.float32)
+    out = _encoder_rect_kernel(q, k, v, mask, 0.125, 1, extent, heads, heads, 64)
+    ref = F.scaled_dot_product_attention(
+        *(t.view(1, extent, heads, 64).transpose(1, 2) for t in (q, k, v)),
+        attn_mask=mask,
+        scale=0.125,
+    )
+    torch.testing.assert_close(out, ref.transpose(1, 2).reshape(extent, heads, 64))
+
+
+def _reference(q, k, v, mask):
+    kv = k.repeat_interleave(q.shape[1] // k.shape[1], 1)
+    vv = v.repeat_interleave(q.shape[1] // v.shape[1], 1)
+    return F.scaled_dot_product_attention(q, kv, vv, attn_mask=mask, scale=0.125)
+
+
+# A small LX budget so small shapes reach each form: (width, extent, heads, kv_heads, budget).
+@pytest.mark.parametrize(
+    ("width", "extent", "heads", "kv_heads", "budget", "form"),
+    [
+        (2, 128, 8, 2, None, "untiled"),
+        (2, 512, 8, 8, 2_000_000, "head_map"),
+        (2, 512, 8, 2, 2_000_000, "head_map"),
+        (2, 512, 8, 8, 600_000, "head_map"),
+        (1, 1024, 4, 4, 1_500_000, "head_map"),
+        (1, 512, 4, 4, 1_500_000, "head_map"),
+    ],
+    ids=[
+        "gqa-untiled",
+        "plain-heads",
+        "gqa-plain-heads",
+        "lane-map",
+        "key-loop-heads",
+        "one-lane-head-pairs",
+    ],
+)
+# Compiled runs the head map; eager loops the heads in Python.
+@pytest.mark.parametrize("compiled", [False, True], ids=["eager", "compiled"])
+def test_own_forms_without_sdpa_match_it(
+    monkeypatch, width, extent, heads, kv_heads, budget, form, compiled
+):
+    from spyre_inference import envs
+    from spyre_inference.v1.attention.backends import spyre_encoder_attn as enc
+
+    monkeypatch.setattr(envs, "SPYRE_ENCODER_OWN_ATTN", True)
+    if budget is not None:
+        monkeypatch.setattr(enc, "_lx_score_elements", lambda per_row=0: budget - per_row)
+    # SDPA unreachable: only the backend's own name for torch.nn.functional is replaced.
+    monkeypatch.setattr(enc, "F", SimpleNamespace(pad=F.pad))
+    assert encoder_attn_form(width, extent, heads, kv_heads, 64) == form
+    torch.manual_seed(0)
+    q = torch.randn(width * extent, heads, 64)
+    k, v = (torch.randn(width * extent, kv_heads, 64) for _ in range(2))
+    mask = encoder_key_pad_mask(extent, [extent - 9 * i for i in range(width)], torch.float32)
+    kernel = _encoder_rect_kernel
+    if compiled:
+        torch._dynamo.reset()
+        kernel = torch.compile(_encoder_rect_kernel, dynamic=False, fullgraph=True)
+    out = kernel(q, k, v, mask, 0.125, width, extent, heads, kv_heads, 64)
+    ref = _reference(*(t.view(width, extent, -1, 64).transpose(1, 2) for t in (q, k, v)), mask)
+    torch.testing.assert_close(
+        out, ref.transpose(1, 2).reshape(-1, heads, 64), atol=1e-5, rtol=1e-4
+    )
+
+
+def test_ragged_groups_take_own_attention(monkeypatch):
+    from spyre_inference import envs
+    from spyre_inference.v1.attention.backends import spyre_encoder_attn as enc
+
+    monkeypatch.setattr(envs, "SPYRE_ENCODER_OWN_ATTN", True)
+    torch.manual_seed(0)
+    group, extent, heads = 2, 128, 4
+    q, k, v = (torch.randn(group * extent, heads, 64) for _ in range(3))
+    mask = encoder_key_pad_mask(extent, [100, 70], torch.float32)
+    ref = _reference(*(t.view(group, extent, heads, 64).transpose(1, 2) for t in (q, k, v)), mask)
+    # SDPA unreachable: only the backend's own name for torch.nn.functional is replaced.
+    monkeypatch.setattr(enc, "F", SimpleNamespace(pad=F.pad))
+    out = _encoder_sdpa_kernel(q, k, v, mask, 0.125, group, heads, heads, 64)
+    torch.testing.assert_close(out, ref.transpose(1, 2).reshape(-1, heads, 64))
+
+
+def test_a_shape_no_form_fits_raises(monkeypatch):
+    from spyre_inference.v1.attention.backends import spyre_encoder_attn as enc
+
+    monkeypatch.setattr(enc, "_lx_score_elements", lambda per_row=0: 1000 - per_row)
+    with pytest.raises(ValueError, match="no own encoder attention form"):
+        encoder_attn_form(1, 512, 1, 1, 64)
+
+
+@pytest.mark.parametrize("body", [2048, 4096, 8192])
+def test_untiled_rule_matches_the_planner(body):
+    from spyre_inference.models.bert import sdpa_plan
+
+    for extent in (64, 128, 256, 512, 1024, 2048):
+        for heads in (6, 8, 12, 16):
+            width = body // extent
+            untiled = sdpa_plan(width, extent, heads, heads, 64) == (1, 1, 1, 1)
+            assert encoder_attn_fits_untiled(width, extent, heads, heads) == untiled, (
+                width,
+                extent,
+                heads,
+            )
+
+
+# Swept models' forms under bin-packing (max_num_seqs 32), lanes x rows: a change to
+# torch-spyre's private LX budget that moves one fails here.
+@pytest.mark.parametrize(
+    ("max_model_len", "max_num_batched_tokens", "heads", "head_groups", "forms"),
+    [
+        (512, 2048, 12, True, {(4, 512): "untiled"}),  # granite-embedding, bert-base-NER
+        (512, 2048, 16, True, {(4, 512): "head_groups"}),  # e5-large, roberta-large-*
+        (
+            2048,
+            2048,
+            16,
+            True,
+            {(4, 512): "head_groups", (2, 1024): "head_groups", (1, 2048): "head_map"},
+        ),  # bge-m3, bge-reranker-v2-m3
+        (256, 2048, 12, True, {(8, 256): "untiled"}),  # all-MiniLM-L6-v2
+        (256, 2048, 16, True, {(8, 256): "untiled"}),  # all-roberta-large-v1
+        (77, 2048, 8, False, {(16, 128): "untiled"}),  # CLIP text, not BertAttention
+        (
+            8192,
+            8192,
+            16,
+            True,
+            {
+                (4, 512): "head_groups",
+                (8, 512): "head_groups",
+                (16, 512): "head_map",
+                (2, 1024): "head_groups",
+                (4, 1024): "head_groups",
+                (8, 1024): "head_map",
+                (1, 2048): "head_map",
+                (2, 2048): "head_groups",
+                (4, 2048): "head_map",
+                (1, 4096): "head_groups",
+                (2, 4096): "head_map",
+                (1, 8192): "head_map",
+            },
+        ),  # bge-m3 at 8K
+    ],
+    ids=["12h-512", "16h-512", "16h-2048", "12h-256", "16h-256", "clip-77", "16h-8192"],
+)
+def test_swept_models_keep_their_forms(
+    max_model_len, max_num_batched_tokens, heads, head_groups, forms
+):
+    tables = _encoder_shape_tables(max_model_len, max_num_batched_tokens, 32, None, binpack=True)
+    declared = set(tables.rectangles) | set(tables.packed)
+    got = {
+        (width, extent): encoder_attn_form(width, extent, heads, heads, 64, head_groups=head_groups)
+        for extent, width in declared
+    }
+    assert got == forms

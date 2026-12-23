@@ -254,6 +254,8 @@ class SpyreCLIPEmbeddingModel(SpyreVisionEncoderMixin, CLIPEmbeddingModel):
         finally:
             vllm_clip.Attention = attention
         self._spyre_mm_token_mask: torch.Tensor | None = None
+        # The step's mask in body order; the token mask is laid out from it on each forward.
+        self._spyre_mm_step_mask: torch.Tensor | None = None
         self._spyre_has_text_tokens = True
         # Built here, so the checkpoint loads into it by name: the boundary norm sits outside
         # every compiled graph, where plain LayerNorm crashes on the card (see SpyreLayerNorm).
@@ -431,7 +433,7 @@ class SpyreCLIPEmbeddingModel(SpyreVisionEncoderMixin, CLIPEmbeddingModel):
         if _has_mm(multimodal_embeddings) and is_multimodal is not None:
             # The one host copy per step: the runner's hook and the merge both read it.
             mask = convert(is_multimodal, device="cpu")
-        self._spyre_mm_token_mask = mask
+        self._spyre_mm_token_mask = self._spyre_mm_step_mask = mask
         self._spyre_has_text_tokens = has_text_tokens(multimodal_embeddings, mask)
         return super().embed_input_ids(
             input_ids, multimodal_embeddings, is_multimodal=is_multimodal
@@ -450,19 +452,17 @@ class SpyreCLIPEmbeddingModel(SpyreVisionEncoderMixin, CLIPEmbeddingModel):
         text = self.get_text_features(input_ids, positions, text_embeds)
         return merge_text_and_vision(text, inputs_embeds, self._spyre_mm_token_mask)
 
-    def spyre_align_token_mask(self, num_tokens: int, grid) -> None:
-        """Trim the mask to the step's real rows, then lay it out as the grid, if any.
-
-        Padding rows are not text: an image-only step then skips the text tower.
-        """
-        mask = self._spyre_mm_token_mask
+    def spyre_align_token_mask(self, num_tokens: int, grid, first_row: int = 0) -> None:
+        """This forward's rows of the step's mask, from ``first_row``, laid out as the grid.
+        Padding rows are not text, so an image-only step skips the text tower."""
+        mask = self._spyre_mm_step_mask
         if mask is None:
             return
-        mask = mask[:num_tokens]
+        mask = mask[first_row : first_row + num_tokens]
         self._spyre_has_text_tokens = bool((~mask).any())
         if grid is not None:
-            extent, width, query_lens = grid
+            extent, width, query_lens, row_starts = grid
             grid_mask = torch.zeros(width * extent, dtype=torch.bool)
-            grid_mask[encoder_dense_row_indices(query_lens, extent)] = mask
+            grid_mask[encoder_dense_row_indices(query_lens, extent, row_starts)] = mask
             mask = grid_mask
         self._spyre_mm_token_mask = mask

@@ -52,10 +52,12 @@ def _group(starts: list[int], query_lens: list[int], extent: int) -> EncoderGrou
 def test_rectangle_exposes_its_grid():
     plan = _rect(64, 4, [3, 1, 2])
     assert plan.is_rectangular
-    assert plan.grid == (64, 4, [3, 1, 2])
+    assert plan.grid == (64, 4, [3, 1, 2], [0, 64, 128])
     # The documented way to the real rows: V1's own lane layout.
-    extent, _, query_lens = plan.grid
-    assert encoder_dense_row_indices(query_lens, extent).tolist() == [0, 1, 2, 64, 128, 129]
+    extent, _, query_lens, row_starts = plan.grid
+    rows = [0, 1, 2, 64, 128, 129]
+    assert encoder_dense_row_indices(query_lens, extent).tolist() == rows
+    assert encoder_dense_row_indices(query_lens, extent, row_starts).tolist() == rows
 
 
 def test_ragged_plan_has_no_grid():

@@ -3199,9 +3199,9 @@ once a cheaper compiled vision case exists.</p>
 <h2 id="shard-counts">Shard counts<a class="headerlink" href="#shard-counts" title="Permanent link">&para;</a></h2>
 <p><code>SMOKE_UNIT_SHARDS</code>, <code>E2E_SMOKE_SHARDS</code>, <code>E2E_SMOKE_DIST_SHARDS</code> and
 <code>REGRESSION_EXTRA_SHARDS</code> in the <code>Makefile</code> set
-the counts, and <code>.github/workflows/_test_matrix.yaml</code> declares one job per shard. Resize
-them with the <code>rebalance-test-shards</code> skill; <code>tests/test_sharding.py</code> checks that the two
-files agree.</p>
+the counts, and CI plans one job per shard from each suite's entry in
+<code>.github/test-matrix.yaml</code>. Resize them with the <code>rebalance-test-shards</code> skill;
+<code>tests/test_sharding.py</code> checks that every shard gets a job.</p>
 
 
 

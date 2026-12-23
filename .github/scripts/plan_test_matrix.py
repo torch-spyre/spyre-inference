@@ -16,6 +16,7 @@
 
 import json
 import os
+import re
 import subprocess
 from argparse import ArgumentParser
 from pathlib import Path
@@ -33,11 +34,24 @@ def makefile_shard_counts() -> dict[str, int]:
     return {target: int(n) for target, n in (line.split() for line in out.splitlines())}
 
 
+def makefile_text_shard_counts(makefile: str) -> dict[str, int]:
+    """`make print-shards` read off the Makefile's text, for a ref that isn't checked out."""
+    recipe = re.search(r"^print-shards:.*?\n((?:\t.*\n)+)", makefile, re.M)
+    defaults = dict(re.findall(r"^(\w+_SHARDS)\s*\?=\s*(\d+)", makefile, re.M))
+    pairs = re.findall(r"(test-[\w-]+-shard) \$\((\w+)\)", recipe.group(1)) if recipe else []
+    return {target: int(defaults[var]) for target, var in pairs if var in defaults}
+
+
 def load_legs(path: Path = TEST_MATRIX, counts: dict[str, int] | None = None) -> list[dict]:
+    return expand_legs(
+        yaml.safe_load(path.read_text()), makefile_shard_counts() if counts is None else counts
+    )
+
+
+def expand_legs(suites: list[dict], counts: dict[str, int]) -> list[dict]:
     """Every leg of the matrix: a sharded suite becomes one leg per Makefile shard."""
-    counts = makefile_shard_counts() if counts is None else counts
     legs = []
-    for suite in yaml.safe_load(path.read_text()):
+    for suite in suites:
         leg = {
             "cfg": suite["cfg"],
             "test_types": suite["test_types"],

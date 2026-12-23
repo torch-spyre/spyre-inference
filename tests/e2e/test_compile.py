@@ -127,7 +127,7 @@ def test_basic_llm_inference(model_ref_output, monkeypatch: pytest.MonkeyPatch) 
     monkeypatch.setenv("SPYRE_COMPILE_GUARD", "error")
     model, prompt, ref_output, hf_overrides = model_ref_output
     # Sized from free memory, gemma-4-31B's KV tensors do not fit beside its weights in
-    # the allocator's regions.
+    # the allocator's regions (#2137).
     num_gpu_blocks_override = 32 if model == "google/gemma-4-31B" else None
     _assert_compiled_output(
         model,

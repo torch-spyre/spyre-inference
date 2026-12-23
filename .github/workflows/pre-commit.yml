@@ -41,7 +41,8 @@ jobs:
         key-files: uv.lock
 
     - name: "Install dependencies"
-      run: uv sync --frozen --no-install-package torch-spyre --no-dev -v
+      # No project install: building it compiles csrc/, which lint and ty never import.
+      run: uv sync --frozen --no-install-project --no-install-package torch-spyre --no-dev -v
 
     # The image exports VIRTUAL_ENV for its own baked venv, which ty would read instead.
     - name: Activate the project venv

@@ -141,6 +141,22 @@ def _kv_block_layout(
     return pool_bytes, tensors, per_request
 
 
+def _kv_tensors_fit(tensor_bytes: list[int], blocks: int, device: torch.device) -> bool:
+    held = []
+    try:
+        for nbytes in tensor_bytes:
+            # Same device size as the KV page tensor: page rows are outermost and dense.
+            shape = (blocks, nbytes // 2)
+            held.append(torch.empty(shape, dtype=torch.float16, device=device))
+    except RuntimeError as e:
+        if "OutOfMemory" not in str(e):
+            raise
+        return False
+    finally:
+        held.clear()
+    return True
+
+
 def _layer_spec(group: KVCacheGroupSpec, layer_name: str) -> KVCacheSpec:
     spec = group.kv_cache_spec
     if isinstance(spec, UniformTypeKVCacheSpecs):
@@ -296,7 +312,7 @@ class SpyreWorkerV2(Worker):
         headroom.
 
         The allocator never splits a tensor across its regions, so the block count is
-        capped where the KV tensors still fit.
+        capped where the KV tensors still fit, and lowered until they allocate.
         """
         available = super().determine_available_memory()
         layout = _kv_block_layout(self.vllm_config, self.model_runner.get_kv_cache_spec())
@@ -306,6 +322,7 @@ class SpyreWorkerV2(Worker):
         blocks = available // sum(tensor_bytes)
         if not self.cache_config.kv_cache_memory_bytes:
             blocks = min(blocks, self._region_safe_blocks(tensor_bytes))
+            blocks = self._allocatable_blocks(tensor_bytes, blocks)
         batch_blocks = self.scheduler_config.max_num_seqs * per_request + 1
         # Upstream replaces the measured count with the override in get_kv_cache_configs.
         override = self.cache_config.num_gpu_blocks_override
@@ -337,6 +354,28 @@ class SpyreWorkerV2(Worker):
         free, total = torch.accelerator.get_memory_info(self.init_snapshot.device_)
         num_regions = cdiv(total, _SPYRE_REGION_BYTES)
         return free // (sum(tensor_bytes) + (num_regions - 1) * max(tensor_bytes))
+
+    def _allocatable_blocks(self, tensor_bytes: list[int], blocks: int) -> int:
+        """The most blocks, up to ``blocks``, whose KV tensors allocate in the regions' free
+        gaps, tried on the device and in the order allocate_spyre_kv_caches uses."""
+        device = self.model_runner.spyre_device
+        if blocks <= 0 or _kv_tensors_fit(tensor_bytes, blocks, device):
+            return blocks
+        logger.info(
+            "The KV cache tensors of %d blocks do not fit the free gaps of the device memory "
+            "regions; searching for the most that do. The allocator logs an OutOfMemory "
+            "error for each try that does not fit.",
+            blocks,
+        )
+        fits, fails = 0, blocks
+        while fails - fits > 1:
+            mid = (fits + fails) // 2
+            if _kv_tensors_fit(tensor_bytes, mid, device):
+                fits = mid
+            else:
+                fails = mid
+        logger.info("The KV cache tensors fit at %d blocks.", fits)
+        return fits
 
     def compile_or_warm_up_model(self) -> CompilationTimes:
         # FIXME: Work around for https://github.com/torch-spyre/torch-spyre/issues/1420

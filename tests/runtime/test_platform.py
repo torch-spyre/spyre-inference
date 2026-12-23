@@ -1016,26 +1016,15 @@ def _speculative_defaults_config(num_speculative_tokens: int, max_num_seqs: int)
     return vllm_config
 
 
-def test_compile_sizes_default_adds_verification_ladder_for_speculative_decoding():
-    """A decode step packs up to 1+k tokens per sequence; it must not pad to the prefill bucket."""
+def test_compile_sizes_default_replaces_decode_sizes_with_verification_ladder():
+    """A decode step packs n * (1+k) tokens, rounded up to a power of two."""
     from spyre_inference.platform import TorchSpyrePlatform
 
     vllm_config = _speculative_defaults_config(num_speculative_tokens=3, max_num_seqs=5)
     TorchSpyrePlatform.apply_config_platform_defaults(vllm_config)
 
-    assert vllm_config.compilation_config.compile_sizes == [1, 2, 4, 5, 8, 16, 32, 512]
-
-
-@pytest.mark.parametrize("k", [5, 8])
-def test_compile_sizes_verification_ladder_rounds_up_to_powers_of_two(k):
-    """An exact n x (1+k) ladder would add six sizes here instead of three."""
-    from spyre_inference.platform import TorchSpyrePlatform
-
-    vllm_config = _speculative_defaults_config(num_speculative_tokens=k, max_num_seqs=32)
-    TorchSpyrePlatform.apply_config_platform_defaults(vllm_config)
-
-    sizes = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512]
-    assert vllm_config.compilation_config.compile_sizes == sizes
+    # rungs {1,2,4,5} x (1+k=4) = {4,8,16,20}, rounded to {4,8,16,32}
+    assert vllm_config.compilation_config.compile_sizes == [4, 8, 16, 32, 512]
 
 
 def test_compile_sizes_are_not_rounded_without_speculative_decoding():
@@ -1049,14 +1038,35 @@ def test_compile_sizes_are_not_rounded_without_speculative_decoding():
     assert vllm_config.compilation_config.compile_sizes == [1, 2, 4, 5, 512]
 
 
-def test_compile_sizes_verification_ladder_adapts_to_num_speculative_tokens():
+@pytest.mark.parametrize(
+    ("num_speculative_tokens", "max_num_seqs", "sizes"),
+    [
+        # rungs {1,2,4} x 2 = {2,4,8}
+        (1, 4, [2, 4, 8, 512]),
+        # rungs {1,2,4,8,16,32} x 6 = {6,...,192}, rounded up
+        (5, 32, [8, 16, 32, 64, 128, 256, 512]),
+        # rungs x 9 = {9,...,288}, rounded up and capped at 512
+        (8, 32, [16, 32, 64, 128, 256, 512]),
+    ],
+)
+def test_compile_sizes_verification_ladder_adapts_to_num_speculative_tokens(
+    num_speculative_tokens, max_num_seqs, sizes
+):
     from spyre_inference.platform import TorchSpyrePlatform
 
-    vllm_config = _speculative_defaults_config(num_speculative_tokens=1, max_num_seqs=4)
+    vllm_config = _speculative_defaults_config(num_speculative_tokens, max_num_seqs)
     TorchSpyrePlatform.apply_config_platform_defaults(vllm_config)
 
-    # rungs {1,2,4} x (1+k=2) = {2,4,8}
-    assert vllm_config.compilation_config.compile_sizes == [1, 2, 4, 8, 512]
+    assert vllm_config.compilation_config.compile_sizes == sizes
+
+
+def test_compile_sizes_with_speculation_has_no_size_below_one_plus_k():
+    from spyre_inference.platform import TorchSpyrePlatform
+
+    vllm_config = _speculative_defaults_config(num_speculative_tokens=8, max_num_seqs=32)
+    TorchSpyrePlatform.apply_config_platform_defaults(vllm_config)
+
+    assert min(vllm_config.compilation_config.compile_sizes) >= 1 + 8
 
 
 def test_compile_sizes_verification_ladder_is_clamped_to_the_prefill_bucket():
@@ -1066,8 +1076,8 @@ def test_compile_sizes_verification_ladder_is_clamped_to_the_prefill_bucket():
     vllm_config.scheduler_config.max_num_batched_tokens = 512
     TorchSpyrePlatform.apply_config_platform_defaults(vllm_config)
 
-    # 128 x 4 and 256 x 4 both land on the 512 cap and add nothing.
-    sizes = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512]
+    # 128 x 4 and 256 x 4 both land on the 512 cap.
+    sizes = [4, 8, 16, 32, 64, 128, 256, 512]
     assert vllm_config.compilation_config.compile_sizes == sizes
 
 

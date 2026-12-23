@@ -314,6 +314,18 @@ jobs:
         run: |
           set -eu
           BENCH="${GITHUB_WORKSPACE}/.bench-venv/bin/spyre-bench"
+          # Without it every repeat records an unknown node and cleanliness, which lowers validity.
+          "${GITHUB_WORKSPACE}/.bench-venv/bin/python" - "${GITHUB_WORKSPACE}/bench-results/bench-env.json" <<'PY'
+          import json, os, socket, sys
+          node = os.environ.get("RUNNER_NAME") or socket.gethostname()
+          os.makedirs(os.path.dirname(sys.argv[1]), exist_ok=True)
+          with open(sys.argv[1], "w") as f:
+              json.dump({"fingerprint": {}, "observations": {}, "node": node, "qualified": False,
+                         "clean": {"exclusive": "none", "co_tenants": "unknown", "node": node}},
+                        f, indent=2, sort_keys=True)
+          PY
+          # Exported: the engine reads it from the environment, not as a make variable.
+          export BENCH_ENV_FILE="${GITHUB_WORKSPACE}/bench-results/bench-env.json"
           # A dispatched boolean is a string; 'false' is truthy (actions/runner#1483).
           make bench-run BENCH_REQUIRED=1 BENCH="${BENCH}" BENCH_MK="${BENCH}" \
             BENCH_SELECTION= BENCH_CASES="${CASE}" BENCH_REUSE=never \
@@ -331,13 +343,32 @@ jobs:
         if: ${{ !cancelled() }}
         continue-on-error: true
         run: |
-          BENCH="${GITHUB_WORKSPACE}/.bench-venv/bin/spyre-bench"
-          make bench-verdict BENCH="${BENCH}" BENCH_MK="${BENCH}" \
-            BENCH_RESULTS_DIR="${GITHUB_WORKSPACE}/bench-results"
+          set -eu
+          RESULTS="${GITHUB_WORKSPACE}/bench-results"
+          # --run-dir reads run.json's stored ids; bench-verdict shells out to a script we do not ship.
+          if [ -n "${BENCH_RUN_ID}" ]; then
+            set -- --run-id "${BENCH_RUN_ID}"
+          else
+            set -- --run-dir "${RESULTS}"
+          fi
+          "${GITHUB_WORKSPACE}/.bench-venv/bin/spyre-bench" verdict "$@" --json \
+            | tee "${RESULTS}/verdict.json"
 
       - name: Why the case failed
         if: ${{ !cancelled() && steps.bench.outcome == 'failure' }}
         run: |
+          run_json="${GITHUB_WORKSPACE}/bench-results/run.json"
+          if [ -e "${run_json}" ]; then
+            echo "::group::run.json: why the run exited"
+            "${GITHUB_WORKSPACE}/.bench-venv/bin/python" - "${run_json}" <<'PY' || true
+          import json, sys
+          m = json.load(open(sys.argv[1]))
+          print("exit:", m.get("exit_code"), m.get("exit_reason"))
+          for key in ("ingest", "rows_landed"):
+              print(f"--- {key}:", json.dumps(m.get(key, {}), indent=2)[:4000])
+          PY
+            echo "::endgroup::"
+          fi
           for f in "${GITHUB_WORKSPACE}"/bench-results/cases/*/raw/*/*_server.log; do
             [ -e "$f" ] || continue
             echo "::group::$(basename "$f")"

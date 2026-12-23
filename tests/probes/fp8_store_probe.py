@@ -50,7 +50,7 @@ def main() -> None:
         slot += num_tokens
         block, off = slots // BS, slots % BS
         base = block * KV * BS + off
-        index = [(base + h * BS).to(torch.int32).to(device) for h in range(KV)]
+        index = torch.stack([base + h * BS for h in range(KV)]).to(torch.int32).to(device)
         with spyre_config.patch(sdsc_cache=True, spyre_kernel_cache=False):
             store(
                 key.to(device),

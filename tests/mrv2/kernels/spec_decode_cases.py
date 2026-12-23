@@ -20,7 +20,7 @@ import types
 import numpy as np
 import torch
 
-from .parity_cases import _logits, _m, case
+from .parity_cases import _logits, _m, _perm, case
 
 _RS = "gpu.spec_decode.rejection_sampler_utils"
 
@@ -312,3 +312,416 @@ def prepare_dflash_inputs(g):
 @case("gpu.spec_decode.dflash.speculator._prepare_dflash_inputs_kernel")
 def prepare_dflash_inputs_chunked_prefill(g):
     return _prepare_dflash(g, 3, chunked=True)
+
+
+_SUF = "gpu.spec_decode.suffix.speculator"
+_SCAN = f"{_SUF}._suffix_local_scan_kernel"
+_FINALIZE = f"{_SUF}._suffix_finalize_kernel"
+_INGEST = f"{_SUF}._suffix_ingest_kernel"
+_HASH_MUL = 0x9E3779B97F4A7C15 - (1 << 64)
+_SLOTS = 8
+_NUM_BUCKETS = 16
+# triton-cpu ignores the scalar mask on the ingest kernel's separator store (seen on an
+# AVX-512 host), so with programs on several threads an earlier document's separator can
+# land on a later document's token. Cases where one batch overwrites its own documents run
+# serial: in grid order the later document always writes last, as upstream intends.
+
+
+def _po2(n: int) -> int:
+    return 1 << max(n - 1, 0).bit_length()
+
+
+def _ri(g, lo: int, hi: int) -> int:
+    return int(torch.randint(lo, hi, (1,), generator=g))
+
+
+def _pick(g, options):
+    return options[_ri(g, 0, len(options))]
+
+
+def _each(parts):
+    """One case out of several (run, state) pairs, run in order."""
+    return lambda s: [run(st) for (run, _), st in zip(parts, s)], [st for _, st in parts]
+
+
+def _rows(rows) -> tuple[torch.Tensor, torch.Tensor]:
+    """Zero-padded int32 token rows and their lengths."""
+    ids = torch.zeros(len(rows), max(len(r) for r in rows), dtype=torch.int32)
+    for i, r in enumerate(rows):
+        ids[i, : len(r)] = torch.tensor(r, dtype=torch.int32)
+    return ids, torch.tensor([len(r) for r in rows], dtype=torch.int32)
+
+
+def _suffix_rows(g, max_reqs: int, max_len: int):
+    """Token rows with deliberate repeats, so suffix matches exist, and ragged lengths."""
+    rows = torch.randint(0, 6, (max_reqs, max_len), generator=g, dtype=torch.int32)
+    for r in range(max_reqs):
+        phrase = torch.randint(0, 6, (4,), generator=g, dtype=torch.int32)
+        start = int(torch.randint(1, max(2, max_len - 8), (1,), generator=g))
+        for off in (start, start + 4):
+            rows[r, off : off + 4] = phrase
+    total = torch.minimum(
+        torch.randint(2, max_len + 1, (max_reqs,), generator=g, dtype=torch.int32),
+        torch.tensor(max_len, dtype=torch.int32),
+    )
+    total[0] = max_len
+    return rows, total
+
+
+def _scan(token_ids, total, idx_mapping, num_sampled, depth: int, block: int):
+    spec = _m("spec_decode.suffix.speculator")
+    n_blocks = -(-token_ids.shape[1] // block)
+    state = dict(
+        token_ids=token_ids,
+        idx_mapping=idx_mapping,
+        total_len=total,
+        num_sampled=num_sampled,
+        # Not zeros: a cell the kernel should write but doesn't shows up.
+        scratch=torch.full((token_ids.shape[0], n_blocks), -3, dtype=torch.int64),
+    )
+
+    def run(s):
+        spec._suffix_local_scan_kernel[(len(s["idx_mapping"]), n_blocks)](
+            s["token_ids"],
+            s["token_ids"].stride(0),
+            s["idx_mapping"],
+            s["total_len"],
+            s["num_sampled"],
+            s["scratch"],
+            s["scratch"].stride(0),
+            s["token_ids"].shape[1] + 1,
+            MAX_DEPTH=depth,
+            BLOCK=block,
+        )
+
+    return run, state
+
+
+def _ingest(
+    token_ids, total, docs, corpus_len: int, block: int = 1024, head=0, doc_seq=0, table=None
+):
+    spec = _m("spec_decode.suffix.speculator")
+    num_docs = len(docs)
+    n_blocks = -(-token_ids.shape[1] // block)
+    state = dict(
+        token_ids=token_ids,
+        docs=torch.tensor([c for d in docs for c in d], dtype=torch.int32),
+        total_len=total,
+        corpus=torch.full((corpus_len,), -7, dtype=torch.int32),
+        corpus_head=torch.tensor([head], dtype=torch.int64),
+        doc_seq=torch.tensor([doc_seq], dtype=torch.int64),
+        head_out=torch.zeros(1, dtype=torch.int64),
+        doc_seq_out=torch.zeros(1, dtype=torch.int64),
+        table=(
+            torch.full((2, _NUM_BUCKETS, _SLOTS), -1, dtype=torch.int64) if table is None else table
+        ),
+    )
+
+    def run(s):
+        spec._suffix_ingest_kernel[(num_docs, n_blocks)](
+            s["token_ids"],
+            s["token_ids"].stride(0),
+            s["docs"],
+            num_docs,
+            s["total_len"],
+            s["corpus"],
+            corpus_len,
+            s["corpus_head"],
+            s["doc_seq"],
+            s["head_out"],
+            s["doc_seq_out"],
+            s["table"],
+            HASH_MUL=_HASH_MUL,
+            NUM_BUCKETS=_NUM_BUCKETS,
+            SLOTS=_SLOTS,
+            BLOCK=block,
+        )
+
+    return run, state
+
+
+def _propose(rows, docs, batch, *, corpus_len: int, depth=8, k=3, block=16, num_sampled=None):
+    """SuffixSpeculator's data flow: ingest the finished docs (corpus_len 0: no corpus),
+    scan the batch's own histories, then finalize the drafts."""
+    spec = _m("spec_decode.suffix.speculator")
+    token_ids, total = rows if isinstance(rows, tuple) else _rows(rows)
+    max_reqs, width = token_ids.shape
+    has_corpus = corpus_len > 0
+    idx_mapping = torch.tensor(batch, dtype=torch.int32)
+    if num_sampled is None:
+        num_sampled = torch.ones(len(batch), dtype=torch.int32)
+    scan, state = _scan(token_ids, total, idx_mapping, num_sampled, depth, block)
+    if has_corpus:
+        ingest, ingested = _ingest(token_ids, total, docs, corpus_len)
+        state.update(corpus=ingested["corpus"], table=ingested["table"], ingest=ingested)
+    else:
+        state.update(
+            corpus=torch.full((1,), -1, dtype=torch.int32),
+            table=torch.full((2, 1, _SLOTS), -1, dtype=torch.int64),
+        )
+    n_blocks = state["scratch"].shape[1]
+    state.update(
+        last_sampled=100 + torch.arange(max_reqs, dtype=torch.int64),
+        drafts=torch.full((max_reqs, k), -3, dtype=torch.int64),
+        num_valid=torch.full((max_reqs,), -3, dtype=torch.int32),
+        stats=torch.zeros(2 * 9, k, 2, dtype=torch.int64),
+        last_bucket=torch.zeros(max_reqs, dtype=torch.int32),
+        last_valid=torch.zeros(max_reqs, dtype=torch.int32),
+        conf=torch.zeros(max_reqs, k, dtype=torch.float32),
+    )
+
+    def run(s):
+        if has_corpus:
+            ingest(s["ingest"])
+        scan(s)
+        spec._suffix_finalize_kernel[(len(batch),)](
+            s["token_ids"],
+            s["token_ids"].stride(0),
+            s["idx_mapping"],
+            s["total_len"],
+            s["num_sampled"],
+            s["last_sampled"],
+            s["scratch"],
+            s["scratch"].stride(0),
+            n_blocks,
+            width + 1,
+            s["corpus"],
+            s["corpus"].shape[0],
+            s["table"],
+            s["drafts"],
+            s["num_valid"],
+            s["stats"],
+            s["last_bucket"],
+            s["last_valid"],
+            s["conf"],
+            HAS_CORPUS=has_corpus,
+            ADAPTIVE=False,
+            HASH_MUL=_HASH_MUL,
+            NUM_BUCKETS=s["table"].shape[1],
+            SLOTS=_SLOTS,
+            MAX_DEPTH=depth,
+            DEPTH_PO2=_po2(depth),
+            K=k,
+            K_PO2=_po2(k),
+            NB_PO2=max(1, _po2(n_blocks)),
+        )
+
+    return run, state
+
+
+@case(_SCAN)
+def suffix_local_scan(g):
+    """Random histories, depths and block sizes, partial prefills (num_sampled 0) and
+    blocks past a row's end included."""
+    parts = []
+    for _ in range(12):
+        max_reqs, length = _ri(g, 1, 8), _ri(g, 1, 65)
+        num_reqs = _ri(g, 1, max_reqs + 1)
+        parts.append(
+            _scan(
+                torch.randint(0, 4, (max_reqs, length), generator=g, dtype=torch.int32),
+                torch.randint(0, length + 1, (max_reqs,), generator=g, dtype=torch.int32),
+                _perm(g, max_reqs, num_reqs),
+                torch.randint(0, 2, (num_reqs,), generator=g, dtype=torch.int32),
+                depth=_pick(g, (1, 3, 6, 24)),
+                block=_pick(g, (8, 16, 32)),
+            )
+        )
+    return _each(parts)
+
+
+@case(_SCAN)
+def suffix_local_scan_long_histories(g):
+    """Past the op's threading threshold (kSuffixParallelTokens history tokens)."""
+    return _scan(
+        torch.randint(0, 3, (5, 20000), generator=g, dtype=torch.int32),
+        torch.tensor([20000, 19000, 3, 18000, 20000], dtype=torch.int32),
+        torch.tensor([4, 0, 2, 1], dtype=torch.int32),
+        torch.tensor([1, 1, 1, 0], dtype=torch.int32),
+        depth=24,
+        block=256,
+    )
+
+
+@case(_INGEST, serial=True)
+def suffix_ingest(g):
+    """Random docs into a ring that wraps and overwrites, starting mid-ring, into a table
+    already holding older entries."""
+    max_reqs, max_len, corpus_len = 9, 64, 96
+    rows, total = _suffix_rows(g, max_reqs, max_len)
+    docs = [(int(_perm(g, max_reqs, 1)[0]), _ri(g, 0, 4)) for _ in range(4)]
+    table = torch.full((2, _NUM_BUCKETS, _SLOTS), -1, dtype=torch.int64)
+    # Older and newer documents than this batch's (doc_seq 3..6): only older ones lose a slot.
+    entries = torch.randint(1, 9, table.shape, generator=g) << 32
+    entries |= torch.randint(0, corpus_len, table.shape, generator=g)
+    old = torch.rand(table.shape, generator=g) < 0.4
+    table[old] = entries[old]
+    return _ingest(
+        rows, total, docs, corpus_len, head=_ri(g, 0, corpus_len), doc_seq=3, table=table
+    )
+
+
+@case(_INGEST, serial=True)
+def suffix_ingest_placement(g):
+    """Ring placement edge cases, one doc batch each."""
+    scenarios = [
+        ([[1, 2, 3, 4]], 16),  # appends and separates
+        ([[1] * 6, [9, 9, 9]], 10),  # the second doc does not fit and wraps to 0
+        ([[1] * 6, [9, 9]], 10),  # the second doc fits exactly: no wrap
+        ([[1, 2, 3, 4, 5, 6, 7]], 4),  # an over-long doc keeps its newest cap - 1 tokens
+        ([[1] * 4, [2] * 5], 8),  # a later doc of the batch overwrites an earlier one
+        ([[1, 2, 1, 2], [3, 1, 2, 1, 2]], 32),  # the newest occurrence wins its slot
+        # Large tokens fold the hash past 2**63.
+        ([torch.randint(1 << 30, 1 << 31, (16,), generator=g).tolist()], 64),
+    ]
+    parts = [
+        _ingest(*_rows(rows), [(i, 0) for i in range(len(rows))], cap) for rows, cap in scenarios
+    ]
+    # Docs spanning several blocks, overwriting each other across blocks.
+    rows = torch.randint(0, 5, (3, 40), generator=g, dtype=torch.int32)
+    total = torch.tensor([40, 33, 25], dtype=torch.int32)
+    parts.append(_ingest(rows, total, [(0, 0), (1, 5), (2, 0)], 64, block=16))
+    return _each(parts)
+
+
+@case(_FINALIZE)
+def suffix_finalize(g):
+    """Corpus lookups against a table of arbitrary (mostly stale) entries."""
+    spec = _m("spec_decode.suffix.speculator")
+    max_reqs, num_reqs, max_len, k = 9, 6, 64, 3
+    rows, total = _suffix_rows(g, max_reqs, max_len)
+    corpus_len, num_buckets, slots, depth = 96, 8, 8, 6
+    # A corpus of documents separated by -1, with the rows' phrases embedded.
+    corpus = torch.randint(0, 6, (corpus_len,), generator=g, dtype=torch.int32)
+    for cut in (20, 50, 80):
+        corpus[cut] = -1
+    table = torch.full((2, num_buckets, slots), -1, dtype=torch.int64)
+    # Slot entries point at in-range positions, newest document wins: the format
+    # (doc_seq << 32) | position.
+    flat = table.view(-1)
+    for i in range(flat.numel()):
+        if torch.rand(1, generator=g) < 0.6:
+            flat[i] = (1 << 32) | int(torch.randint(0, corpus_len, (1,), generator=g))
+    n_blocks = 4
+    state = dict(
+        token_ids=rows,
+        idx_mapping=_perm(g, max_reqs, num_reqs),
+        total_len=total,
+        num_sampled=torch.ones(num_reqs, dtype=torch.int32),
+        last_sampled=torch.randint(0, 100, (max_reqs, 1), generator=g).view(-1),
+        scratch=torch.randint(
+            0, 6 * (max_len + 1), (max_reqs, n_blocks), generator=g, dtype=torch.int64
+        ),
+        corpus=corpus,
+        table=table,
+        drafts=torch.zeros(max_reqs, k, dtype=torch.int64),
+        num_valid=torch.zeros(max_reqs, dtype=torch.int32),
+        stats=torch.zeros(2 * 9, k, 2, dtype=torch.int64),
+        last_bucket=torch.zeros(max_reqs, dtype=torch.int32),
+        last_valid=torch.zeros(max_reqs, dtype=torch.int32),
+        conf=torch.zeros(max_reqs, k, dtype=torch.float32),
+    )
+    lp1 = max_len + 1
+
+    def run(s):
+        spec._suffix_finalize_kernel[(num_reqs,)](
+            s["token_ids"],
+            s["token_ids"].stride(0),
+            s["idx_mapping"],
+            s["total_len"],
+            s["num_sampled"],
+            s["last_sampled"],
+            s["scratch"],
+            s["scratch"].stride(0),
+            n_blocks,
+            lp1,
+            s["corpus"],
+            corpus_len,
+            s["table"],
+            s["drafts"],
+            s["num_valid"],
+            s["stats"],
+            s["last_bucket"],
+            s["last_valid"],
+            s["conf"],
+            HAS_CORPUS=True,
+            ADAPTIVE=False,
+            HASH_MUL=_HASH_MUL,
+            NUM_BUCKETS=num_buckets,
+            SLOTS=slots,
+            MAX_DEPTH=depth,
+            DEPTH_PO2=8,
+            K=k,
+            K_PO2=4,
+            NB_PO2=4,
+        )
+
+    return run, state
+
+
+@case(_INGEST, _SCAN, _FINALIZE, serial=True)
+def suffix_propose(g):
+    """Ingest, scan and finalize chained on random histories, some of them ingested."""
+    parts = []
+    for _ in range(4):
+        max_reqs, num_reqs = 9, 6
+        rows = _suffix_rows(g, max_reqs, 64)
+        docs = [(int(_perm(g, max_reqs, 1)[0]), _ri(g, 0, 8)) for _ in range(3)]
+        parts.append(
+            _propose(
+                rows,
+                docs,
+                _perm(g, max_reqs, num_reqs).tolist(),
+                corpus_len=_pick(g, (48, 96, 256)),
+                depth=_pick(g, (2, 6, 12)),
+                k=_pick(g, (1, 3, 4)),
+                block=_pick(g, (16, 32)),
+                num_sampled=(torch.rand(num_reqs, generator=g) < 0.8).to(torch.int32),
+            )
+        )
+    return _each(parts)
+
+
+@case(_INGEST, _SCAN, _FINALIZE, serial=True)
+def suffix_propose_scenarios(g):
+    """Draft-selection edge cases through the chained kernels."""
+    return _each(
+        [
+            # Drafts from the row's own history, no corpus.
+            _propose([[1, 2, 3, 4, 1, 2, 3, 4]], [], [0], corpus_len=0),
+            # No match anywhere: every slot repeats the last sampled token.
+            _propose([[1, 2, 3]], [], [0], corpus_len=0),
+            # A partial prefill drafts nothing.
+            _propose(
+                [[5, 5, 5, 5]],
+                [],
+                [0],
+                corpus_len=0,
+                num_sampled=torch.tensor([0], dtype=torch.int32),
+            ),
+            # A match ending at the history's end has nothing to continue with.
+            _propose([[5, 5, 5]], [], [0], corpus_len=0),
+            # The corpus match (1, 2, 3, 4) beats the local (3, 4).
+            _propose([[9, 1, 2, 3, 4, 8], [3, 4, 1, 2, 3, 4]], [(0, 0)], [1], corpus_len=32),
+            # Equal lengths: the row's own history wins.
+            _propose([[3, 7, 8, 6], [7, 8, 5, 7, 8]], [(0, 0)], [1], corpus_len=32),
+            # Three docs continue (7, 8) with 5, 5 and 6: the vote picks 5, and the chain
+            # stops at the separator.
+            _propose(
+                [[9, 9, 7, 8, 5], [9, 9, 7, 8, 5], [9, 9, 7, 8, 6], [3, 3, 7, 8]],
+                [(0, 0), (1, 0), (2, 0)],
+                [3],
+                corpus_len=32,
+                depth=4,
+                k=2,
+            ),
+            # The second doc wraps over the first, whose index entries go stale and must be
+            # rejected at lookup.
+            _propose(
+                [[1, 2, 3, 4, 5, 6], [7, 8, 9, 7, 8, 9], [1, 2, 3, 4]],
+                [(0, 0), (1, 0)],
+                [2],
+                corpus_len=12,
+            ),
+        ]
+    )

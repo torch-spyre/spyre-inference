@@ -52,6 +52,7 @@ TP_MIN_ROWS = 2
 PLAIN_COMPUTE_LOGITS = frozenset(
     {
         "Gemma3ForCausalLM",
+        "Gemma4ForCausalLM",
         "GptOssForCausalLM",
         "GraniteForCausalLM",
         "GraniteMoeForCausalLM",

@@ -23,7 +23,9 @@ import torch
 from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.worker.gpu import cudagraph_utils
 
+from spyre_inference.v1.worker.spyre import bucketing
 from spyre_inference.v1.worker.spyre.bucketing import SpyreBucketManager
+from spyre_inference.v1.worker.spyre_shape_bucketer import _encoder_shape_tables
 
 _DECODER_SIZES = [1, 2, 4, 8, 16, 32, 64, 512]
 
@@ -151,3 +153,38 @@ def test_from_runner_reads_the_runner() -> None:
     manager = SpyreBucketManager.from_runner(runner)  # ty: ignore[invalid-argument-type]
     assert manager.bucket(5) == 8
     assert manager.device == torch.device("cpu")
+
+
+def test_small_bodies_pad_to_the_smallest_body_with_a_rectangle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("SPYRE_ENCODER_SMALL_BODIES", "1")
+    tables = _encoder_shape_tables(512, 2048, 4, None, small_bodies=True)
+    monkeypatch.setattr(bucketing, "encoder_shape_tables", lambda _config: tables)
+    manager = _manager(_config(list(tables.budgets), runner_type="pooling", max_num_seqs=4))
+
+    def pad(lens: list[int]) -> int:
+        manager.note_step(
+            SimpleNamespace(
+                num_scheduled_tokens={str(i): n for i, n in enumerate(lens)},
+                total_num_scheduled_tokens=sum(lens),
+            )
+        )
+        return manager.dispatch(
+            num_reqs=len(lens), num_tokens=sum(lens), uniform_token_count=None, num_active_loras=0
+        ).num_tokens
+
+    assert pad([300, 300]) == 1024
+    assert pad([300, 300, 300]) == 2048
+    # A step the runner did not announce falls back to the largest body.
+    desc = manager.dispatch(num_reqs=1, num_tokens=7, uniform_token_count=None, num_active_loras=0)
+    assert desc.num_tokens == 2048
+
+
+def test_small_bodies_keep_a_user_compile_sizes(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SPYRE_ENCODER_SMALL_BODIES", "1")
+    tables = _encoder_shape_tables(512, 2048, 4, None, small_bodies=True)
+    monkeypatch.setattr(bucketing, "encoder_shape_tables", lambda _config: tables)
+    manager = _manager(_config([2048], runner_type="pooling", max_num_seqs=4))
+    desc = manager.dispatch(num_reqs=1, num_tokens=7, uniform_token_count=None, num_active_loras=0)
+    assert desc.num_tokens == 2048

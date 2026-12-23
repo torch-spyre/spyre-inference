@@ -34,6 +34,7 @@ from spyre_inference.v1.attention.backends.spyre_encoder_attn import (
     build_encoder_plan,
 )
 from spyre_inference.v1.worker.spyre_shape_bucketer import (
+    encoder_body_for_batch,
     encoder_group_shapes,
     encoder_rectangles,
     encoder_shape_tables,
@@ -284,6 +285,47 @@ class TestEveryReachableBatchLandsOnADeclaredShape:
                         for group in plan:
                             assert (group.group, group.extent) in declared_groups, (
                                 f"undeclared group {(group.group, group.extent)} for lens={lens}"
+                            )
+                    checked += 1
+        assert checked > 50, "too few batches checked -- test is near-vacuous"
+
+    @pytest.mark.parametrize(("max_model_len", "max_num_seqs", "budget"), _CONFIGS)
+    def test_small_bodies_land_on_their_own_body(
+        self, monkeypatch, max_model_len, max_num_seqs, budget
+    ):
+        """A step sees only the rectangles and groups of the body the bucket manager picks."""
+        monkeypatch.setenv("SPYRE_ENCODER_SMALL_BODIES", "1")
+        tables = encoder_shape_tables(_config(max_model_len, max_num_seqs, budget))
+        assert len(tables.budgets) > 1
+        groups_by_body = dict(tables.tier_groups)
+
+        checked = 0
+        for num_seqs in range(1, max_num_seqs + 1):
+            for length in (1, 63, 64, 65, 200, max_model_len - 1, max_model_len):
+                for lens in (
+                    [length] * num_seqs,
+                    [max(1, length - i * 37) for i in range(num_seqs)],
+                    [length] + [10] * (num_seqs - 1),
+                ):
+                    if sum(lens) > budget:
+                        continue
+                    body = encoder_body_for_batch(tables, len(lens), sum(lens), max(lens))
+                    rectangles = [(n, w) for n, w in tables.rectangles if n * w == body]
+                    plan = build_encoder_plan(
+                        _fake_metadata(lens),
+                        rectangles=rectangles,
+                        width_cap_for=group_width_caps(groups_by_body[body]),
+                        device=torch.device("cpu"),
+                        dtype=torch.float16,
+                        batched=True,
+                    )
+                    if isinstance(plan, EncoderRectPlan):
+                        assert (plan.extent, plan.width) in rectangles
+                    else:
+                        for group in plan:
+                            assert (group.group, group.extent) in groups_by_body[body], (
+                                f"undeclared group {(group.group, group.extent)} on body "
+                                f"{body} for lens={lens}"
                             )
                     checked += 1
         assert checked > 50, "too few batches checked -- test is near-vacuous"

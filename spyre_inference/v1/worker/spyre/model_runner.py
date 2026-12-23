@@ -111,6 +111,9 @@ class SpyreModelRunnerV2(GPUModelRunner):
                 "Prefix-cache copy-on-write block copies are not supported on the Spyre "
                 "V2 runner (#1240)."
             )
+        manager = getattr(self, "cudagraph_manager", None)
+        if isinstance(manager, bucketing.SpyreBucketManager):
+            manager.note_step(scheduler_output)
         super().update_requests(scheduler_output)
 
     def sample(

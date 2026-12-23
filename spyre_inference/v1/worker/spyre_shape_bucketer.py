@@ -142,6 +142,9 @@ class EncoderShapeTables:
     """Body row counts, ascending. A step pads to the smallest one that holds it."""
     tier_groups: tuple[tuple[int, tuple[tuple[int, int], ...]], ...]
     """``(body rows, ragged groups)`` for every body, including ones with no groups."""
+    by_rectangle: bool = False
+    """Small bodies: a step pads to the smallest body with a rectangle for it, else the
+    largest, so only the largest body has ragged groups."""
 
 
 def encoder_shape_tables(vllm_config: VllmConfig) -> EncoderShapeTables:
@@ -156,6 +159,7 @@ def encoder_shape_tables(vllm_config: VllmConfig) -> EncoderShapeTables:
         int(vllm_config.scheduler_config.max_num_batched_tokens),
         max(1, int(vllm_config.scheduler_config.max_num_seqs)),
         envs.SPYRE_ATTN_QUERY_BUCKETS,
+        envs.SPYRE_ENCODER_SMALL_BODIES,
     )
 
 
@@ -165,10 +169,13 @@ def _encoder_shape_tables(
     max_num_batched_tokens: int,
     max_num_seqs: int,
     query_buckets_override: str | None,
+    small_bodies: bool = False,
 ) -> EncoderShapeTables:
     del query_buckets_override  # read from envs below; a cache key only
     lengths = _encoder_lengths(max_model_len)
-    budgets = encoder_body_budgets(max_model_len, max_num_batched_tokens, max_num_seqs)
+    budgets = encoder_body_budgets(
+        max_model_len, max_num_batched_tokens, max_num_seqs, small_bodies=small_bodies
+    )
 
     # `budget // length`, not `min(max_num_seqs, budget // length)`: the rectangle is
     # the *physical* grid of that body. Where `max_num_seqs` is the smaller of the two,
@@ -176,6 +183,7 @@ def _encoder_shape_tables(
     # They cost only attention rows, and only at the short lengths where attention is cheapest.
     rectangles: list[tuple[int, int]] = []
     tier_groups: list[tuple[int, tuple[tuple[int, int], ...]]] = []
+    by_rectangle = small_bodies and budgets[-1] <= POOLING_FAST_BODY_ROWS
     previous = 0
     for budget in budgets:
         # A step reaches this body only once its token count passes the previous
@@ -190,6 +198,13 @@ def _encoder_shape_tables(
             and _extent_reaches_body(length, previous, max_num_seqs)
         )
         rectangles.extend((length, budget // length) for length in usable)
+        if by_rectangle:
+            # Any batch can reach the largest body here, so its groups cover every length.
+            usable = (
+                tuple(length for length in lengths if budget % length == 0)
+                if budget == budgets[-1]
+                else ()
+            )
         tier_groups.append(
             (budget, _encoder_groups(usable, budget, max_num_seqs) if usable else ())
         )
@@ -202,6 +217,7 @@ def _encoder_shape_tables(
         groups=tier_groups[-1][1],
         budgets=budgets,
         tier_groups=tuple(tier_groups),
+        by_rectangle=by_rectangle,
     )
 
 
@@ -289,7 +305,11 @@ def _encoder_groups(
 
 
 def encoder_body_budgets(
-    max_model_len: int, max_num_batched_tokens: int, max_num_seqs: int
+    max_model_len: int,
+    max_num_batched_tokens: int,
+    max_num_seqs: int,
+    *,
+    small_bodies: bool = False,
 ) -> tuple[int, ...]:
     """Body row counts, smallest first.
 
@@ -297,7 +317,8 @@ def encoder_body_budgets(
     the aligned model length — 16K rows for an 8K model — is the regression the
     fast body exists to avoid. A short model still packs inside the fast body.
     When the result is within ``POOLING_FAST_BODY_ROWS`` there is one body, which
-    is what every pooling model at 512 context already runs.
+    is what every pooling model at 512 context already runs. ``small_bodies`` adds
+    bodies doubling from the aligned model length below it.
 
     Past that, a single body of ``max_model_len`` rows is what makes bge-reranker-v2-m3
     miss the rectangle at long context. vLLM raises ``max_num_batched_tokens`` to the
@@ -317,7 +338,14 @@ def encoder_body_budgets(
     if full > longest:
         full = max(longest, min(full, POOLING_FAST_BODY_ROWS))
     if full <= POOLING_FAST_BODY_ROWS:
-        return (full,)
+        if not small_bodies:
+            return (full,)
+        small: list[int] = []
+        size = longest
+        while size < full:
+            small.append(size)
+            size *= 2
+        return (*small, full)
 
     # Each smaller body is the power of two itself. The loop only runs while
     # ``size < full``, and ``full`` never exceeds ``max_num_seqs`` times the model
@@ -410,6 +438,19 @@ def encoder_rectangle_for_batch(
         if length >= max_len:
             return (length, batch) if num_seqs <= batch else None
     return None
+
+
+def encoder_body_for_batch(
+    tables: EncoderShapeTables, num_seqs: int, num_tokens: int, max_len: int
+) -> int:
+    """The smallest body that holds the batch in one of its rectangles, else the largest."""
+    for body in tables.budgets[:-1]:
+        if body < num_tokens:
+            continue
+        rectangles = [(n, width) for n, width in tables.rectangles if n * width == body]
+        if encoder_rectangle_for_batch(num_seqs, max_len, rectangles) is not None:
+            return body
+    return tables.budgets[-1]
 
 
 def encoder_dense_row_indices(query_lens: Sequence[int], len_bucket: int) -> torch.Tensor:

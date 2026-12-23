@@ -65,6 +65,14 @@ on:
         required: false
         type: string
         default: ''
+      subject_attrs:
+        description: >-
+          The commit every component of the run was pinned at, as subject.dep.<component>=<sha>
+          pairs in one comma-separated string. Only the orchestrator knows the others, so a leg
+          dispatched without this records its own commit alone.
+        required: false
+        type: string
+        default: ''
       # This repository's own knobs
       cases:
         description: Comma-separated case names to run instead of the Selection's set
@@ -130,6 +138,7 @@ jobs:
           CASES_IN: ${{ inputs.cases }}
           INGEST_IN: ${{ inputs.ingest }}
           SUBJECT_IN: ${{ inputs.prebaked_image }}
+          ATTRS_IN: ${{ inputs.subject_attrs }}
         run: |
           set -eu
           bad_ref() {
@@ -140,6 +149,8 @@ jobs:
           [[ "${LABEL_IN}" =~ ^image_[a-z0-9_]{1,60}$ ]] || { echo "::error::runner_label is a runner-set label such as image_torch_spyre."; exit 1; }
           [[ -z "${REPO_IN}" || "${REPO_IN}" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || { echo "::error::repository is owner/name."; exit 1; }
           [[ "${CASES_IN}" =~ ^[A-Za-z0-9._,-]*$ ]] || { echo "::error::cases is a comma-separated list of case names."; exit 1; }
+          # No space or quote: the pairs are split on ',' and '=', and the engine drops a value holding either.
+          [[ "${ATTRS_IN}" =~ ^[A-Za-z0-9._=,/-]*$ ]] || { echo "::error::subject_attrs is KEY=VALUE pairs, comma separated."; exit 1; }
           case "${CH_IN,,}" in dev|prod|"") ;; *) echo "::error::clickhouse_env must be dev or prod."; exit 1 ;; esac
           # Without it every leg installs its stack and then refuses to run.
           [[ "${INGEST_IN}" != "true" || -n "${SUBJECT_IN}" ]] || { echo "::error::ingest needs prebaked_image: it is the subject the stored rows are attributed to. Pass the image, or dispatch with ingest=false."; exit 1; }
@@ -374,6 +385,7 @@ jobs:
           PREBAKED_IMAGE: ${{ inputs.prebaked_image }}
           REF_IN: ${{ inputs.ref }}
           BRANCH_IN: ${{ github.ref_name }}
+          ATTRS_IN: ${{ inputs.subject_attrs }}
         run: |
           set -eu
           # The commit actually checked out, so a branch ref still records a sha.
@@ -400,6 +412,12 @@ jobs:
           ref = os.environ.get("REF_IN", "")
           lineage = ref if ref and not re.fullmatch(r"[0-9a-f]{7,40}", ref) else os.environ.get("BRANCH_IN", "")
           attrs = {"subject.dep.spyre-inference": os.environ.get("TARGET_SHA", ""), "subject.lineage": lineage}
+          # The dispatcher's own pin map, when it sent one, wins: it names every component of the
+          # run, so a row can say which of them moved, and its spyre-inference pin IS this checkout.
+          for pair in os.environ.get("ATTRS_IN", "").split(","):
+              key, sep, value = pair.partition("=")
+              if sep and key.strip().startswith("subject."):
+                  attrs[key.strip()] = value.strip()
           # One KEY=VALUE,... string: a value holding a comma, an equals sign or a space reads
           # back as a different attribute, so drop it rather than record a wrong one.
           attrs = {k: v for k, v in sorted(attrs.items()) if v and not re.search(r"[,=\s]", v)}

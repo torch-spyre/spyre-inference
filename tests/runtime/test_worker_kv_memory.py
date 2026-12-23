@@ -185,7 +185,7 @@ def test_kv_tensors_fit_the_gaps_the_weights_leave(monkeypatch):
     worker = _worker(
         monkeypatch,
         free_after_load=40 * GiB,
-        kv_cache_spec=_full_layers(num_layers=4),
+        layer_configs=_full_layers(num_layers=4),
         free_extents=extents,
     )
     worker.requested_memory = TOTAL

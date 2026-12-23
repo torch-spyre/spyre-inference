@@ -179,7 +179,7 @@ jobs:
           python3 -m venv .bench-venv
           ./.bench-venv/bin/pip install -q \
             "spyre-bench[jsonschema] @ git+https://github.com/torch-spyre/torch-spyre@${ENGINE_REF}#subdirectory=extensions/spyre-bench" \
-            "spyre-clickhouse-ingest @ git+https://github.com/torch-spyre/torch-spyre@b7f5b4596e5fad7063a3c21f14b8964a0055aac2#subdirectory=extensions/clickhouse-ingest"
+            "spyre-clickhouse-ingest @ git+https://github.com/torch-spyre/torch-spyre@c67778f6c3229193592851c6963bca49c00f4976#subdirectory=extensions/clickhouse-ingest"
           echo "${PWD}/.bench-venv/bin" >> "$GITHUB_PATH"
 
       - name: Validate the catalog and the stored ids
@@ -252,7 +252,7 @@ jobs:
         uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
         with:
           repository: torch-spyre/torch-spyre
-          ref: b7f5b4596e5fad7063a3c21f14b8964a0055aac2 # main pinned 2026-12-15
+          ref: c67778f6c3229193592851c6963bca49c00f4976 # main pinned 2026-12-23
           path: .torch-spyre-identity
           sparse-checkout: |
             .github/actions/derive-gha-artifact-id
@@ -375,7 +375,7 @@ jobs:
           python3 -m venv "${GITHUB_WORKSPACE}/.bench-venv"
           "${GITHUB_WORKSPACE}/.bench-venv/bin/pip" install -q \
             "spyre-bench[jsonschema] @ git+https://github.com/torch-spyre/torch-spyre@${ENGINE_REF}#subdirectory=extensions/spyre-bench" \
-            "spyre-clickhouse-ingest @ git+https://github.com/torch-spyre/torch-spyre@b7f5b4596e5fad7063a3c21f14b8964a0055aac2#subdirectory=extensions/clickhouse-ingest"
+            "spyre-clickhouse-ingest @ git+https://github.com/torch-spyre/torch-spyre@c67778f6c3229193592851c6963bca49c00f4976#subdirectory=extensions/clickhouse-ingest"
 
       # Cleanliness, node and subject for the run below. The engine reads these from the
       # ENVIRONMENT, not as make variables, so they go to $GITHUB_ENV once here.

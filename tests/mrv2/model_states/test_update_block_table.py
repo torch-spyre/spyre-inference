@@ -32,10 +32,13 @@ from vllm.v1.kv_cache_interface import FullAttentionSpec, SlidingWindowSpec
 from vllm.v1.worker.gpu import attn_utils
 from vllm.v1.worker.utils import AttentionGroup
 
+from spyre_inference import envs
+from spyre_inference.v1.attention.backends import spyre_attn
 from spyre_inference.v1.attention.backends.spyre_attn import (
     SpyreAttentionBackend,
+    SpyreAttentionImpl,
     SpyreAttentionMetadataBuilder,
-    _mirror_mask_stack,
+    SpyrePagedKVCache,
     reuse_metadata_across_groups,
 )
 from spyre_inference.v1.worker.spyre import attn_groups
@@ -137,21 +140,89 @@ def test_update_block_table_matches_build(
         _eq(getattr(upd, f.name), getattr(ref, f.name), f.name)
 
 
-@pytest.mark.parametrize("window", [None, 512])
-def test_rebound_metadata_shares_device_copies(default_vllm_config, window):
-    """A mask stack is copied to the device once for a build and every metadata
-    update_block_table derives from it; the page IDs stay each metadata's own."""
-    bt_a, bt_b = (torch.randint(1, 5000, (2, 16), dtype=torch.int32) for _ in range(2))
-    c = _common([1, 1], [1100, 1300], bt_a)
-    md_a = _builder(window).build(0, c)
-    md_b = _builder(window).update_block_table(md_a, bt_b, c.slot_mapping)
-    other = _builder(window).build(0, c)
-    cpu = torch.device("cpu")
-    for s in range(2):
-        mirrored = _mirror_mask_stack(md_a, s, cpu)
-        assert _mirror_mask_stack(md_b, s, cpu) is mirrored
-        assert _mirror_mask_stack(other, s, cpu) is not mirrored
-        assert md_b.page_index_tables_cpu[s] is not md_a.page_index_tables_cpu[s]
+@pytest.mark.parametrize("device_type", ["cpu", "spyre"])
+@pytest.mark.parametrize(
+    "window,query_lens,seq_lens",
+    [
+        pytest.param(None, [1, 3, 9], [1100, 1300, 1500], id="mixed_full"),
+        pytest.param(512, [1, 3, 9], [1100, 1300, 1500], id="mixed_window"),
+        pytest.param(None, [1] * 73, [8191] * 3 + [129 + i for i in range(70)], id="grouped"),
+    ],
+)
+def test_rebound_metadata_shares_device_copies(
+    default_vllm_config, monkeypatch, device_type, window, query_lens, seq_lens
+):
+    monkeypatch.setenv("SPYRE_ATTN_QUERY_BUCKETS", "1,4,16,128")
+    monkeypatch.setenv("SPYRE_JAGGED_DECODE", "1")
+    envs.clear_env_cache()
+    cfg = _config(8192)
+    cfg.scheduler_config.max_num_batched_tokens = 128
+    cfg.scheduler_config.max_num_seqs = 128
+    builder = _builder(window, 8192)
+    bt_a = torch.arange(1, len(seq_lens) * 64 + 1, dtype=torch.int32).reshape(-1, 64)
+    bt_b = bt_a + 5000
+    c = _common(query_lens, seq_lens, bt_a)
+    md_a = builder.build(0, c)
+    md_b = builder.update_block_table(md_a, bt_b, c.slot_mapping)
+    other = builder.build(0, _common(query_lens, seq_lens, bt_b))
+    assert md_a.mirror_cache is md_b.mirror_cache
+    assert other.mirror_cache is not md_a.mirror_cache
+
+    # Keep construction, rebinding and dispatch real; only transfers and device kernels
+    # are stubbed, including for the Spyre dynamic-layout upload branch.
+    upload = Mock(side_effect=lambda host, *args, **kwargs: host.clone())
+    monkeypatch.setattr(spyre_attn, "convert", upload)
+    impl = object.__new__(SpyreAttentionImpl)
+    impl.staging_rows = 129
+    query, output = (torch.empty(impl.staging_rows, 1, dtype=torch.float16) for _ in range(2))
+    impl._staging = (query, output)
+    impl._group_staging = torch.empty_like(output)
+    monkeypatch.setattr(impl, "_run_page_attn", Mock(return_value=output))
+    monkeypatch.setattr(impl, "_run_batched_decode", Mock())
+    monkeypatch.setattr(spyre_attn, "_scatter_rows_compiled", Mock())
+    pages = SimpleNamespace(device=torch.device(device_type), shape=(10000,))
+    cache = SpyrePagedKVCache(pages, pages)
+
+    def run(md):
+        before = upload.call_count
+        impl.forward(None, query, None, None, cache, md, output)
+        count = upload.call_count - before
+        impl.forward(None, query, None, None, cache, md, output)
+        assert upload.call_count == before + count
+        if len(query_lens) == 73:
+            assert md.decode_groups is not None
+            assert {g.shared_slot_seqs is not None for g in md.decode_groups} == {False, True}
+            calls = [g.metadata for g in md.decode_groups]
+            shared = [g.rows_dev for g in md.decode_groups]
+            page_ids = []
+        else:
+            assert md.decode_groups is None
+            assert md.aligned_query_lens == [1, 4, 16]
+            assert md.attention_mask_stacks_device[0] is None
+            shared = [*md.query_row_tables, *md.attention_mask_stacks_device[1:]]
+            page_ids = list(md.kernel_index_tables)
+            calls = [md]
+        for call in calls:
+            shared.extend([call.rep_row_ids_dev, call.mask_by_chunk_dev])
+            page_ids.append(call.chunk_page_ids_dev)
+        assert all(isinstance(t, torch.Tensor) for t in shared + page_ids)
+        return shared, page_ids, count
+
+    shared_a, pages_a, count_a = run(md_a)
+    shared_b, pages_b, count_b = run(md_b)
+    shared_other, pages_other, count_other = run(other)
+    for a, b, independent in zip(shared_a, shared_b, shared_other, strict=True):
+        assert a is b and a is not independent
+        torch.testing.assert_close(a, independent, rtol=0, atol=0)
+    for a, b, independent in zip(pages_a, pages_b, pages_other, strict=True):
+        assert a is not b and b is not independent
+        assert not torch.equal(a, b)
+        torch.testing.assert_close(b, independent, rtol=0, atol=0)
+    assert count_a == count_other
+    assert count_a - count_b == len(shared_a)
+    assert any("dynamic" in call.kwargs for call in upload.call_args_list) == (
+        device_type == "spyre"
+    )
 
 
 def test_shared_build_needs_scope_and_spec(default_vllm_config):

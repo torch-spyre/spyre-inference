@@ -209,3 +209,7 @@ def test_temperature_is_uploaded_only_when_it_changes(monkeypatch) -> None:
     assert changed is not first and len(sent) == 2
     assert dr._device_temperature(torch.full((8,), 0.8), device) is not changed  # new row count
     assert len(sent) == 3
+
+
+def test_a_runner_without_the_flag_stays_on_the_host() -> None:
+    assert not dr.eligible(SimpleNamespace(), _batch(), None)

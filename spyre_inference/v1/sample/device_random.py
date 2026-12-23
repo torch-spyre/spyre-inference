@@ -81,7 +81,7 @@ def eligible(runner: "SpyreModelRunnerV2", input_batch: Any, grammar_output: Any
 
     Fails closed: a sampler without the attributes read here keeps the host path.
     """
-    if not runner.device_random_ready or input_batch.num_reqs == 0:
+    if not getattr(runner, "device_random_ready", False) or input_batch.num_reqs == 0:
         return False
     parallel = runner.vllm_config.parallel_config
     if (

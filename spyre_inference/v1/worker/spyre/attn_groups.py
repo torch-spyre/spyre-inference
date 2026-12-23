@@ -19,7 +19,7 @@ layers, then the sliding-window split (kv_cache_setup.py).
 """
 
 from collections.abc import Callable
-from typing import Any
+from typing import Any, cast
 
 import torch
 from vllm.config import VllmConfig, get_layers_from_vllm_config
@@ -29,6 +29,7 @@ from vllm.v1.worker.gpu.attn_utils import get_attn_cg_support, get_shared_kv_cac
 from vllm.v1.worker.ubatch_utils import get_num_ubatches
 from vllm.v1.worker.utils import AttentionGroup
 
+from spyre_inference.v1.attention.backends.spyre_attn import SpyreAttentionMetadataBuilder
 from spyre_inference.v1.worker.kv_cache_setup import (
     split_attn_groups_by_window,
     with_kv_sharing_layer_specs,
@@ -74,4 +75,6 @@ def split_by_window(
             kernel_block_size=kernel_block_sizes[gid] if gid < len(kernel_block_sizes) else None,
             num_metadata_builders=get_num_ubatches(vllm_config.parallel_config),
         )
+        for builder in group.metadata_builders:
+            cast(SpyreAttentionMetadataBuilder, builder).window_split = True
     return bool(created)

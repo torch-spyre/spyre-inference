@@ -1750,19 +1750,15 @@ def test_spyre_attn_write_index(default_vllm_config):
     impl = SpyreAttentionImpl(num_heads=8, head_size=64, scale=1.0, num_kv_heads=num_kv_heads)
 
     slots = torch.tensor([0, 3, block_size, 5 * block_size + 63], dtype=torch.int64)
-    per_head = impl.kv_write_index(slots, torch.device("cpu"))
+    index = impl.kv_write_index(slots, torch.device("cpu"))
 
-    assert len(per_head) == num_kv_heads
-    for h, rows in enumerate(per_head):
-        assert rows.shape == slots.shape
-        # Its own allocation, not a row of a [KV, T] tensor (torch-spyre#3851).
-        assert rows.storage_offset() == 0
+    assert index.shape == (num_kv_heads, slots.numel())
+    for h in range(num_kv_heads):
         for t, slot in enumerate(slots.tolist()):
             block, offset = divmod(slot, block_size)
-            assert rows[t] == (block * num_kv_heads + h) * block_size + offset
+            assert index[h, t] == (block * num_kv_heads + h) * block_size + offset
     # Every destination distinct: two writes sharing a row would silently drop one.
-    stacked = torch.stack(per_head)
-    assert stacked.unique().numel() == stacked.numel()
+    assert index.unique().numel() == index.numel()
 
 
 def test_fp8_kv_cache_dtype(default_vllm_config):
@@ -2235,10 +2231,8 @@ def test_spyre_attn_store_fuses_to_one_kernel(default_vllm_config, num_kv_heads,
     value = convert(torch.randn(num_tokens, num_kv_heads, head_size, dtype=DTYPE), cache_device)
     slots = torch.arange(num_tokens, dtype=torch.int64)
     base = torch.div(slots, block_size, rounding_mode="floor") * num_kv_heads * block_size
-    rows = [
-        convert(base + slots % block_size + h * block_size, cache_device)
-        for h in range(num_kv_heads)
-    ]
+    heads = torch.arange(num_kv_heads).unsqueeze(1) * block_size
+    rows = convert(base + slots % block_size + heads, cache_device)
 
     # Its own compile, so the count covers this store alone rather than an artifact a
     # previous test already built.

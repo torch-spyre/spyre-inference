@@ -128,6 +128,8 @@ jobs:
           CH_IN: ${{ inputs.clickhouse_env }}
           SELECTION_IN: ${{ inputs.selection }}
           CASES_IN: ${{ inputs.cases }}
+          INGEST_IN: ${{ inputs.ingest }}
+          SUBJECT_IN: ${{ inputs.prebaked_image }}
         run: |
           set -eu
           bad_ref() {
@@ -139,6 +141,8 @@ jobs:
           [[ -z "${REPO_IN}" || "${REPO_IN}" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || { echo "::error::repository is owner/name."; exit 1; }
           [[ "${CASES_IN}" =~ ^[A-Za-z0-9._,-]*$ ]] || { echo "::error::cases is a comma-separated list of case names."; exit 1; }
           case "${CH_IN,,}" in dev|prod|"") ;; *) echo "::error::clickhouse_env must be dev or prod."; exit 1 ;; esac
+          # Without it every leg installs its stack and then refuses to run.
+          [[ "${INGEST_IN}" != "true" || -n "${SUBJECT_IN}" ]] || { echo "::error::ingest needs prebaked_image: it is the subject the stored rows are attributed to. Pass the image, or dispatch with ingest=false."; exit 1; }
           if [ -z "${CASES_IN}" ]; then
             case "${SELECTION_IN}" in
               smoke|nightly-f1|perf-core|weekly-full|parity-serving|rag-sweep|"") ;;

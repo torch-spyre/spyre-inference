@@ -229,6 +229,25 @@ def test_a_pooling_encoder_traces_its_rectangles_multimodal_or_not(monkeypatch, 
     assert forced == [((64, 2), False), (None, True)]
 
 
+@pytest.mark.parametrize(("rows", "expected"), [(128, [((64, 2), False)]), (512, [])])
+def test_a_small_body_dummy_runs_on_its_longest_rectangle(monkeypatch, rows, expected) -> None:
+    forced = []
+
+    def forced_plan(rect=None, ragged=False):
+        forced.append((rect, ragged))
+        return contextlib.nullcontext()
+
+    tables = SimpleNamespace(
+        by_rectangle=True, budgets=(128, 512), rectangles=[(64, 2), (32, 4), (64, 8)]
+    )
+    monkeypatch.setattr(warmup, "encoder_shape_tables", lambda config: tables)
+    monkeypatch.setattr(warmup, "encoder_inline_active", lambda: True)
+    runner = SimpleNamespace(model_state=SimpleNamespace(forced_plan=forced_plan), vllm_config=None)
+    with warmup._small_body_rectangle(runner, rows):  # ty: ignore[invalid-argument-type]
+        pass
+    assert forced == expected
+
+
 @pytest.mark.parametrize("mm", [False, True], ids=["text", "multimodal"])
 def test_a_multimodal_encoder_warms_the_embeds_gather_once_per_rectangle_body(
     monkeypatch, mm

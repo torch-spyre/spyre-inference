@@ -19,9 +19,11 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from spyre_inference import envs
 from spyre_inference.v1.worker.spyre_shape_bucketer import (
     SpyreShapeBucketer,
     encoder_body_budgets,
+    encoder_body_for_batch,
     encoder_budget_rows,
     encoder_group_shapes,
     encoder_len_ladder,
@@ -390,6 +392,53 @@ class TestLongContextBodyTiers:
         """16384 tokens on an 8192 model must not declare a 16K body."""
         assert encoder_body_budgets(8192, 16384, 4) == (2048, 4096, 8192)
         assert encoder_body_budgets(512, 8192, 32) == (2048,)
+
+
+class TestSmallBodies:
+    def test_bodies_double_from_the_smallest_body(self):
+        assert encoder_body_budgets(512, 2048, 4, small_bodies=True) == (128, 256, 512, 1024, 2048)
+        assert encoder_body_budgets(128, 2048, 16, small_bodies=True) == (128, 256, 512, 1024, 2048)
+        assert encoder_body_budgets(512, 1536, 4, small_bodies=True) == (128, 256, 512, 1024, 1536)
+        assert encoder_body_budgets(64, 2048, 32, small_bodies=True)[0] == 64
+        assert encoder_body_budgets(8192, 16384, 4, small_bodies=True) == (2048, 4096, 8192)
+
+    def test_env_reaches_the_tables(self, monkeypatch):
+        monkeypatch.setenv("SPYRE_ENCODER_SMALL_BODIES", "1")
+        cfg = _pooling_vllm_config(max_model_len=512, max_num_seqs=4, max_num_batched_tokens=2048)
+        tables = encoder_shape_tables(cfg)
+        assert tables.budgets == (128, 256, 512, 1024, 2048)
+        assert (128, 1) in tables.rectangles
+        assert (512, 1) in tables.rectangles
+        assert {length * batch for length, batch in tables.rectangles} == set(tables.budgets)
+
+    def test_only_the_largest_body_has_the_default_groups(self, monkeypatch):
+        cfg = _pooling_vllm_config(max_model_len=512, max_num_seqs=32, max_num_batched_tokens=2048)
+        default = encoder_shape_tables(cfg)
+        monkeypatch.setenv("SPYRE_ENCODER_SMALL_BODIES", "1")
+        envs.clear_env_cache()
+        tables = encoder_shape_tables(cfg)
+        assert tables.by_rectangle and not default.by_rectangle
+        assert all(groups == () for _body, groups in tables.tier_groups[:-1])
+        assert tables.groups == default.groups != ()
+
+    @pytest.mark.parametrize(
+        ("lens", "body"),
+        [
+            ([40, 40], 128),
+            ([100], 128),
+            ([40] * 4, 256),
+            ([100, 100], 256),
+            ([200, 10], 512),
+            ([300, 300], 1024),
+            ([300, 300, 300], 2048),
+            ([512, 10, 10], 2048),
+        ],
+    )
+    def test_a_step_pads_to_the_smallest_body_with_a_rectangle(self, monkeypatch, lens, body):
+        monkeypatch.setenv("SPYRE_ENCODER_SMALL_BODIES", "1")
+        cfg = _pooling_vllm_config(max_model_len=512, max_num_seqs=4, max_num_batched_tokens=2048)
+        tables = encoder_shape_tables(cfg)
+        assert encoder_body_for_batch(tables, len(lens), sum(lens), max(lens)) == body
 
 
 class TestEncoderGroupShapes:

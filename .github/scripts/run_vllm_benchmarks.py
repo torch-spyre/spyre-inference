@@ -665,6 +665,97 @@ def _warn_unless_full_hit(test_name: str, warm: dict) -> None:
         )
 
 
+def _speculative_method(spec: object) -> str:
+    if isinstance(spec, str):
+        try:
+            spec = json.loads(spec)
+        except ValueError:
+            return "invalid"
+    if not spec:
+        return "none"
+    if not isinstance(spec, dict):
+        return "invalid"
+    method = spec.get("method")
+    return method if isinstance(method, str) and method else "enabled"
+
+
+_ENGINE_DTYPES = {"float16": "fp16", "bfloat16": "bf16", "float32": "fp32"}
+_KV_DTYPES = {
+    "auto": "auto",
+    "float16": "fp16",
+    "bfloat16": "bf16",
+    "fp8": "fp8",
+    "fp8_e4m3": "fp8_e4m3",
+    "fp8_e5m2": "fp8_e5m2",
+}
+
+
+_ANSI = re.compile(r"\x1b\[[0-9;]*m")
+_ENGINE_LINE = re.compile(r"Initializing a V1 LLM engine .*?with config: (.*)")
+
+
+def _top_level_fields(text: str) -> dict[str, str]:
+    """key=value pairs of a VllmConfig string split on top-level commas only, so the
+    nested reprs (speculative_config=SpeculativeConfig(... dtype=...)) cannot leak a key."""
+    fields: dict[str, str] = {}
+    depth, quote, start = 0, "", 0
+    for i, ch in enumerate([*text, ","]):
+        if quote:
+            quote = "" if ch == quote else quote
+        elif ch in "'\"":
+            quote = ch
+        elif ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        elif ch == "," and depth == 0:
+            key, sep, value = text[start:i].strip().partition("=")
+            if sep:
+                fields.setdefault(key, value)
+            start = i + 1
+    return fields
+
+
+def engine_config(log_text: str) -> dict[str, str]:
+    """dtype, kv_cache_dtype and prefix_caching_enabled as the engine resolved them, read off the
+    first engine config line vLLM core logs at startup (VllmConfig.__str__); a key that
+    line does not state, or a log without it, leaves the key out."""
+    for line in _ANSI.sub("", log_text).splitlines():
+        if m := _ENGINE_LINE.search(line):
+            fields = _top_level_fields(m.group(1))
+            break
+    else:
+        return {}
+    out: dict[str, str] = {}
+    if (dtype := _ENGINE_DTYPES.get(fields.get("dtype", "").removeprefix("torch."))) is not None:
+        out["dtype"] = dtype
+    if kv := _KV_DTYPES.get(fields.get("kv_cache_dtype", "")):
+        out["kv_cache_dtype"] = kv
+    if (prefix := fields.get("enable_prefix_caching")) in ("True", "False"):
+        out["prefix_caching_enabled"] = prefix.lower()
+    return out
+
+
+def serve_shape(server_parameters: dict, devices: str, server_log: str = "") -> dict:
+    """The serving configuration the ingest records as run props, under the registered names;
+    the request-side numbers come from vLLM's own result record.
+
+    spyre_devices is the raw device list the server ran with (the config's value, not the
+    Makefile fallback). dtype, kv_cache_dtype and prefix_caching_enabled are what the engine logged,
+    so they are absent when the log has no config line. speculative_decoding is the configured
+    method ('enabled' without one, 'invalid' when unparsable, 'none' when unset).
+    """
+    sp = server_parameters
+    shape = {
+        "tensor_parallel": sp.get("tensor-parallel-size"),
+        "spyre_devices": str(devices) or None,
+        "max_model_len": sp.get("max-model-len"),
+        "speculative_decoding": _speculative_method(sp.get("speculative-config")),
+        **engine_config(server_log),
+    }
+    return {k: v for k, v in shape.items() if v is not None}
+
+
 def run_serve_benchmark(
     test_name: str,
     server_parameters: dict,
@@ -834,6 +925,11 @@ def run_serve_benchmark(
     try:
         data = json.loads(result_file.read_text())
         data["server_startup_sec"] = server_startup_sec
+        try:
+            log_text = server_log.read_text(errors="replace") if server_log.exists() else ""
+            data["serve_shape"] = serve_shape(server_parameters, env["SPYRE_DEVICES"], log_text)
+        except Exception as e:  # noqa: BLE001 -- the shape is advisory; never fail a passed run
+            log.warning("Could not compute serve_shape for %s: %s", test_name, e)
         result_file.write_text(json.dumps(data, indent=2))
     except (OSError, ValueError) as e:
         # The benchmark itself succeeded.

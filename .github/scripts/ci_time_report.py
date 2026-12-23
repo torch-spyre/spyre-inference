@@ -40,6 +40,7 @@ import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
+import plan_test_matrix as plan
 import yaml
 
 THRESHOLD_PCT = 3.0
@@ -50,6 +51,7 @@ LEG_OVERHEAD_S = 432.0
 TIER = "trunk"
 WORKFLOW = "test_each_commit.yaml"
 MATRIX_PATH = ".github/workflows/_test_matrix.yaml"
+SUITES_PATH = ".github/test-matrix.yaml"
 MARKER = "<!-- ci-time-report -->"
 BOT_LOGIN = "github-actions[bot]"
 RETRY_SUITE = "(pod-level retry)"
@@ -504,6 +506,21 @@ def file_at(repo: str, path: str, ref: str) -> str:
     return base64.b64decode(data["content"]).decode()
 
 
+def legs_at(repo: str, ref: str) -> list[dict]:
+    """The legs a TIER run at ref schedules, in strategy.job-index order."""
+    try:
+        suites = file_at(repo, SUITES_PATH, ref)
+    except subprocess.CalledProcessError:
+        # A ref from before the planner: the whole inline include list, skipped legs too.
+        return matrix_legs(file_at(repo, MATRIX_PATH, ref))
+    counts = plan.makefile_text_shard_counts(file_at(repo, "Makefile", ref))
+    try:
+        legs = plan.expand_legs(yaml.safe_load(suites), counts)
+    except SystemExit:
+        return []
+    return plan.select_legs(legs, TIER, prebaked=False)
+
+
 def find_pr(repo: str, run: dict) -> dict | None:
     if not run.get("head_repository"):  # the fork was deleted
         return None
@@ -617,18 +634,18 @@ def build_report(repo: str, run: dict, pr: dict) -> Report | str:
         if w.get("path", "").split("@")[0].endswith(MATRIX_PATH)
     ]
     try:
-        run_legs = matrix_legs(file_at(repo, MATRIX_PATH, ran[0])) if ran else []
+        run_legs = legs_at(repo, ran[0]) if ran else []
     except subprocess.CalledProcessError:
         run_legs = []
     if not run_legs:
         return "the matrix this run executed could not be read"
     pr_files = pr_changed_files(repo, pr["number"])
     legs = {}
-    if MATRIX_PATH in pr_files:
+    if pr_files & {MATRIX_PATH, SUITES_PATH, "Makefile"}:
         # Against the merge base, so legs the base branch added since don't read as removed.
         cmp = gh_json(f"/repos/{repo}/compare/{pr['base']['ref']}...{run['head_sha']}")
-        head_legs = matrix_legs(file_at(repo, MATRIX_PATH, run["head_sha"]))
-        fork_legs = matrix_legs(file_at(repo, MATRIX_PATH, cmp["merge_base_commit"]["sha"]))
+        head_legs = legs_at(repo, run["head_sha"])
+        fork_legs = legs_at(repo, cmp["merge_base_commit"]["sha"])
         legs = leg_delta(tier_leg_counts(head_legs), tier_leg_counts(fork_legs))
     suites = slot_suites(run_legs)
 

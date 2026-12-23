@@ -14,8 +14,10 @@
 
 """CPU-only tests for `make tests PARALLEL=...` (spyre_testing_plugin/parallel.py)."""
 
+import importlib.util
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -32,7 +34,7 @@ from spyre_testing_plugin.sharding import COLLECT_REPORT_ENV
 
 _PLUGIN = Path(__file__).resolve().parents[1]
 _REPO = _PLUGIN.parents[1]
-_MATRIX = _REPO / ".github" / "workflows" / "_test_matrix.yaml"
+_MATRIX = _REPO / ".github" / "test-matrix.yaml"
 
 # Under CI's `make test-smoke-shard-N`, make exports its command-line vars (PYTEST_ARGS with
 # the shard flags) to the environment, where a nested make's `?=` picks them up.
@@ -55,14 +57,16 @@ def _make_targets() -> list[str]:
 @pytest.mark.skipif(shutil.which("make") is None, reason="needs make")
 @pytest.mark.parametrize("tier", ["trunk"])
 def test_targets_match_the_ci_matrix(tier):
+    spec = importlib.util.spec_from_file_location(
+        "plan_test_matrix", _REPO / ".github" / "scripts" / "plan_test_matrix.py"
+    )
+    planner = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(planner)
     # Legs with extra_groups (triton-cpu) are not in the serial run either.
-    doc = yaml.safe_load(_MATRIX.read_text())
     ci = {
         e["test_target"]
-        for e in doc["jobs"]["test"]["strategy"]["matrix"]["include"]
-        if tier in e["test_types"].split()
-        and "x86_64" in e["runs_on"]
-        and not e.get("extra_groups")
+        for e in planner.load_legs(_MATRIX)
+        if tier in e["test_types"].split() and not e.get("extra_groups")
     }
     targets = _make_targets()
     assert len(targets) == len(set(targets))
@@ -71,8 +75,9 @@ def test_targets_match_the_ci_matrix(tier):
 
 @pytest.mark.skipif(shutil.which("make") is None, reason="needs make")
 def test_every_target_has_a_card_count():
-    needs = rtp.card_needs_from_matrix(_MATRIX)
-    for t in _make_targets():
+    targets = _make_targets()
+    needs = rtp.card_needs_from_matrix(_MATRIX, targets)
+    for t in targets:
         assert needs[t] in (1, 2, 4), t
     assert needs["test-smoke-shard-0"] == 1
     assert needs["test-distributed-shard-0"] == 2
@@ -385,13 +390,11 @@ def _fake_run(tmp_path, collect, run=None, cards="auto", world="4", crash=(), ex
     plan = tmp_path / "plan.json"
     plan.write_text(json.dumps({"collect": collect, "run": run or {}, "crash": list(crash)}))
     matrix = tmp_path / "matrix.yaml"
-    include = [
-        {"test_target": t, "runs_on": ["x86_64", f"spyre_pf_x{2 if 'dist' in t else 1}"]}
+    suites = {
+        re.sub(r"-\d+$", "", t): {"cards": 2 if "dist" in t else 1, "sharded": True}
         for t in {**_COLLECT, **collect}
-    ]
-    matrix.write_text(
-        yaml.safe_dump({"jobs": {"test": {"strategy": {"matrix": {"include": include}}}}})
-    )
+    }
+    matrix.write_text(yaml.safe_dump([{"test_target": t, **s} for t, s in suites.items()]))
     log = tmp_path / "log.jsonl"
     env = {
         **os.environ,

@@ -19,13 +19,16 @@ No upstream VLM generation test runs on Spyre (see the test_pixtral.py entry in
 no meaningful reference string, so this only asserts the path runs and decodes text.
 """
 
+import gc
 import importlib.util
 import io
+import os
 import pathlib
 import sys
 
 import pytest
 from spyre_testing_plugin.pytest_plugin import spyre_device_count
+from spyre_testing_plugin.vfio_reaper import wait_until_card_free
 
 _helpers_path = pathlib.Path(__file__).parent / "_helpers.py"
 _spec = importlib.util.spec_from_file_location("_e2e_helpers", _helpers_path)
@@ -97,6 +100,7 @@ def _llm(
     revision: str | None = None,
     max_model_len: int = MAX_MODEL_LEN,
     encoder_budgets: tuple[int, ...] = (),
+    load_format: str = "auto",
 ):
     from vllm import LLM
 
@@ -117,6 +121,7 @@ def _llm(
         dtype=dtype,
         enforce_eager=enforce_eager,
         limit_mm_per_prompt={"image": images_per_prompt},
+        load_format=load_format,
     )
 
 
@@ -134,6 +139,8 @@ def _generate(conversations, enforce_eager: bool, **llm_kwargs):
 @pytest.mark.multimodal
 @pytest.mark.uses_subprocess
 @pytest.mark.timeout(3600)
+# Over the per-case limit: regression_extra's named exception for compiled vision.
+@pytest.mark.regression_extra
 def test_single_image_prompt_produces_output(monkeypatch):
     """Smoke: the whole vision path (conv patch embed -> vision rope -> padded
     SDPA -> patch merger -> projector norm -> decoder) runs and decodes text.
@@ -185,6 +192,34 @@ def test_two_image_prompt_produces_output():
     (text,) = _generate([_conversation(*uris)], enforce_eager=True, images_per_prompt=2)
 
     assert text.strip(), "empty generation from the two-image multimodal path"
+
+
+@pytest.mark.multimodal
+@pytest.mark.uses_subprocess
+@pytest.mark.timeout(3600)
+@pytest.mark.parametrize("images", [1, 0])
+def test_spyre_loader_matches_stock_loader(images):
+    """The spyre loader reads the HF-format shards, the stock one consolidated* (#1886)."""
+    if spyre_device_count() == 0:
+        pytest.skip("no Spyre card")
+    from vllm import SamplingParams
+
+    from tests.e2e.test_loader_parity import _assert_same_greedy_output
+
+    sp = SamplingParams(max_tokens=2, temperature=0.0, logprobs=5)
+    outputs = {}
+    # `mistral` pins the stock loader to consolidated.safetensors on every host.
+    for load_format in ("spyre", "mistral"):
+        llm = _llm(enforce_eager=True, images_per_prompt=images, load_format=load_format)
+        try:
+            uris = [_synthetic_image_data_uri()] * images
+            outputs[load_format] = llm.chat([_conversation(*uris)], sp)
+        finally:
+            llm.llm_engine.engine_core.shutdown(timeout=60)
+            del llm
+            gc.collect()
+            assert wait_until_card_free(exclude_pids={os.getpid()}, timeout=60)
+    _assert_same_greedy_output(0, outputs["spyre"][0], outputs["mistral"][0])
 
 
 @pytest.mark.multimodal

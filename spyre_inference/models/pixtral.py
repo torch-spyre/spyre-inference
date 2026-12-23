@@ -47,6 +47,7 @@ from spyre_inference.models._vision_encoder import (
     VisionBuffer,
     fold_conv_patch_embedding,
     offset_major,
+    split_weight_by_group,
     unbind_items,
 )
 from spyre_inference.multimodal.utils import (

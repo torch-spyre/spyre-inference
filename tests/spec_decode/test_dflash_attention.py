@@ -21,22 +21,28 @@ from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, Slid
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayerConfig
 from vllm.v1.worker.utils import AttentionGroup
 
+from spyre_inference.models.gemma4 import SpyreGemma4ForCausalLM
 from spyre_inference.models.qwen3_dflash import SpyreDFlashQwen3Model
 from spyre_inference.v1.attention.backends.spyre_attn import SpyreAttentionBackend
 from spyre_inference.v1.worker.kv_cache_setup import split_attn_groups_by_window
 
 
-def _config() -> SimpleNamespace:
+def _config(method: str | None = "dflash", manager_disabled: bool = True) -> SimpleNamespace:
     return SimpleNamespace(
-        speculative_config=SimpleNamespace(method="dflash"),
-        scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=True),
+        speculative_config=(None if method is None else SimpleNamespace(method=method)),
+        scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=manager_disabled),
         model_config=SimpleNamespace(max_model_len=4096),
         parallel_config=SimpleNamespace(decode_context_parallel_size=1),
     )
 
 
-def _layer(window: int | None, is_draft: bool = False, **shape) -> KVCacheLayerConfig:
-    spec = AttentionSpec(block_size=128, dtype=torch.float16, **shape)
+def _layer(
+    window: int | None,
+    is_draft: bool = False,
+    block_size: int = 128,
+    **shape,
+) -> KVCacheLayerConfig:
+    spec = AttentionSpec(block_size=block_size, dtype=torch.float16, **shape)
     if window is None:
         return KVCacheLayerConfig(FullAttentionManager.config(), spec, is_draft=is_draft)
     return KVCacheLayerConfig(
@@ -61,6 +67,42 @@ def test_gemma4_draft_kv_group_preserves_head_shapes(draft_window):
     for name, spec in group.kv_cache_specs.items():
         before = original[name].spec
         assert (spec.num_kv_heads, spec.head_size) == (before.num_kv_heads, before.head_size)
+
+
+def test_gemma4_dflash_forces_one_full_allocation_group_with_hma_on():
+    """Model-declared grouping overrides upstream's multi-group HMA plan for dflash."""
+    config = _config(manager_disabled=False)
+    layer_configs = {
+        "target.sliding": _layer(1024, num_kv_heads=8, head_size=256),
+        "target.full": _layer(None, num_kv_heads=2, head_size=512),
+        "draft.sliding": _layer(2048, is_draft=True, num_kv_heads=8, head_size=128),
+        "draft.full": _layer(None, is_draft=True, num_kv_heads=8, head_size=128),
+    }
+    (group,) = SpyreGemma4ForCausalLM.get_kv_cache_groups(config, dict(layer_configs))
+    assert group.manager_cls is FullAttentionManager
+    assert set(group.layer_names) == set(layer_configs)
+
+
+def test_gemma4_dflash_backstop_rejects_non_uniform_full_block_sizes():
+    config = _config(manager_disabled=False)
+    layer_configs = {
+        "target.sliding": _layer(1024, block_size=128, num_kv_heads=8, head_size=256),
+        "target.full.a": _layer(None, block_size=128, num_kv_heads=2, head_size=512),
+        "target.full.b": _layer(None, block_size=256, num_kv_heads=2, head_size=512),
+    }
+    with pytest.raises(ValueError, match="one full-allocation KV cache group"):
+        SpyreGemma4ForCausalLM.get_kv_cache_groups(config, dict(layer_configs))
+
+
+def test_gemma4_non_dflash_defers_to_upstream_grouping():
+    config = _config(method=None, manager_disabled=True)
+    layer_configs = {
+        "target.sliding": _layer(1024, num_kv_heads=8, head_size=256),
+        "target.full": _layer(None, num_kv_heads=2, head_size=512),
+    }
+    (group,) = SpyreGemma4ForCausalLM.get_kv_cache_groups(config, dict(layer_configs))
+    assert group.manager_cls is FullAttentionManager
+    assert set(group.layer_names) == set(layer_configs)
 
 
 def test_qwen3_mixed_draft_groups_preserve_target_full_attention():

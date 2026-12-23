@@ -53,11 +53,12 @@ class _RectAttention(nn.Module):
 
     def forward(self, q, k, v):
         h, d = self.heads, self.head_dim
+        mask = encoder_grid().mask
         a = _encoder_rect_kernel(
             q.view(-1, h, d),
             k.view(-1, h, d),
             v.view(-1, h, d),
-            encoder_grid().mask,
+            torch.zeros(WIDTH, 1, 1, EXTENT, dtype=q.dtype) if mask is None else mask,
             d**-0.5,
             WIDTH,
             EXTENT,

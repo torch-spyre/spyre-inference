@@ -228,21 +228,8 @@ def _encoder_rect_kernel(
     q = query.view(width, extent, num_heads, head_size).transpose(1, 2)
     k = key.view(width, extent, num_kv_heads, head_size).transpose(1, 2)
     v = value.view(width, extent, num_kv_heads, head_size).transpose(1, 2)
-    own = envs.SPYRE_ENCODER_OWN_ATTN and mask is not None
-    form = encoder_attn_form(width, extent, num_heads, num_kv_heads, head_size) if own else "sdpa"
-    if form == "untiled":
-        attn = _untiled_attention(q, k, v, mask, scale)
-    elif form == "head_slices":
-        n = num_heads // cast(int, encoder_attn_head_pieces(width, extent, num_heads, num_kv_heads))
-        attn = torch.cat(
-            [
-                _untiled_attention(q[:, i : i + n], k[:, i : i + n], v[:, i : i + n], mask, scale)
-                for i in range(0, num_heads, n)
-            ],
-            dim=1,
-        )
-    elif form == "key_loop":
-        attn = _tiled_attention(q, k, v, mask, scale)
+    if envs.SPYRE_ENCODER_OWN_ATTN:
+        attn = _own_attention(q, k, v, mask, scale)
     else:
         attn = F.scaled_dot_product_attention(
             q,
@@ -268,7 +255,7 @@ def _lx_score_elements(per_row: int = 0) -> int:
 # Head groups split a layer's projections in two (models/bert.py).
 ENCODER_HEAD_GROUPS = 2
 
-EncoderAttnForm = Literal["untiled", "head_slices", "head_groups", "key_loop", "sdpa"]
+EncoderAttnForm = Literal["untiled", "head_groups", "head_map"]
 
 
 def encoder_attn_form(
@@ -280,22 +267,97 @@ def encoder_attn_form(
     *,
     head_groups: bool = False,
 ) -> EncoderAttnForm:
-    """First form that holds under ``SPYRE_ENCODER_OWN_ATTN``: untiled, head slices, head groups
-    (only if the layer can split its projections), key loop, else SDPA."""
-    if encoder_attn_fits_untiled(width, extent, num_heads, num_kv_heads):
+    """Untiled when the whole rectangle fits, else head groups (only if the layer can split its
+    projections, and not for one lane whose single head fits), else a map over heads.
+    GQA counts its KV heads expanded."""
+    if encoder_attn_fits_untiled(width, extent, num_heads, num_heads):
         return "untiled"
-    if encoder_attn_head_pieces(width, extent, num_heads, num_kv_heads):
-        return "head_slices"
+    # One lane: a head map beats splitting the projections.
+    if width == 1 and encoder_attn_fits_untiled(1, extent, 1, 1):
+        return "head_map"
     g = ENCODER_HEAD_GROUPS
     if head_groups and num_heads % g == 0 and num_kv_heads % g == 0:
-        h, kv = num_heads // g, num_kv_heads // g
-        if encoder_attn_fits_untiled(width, extent, h, kv) or encoder_attn_fits_tiled(
-            width, extent, h, kv, head_size
+        h = num_heads // g
+        if encoder_attn_fits_untiled(width, extent, h, h) or encoder_attn_fits_tiled(
+            width, extent, h, h, head_size
         ):
             return "head_groups"
-    if encoder_attn_fits_tiled(1, extent, num_heads, num_kv_heads, head_size):
-        return "key_loop"
-    return "sdpa"
+    if _head_map_lanes(width, extent, head_size) is None:
+        raise ValueError(f"no own encoder attention form fits {width} x {extent} rows")
+    return "head_map"
+
+
+def _head_map_lanes(width: int, extent: int, head_size: int) -> int | None:
+    """Most lanes one head can attend at once, plain or by key blocks."""
+    return next(
+        (
+            d
+            for d in range(width, 0, -1)
+            if width % d == 0
+            and (
+                encoder_attn_fits_untiled(d, extent, 1, 1)
+                or _kv_block(d * extent, extent, head_size) is not None
+            )
+        ),
+        None,
+    )
+
+
+def _own_attention(q, k, v, mask, scale):
+    """``[W, H, E, D]`` attention without SDPA: untiled, or one head at a time (two on one lane).
+
+    The head map is a ``for_each_tile`` map, as torch-spyre's SDPA nests its tiles: its body
+    compiles once, where an unrolled pass per head compiles once per head.
+    """
+    width, num_heads, extent, head_size = q.shape
+    num_kv_heads = k.shape[1]
+    if num_kv_heads != num_heads:
+        g = num_heads // num_kv_heads
+        k, v = (
+            torch.cat([x[:, j : j + 1].expand(-1, g, -1, -1) for j in range(num_kv_heads)], dim=1)
+            for x in (k, v)
+        )
+    if encoder_attn_fits_untiled(width, extent, num_heads, num_heads):
+        return _untiled_attention(q, k, v, mask, scale)
+    from torch_spyre._inductor.wsr import for_each_tile
+
+    lanes = _head_map_lanes(width, extent, head_size)
+    if lanes is None:
+        raise ValueError(f"no own encoder attention form fits {width} x {extent} rows")
+    # One lane: two heads per tile where they fit plain.
+    hp = (
+        2 if width == 1 and num_heads % 2 == 0 and encoder_attn_fits_untiled(1, extent, 2, 2) else 1
+    )
+    block = _kv_block(lanes * extent * hp, extent, head_size)
+    plain = encoder_attn_fits_untiled(lanes, extent, hp, hp)
+
+    def attend(_, tiles):
+        qt, kt, vt, mt = tiles
+        if plain:
+            return None, _untiled_attention(qt, kt, vt, mt, scale)
+        return None, _kv_loop(qt, kt, vt, mt, scale, cast(int, block))
+
+    def head(_, tiles):
+        if lanes == width:
+            return attend(None, tiles)
+        return None, for_each_tile(attend, tiles, dims=0, tile_size=lanes, out_dim=0)[1]
+
+    q, k, v = (x.contiguous() for x in (q, k, v))
+    if torch.compiler.is_compiling():
+        out = for_each_tile(head, (q, k, v, mask), dims=(1, 1, 1, None), tile_size=hp, out_dim=1)[1]
+    else:
+        # Eager for_each_tile re-enters compile and may trace a symbolic head count, which
+        # out_dim=1 refuses; compile cost does not matter here.
+        out = torch.cat(
+            [
+                head(None, (q[:, i : i + hp], k[:, i : i + hp], v[:, i : i + hp], mask))[1]
+                for i in range(0, num_heads, hp)
+            ],
+            dim=1,
+        )
+    # Materialize [B, L, H, D] as SDPA does: the out-proj cannot read the map's head-major
+    # result through a [B*L, H*D] view.
+    return out.transpose(1, 2).contiguous().transpose(1, 2)
 
 
 def encoder_attn_fits_untiled(width: int, extent: int, num_heads: int, num_kv_heads: int) -> bool:
@@ -304,24 +366,6 @@ def encoder_attn_fits_untiled(width: int, extent: int, num_heads: int, num_kv_he
     return (
         num_heads == num_kv_heads
         and 2 * width * num_heads * extent * extent <= _lx_score_elements()
-    )
-
-
-def encoder_attn_head_pieces(
-    width: int, extent: int, num_heads: int, num_kv_heads: int
-) -> int | None:
-    """Slices of two heads, else one, for a single lane too big for all heads. Larger slices
-    nearly fill LX and run slower; on several lanes head groups (bert.py) are cheaper."""
-    if width != 1 or encoder_attn_fits_untiled(width, extent, num_heads, num_kv_heads):
-        return None
-    return next(
-        (
-            num_heads // n
-            for n in (2, 1)
-            if num_heads % n == 0
-            and encoder_attn_fits_untiled(1, extent, n, num_kv_heads * n // num_heads)
-        ),
-        None,
     )
 
 
@@ -356,38 +400,6 @@ def encoder_attn_fits_tiled(
     )
 
 
-def _tiled_attention(q, k, v, mask, scale):
-    """torch-spyre's KV-tiled SDPA loop at the largest key block that fits, per chunk of lanes
-    when even the smallest block does not fit all of them."""
-    width, heads, extent, head_size = q.shape
-    q = q.contiguous()
-    lanes = max(
-        d
-        for d in range(1, width + 1)
-        if width % d == 0 and _kv_block(d * extent * heads, extent, head_size) is not None
-    )
-    block = cast(int, _kv_block(lanes * extent * heads, extent, head_size))
-    if lanes == width:
-        out = _kv_loop(q, k, v, mask, scale, block)
-    else:
-        out = torch.cat(
-            [
-                _kv_loop(
-                    q[w : w + lanes],
-                    k[w : w + lanes],
-                    v[w : w + lanes],
-                    mask[w : w + lanes],
-                    scale,
-                    block,
-                )
-                for w in range(0, width, lanes)
-            ]
-        )
-    # Materialize [B, L, H, D] as SDPA does: the out-proj cannot read the loop's head-major
-    # result through a [B*L, H*D] view.
-    return out.transpose(1, 2).contiguous().transpose(1, 2)
-
-
 def _kv_loop(q, k, v, mask, scale, block):
     from torch_spyre._inductor.wsr import for_each_tile
 
@@ -409,7 +421,8 @@ def _kv_loop(q, k, v, mask, scale, block):
     init = (
         torch.full(acc, float("-inf"), device=q.device, dtype=q.dtype).amax(dim=-1),
         torch.zeros(acc, device=q.device, dtype=q.dtype).amax(dim=-1),
-        torch.zeros_like(q),
+        # Dense, not zeros_like: a one-head slice keeps its parent's strides.
+        torch.zeros(q.shape, device=q.device, dtype=q.dtype),
     )
     (_, den, out), _ = for_each_tile(
         body,
@@ -475,15 +488,18 @@ def _encoder_sdpa_kernel(
     q = q_rows.reshape(group, extent, num_heads, head_size).transpose(1, 2)
     k = k_rows.reshape(group, extent, num_kv_heads, head_size).transpose(1, 2)
     v = v_rows.reshape(group, extent, num_kv_heads, head_size).transpose(1, 2)
-    attn = F.scaled_dot_product_attention(
-        q,
-        k,
-        v,
-        attn_mask=mask,
-        scale=scale,
-        is_causal=False,
-        enable_gqa=(num_heads != num_kv_heads),
-    )
+    if envs.SPYRE_ENCODER_OWN_ATTN:
+        attn = _own_attention(q, k, v, mask, scale)
+    else:
+        attn = F.scaled_dot_product_attention(
+            q,
+            k,
+            v,
+            attn_mask=mask,
+            scale=scale,
+            is_causal=False,
+            enable_gqa=(num_heads != num_kv_heads),
+        )
     return attn.transpose(1, 2).reshape(group * extent, num_heads, head_size)
 
 
@@ -521,11 +537,12 @@ def _encoder_fused_kernel(
     return out
 
 
-_encoder_rect_compiled = torch.compile(_encoder_rect_kernel, dynamic=False)
-_encoder_rect_out_compiled = torch.compile(_encoder_rect_kernel_out, dynamic=False)
+# fullgraph: the own key loop (``for_each_tile``) compiles only under it.
+_encoder_rect_compiled = torch.compile(_encoder_rect_kernel, dynamic=False, fullgraph=True)
+_encoder_rect_out_compiled = torch.compile(_encoder_rect_kernel_out, dynamic=False, fullgraph=True)
 _encoder_gather_compiled = torch.compile(_encoder_gather_kernel, dynamic=False)
-_encoder_sdpa_compiled = torch.compile(_encoder_sdpa_kernel, dynamic=False)
-_encoder_fused_compiled = torch.compile(_encoder_fused_kernel, dynamic=False)
+_encoder_sdpa_compiled = torch.compile(_encoder_sdpa_kernel, dynamic=False, fullgraph=True)
+_encoder_fused_compiled = torch.compile(_encoder_fused_kernel, dynamic=False, fullgraph=True)
 
 for _kernel in (
     _encoder_rect_kernel,

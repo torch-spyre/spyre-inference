@@ -54,7 +54,7 @@ TOPK = device_reductions.TOPK
 STEPS = 5
 MAX_REQS = 8
 HIDDEN = 32
-VOCAB = 1029
+VOCAB = 1088
 # The crafted decisions sit 5% past the drawn uniform in log space: past the ~1e-6
 # fp32 window between the two paths' LSE computations and the fp16 rounding of the
 # card's reductions alike, well inside any stream or q shift.

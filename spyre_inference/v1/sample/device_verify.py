@@ -474,16 +474,19 @@ def _transfer(
     failed = False
     for start, rows in ranges:
         # A region copy, never an index gather: the gather form is what
-        # torch-spyre#4327 breaks.
+        # torch-spyre#4327 breaks. A flat .view(-1) slice is also wrong: its
+        # stick math nests Mod(row, width) inside Mod(., 64) and the device
+        # compiler rejects the expression (nested-Mod limit). vLLM pads every
+        # vocab to a multiple of 64 (DEFAULT_VOCAB_PADDING_SIZE), so the 2-D
+        # row span below starts at a stick boundary in production; an unaligned
+        # width cannot occur there but falls to the slow-but-correct plain
+        # convert here rather than trusting the clone.
         try:
             view = logits[start : start + rows]
-            rel = view.storage_offset() - logits.storage_offset()
-            pad = view.storage_offset() % eps if eps else 0
-            if pad and rel >= pad:
-                fresh = logits.view(-1)[rel - pad : rel + view.numel()].clone()
-                shard = convert(fresh, device="cpu")[pad:].view(rows, width)
-            else:
+            if eps is None or width % eps == 0:
                 shard = convert(view.clone(), device="cpu")
+            else:
+                shard = convert(view, device="cpu")
         except Exception:
             if tp is None:
                 raise

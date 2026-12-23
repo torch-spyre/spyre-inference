@@ -70,6 +70,22 @@ PLAIN_COMPUTE_LOGITS = frozenset(
 )
 
 
+def unsupported_reason(model: Any) -> str | None:
+    """Why ``model_supported`` refuses, or None when it does not: warmup names a
+    refused arming in its log instead of leaving the device path silently off."""
+    from spyre_inference.custom_ops.logits_processor import SpyreLogitsProcessor
+
+    name = type(model).__name__
+    if name not in PLAIN_COMPUTE_LOGITS:
+        return f"{name} is not in the compute-logits allowlist"
+    if getattr(model, "lm_head", None) is None:
+        return f"{name} has no lm_head"
+    processor = getattr(model, "logits_processor", None)
+    if not isinstance(processor, SpyreLogitsProcessor):
+        return f"{name} has a {type(processor).__name__} logits processor"
+    return processor.unsupported_reason(False)
+
+
 def model_supported(model: Any) -> bool:
     """Whether ``model``'s greedy ids can come from the card: a listed architecture whose
     logits processor keeps the argmax exact (``SpyreLogitsProcessor.greedy_supported``)."""

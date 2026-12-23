@@ -367,17 +367,28 @@ def run(runner: "SpyreModelRunnerV2") -> None:
     allocate_staging_buffers(runner.compilation_config.static_forward_context, runner.spyre_device)
     runner.device_greedy_ready = False
     runner.device_reductions_ready = False
-    greedy = (
-        envs.SPYRE_DEVICE_GREEDY
-        and runner.pooling_runner is None
-        and device_greedy.model_supported(unwrap_model(runner.model))
-    )
-    reductions = (
-        device_reductions.enabled()
-        and runner.pooling_runner is None
-        and isinstance(runner.speculator, SpyreDFlashSpeculator)
-        and device_verify.model_supported(unwrap_model(runner.model))
-    )
+    # The refusals are named, not just boolean: an arming that refuses is silent
+    # otherwise, and this is the only place the serving log says why a device
+    # sampling path stayed off.
+    model = unwrap_model(runner.model)
+    greedy_refusal: str | None
+    if not envs.SPYRE_DEVICE_GREEDY:
+        greedy_refusal = "SPYRE_DEVICE_GREEDY=0"
+    elif runner.pooling_runner is not None:
+        greedy_refusal = "a pooling model"
+    else:
+        greedy_refusal = device_greedy.unsupported_reason(model)
+    reductions_refusal: str | None
+    if not device_reductions.enabled():
+        reductions_refusal = "SPYRE_DEVICE_REDUCTIONS=0"
+    elif runner.pooling_runner is not None:
+        reductions_refusal = "a pooling model"
+    elif not isinstance(runner.speculator, SpyreDFlashSpeculator):
+        reductions_refusal = "no DFlash speculator"
+    else:
+        reductions_refusal = device_verify.unsupported_reason(model)
+    greedy = greedy_refusal is None
+    reductions = reductions_refusal is None
     calls = plan(runner)
     logger.info("MRV2 warmup: %d dummy runs %s", len(calls), [c.num_tokens for c in calls])
     t0 = time.time()
@@ -435,4 +446,17 @@ def run(runner: "SpyreModelRunnerV2") -> None:
             _record_vision_graphs(runner, [c.num_tokens for c in calls])
     runner.device_greedy_ready = bool(greedy) and widest is not None
     runner.device_reductions_ready = bool(reductions) and widest is not None
+
+    def _state(ready: bool, refusal: str | None) -> str:
+        if ready:
+            return "armed"
+        # A None refusal means the arming passed but no width warmed successfully,
+        # which warns above (warm_greedy_ids / _warm_shard_reductions).
+        return f"off -- {refusal or 'no width warmed successfully'}"
+
+    logger.info(
+        "Device sampling paths: greedy %s, verify reductions %s.",
+        _state(runner.device_greedy_ready, greedy_refusal),
+        _state(runner.device_reductions_ready, reductions_refusal),
+    )
     logger.info("MRV2 warmup done in %.3fs.", time.time() - t0)

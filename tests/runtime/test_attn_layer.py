@@ -134,8 +134,9 @@ def test_install_binds_only_the_eligible_layers():
 
 
 def test_install_shares_one_slot_mapping_across_the_split():
-    first, second = _attention_layer(layer_name="layers.0.self_attn"), _attention_layer(
-        layer_name="layers.1.self_attn"
+    first, second = (
+        _attention_layer(layer_name="layers.0.self_attn"),
+        _attention_layer(layer_name="layers.1.self_attn"),
     )
 
     mapping = attn_layer.install([first, second])
@@ -149,7 +150,7 @@ def test_publish_clamps_negative_slots_onto_the_null_block():
 
     mapping.publish(torch.tensor([-1, 65, -1, 0], dtype=torch.int64))
 
-    (published, device), = layer.impl.kv_write_calls
+    ((published, device),) = layer.impl.kv_write_calls
     assert published.tolist() == [0, 65, 0, 0]
     assert device == layer.kv_cache[0].device
 
@@ -181,7 +182,7 @@ def test_publish_null_points_every_token_at_the_null_block():
 
     mapping.publish_null(5)
 
-    (published, _), = layer.impl.kv_write_calls
+    ((published, _),) = layer.impl.kv_write_calls
     assert published.tolist() == [0] * 5
     assert published.dtype == torch.int64
 
@@ -217,7 +218,7 @@ def test_forward_traces_the_kv_write_before_the_attention_op(recorded_op):
 
     output = layer.forward(query, key, value)
 
-    (updated_layer, k, v, kv_cache, slots), = layer.impl.do_kv_cache_calls
+    ((updated_layer, k, v, kv_cache, slots),) = layer.impl.do_kv_cache_calls
     assert updated_layer is layer
     assert torch.equal(k, key.view(-1, _NUM_KV_HEADS, _HEAD_SIZE))
     assert kv_cache is layer.kv_cache

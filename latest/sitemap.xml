@@ -2,118 +2,118 @@
 <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
     <url>
          <loc>https://torch-spyre.github.io/spyre-inference/latest/index.html</loc>
-         <lastmod>2026-12-22</lastmod>
+         <lastmod>2026-12-23</lastmod>
     </url>
     <url>
          <loc>https://torch-spyre.github.io/spyre-inference/latest/architecture/index.html</loc>
-         <lastmod>2026-12-22</lastmod>
+         <lastmod>2026-12-23</lastmod>
     </url>
     <url>
          <loc>https://torch-spyre.github.io/spyre-inference/latest/architecture/adr/index.html</loc>
-         <lastmod>2026-12-22</lastmod>
+         <lastmod>2026-12-23</lastmod>
     </url>
     <url>
          <loc>https://torch-spyre.github.io/spyre-inference/latest/architecture/adr/0001-record-architecture-decisions.html</loc>
-         <lastmod>2026-12-22</lastmod>
+         <lastmod>2026-12-23</lastmod>
     </url>
     <url>
          <loc>https://torch-spyre.github.io/spyre-inference/latest/architecture/adr/0002-out-of-tree-platform-on-cpu-platform.html</loc>
-         <lastmod>2026-12-22</lastmod>
+         <lastmod>2026-12-23</lastmod>
     </url>
     <url>
          <loc>https://torch-spyre.github.io/spyre-inference/latest/architecture/adr/0003-smallest-plug-points.html</loc>
-         <lastmod>2026-12-22</lastmod>
+         <lastmod>2026-12-23</lastmod>
     </url>
     <url>
          <loc>https://torch-spyre.github.io/spyre-inference/latest/architecture/adr/0004-every-compiled-shape-known-at-startup.html</loc>
-         <lastmod>2026-12-22</lastmod>
+         <lastmod>2026-12-23</lastmod>
     </url>
     <url>
          <loc>https://torch-spyre.github.io/spyre-inference/latest/architecture/adr/0005-compile-time-is-a-budgeted-cost.html</loc>
-         <lastmod>2026-12-22</lastmod>
+         <lastmod>2026-12-23</lastmod>
     </url>
     <url>
          <loc>https://torch-spyre.github.io/spyre-inference/latest/architecture/adr/0006-compiled-by-default-one-graph-per-block.html</loc>
-         <lastmod>2026-12-22</lastmod>
+         <lastmod>2026-12-23</lastmod>
     </url>
     <url>
          <loc>https://torch-spyre.github.io/spyre-inference/latest/architecture/adr/0007-runner-on-host-model-on-spyre.html</loc>
-         <lastmod>2026-12-22</lastmod>
+         <lastmod>2026-12-23</lastmod>
     </url>
     <url>
          <loc>https://torch-spyre.github.io/spyre-inference/latest/architecture/adr/0008-host-side-sampling-in-native-kernels.html</loc>
-         <lastmod>2026-12-22</lastmod>
+         <lastmod>2026-12-23</lastmod>
     </url>
     <url>
          <loc>https://torch-spyre.github.io/spyre-inference/latest/architecture/adr/0009-one-pytorch-native-paged-attention-backend.html</loc>
-         <lastmod>2026-12-22</lastmod>
+         <lastmod>2026-12-23</lastmod>
     </url>
     <url>
          <loc>https://torch-spyre.github.io/spyre-inference/latest/architecture/adr/0010-tensor-parallelism-only-lowered-collectives.html</loc>
-         <lastmod>2026-12-22</lastmod>
+         <lastmod>2026-12-23</lastmod>
     </url>
     <url>
          <loc>https://torch-spyre.github.io/spyre-inference/latest/architecture/adr/template.html</loc>
-         <lastmod>2026-12-22</lastmod>
+         <lastmod>2026-12-23</lastmod>
     </url>
     <url>
          <loc>https://torch-spyre.github.io/spyre-inference/latest/architecture/rfcs/upstream-connector-port.html</loc>
-         <lastmod>2026-12-22</lastmod>
+         <lastmod>2026-12-23</lastmod>
     </url>
     <url>
          <loc>https://torch-spyre.github.io/spyre-inference/latest/architecture/rfcs/figures/index.html</loc>
-         <lastmod>2026-12-22</lastmod>
+         <lastmod>2026-12-23</lastmod>
     </url>
     <url>
          <loc>https://torch-spyre.github.io/spyre-inference/latest/contributing/index.html</loc>
-         <lastmod>2026-12-22</lastmod>
+         <lastmod>2026-12-23</lastmod>
     </url>
     <url>
          <loc>https://torch-spyre.github.io/spyre-inference/latest/contributing/integration-tier.html</loc>
-         <lastmod>2026-12-22</lastmod>
+         <lastmod>2026-12-23</lastmod>
     </url>
     <url>
          <loc>https://torch-spyre.github.io/spyre-inference/latest/contributing/vllm-upgrade-procedure.html</loc>
-         <lastmod>2026-12-22</lastmod>
+         <lastmod>2026-12-23</lastmod>
     </url>
     <url>
          <loc>https://torch-spyre.github.io/spyre-inference/latest/examples/offline_inference/profile_spyre_inference.html</loc>
-         <lastmod>2026-12-22</lastmod>
+         <lastmod>2026-12-23</lastmod>
     </url>
     <url>
          <loc>https://torch-spyre.github.io/spyre-inference/latest/examples/offline_inference/setup_profile_env.html</loc>
-         <lastmod>2026-12-22</lastmod>
+         <lastmod>2026-12-23</lastmod>
     </url>
     <url>
          <loc>https://torch-spyre.github.io/spyre-inference/latest/examples/offline_inference/torch_spyre_inference.html</loc>
-         <lastmod>2026-12-22</lastmod>
+         <lastmod>2026-12-23</lastmod>
     </url>
     <url>
          <loc>https://torch-spyre.github.io/spyre-inference/latest/examples/offline_inference/torch_spyre_multimodal_inference.html</loc>
-         <lastmod>2026-12-22</lastmod>
+         <lastmod>2026-12-23</lastmod>
     </url>
     <url>
          <loc>https://torch-spyre.github.io/spyre-inference/latest/getting_started/installation.html</loc>
-         <lastmod>2026-12-22</lastmod>
+         <lastmod>2026-12-23</lastmod>
     </url>
     <url>
          <loc>https://torch-spyre.github.io/spyre-inference/latest/models/supported_models.html</loc>
-         <lastmod>2026-12-22</lastmod>
+         <lastmod>2026-12-23</lastmod>
     </url>
     <url>
          <loc>https://torch-spyre.github.io/spyre-inference/latest/user_guide/configuration.html</loc>
-         <lastmod>2026-12-22</lastmod>
+         <lastmod>2026-12-23</lastmod>
     </url>
     <url>
          <loc>https://torch-spyre.github.io/spyre-inference/latest/user_guide/env_vars.html</loc>
-         <lastmod>2026-12-22</lastmod>
+         <lastmod>2026-12-23</lastmod>
     </url>
     <url>
          <loc>https://torch-spyre.github.io/spyre-inference/latest/user_guide/kineto_profiling.html</loc>
-         <lastmod>2026-12-22</lastmod>
+         <lastmod>2026-12-23</lastmod>
     </url>
     <url>
          <loc>https://torch-spyre.github.io/spyre-inference/latest/user_guide/speculative_decoding.html</loc>
-         <lastmod>2026-12-22</lastmod>
+         <lastmod>2026-12-23</lastmod>
     </url>
 </urlset>

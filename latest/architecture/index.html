@@ -3721,10 +3721,7 @@ unquantized oracle leaves open for an out-of-tree platform.</p>
   compiled graph and hands each block its own offset-0 row through the <code>[:, layer_idx, :]</code>
   the backbone loop already does. A view of the packed tensor carries a different
   <code>storage_offset</code> per layer, which torch-spyre guards on, so every layer would compile
-  its own block. The multimodal wrapper allocates its PLE cache on the host as a plain
-  attribute, so <code>models/gemma4_mm.py</code> re-registers it as a buffer that follows the model
-  to the device; that runs even text-only, since the default load keeps the wrapper with
-  every modality at 0.</p>
+  its own block.</p>
 </li>
 </ul>
 <h3 id="moe-expert-weights">MoE expert weights<a class="headerlink" href="#moe-expert-weights" title="Permanent link">&para;</a></h3>
@@ -4112,12 +4109,10 @@ through its impl (<code>allocate_pages</code>), so the shape, the layout and the
 disagree.</p>
 <h3 id="cross-layer-kv-sharing">Cross-layer KV sharing<a class="headerlink" href="#cross-layer-kv-sharing" title="Permanent link">&para;</a></h3>
 <p>A layer with a <code>kv_sharing_target_layer_name</code> (gemma-4 E2B / E4B) allocates no cache: the
-runner aliases its target's pages in <code>initialize_kv_cache_tensors</code>. vLLM adds such a layer to
-its target's KV cache group but not to that group's <code>UniformTypeKVCacheSpecs</code>, so the
-per-layer spec lookup in <code>initialize_attn_backend</code> would <code>KeyError</code>; the runner hands the
-attention backend a copy (<code>with_kv_sharing_layer_specs</code>) that maps it to the target's spec,
-leaving the retained config's specs, and so its <code>page_size_bytes</code>, physical. YOCO fast prefill
-(<code>kv_sharing_fast_prefill</code>) swaps in an attention backend Spyre does not provide and is rejected.</p>
+runner aliases its target's pages in <code>initialize_kv_cache_tensors</code>. vLLM adds such a layer,
+under its target's spec, to its target's KV cache group before it builds the attention groups.
+YOCO fast prefill (<code>kv_sharing_fast_prefill</code>) swaps in an attention backend Spyre does not
+provide and is rejected.</p>
 <p>Because attention kernels are <code>dynamic=False</code> too, they are pre-compiled during warmup
 rather than lazily on first use: warmup records per-sequence variants from
 <code>SpyreAttnBucketer.variants()</code>: one per query bucket, at the page count of
@@ -4406,8 +4401,14 @@ cannot collide with a vLLM <code>_C</code> in the same environment. If the exten
 fails to import, the import logs a warning and the worker refuses to start: the MRV2 host
 ops have no Python fallback.</p>
 <h2 id="transformers-backend">Transformers backend<a class="headerlink" href="#transformers-backend" title="Permanent link">&para;</a></h2>
-<p>When <code>model_impl="transformers"</code>, <code>register_ops</code> swaps vLLM's <code>TransformersForCausalLM</code>
-for <code>SpyreTransformersForCausalLM</code> (<code>spyre_inference/transformers_backend.py</code>). vLLM's
+<p>Every architecture vLLM resolves to its Transformers backend, by default (Llama, Qwen2,
+Phi-3 and the others vLLM lists so) or with <code>model_impl="transformers"</code>, is registered to
+<code>SpyreTransformersForCausalLM</code> (<code>spyre_inference/transformers_backend.py</code>), or, for the
+pooling/classifier architectures, to <code>SpyreTransformersEmbeddingModel</code> and
+<code>SpyreTransformersForSequenceClassification</code> (<code>spyre_inference/transformers_encoder.py</code>,
+which patches HF encoders' <code>token_type_ids</code> gather and applies the RoBERTa position offset
+once); the MoE variants are unsupported.
+Partial rotary embeddings (<code>partial_rotary_factor &lt; 1</code>, e.g. Phi-2 and Phi-4-mini) are refused at load. vLLM's
 stock Transformers backend still handles model creation, weight loading, attention
 routing, the KV cache, and scheduling, and its fusers replace HF's linear/norm/GLU
 modules with vLLM layers — which the OOT registrations above then pick up automatically.</p>

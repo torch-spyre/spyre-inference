@@ -329,6 +329,30 @@ def test_the_runner_takes_the_reduced_path_only_when_eligible(
     assert runner.sample(torch.zeros(1, 1), object(), None) is host
 
 
+def test_a_reduced_path_failure_falls_back_to_the_host(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The fail-closed contract: any failure inside _sample hands the step to
+    # GPUModelRunner.sample (no grammar bitmask -- eligible() ruled one out),
+    # so a card-path defect degrades to the host path instead of the step.
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+
+    step = _serving_step(5, [STEPS])
+    served: list[tuple[Any, Any, Any]] = []
+
+    def _host(self, hidden, batch, grammar):
+        served.append((hidden, batch, grammar))
+        return "host"
+
+    def _fail(*args):
+        raise RuntimeError("the reduced path failed")
+
+    monkeypatch.setattr(GPUModelRunner, "sample", _host)
+    monkeypatch.setattr(dv, "_sample", _fail)
+    assert dv.sample(step.runner, step.hidden, step.batch) == "host"
+    assert served == [(step.hidden, step.batch, None)]
+
+
 # ------------------------------------------------------------- a verify step
 
 M32 = 0xFFFFFFFF
@@ -361,9 +385,9 @@ def _tl_rand32(seed: int, pos: int) -> float:
     return float(max(np.float32(x) * np.float32(4.6566127342e-10), np.float32(4.6566127342e-10)))
 
 
-def _draw_pos(seed: int, lo: float, hi: float) -> int:
-    """A position whose drawn uniform lands in [lo, hi)."""
-    for p in range(100_000):
+def _draw_pos(seed: int, lo: float, hi: float, floor: int = 0) -> int:
+    """A position at or above ``floor`` whose drawn uniform lands in [lo, hi)."""
+    for p in range(floor, 100_000):
         if lo <= _tl_rand32(seed, p) < hi:
             return p
     raise AssertionError("no position drew inside the band")
@@ -545,7 +569,10 @@ def _craft(step: SimpleNamespace, r: int, s: int, sign: int, q: float | None = N
     a wrong draft_logprobs read flips it. Rows after a request's stop are never
     decided, so only the decided prefix needs crafting."""
     row = int(step.cu[r]) + s
-    at = _draw_pos(int(step.seeds[r]), 0.05, 0.95)
+    # A draft row's position is at least its local position in production, and
+    # gather_draft_sampled voids a row's token as a placeholder otherwise (the
+    # wiring applies that rule, like upstream's RejectionSampler).
+    at = _draw_pos(int(step.seeds[r]), 0.05, 0.95, floor=s)
     step.batch.positions[step.stray + row] = at
     u = _tl_rand32(int(step.seeds[r]), at)
     p = u * (1 + sign * MARGIN) * (q if q is not None else 1.0)

@@ -66,10 +66,12 @@ class SpyreLogitsProcessor(CompileOutermost, LogitsProcessor):
                 logits, self._real_columns(logits, self.org_vocab_size)
             )
             # Same-dtype D2H, then the cast on the host: a cast riding a device
-            # copy is silently wrong (probes/probe_row_d2h.py P7/P8).
+            # copy is silently wrong (probes/probe_row_d2h.py P7/P8). The card's
+            # topk returns its indices as floats, so the host restores the
+            # integer ids, as combine_reductions does for the TP path.
             return (
                 convert(values, device="cpu").to(torch.float32),
-                convert(ids, device="cpu"),
+                convert(ids, device="cpu").to(torch.int64),
                 convert(lse, device="cpu").to(torch.float32),
                 logits,
             )

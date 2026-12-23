@@ -130,9 +130,7 @@ def eligible(runner: "SpyreModelRunnerV2", input_batch: Any, grammar_output: Any
     )
 
 
-def sample(
-    runner: "SpyreModelRunnerV2", hidden_states: torch.Tensor, input_batch: "InputBatch"
-):
+def sample(runner: "SpyreModelRunnerV2", hidden_states: torch.Tensor, input_batch: "InputBatch"):
     """The ``(sampler_output, num_sampled, num_rejected)`` that
     ``GPUModelRunner.sample`` returns, with the verify decisions taken on the
     card. Any failure inside falls back to the host path for the step, logged:
@@ -205,8 +203,10 @@ def _sample(runner: "SpyreModelRunnerV2", hidden_states: torch.Tensor, input_bat
     # fallback run overwrites.
     sampled = torch.zeros(num_reqs, steps + 1, dtype=torch.int64)
     sampled[:, :steps] = torch.where(accept, draft_tokens.to(torch.int64), 0)
-    stop = cu[:-1].to(torch.int64) + first.to(torch.int64)
-    sampled[torch.arange(num_reqs), stop] = ids[stop, 0]
+    # Two index spaces: rows is each stop's global logits row (the ids lookup),
+    # while sampled's column is the within-request position, first itself.
+    rows = cu[:-1].to(torch.int64) + first.to(torch.int64)
+    sampled[torch.arange(num_reqs), first.to(torch.int64)] = ids[rows, 0]
     # What _insert_resampled_kernel leaves: the accepted length plus the
     # resampled token, before get_num_sampled_and_rejected caps prefill.
     num_sampled = first + 1

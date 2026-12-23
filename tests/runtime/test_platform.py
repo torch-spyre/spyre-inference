@@ -1280,6 +1280,39 @@ def test_unchunked_mm_input_rejects_a_budget_above_the_batched_tokens(vision_lim
         vision_limit(_vision_config(budgets=(64, 1152), batched_tokens=512, chunked_mm=False))
 
 
+def test_a_text_only_run_sets_no_vision_token_limit(tmp_path, monkeypatch):
+    """``--language-model-only`` serves no images, so no image budget is sized or checked."""
+    from transformers.models.gemma4 import configuration_gemma4
+    from vllm.config import ModelConfig
+
+    from spyre_inference.platform import TorchSpyrePlatform
+
+    configuration_gemma4.Gemma4Config(
+        vision_config=configuration_gemma4.Gemma4VisionConfig(),
+        audio_config=None,
+        architectures=["Gemma4ForConditionalGeneration"],
+    ).save_pretrained(tmp_path)
+    monkeypatch.setattr(TorchSpyrePlatform, "_vision_token_limits", {})
+
+    def set_limit(language_model_only):
+        config = _vision_config(budgets=(1120,), batched_tokens=512, chunked_mm=False)
+        config.model_config = ModelConfig(
+            model=str(tmp_path),
+            skip_tokenizer_init=True,
+            max_model_len=128,
+            language_model_only=language_model_only,
+        )
+        TorchSpyrePlatform._set_vision_token_limit(config)
+        return config.scheduler_config
+
+    with pytest.raises(ValueError, match="disable-chunked-mm-input"):
+        set_limit(language_model_only=False)
+    scheduler_config = set_limit(language_model_only=True)
+    assert TorchSpyrePlatform._vision_token_limits == {}
+    assert scheduler_config.max_num_encoder_input_tokens == 512
+    assert scheduler_config.encoder_cache_size == 512
+
+
 def test_a_bare_config_keeps_the_vision_token_limit(vision_limit):
     from vllm.config import VllmConfig
 

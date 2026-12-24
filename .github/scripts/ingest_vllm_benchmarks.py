@@ -111,9 +111,10 @@ def parse_args() -> Any:
         type=str,
         default=os.environ.get("BENCH_PURPOSE", ""),
         help=(
-            "Cadence recorded as run.purpose on the run (nightly, weekly, merge, on-demand, pr-check). "
-            "Only nightly, weekly and merge join verdict baselines. Empty records none, which the "
-            "verdict views read as baseline-eligible."
+            "Cadence recorded as run.purpose on the run (nightly, weekly, merge, "
+            "on-demand, pr-check). Only nightly, weekly and merge join verdict "
+            "baselines. Empty records none, which the verdict views read as "
+            "baseline-eligible."
         ),
     )
     parser.add_argument(
@@ -368,8 +369,7 @@ IDENTITY_GOLDENS = (
 def purpose_value(raw: str) -> str:
     """The validated, lower-cased run purpose, or '' when none was given.
 
-    Same shape the ingest library enforces for its own --purpose, so a value this script accepts is one
-    the warehouse accepts too, and a typo fails here instead of landing as a purpose nothing matches.
+    Same shape the ingest library enforces, so a typo fails here rather than landing.
     """
     value = (raw or "").strip().lower()
     if value and not (
@@ -389,19 +389,16 @@ def _write_v2_benchmarks(
 ) -> None:
     """benchmarks + benchmark_runs for this leg.
 
-    `row_props` lands in benchmark_runs.props, which the views expose as run_props -- the same column
-    the library's own --purpose writes to, so a dashboard reading run.purpose sees these rows too.
+    `row_props` lands in benchmark_runs.props, exposed by the views as run_props.
     """
-    # Dedup per leg, not per run: legs share the run_id, and only the first would land. The purpose
-    # rides in the same map, and must be set on the unkeyed call too or a leg without one drops it.
+    # Dedup per leg, not per run: legs share the run_id, and only the first would land.
+    # The purpose must be set on the unkeyed call too, or a keyless leg drops it.
     props = {}
     if leg_key:
         props["upload_id"] = leg_key
     if purpose:
         props["run.purpose"] = purpose
-    write_benchmarks(
-        client, db, rows, run_id_value, row_props=props or None, append=bool(leg_key)
-    )
+    write_benchmarks(client, db, rows, run_id_value, row_props=props or None, append=bool(leg_key))
 
 
 def insert_to_clickhouse(

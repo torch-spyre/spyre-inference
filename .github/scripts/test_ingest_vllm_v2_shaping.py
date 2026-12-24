@@ -488,8 +488,8 @@ def test_a_keyed_leg_dedups_on_its_own_key(mod, monkeypatch):
 
 
 def test_the_purpose_reaches_benchmark_runs_props_on_both_calls(mod, monkeypatch):
-    """row_props lands in benchmark_runs.props, which the views expose as run_props. The unkeyed call
-    passed none at all before, so a leg without a leg key silently dropped its cadence."""
+    """The unkeyed call passed no row_props at all before, so a leg without a leg key
+    silently dropped its cadence."""
     calls = []
     monkeypatch.setattr(mod, "write_benchmarks", lambda *a, **k: calls.append(k))
 
@@ -503,7 +503,7 @@ def test_the_purpose_reaches_benchmark_runs_props_on_both_calls(mod, monkeypatch
 
 
 def test_no_purpose_writes_no_purpose_key(mod, monkeypatch):
-    """An absent cadence is absent, never the empty string: the verdict views test the key's value."""
+    """An absent cadence is absent, never '': the verdict views test the key's value."""
     calls = []
     monkeypatch.setattr(mod, "write_benchmarks", lambda *a, **k: calls.append(k))
     mod._write_v2_benchmarks(_Client(), "v2", [_flat()], _RUN, "org-m-tp4", "")

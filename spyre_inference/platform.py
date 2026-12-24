@@ -199,9 +199,9 @@ def _spyre_loader_supported(vllm_config) -> bool:
         full tensor on the host, but the direct path yields Spyre-resident (TP1)
         or pre-sharded (TP>1) tensors. Those configs stay on the stock loader.
       - MoE: dma_moe_expert_weight_to_spyre requires a CPU source tensor.
-      - speculative decoding: the draft model is loaded with the target's load_config,
-        and drafters such as XPress run host-side ops in load_weights that expect
-        host tensors.
+      - speculative decoding with a draft model: the draft is loaded with the target's
+        load_config, and drafters such as XPress run host-side ops in load_weights that
+        expect host tensors. N-gram has no draft model and stays eligible.
 
     Supported, and worth knowing about when touching the loader:
       - TP > 1: linear weights are sharded on read (see
@@ -216,7 +216,8 @@ def _spyre_loader_supported(vllm_config) -> bool:
         return False
     if getattr(model_config, "runner_type", None) != "generate":
         return False
-    if getattr(vllm_config, "speculative_config", None) is not None:
+    spec = getattr(vllm_config, "speculative_config", None)
+    if spec is not None and getattr(spec, "method", None) not in ("ngram", "ngram_gpu"):
         return False
     if (
         hasattr(model_config, "using_transformers_backend")
@@ -862,9 +863,10 @@ class TorchSpyrePlatform(CpuPlatform):
         than at their first, silently wrong, use."""
         parallel_config = vllm_config.parallel_config
         unsupported = {
-            "speculative decoding other than DFlash/XPress and suffix": (
+            "speculative decoding other than DFlash/XPress, N-gram and suffix": (
                 vllm_config.speculative_config is not None
-                and vllm_config.speculative_config.method not in ("dflash", "suffix")
+                and vllm_config.speculative_config.method
+                not in ("dflash", "ngram", "ngram_gpu", "suffix")
             ),
             # The suffix speculator's acceptance-statistics kernel has no host implementation.
             "adaptive draft verification": bool(
@@ -1066,7 +1068,7 @@ class TorchSpyrePlatform(CpuPlatform):
                 "--load-format spyre is not supported for this configuration. "
                 "Supported: unquantized, dense, non-MoE, generate-only, "
                 "non-transformers-backend models without head_dim / "
-                "intermediate_size padding or speculative decoding. "
+                "intermediate_size padding or a draft-model speculator. "
                 "Use --load-format auto or --load-format safetensors instead."
             )
 
@@ -1117,6 +1119,9 @@ class TorchSpyrePlatform(CpuPlatform):
                 "Spyre does not support rejection_sample_method='fly': its acceptance "
                 "kernels are Triton-only and have no host implementation."
             )
+        from spyre_inference.v1.spec_decode.ngram import validate_ngram_config
+
+        validate_ngram_config(vllm_config)
         cls._reject_unsupported_v2_features(vllm_config)
 
         worker_class = "spyre_inference.v1.worker.spyre.worker.SpyreWorkerV2"

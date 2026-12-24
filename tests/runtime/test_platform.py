@@ -614,7 +614,8 @@ def test_fly_rejection_sampling_is_rejected(monkeypatch):
     from spyre_inference.platform import TorchSpyrePlatform
 
     vllm_config = _defaults_config(enforce_eager=True, mode=None)
-    # Reset load_format to "auto" because speculative decoding configs stay on the stock loader
+    # Reset load_format to "auto" because draft-model speculative configs stay on the
+    # stock loader
     vllm_config.load_config.load_format = "auto"
     monkeypatch.setattr(
         vllm_config, "speculative_config", SimpleNamespace(rejection_sample_method="fly")
@@ -622,6 +623,33 @@ def test_fly_rejection_sampling_is_rejected(monkeypatch):
 
     with pytest.raises(ValueError, match="rejection_sample_method='fly'"):
         TorchSpyrePlatform.check_and_update_config(vllm_config)
+
+
+def test_ngram_speculative_decoding_is_accepted():
+    """N-gram has no draft model and runs through the host matcher kernels."""
+    from types import SimpleNamespace
+
+    from spyre_inference.platform import TorchSpyrePlatform
+
+    vllm_config = _defaults_config(enforce_eager=True, mode=None)
+    vllm_config.speculative_config = SimpleNamespace(  # ty: ignore[invalid-assignment]
+        method="ngram"
+    )
+    TorchSpyrePlatform._reject_unsupported_v2_features(vllm_config)
+
+
+def test_draft_model_speculation_is_still_rejected():
+    """Only DFlash/XPress, N-gram and suffix are ported; other drafters keep the gate."""
+    from types import SimpleNamespace
+
+    from spyre_inference.platform import TorchSpyrePlatform
+
+    vllm_config = _defaults_config(enforce_eager=True, mode=None)
+    vllm_config.speculative_config = SimpleNamespace(  # ty: ignore[invalid-assignment]
+        method="eagle3"
+    )
+    with pytest.raises(ValueError, match="DFlash/XPress, N-gram and suffix"):
+        TorchSpyrePlatform._reject_unsupported_v2_features(vllm_config)
 
 
 def test_bfloat16_is_rejected_under_tensor_parallelism():

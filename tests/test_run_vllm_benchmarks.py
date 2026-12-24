@@ -43,13 +43,6 @@ _spec = importlib.util.spec_from_file_location("run_vllm_benchmarks", _SCRIPT)
 runner = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(runner)
 
-_MATRIX_SCRIPT = _REPO / ".github" / "scripts" / "generate_vllm_benchmark_matrix.py"
-_matrix_spec = importlib.util.spec_from_file_location(
-    "generate_vllm_benchmark_matrix", _MATRIX_SCRIPT
-)
-matrix = importlib.util.module_from_spec(_matrix_spec)
-_matrix_spec.loader.exec_module(matrix)
-
 _CONFIGS = _REPO / "vllm-benchmarks" / "benchmarks" / "spyre"
 SERVE_TESTS = _CONFIGS / "serve-tests.yaml"
 SERVE_DEV_TESTS = _CONFIGS / "serve-tests-dev.yaml"
@@ -437,22 +430,6 @@ def test_unknown_suite_aborts_the_run(monkeypatch, tmp_path):
     assert exc.value.code == 2
 
 
-def test_matrix_skips_dev_configs(tmp_path):
-    spyre = tmp_path / "spyre"
-    spyre.mkdir()
-    for name, model in [
-        ("latency-tests.yaml", "ci-model"),
-        ("latency-tests-dev.yaml", "dev-model"),
-    ]:
-        (spyre / name).write_text(
-            yaml.safe_dump([{"test_name": "t", "parameters": {"model": model}}])
-        )
-
-    result = matrix.generate_benchmark_matrix(str(tmp_path), [])
-
-    assert result["include"] == [{"models": "ci-model"}]
-
-
 # ── CI legs ──
 
 
@@ -522,7 +499,12 @@ def test_cache_config_pins_are_read():
     pins = runner._pinned_revisions()
 
     assert pins["google/gemma-4-26b-a4b"] == "24548b62aa021d562695c04aaf7758a1ea47990b"
-    assert "ibm-ai-platform/micro-g3.3-8b-instruct-1b" not in pins
+    assert (
+        pins["ibm-ai-platform/micro-g3.3-8b-instruct-1b"]
+        == "6e9c6465a9d7e5e9fa35004a29f0c90befa7d23f"
+    )
+    # Every repo in the cache config carries a revision now, so nothing is unpinned.
+    assert "qwrt/swedish0.1m" in pins
 
 
 def test_pinned_serve_model_runs_at_its_cached_revision(monkeypatch):
@@ -931,8 +913,9 @@ def test_remote_code_models_are_pinned():
 # ── compile cache modes ──
 
 # A stand-in for `python -m vllm.entrypoints.cli.main`: `serve` compiles into an empty
-# private cache (all misses) and hits on a filled one, then answers /health; `bench serve`
-# writes a result JSON.
+# private cache (all misses, or one fxgraph hit on its own write with FAKE_SELF_HIT=1) and
+# hits on a filled one, or with FAKE_NO_CACHE=1 neither writes nor logs a cache line, then
+# answers /health; `bench serve` writes a result JSON.
 FAKE_VLLM = r"""
 import http.server, json, os, sys
 from pathlib import Path
@@ -943,12 +926,15 @@ if args[:2] == ["bench", "serve"]:
     out.write_text(json.dumps({"completed": 2, "num_prompts": 2, "failed": 0}))
     sys.exit(0)
 
-cache = os.environ.get("TORCHINDUCTOR_CACHE_DIR")
+no_cache = os.environ.get("FAKE_NO_CACHE") == "1"
+cache = None if no_cache else os.environ.get("TORCHINDUCTOR_CACHE_DIR")
 kernels = Path(cache, "inductor-spyre-cache") if cache else None
 if kernels is not None and kernels.is_dir():
     line = "fxgraph 2 hit 0 miss, aotautograd 2 hit 0 miss, spyre kernel 3 hit 0 miss"
 else:
     line = "fxgraph 0 hit 2 miss, aotautograd 0 hit 2 miss, spyre kernel 0 hit 3 miss"
+    if os.environ.get("FAKE_SELF_HIT") == "1":
+        line = line.replace("fxgraph 0 hit", "fxgraph 1 hit")
     if cache:
         for sub, n in [("inductor-spyre-cache", 3), ("fxgraph", 2), ("aotautograd", 2), ("ab", 1)]:
             Path(cache, sub).mkdir(parents=True, exist_ok=True)
@@ -956,7 +942,7 @@ else:
                 Path(cache, sub, f"f{i}").write_text("")
         Path(os.environ["VLLM_CACHE_ROOT"]).mkdir(parents=True, exist_ok=True)
         Path(os.environ["VLLM_CACHE_ROOT"], "graph.py").write_text("")
-for tp in (0, 1):
+for tp in () if no_cache else (0, 1):
     print(f"(Worker_TP{tp}) INFO Compile cache: {line}", flush=True)
 
 
@@ -1001,13 +987,16 @@ def _run_fake_serve(monkeypatch, tmp_path, mode: str) -> tuple[str | None, dict]
     return error, json.loads((results / "t_startup.json").read_text())
 
 
-def test_cold_warm_records_a_cold_then_a_warm_start(monkeypatch, tmp_path, caplog):
+@pytest.mark.parametrize("self_hit", [0, 1])
+def test_cold_warm_records_a_cold_then_a_warm_start(monkeypatch, tmp_path, caplog, self_hit):
+    monkeypatch.setenv("FAKE_SELF_HIT", str(self_hit))
     error, startup = _run_fake_serve(monkeypatch, tmp_path, "cold-warm")
 
     assert error is None
     assert startup["mode"] == "cold-warm"
     cold, warm = startup["starts"]["cold"], startup["starts"]["warm"]
     assert cold["state"] == "cold" and warm["state"] == "warm"
+    assert cold["fxgraph_hits"] == self_hit
     assert (cold["spyre_kernel_misses"], warm["spyre_kernel_hits"]) == (3, 3)
     assert cold["spyre_kernel_new_files"] == 3
     assert (cold["output_code_new_files"], cold["vllm_new_files"]) == (1, 1)
@@ -1016,6 +1005,18 @@ def test_cold_warm_records_a_cold_then_a_warm_start(monkeypatch, tmp_path, caplo
     assert "TORCHINDUCTOR_CACHE_DIR=" in (tmp_path / "results" / "t_server.cmd").read_text()
     assert not (tmp_path / "results" / "t_compile_cache").exists()
     assert "not a full cache hit" not in caplog.text
+
+
+def test_warm_start_after_a_cold_start_that_wrote_nothing_is_not_cold(
+    monkeypatch, tmp_path, caplog
+):
+    monkeypatch.setenv("FAKE_NO_CACHE", "1")
+    error, startup = _run_fake_serve(monkeypatch, tmp_path, "cold-warm")
+
+    assert error is None
+    assert startup["starts"]["cold"]["state"] == "cold"
+    assert startup["starts"]["warm"]["state"] == "unknown"
+    assert "not a full cache hit" in caplog.text
 
 
 def test_default_mode_records_one_start_on_the_environments_cache(monkeypatch, tmp_path):

@@ -15,8 +15,9 @@
 """Model-specific Spyre adaptations, per architecture.
 
 Every architecture ``spyre_models()`` names is replaced by a subclass that lives
-in the matching module here (the Transformers backend's lives in
-``spyre_inference.transformers_backend``); ``_``-prefixed modules hold machinery shared
+in the matching module here (the Transformers backend's live in
+``spyre_inference.transformers_backend`` and ``spyre_inference.transformers_encoder``);
+``_``-prefixed modules hold machinery shared
 between them. Registration is lazy: nothing is imported until vLLM resolves the
 architecture, so an architecture this deployment never serves costs nothing.
 """
@@ -64,9 +65,23 @@ _ADAPTED_ARCHS: dict[str, str] = {
     "PixtralForConditionalGeneration": (
         "spyre_inference.models.pixtral:SpyrePixtralForConditionalGeneration"
     ),
-    # So that ``model_impl="transformers"`` picks up the Spyre RoPE adaptation.
+}
+
+# Every arch vLLM resolves to these classes (Llama, Qwen2, ... by default) gets the
+# Spyre adaptation for its class. Keyed by class name, because many architectures share
+# the backend's classes; the MoE variants are unsupported. The decoder gets the RoPE
+# replacement; the pooling/classifier classes also get it (LlamaModel and friends are
+# RoPE backbones, and _patch_rope no-ops on ropeless encoders) plus the encoder
+# embedding/position patches.
+_TRANSFORMERS_BACKEND = {
     "TransformersForCausalLM": (
         "spyre_inference.transformers_backend:SpyreTransformersForCausalLM"
+    ),
+    "TransformersEmbeddingModel": (
+        "spyre_inference.transformers_encoder:SpyreTransformersEmbeddingModel"
+    ),
+    "TransformersForSequenceClassification": (
+        "spyre_inference.transformers_encoder:SpyreTransformersForSequenceClassification"
     ),
 }
 
@@ -88,11 +103,19 @@ def spyre_models() -> dict[str, str]:
 
     # Filtered before unpacking, so the (module, class) shape is only assumed for the
     # handful of architectures this reads.
-    return {
-        arch: f"spyre_inference.models.{spec[0]}:Spyre{spec[1]}"
-        for arch, spec in _VLLM_MODELS.items()
-        if spec[0] in _ADAPTED_MODULES
-    } | _ADAPTED_ARCHS
+    return (
+        {
+            arch: f"spyre_inference.models.{spec[0]}:Spyre{spec[1]}"
+            for arch, spec in _VLLM_MODELS.items()
+            if spec[0] in _ADAPTED_MODULES
+        }
+        | {
+            arch: _TRANSFORMERS_BACKEND[spec[1]]
+            for arch, spec in _VLLM_MODELS.items()
+            if spec[0] == "transformers" and spec[1] in _TRANSFORMERS_BACKEND
+        }
+        | _ADAPTED_ARCHS
+    )
 
 
 def register_models() -> None:

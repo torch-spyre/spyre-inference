@@ -185,6 +185,7 @@ struct Fp64Acc16 {
 // VSX exp() clamps its input, so exp(-inf) yields ~1e-38 instead of 0.
 // Zero PAD lanes to match the scalar path. VXE fast_exp already flushes
 // inputs below ln(FLT_MIN) to 0, and the PAD sentinel is far below that.
+// Test v <= pad, not !(v > pad): a NaN lane compares false and stays NaN.
 #if defined(__powerpc__)
 static inline vec_op::FP32Vec16 zero_pad_lanes(const vec_op::FP32Vec16& v,
                                                const vec_op::FP32Vec16& e) {
@@ -192,7 +193,7 @@ static inline vec_op::FP32Vec16 zero_pad_lanes(const vec_op::FP32Vec16& v,
   const vf32 zero = vec_splats(0.0f);
   vec_op::f32x4x4_t out;
   for (int r = 0; r < 4; ++r)
-    out.val[r] = vec_sel(zero, e.reg.val[r], vec_cmpgt(v.reg.val[r], pad));
+    out.val[r] = vec_sel(e.reg.val[r], zero, vec_cmple(v.reg.val[r], pad));
   return vec_op::FP32Vec16(out);
 }
 #endif  // __powerpc__

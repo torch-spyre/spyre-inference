@@ -19,12 +19,22 @@ No upstream VLM generation test runs on Spyre (see the test_pixtral.py entry in
 no meaningful reference string, so this only asserts the path runs and decodes text.
 """
 
+import gc
+import importlib.util
 import io
+import os
+import pathlib
 import sys
 
 import pytest
-import torch
+from spyre_testing_plugin.hf_revisions import hf_revision
 from spyre_testing_plugin.pytest_plugin import spyre_device_count
+from spyre_testing_plugin.vfio_reaper import wait_until_card_free
+
+_helpers_path = pathlib.Path(__file__).parent / "_helpers.py"
+_spec = importlib.util.spec_from_file_location("_e2e_helpers", _helpers_path)
+_helpers = importlib.util.module_from_spec(_spec)  # type: ignore[arg-type]
+_spec.loader.exec_module(_helpers)  # type: ignore[union-attr]
 
 # Pixtral vision encoder + multimodal projector + Ministral-3 text decoder.
 # The 14B is what this branch was brought up against — no smaller stand-in.
@@ -33,10 +43,7 @@ MODEL = "mistralai/Ministral-3-14B-Instruct-2512-BF16"
 # Stock transformers vision tower + Gemma-4 MoE decoder, the second vision path here.
 # `-it`: the base checkpoint ships no chat template.
 GEMMA4_MODEL = "google/gemma-4-26B-A4B-it"
-# The CI cache config pins this repo by commit sha, and a sha-pinned `snapshot_download`
-# writes no `refs/main` — so the offline runner can only resolve it by that same sha.
-# Keep in sync with .github/cache_config/hf_models_and_datasets.yaml.
-GEMMA4_REVISION = "4d7ae4984b7db7de8f8457170b3f1a419ee76d52"
+GEMMA4_REVISION = hf_revision(GEMMA4_MODEL)
 
 # Short, so warmup records attention and token buckets only up to it: these prompts carry
 # at most two 176x176 images (Pixtral) or one image of at most 280 tokens (Gemma 4).
@@ -88,16 +95,16 @@ def _llm(
     model: str = MODEL,
     config_format: str = "mistral",
     dtype: str = "float16",
-    revision: str | None = None,
     max_model_len: int = MAX_MODEL_LEN,
     encoder_budgets: tuple[int, ...] = (),
+    load_format: str = "auto",
 ):
     from vllm import LLM
 
     return LLM(
         model=model,
-        revision=revision,
-        tokenizer_revision=revision,
+        revision=hf_revision(model),
+        tokenizer_revision=hf_revision(model),
         # Explicit, not `auto`: auto's mistral probe is a live Hub call, so the
         # offline CI runner silently loads the unpatched HF tower instead.
         config_format=config_format,
@@ -111,6 +118,7 @@ def _llm(
         dtype=dtype,
         enforce_eager=enforce_eager,
         limit_mm_per_prompt={"image": images_per_prompt},
+        load_format=load_format,
     )
 
 
@@ -128,13 +136,17 @@ def _generate(conversations, enforce_eager: bool, **llm_kwargs):
 @pytest.mark.multimodal
 @pytest.mark.uses_subprocess
 @pytest.mark.timeout(3600)
+# Over the per-case limit: regression_extra's named exception for compiled vision.
+@pytest.mark.regression_extra
 def test_single_image_prompt_produces_output(monkeypatch):
     """Smoke: the whole vision path (conv patch embed -> vision rope -> padded
     SDPA -> patch merger -> projector norm -> decoder) runs and decodes text.
 
     The same engine first serves a text-only request under
     ``SPYRE_COMPILE_GUARD=error``: it still reaches ``embed_input_ids``, so a late
-    embedding compile is fatal. Sharing the engine saves a second 14B build.
+    embedding compile is fatal. Sharing the engine saves a second 14B build. The image then
+    arrives behind a decode, so it is encoded over steps at the model's default
+    ``SPYRE_VISION_BLOCKS_PER_STEP``.
     """
     # Not `spyre_available()`: it allocates on the card, opening /dev/vfio here, and
     # the `LLM` worker subprocess then cannot ("Device or resource busy").
@@ -146,14 +158,18 @@ def test_single_image_prompt_produces_output(monkeypatch):
     from vllm import SamplingParams
 
     monkeypatch.setenv("SPYRE_COMPILE_GUARD", "error")
-    llm = _llm(enforce_eager=False)
+    monkeypatch.delenv("SPYRE_VISION_BLOCKS_PER_STEP", raising=False)
+    monkeypatch.setenv("SPYRE_MAX_NUM_PARTIAL_PREFILLS", "1")
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+    llm = _llm(enforce_eager=False, max_num_seqs=2)
     params = SamplingParams(max_tokens=MAX_TOKENS, temperature=0.0)
 
     (output,) = llm.chat([_conversation()], params)
     assert output.outputs[0].text.strip(), "empty text-only generation from the multimodal model"
 
-    (output,) = llm.chat([_conversation(_synthetic_image_data_uri())], params)
-    assert output.outputs[0].text.strip(), "empty generation from the multimodal path"
+    _helpers.check_sliced_image_behind_decode(
+        llm, _conversation(), _conversation(_synthetic_image_data_uri()), MAX_TOKENS
+    )
 
 
 @pytest.mark.multimodal
@@ -176,6 +192,34 @@ def test_two_image_prompt_produces_output():
 
 
 @pytest.mark.multimodal
+@pytest.mark.uses_subprocess
+@pytest.mark.timeout(3600)
+@pytest.mark.parametrize("images", [1, 0])
+def test_spyre_loader_matches_stock_loader(images):
+    """The spyre loader reads the HF-format shards, the stock one consolidated* (#1886)."""
+    if spyre_device_count() == 0:
+        pytest.skip("no Spyre card")
+    from vllm import SamplingParams
+
+    from tests.e2e.test_loader_parity import _assert_same_greedy_output
+
+    sp = SamplingParams(max_tokens=2, temperature=0.0, logprobs=5)
+    outputs = {}
+    # `mistral` pins the stock loader to consolidated.safetensors on every host.
+    for load_format in ("spyre", "mistral"):
+        llm = _llm(enforce_eager=True, images_per_prompt=images, load_format=load_format)
+        try:
+            uris = [_synthetic_image_data_uri()] * images
+            outputs[load_format] = llm.chat([_conversation(*uris)], sp)
+        finally:
+            llm.llm_engine.engine_core.shutdown(timeout=60)
+            del llm
+            gc.collect()
+            assert wait_until_card_free(exclude_pids={os.getpid()}, timeout=60)
+    _assert_same_greedy_output(0, outputs["spyre"][0], outputs["mistral"][0])
+
+
+@pytest.mark.multimodal
 @pytest.mark.gemma4_vision
 @pytest.mark.uses_subprocess
 @pytest.mark.timeout(3600)
@@ -194,7 +238,7 @@ def test_gemma4_single_image_prompt_produces_output(monkeypatch):
     from vllm import SamplingParams
     from vllm.exceptions import VLLMValidationError
 
-    llm = _llm(False, model=GEMMA4_MODEL, config_format="hf", revision=GEMMA4_REVISION)
+    llm = _llm(False, model=GEMMA4_MODEL, config_format="hf")
     conversation = [_conversation(_synthetic_image_data_uri())]
     params = SamplingParams(max_tokens=MAX_TOKENS, temperature=0.0)
     (output,) = llm.chat(conversation, params)
@@ -221,54 +265,12 @@ def test_gemma4_sliced_vision_pass_matches_one_shot(monkeypatch):
     monkeypatch.setenv("SPYRE_VISION_BLOCKS_PER_STEP", "4")
     # One prefill per step, so the text request is decoding by the time the image is scanned.
     monkeypatch.setenv("SPYRE_MAX_NUM_PARTIAL_PREFILLS", "1")
-    # collective_rpc ships the probes below to the engine process with cloudpickle.
     monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
-    from vllm import SamplingParams
 
-    def record_slices(worker):
-        manager = worker.model_runner.model_state.encoder_runner.cudagraph_manager
-        manager.advances, manager.finished = 0, []
-        run_slices, finish_item = manager.run_slices, manager.finish_item
-
-        def recording_run(slices, device):
-            manager.advances += sum(n is not None for n in slices.run.values())
-            return run_slices(slices, device)
-
-        def recording_finish(state, mm_kwargs):
-            output = finish_item(state, mm_kwargs)
-            (one_shot,) = manager.execute(mm_kwargs)
-            # Compared here: tensors come back from collective_rpc as strings.
-            try:
-                torch.testing.assert_close(output.cpu(), one_shot.cpu())
-                manager.finished.append(None)
-            except AssertionError as mismatch:
-                manager.finished.append(str(mismatch))
-            return output
-
-        manager.run_slices, manager.finish_item = recording_run, recording_finish
-
-    def recorded_slices(worker):
-        manager = worker.model_runner.model_state.encoder_runner.cudagraph_manager
-        return manager.advances, manager.finished
-
-    llm = _llm(
-        False, max_num_seqs=2, model=GEMMA4_MODEL, config_format="hf", revision=GEMMA4_REVISION
+    llm = _llm(False, max_num_seqs=2, model=GEMMA4_MODEL, config_format="hf")
+    _helpers.check_sliced_image_behind_decode(
+        llm, _conversation(), _conversation(_synthetic_image_data_uri()), MAX_TOKENS
     )
-    llm.collective_rpc(record_slices)
-    outputs = llm.chat(
-        [_conversation(), _conversation(_synthetic_image_data_uri())],
-        [
-            # Long enough to keep decoding until the image's pass finishes.
-            SamplingParams(max_tokens=64, temperature=0.0),
-            SamplingParams(max_tokens=MAX_TOKENS, temperature=0.0),
-        ],
-    )
-
-    assert all(o.outputs[0].text.strip() for o in outputs), "empty generation"
-    ((advances, finished),) = llm.collective_rpc(recorded_slices)
-    assert advances > 0, "the image was encoded in one step, not sliced"
-    (mismatch,) = finished
-    assert mismatch is None, mismatch
 
 
 @pytest.mark.multimodal
@@ -317,7 +319,6 @@ def test_gemma4_request_max_soft_tokens_replays_warmed_budgets(monkeypatch):
         max_num_seqs=2,
         model=GEMMA4_MODEL,
         config_format="hf",
-        revision=GEMMA4_REVISION,
         max_model_len=2048,  # room for the 1120-token image
         # Only what the asserts reach: 280 (the default and the pack size), 576 for 560
         # and 1152 for 1120. Each budget is a full tower compile on a cold cache.

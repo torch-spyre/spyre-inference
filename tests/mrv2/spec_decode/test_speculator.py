@@ -21,6 +21,8 @@ import pytest
 import torch
 from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
+from vllm.v1.worker.gpu.spec_decode.suffix.speculator import SuffixSpeculator
 
 from spyre_inference.v1.worker.spyre import model_runner, spec_decode
 from spyre_inference.v1.worker.spyre.spec_decode import SpyreDFlashSpeculator, _DraftBatchPadding
@@ -205,13 +207,16 @@ def _set_attn(monkeypatch, groups, causal):
         get_draft_kv_cache_layer_names=lambda: ["d.0", "d.1", "d.2", "d.3"],
         get_draft_attn_causal=lambda: causal,
     )
-    s.set_attn(None, None, SimpleNamespace(block_sizes=[128]), None, None)
+    s.set_attn(None, "kv-config", None, None, None, [128])
     return calls
 
 
 def test_set_attn_splits_the_draft_groups_after_upstream_builds_them(monkeypatch):
     calls = _set_attn(monkeypatch, [[_attn_group("d.0", "d.1", "d.2", "d.3")]], [False] * 4)
-    assert calls == ["upstream", ("split", ("draft-config", torch.device("cpu"), [128]))]
+    assert calls == [
+        "upstream",
+        ("split", ("kv-config", "draft-config", torch.device("cpu"), [128])),
+    ]
 
 
 def test_each_draft_group_gets_its_own_layers_causality(monkeypatch):
@@ -233,7 +238,7 @@ def test_a_group_mixing_causal_and_non_causal_layers_is_refused(monkeypatch):
 def test_the_runner_replaces_upstreams_speculator(monkeypatch):
     def upstream_init(self, vllm_config, device):
         self.device = device
-        self.speculator = "upstream"
+        self.speculator = object.__new__(DFlashSpeculator)
 
     monkeypatch.setattr(GPUModelRunner, "__init__", upstream_init)
     monkeypatch.setattr(model_runner, "validate_dflash_config", lambda config: None)
@@ -254,3 +259,13 @@ def test_the_runner_builds_no_speculator_without_one(monkeypatch):
     monkeypatch.setattr(model_runner, "validate_dflash_config", lambda config: None)
     runner = model_runner.SpyreModelRunnerV2(SimpleNamespace(), torch.device("meta"))
     assert runner.speculator is None
+
+
+def test_the_runner_keeps_upstreams_suffix_speculator(monkeypatch):
+    upstream = object.__new__(SuffixSpeculator)
+    monkeypatch.setattr(
+        GPUModelRunner, "__init__", lambda self, c, d: setattr(self, "speculator", upstream)
+    )
+    monkeypatch.setattr(model_runner, "validate_dflash_config", lambda config: None)
+    runner = model_runner.SpyreModelRunnerV2(SimpleNamespace(), torch.device("meta"))
+    assert runner.speculator is upstream

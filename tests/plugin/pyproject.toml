@@ -14,7 +14,7 @@ dependencies = [
     # from ALLOW_LIST. Do not hand-edit; edit the allow-list and re-run.
     # Versions/extras track vLLM cuda.in.
     "buildkite-test-collector==0.1.9",
-    "datasets>=3.3.0,<=3.6.0",
+    "datasets>=5.0.0",
     "pytest-asyncio",
     "pytest-cov",
     "pytest-forked",
@@ -30,6 +30,7 @@ dynamic = ["version"]
 # Register the CLI entrypoint for syncing upstream test dependencies
 [project.scripts]
 sync-upstream-test-deps = "spyre_testing_plugin.sync_upstream_test_deps:main"
+spyre-run-tests-parallel = "spyre_testing_plugin.parallel:main"
 
 [tool.setuptools.packages.find]
 where = ["."]
@@ -44,3 +45,8 @@ root = "../.."
 dev = [
     "pytest",
 ]
+
+# The plugin's own CPU-only tests (.github/workflows/test_plugin.yml). The product suite
+# ignores tests/plugin/tests (tests/conftest.py).
+[tool.pytest.ini_options]
+testpaths = ["tests"]

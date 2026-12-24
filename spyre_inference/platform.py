@@ -188,13 +188,9 @@ def _spyre_loader_supported(vllm_config) -> bool:
     """Return True when SpyreModelLoader is safe to use for this config.
 
     Allow-list: only runner_type="generate", unquantized, dense, non-MoE,
-    non-multimodal, non-transformers-backend models are supported. Any config
-    outside that set stays on the stock loader until explicitly validated.
+    non-transformers-backend models are supported. Any config outside that set
+    stays on the stock loader until explicitly validated.
     Excluded:
-      - multimodal, including language_model_only runs, until the path is validated:
-        Pixtral-architecture checkpoints lose their vision projector (#1886).
-        ``model_loader._get_host_loaded_param_names`` keeps the tower and projector
-        handling for when this is re-enabled.
       - runner_type != "generate": pooling and any future runner types are
         excluded; their host-residency needs are not yet covered (torch-spyre#2971).
       - quantized: FP8 and other quant schemes have their own weight layout logic.
@@ -210,11 +206,11 @@ def _spyre_loader_supported(vllm_config) -> bool:
     Supported, and worth knowing about when touching the loader:
       - TP > 1: linear weights are sharded on read (see
         ``model_loader._iter_tp_sharded_weights``).
+      - multimodal: the language backbone streams direct-to-device; vision-tower and
+        projector parameters stay host-loaded (see ``_get_host_loaded_param_names``).
     """
     model_config = getattr(vllm_config, "model_config", None)
     if model_config is None:
-        return False
-    if getattr(model_config, "multimodal_config", None) is not None:
         return False
     if getattr(model_config, "quantization", None) is not None:
         return False
@@ -278,10 +274,14 @@ class TorchSpyrePlatform(CpuPlatform):
     # `check_max_model_len` runs only in vLLM's model-derived branch.
     _DEFAULT_DERIVED_MAX_MODEL_LEN = 2048
 
-    # Applied only when the user didn't pass `--max-num-seqs`; vLLM's own
-    # LLM_CLASS default is 256, which is heavy for CI/fixtures. Enforced by
-    # `pre_register_and_update`.
-    _DEFAULT_MAX_NUM_SEQS = 4
+    # Cap on an unset max_num_seqs, applied after upstream's default and its throughput-mode
+    # doubling. Past 32, a wide KV row's decode leaves the shared-slot kernels for far slower
+    # per-bucket ones.
+    _MAX_DEFAULT_MAX_NUM_SEQS = 32
+
+    # Floor of a pooling model's default max_num_seqs, so a long model keeps batching short
+    # documents.
+    _MIN_POOLING_MAX_NUM_SEQS = 4
 
     # A `--max-num-batched-tokens` the user passes (recorded by `pre_register_and_update`) wins.
     _DEFAULT_PREFILL_BUCKET = 512
@@ -327,16 +327,23 @@ class TorchSpyrePlatform(CpuPlatform):
             user_supplied = self.max_num_seqs is not None
             cls._user_max_num_batched_tokens = self.max_num_batched_tokens
             original(self, usage_context, model_config, parallel_config)
-            if not user_supplied and self.max_num_seqs is not None:
-                default = cls._DEFAULT_MAX_NUM_SEQS
-                if getattr(model_config, "runner_type", None) == "pooling":
-                    from spyre_inference.v1.worker.spyre_shape_bucketer import (
-                        pooling_default_max_num_seqs,
-                    )
+            if user_supplied or self.max_num_seqs is None:
+                return
+            cap = cls._MAX_DEFAULT_MAX_NUM_SEQS
+            if getattr(model_config, "runner_type", None) == "pooling":
+                from spyre_inference.v1.worker.spyre_shape_bucketer import (
+                    pooling_default_max_num_seqs,
+                )
 
-                    # Only widen: a long model keeps batching short documents.
-                    default = max(default, pooling_default_max_num_seqs(model_config.max_model_len))
-                self.max_num_seqs = min(self.max_num_seqs, default)
+                # Only widen: a long model keeps batching short documents.
+                cap = min(
+                    cap,
+                    max(
+                        cls._MIN_POOLING_MAX_NUM_SEQS,
+                        pooling_default_max_num_seqs(model_config.max_model_len),
+                    ),
+                )
+            self.max_num_seqs = min(self.max_num_seqs, cap)
 
         _spyre_patched._spyre_patched = True
         EngineArgs._set_default_max_num_seqs_and_batched_tokens_args = _spyre_patched  # ty: ignore[invalid-assignment]
@@ -364,8 +371,8 @@ class TorchSpyrePlatform(CpuPlatform):
 
     @classmethod
     def register_triton_kernel_overrides(cls) -> None:
-        # CpuPlatform's overrides target V1 modules and call the absent vllm._C; MRV2's
-        # kernels are bound to host ops by kernels.bind() in the worker.
+        # CpuPlatform's overrides retune Triton-CPU kernels that kernels.bind() later swaps
+        # for host ops, which read the kernels' heuristics themselves.
         pass
 
     @classmethod
@@ -478,6 +485,11 @@ class TorchSpyrePlatform(CpuPlatform):
             elif vllm_config.compilation_config.compile_sizes is not None:
                 compile_sizes = vllm_config.compilation_config.compile_sizes
             else:
+                from vllm.utils.math_utils import next_power_of_2
+                from vllm.v1.attention.backend import max_decode_query_len
+
+                from spyre_inference.v1.worker.spyre_shape_bucketer import powers_of_two_up_to
+
                 # Decode packs one token per running sequence; prefill lands on
                 # the largest bucket. Denser sizes only cost warmup time. The budget
                 # is the user's only if it still equals what they passed: a config
@@ -498,14 +510,19 @@ class TorchSpyrePlatform(CpuPlatform):
                         max_capture_size,
                     )
                 num_seqs = min(vllm_config.scheduler_config.max_num_seqs, max_capture_size)
-                sizes = {max_capture_size, num_seqs}
+                seq_ladder = powers_of_two_up_to(num_seqs)
+                sizes = {max_capture_size, *seq_ladder}
                 # Short prefills keep a default-size bucket instead of padding up.
                 if max_capture_size > prefill:
                     sizes.add(prefill)
-                size = 1
-                while size < num_seqs:
-                    sizes.add(size)
-                    size *= 2
+                # A verification step packs up to 1 + k tokens per sequence; without these
+                # it pads up to the prefill bucket. Rounded to powers of two, most of them
+                # are already in the ladder, so warmup compiles fewer extra body graphs.
+                verify_len = max_decode_query_len(vllm_config)
+                if verify_len > 1:
+                    sizes |= {
+                        min(next_power_of_2(n * verify_len), max_capture_size) for n in seq_ladder
+                    }
                 compile_sizes = sorted(sizes)
                 vllm_config.compilation_config.compile_sizes = compile_sizes
 
@@ -621,11 +638,11 @@ class TorchSpyrePlatform(CpuPlatform):
         # Encoder (pooling) layers have no KV cache and run bidirectional SDPA;
         # decoders use the paged backend. vLLM passes attn_type via the selector
         # config, so the choice lives here rather than as a branch in the impl.
-        from vllm.v1.attention.backend import AttentionType
+        from spyre_inference.v1.attention.backends.spyre_attn import ENCODER_ATTN_TYPES
 
         attn_selector_config = kwargs.get("attn_selector_config") or (args[0] if args else None)
         attn_type = getattr(attn_selector_config, "attn_type", None)
-        if attn_type in (AttentionType.ENCODER, AttentionType.ENCODER_ONLY):
+        if attn_type in ENCODER_ATTN_TYPES:
             # Specific Spyre attention for encoder models.
             backend_path = (
                 "spyre_inference.v1.attention.backends.spyre_encoder_attn."
@@ -845,9 +862,13 @@ class TorchSpyrePlatform(CpuPlatform):
         than at their first, silently wrong, use."""
         parallel_config = vllm_config.parallel_config
         unsupported = {
-            "speculative decoding other than DFlash/XPress": (
+            "speculative decoding other than DFlash/XPress and suffix": (
                 vllm_config.speculative_config is not None
-                and not vllm_config.speculative_config.use_dflash()
+                and vllm_config.speculative_config.method not in ("dflash", "suffix")
+            ),
+            # The suffix speculator's acceptance-statistics kernel has no host implementation.
+            "adaptive draft verification": bool(
+                getattr(vllm_config.speculative_config, "enable_adaptive_verification", False)
             ),
             # compute_logits_local bypasses the wrapper's H2D copy of the sampled rows.
             "batch-sharded sampling": bool(parallel_config.enable_batch_sharded_sampling),
@@ -864,32 +885,6 @@ class TorchSpyrePlatform(CpuPlatform):
         for feature, requested in unsupported.items():
             if requested:
                 raise ValueError(f"The Spyre V2 model runner does not support {feature}.")
-
-    @classmethod
-    def _warn_if_not_in_registry(cls, vllm_config: VllmConfig) -> None:
-        """Warn when the requested model/tp/max_model_len/platform is not in the registry.
-
-        The registry is not exhaustive — unknown models may still work — so this
-        is a warning, not an error.
-        """
-        from spyre_inference.config import current_platform, lookup_config
-
-        model_id = vllm_config.model_config.model
-        tp_size = vllm_config.parallel_config.tensor_parallel_size
-        max_model_len = vllm_config.model_config.max_model_len
-        machine = current_platform()
-
-        cfg = lookup_config(model_id, tp_size=tp_size, max_model_len=max_model_len, machine=machine)
-        if cfg is None:
-            logger.warning(
-                "Model %r with tp_size=%d max_model_len=%d platform=%s is not in the "
-                "Spyre model registry. The run may still succeed, but this "
-                "configuration has not been validated.",
-                model_id,
-                tp_size,
-                max_model_len,
-                machine,
-            )
 
     @classmethod
     def _set_vision_token_limit(cls, vllm_config: VllmConfig) -> None:
@@ -965,8 +960,9 @@ class TorchSpyrePlatform(CpuPlatform):
                     rejected = f"{modality}_embeds" in item
                 if rejected:
                     raise VLLMValidationError(
-                        f"With SPYRE_VISION_BLOCKS_PER_STEP set, an {modality} must come as "
-                        "raw input, not as pre-computed embeddings.",
+                        f"This engine spreads vision encoder passes over steps, so an "
+                        f"{modality} must come as raw input, not as pre-computed embeddings. "
+                        "Start it with SPYRE_VISION_BLOCKS_PER_STEP=0 to accept embeddings.",
                         parameter=modality,
                     )
 
@@ -991,8 +987,6 @@ class TorchSpyrePlatform(CpuPlatform):
         # A bare VllmConfig() (no model) reaches this hook too; guard each
         # model_config access like upstream CpuPlatform.
         if vllm_config.model_config is not None:
-            cls._warn_if_not_in_registry(vllm_config)
-
             # From here, not from `hf_overrides`, so a user-supplied override does not skip
             # it; no-op for every other model. Runs again for the nested text config a
             # multimodal model builds its decoder from.
@@ -1070,7 +1064,7 @@ class TorchSpyrePlatform(CpuPlatform):
         ):
             raise ValueError(
                 "--load-format spyre is not supported for this configuration. "
-                "Supported: unquantized, dense, non-MoE, non-multimodal, generate-only, "
+                "Supported: unquantized, dense, non-MoE, generate-only, "
                 "non-transformers-backend models without head_dim / "
                 "intermediate_size padding or speculative decoding. "
                 "Use --load-format auto or --load-format safetensors instead."

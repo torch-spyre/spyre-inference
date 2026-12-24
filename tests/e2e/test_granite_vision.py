@@ -24,19 +24,26 @@ _pack_and_unpad_image_features offload to CPU, while Q-Former attention uses the
 patched SDPA path on Spyre.
 """
 
+import importlib.util
 import io
+import pathlib
 import sys
 
 import pytest
+from spyre_testing_plugin.hf_revisions import hf_revision
 from spyre_testing_plugin.pytest_plugin import spyre_device_count
+
+_helpers_path = pathlib.Path(__file__).parent / "_helpers.py"
+_spec = importlib.util.spec_from_file_location("_e2e_helpers", _helpers_path)
+_helpers = importlib.util.module_from_spec(_spec)  # type: ignore[arg-type]
+_spec.loader.exec_module(_helpers)  # type: ignore[union-attr]
 
 # Granite Vision 4.1-4B is the model this branch was developed against.
 # There is no smaller stand-in that exercises the same three-module vision
 # path (SigLIP + BLIP-2 projector + Granite decoder).
 MODEL = "ibm-granite/granite-vision-4.1-4b"
-# The repo ships its own Python under trust_remote_code; run the pinned revision,
-# not whatever its main holds when CI fetches.
-REVISION = "37d591f06319e8f1638b5adcf58bdf50e0f84f7a"
+# The repo ships its own Python under trust_remote_code: run only its pinned revision.
+REVISION = hf_revision(MODEL)
 
 MAX_MODEL_LEN = 4096
 MAX_TOKENS = 16
@@ -81,13 +88,13 @@ def _conversation(*uris: str):
     ]
 
 
-def _generate(conversations, enforce_eager: bool, images_per_prompt: int = 1):
-    from vllm import LLM, SamplingParams
+def _llm(enforce_eager: bool, max_num_seqs: int = 1, images_per_prompt: int = 1):
+    from vllm import LLM
 
-    llm = LLM(
+    return LLM(
         model=MODEL,
         max_model_len=MAX_MODEL_LEN,
-        max_num_seqs=len(conversations),
+        max_num_seqs=max_num_seqs,
         dtype="float16",
         enforce_eager=enforce_eager,
         limit_mm_per_prompt={"image": images_per_prompt},
@@ -95,6 +102,12 @@ def _generate(conversations, enforce_eager: bool, images_per_prompt: int = 1):
         revision=REVISION,
         tokenizer_revision=REVISION,
     )
+
+
+def _generate(conversations, enforce_eager: bool, images_per_prompt: int = 1):
+    from vllm import SamplingParams
+
+    llm = _llm(enforce_eager, len(conversations), images_per_prompt)
     outputs = llm.chat(
         conversations,
         SamplingParams(max_tokens=MAX_TOKENS, temperature=0.0),
@@ -110,6 +123,8 @@ def test_single_image_prompt_produces_output(monkeypatch):
     → BLIP-2 Q-Former → _pack_and_unpad → Granite decoder) runs and decodes text.
 
     The CPU-offload and on-device attention patches must survive the torch.compile boundary.
+    The image arrives behind a decode, so it is encoded over steps at the model's default
+    ``SPYRE_VISION_BLOCKS_PER_STEP``.
     """
     # Not `spyre_available()`: it allocates on the card, opening /dev/vfio here, and
     # the `LLM` worker subprocess then cannot ("Device or resource busy").
@@ -118,11 +133,17 @@ def test_single_image_prompt_produces_output(monkeypatch):
 
     # Graph building for a vision+decoder model exceeds the default timeout.
     monkeypatch.setenv("VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS", "36000")
+    monkeypatch.delenv("SPYRE_VISION_BLOCKS_PER_STEP", raising=False)
+    monkeypatch.setenv("SPYRE_MAX_NUM_PARTIAL_PREFILLS", "1")
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
 
-    uri = _synthetic_image_data_uri()
-    (text,) = _generate([_conversation(uri)], enforce_eager=False)
-
-    assert text.strip(), "empty generation from the Granite Vision path"
+    text_only = [{"role": "user", "content": "Count to ten: one, two, three"}]
+    _helpers.check_sliced_image_behind_decode(
+        _llm(enforce_eager=False, max_num_seqs=2),
+        text_only,
+        _conversation(_synthetic_image_data_uri()),
+        MAX_TOKENS,
+    )
 
 
 @pytest.mark.granite_vision_e2e

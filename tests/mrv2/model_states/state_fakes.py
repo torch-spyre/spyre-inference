@@ -42,6 +42,7 @@ def make_config(
         uses_mrope=False,
         uses_xdrope_dim=0,
         is_mm_prefix_lm=False,
+        supports_multimodal_inputs=False,
         is_hybrid=False,
         is_attention_free=False,
         enable_prompt_embeds=False,

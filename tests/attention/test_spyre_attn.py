@@ -25,6 +25,7 @@ from spyre_testing_plugin.attn_helpers import (
     drop_cpu_device_layouts,
     random_block_tables,
     ref_attn,
+    register_attn_layer,
     split_by_chunk,
     use_per_bucket_decode,
     use_python_for_each_tile,
@@ -32,6 +33,7 @@ from spyre_testing_plugin.attn_helpers import (
 )
 from spyre_testing_plugin.pytest_plugin import spyre_available
 from vllm.utils.torch_utils import set_random_seed
+from vllm.v1.attention.backend import AttentionType
 from vllm.v1.kv_cache_interface import AttentionSpec
 
 from spyre_inference import envs
@@ -511,7 +513,6 @@ def test_kernel_blocks_are_cache_block_size(monkeypatch):
     into it, without padding either one's page."""
     from vllm.config import VllmConfig, set_current_vllm_config
     from vllm.v1.attention.backend import MultipleOf
-    from vllm.v1.kv_cache_interface import FullAttentionSpec
     from vllm.v1.worker.utils import customize_attention_spec, select_common_block_size
 
     from spyre_inference.v1.attention.backends import spyre_attn
@@ -524,9 +525,10 @@ def test_kernel_blocks_are_cache_block_size(monkeypatch):
         for block_size in (128, 256):
             spec = customize_attention_spec(
                 backend,
-                FullAttentionSpec(
+                AttentionSpec(
                     block_size=block_size, num_kv_heads=2, head_size=512, dtype=torch.float16
                 ),
+                "layers.0.self_attn",
             )
             assert select_common_block_size(block_size, [backend], [spec]) == 128
             assert spec.page_size_bytes % spec.get_block_stride_alignment() == 0
@@ -576,6 +578,7 @@ def test_block_size_validation():
             head_size=128,
             dtype=torch.float16,
         )
+        register_attn_layer(vllm_config, "test")
         with pytest.raises(ValueError, match="must be a multiple of 64"):
             SpyreAttentionMetadataBuilder(
                 kv_cache_spec=kv_cache_spec,
@@ -602,6 +605,7 @@ def test_block_size_validation():
             head_size=128,
             dtype=torch.float16,
         )
+        register_attn_layer(vllm_config, "test")
         builder = SpyreAttentionMetadataBuilder(
             kv_cache_spec=kv_cache_spec,
             layer_names=["test"],
@@ -782,6 +786,34 @@ def test_sliding_window_none_equivalence(default_vllm_config):
         "Masks differ when sliding_window >= seq_len. "
         f"Max diff: {(mask_none - mask_swa).abs().max().item()}"
     )
+
+
+def _builder_over(layers: dict[str, dict]) -> SpyreAttentionMetadataBuilder:
+    from vllm.config import get_current_vllm_config
+
+    vllm_config = get_current_vllm_config()
+    vllm_config.model_config.get_num_attention_heads = Mock(return_value=4)
+    vllm_config.cache_config.block_size = 64
+    for name, attrs in layers.items():
+        register_attn_layer(vllm_config, name, **attrs)
+    spec = AttentionSpec(block_size=64, num_kv_heads=4, head_size=64, dtype=torch.float16)
+    return SpyreAttentionMetadataBuilder(spec, list(layers), vllm_config, torch.device("cpu"))
+
+
+def test_builder_reads_window_and_attention_type_from_its_layers(default_vllm_config):
+    """vLLM 0.35 keeps the window and attention type only on the layers, not the spec."""
+    windowed = _builder_over({"a": {"sliding_window": 512}, "b": {"sliding_window": 512}})
+    assert (windowed.sliding_window, windowed._encoder_only) == (512, False)
+    encoder = _builder_over(
+        {"a": {"attn_type": AttentionType.ENCODER_ONLY}, "b": {"attn_type": AttentionType.ENCODER}}
+    )
+    assert (encoder.sliding_window, encoder._encoder_only) == (None, True)
+    mixed = _builder_over({"a": {"attn_type": AttentionType.ENCODER_ONLY}, "b": {}})
+    assert not mixed._encoder_only
+    # Upstream builds one for a mixed group before the window split replaces it.
+    mixed_windows = _builder_over({"a": {"sliding_window": 512}, "b": {}})
+    with pytest.raises(ValueError, match="disagree on sliding_window"):
+        mixed_windows.build(0, MagicMock())
 
 
 def test_sliding_window_boundary_conditions(default_vllm_config):
@@ -1211,7 +1243,7 @@ def test_batched_decode_chunking_covers_every_block(
 
     blocks_per_chunk is capped, not chosen as a divisor, so the block axis has to
     be padded up to a multiple of it. Neither bucket lattice is all powers of two
-    -- _powers_of_two_up_to appends n itself -- so an uneven pair is reachable
+    -- powers_of_two_up_to appends n itself -- so an uneven pair is reachable
     from ordinary engine args (max_model_len=1536 gives 12 blocks, and 8 does not
     divide 12). Getting this wrong drops the tail blocks and then raises on the
     mask reshape, i.e. crashes a decode step. Card-free on purpose: the
@@ -1717,19 +1749,15 @@ def test_spyre_attn_write_index(default_vllm_config):
     impl = SpyreAttentionImpl(num_heads=8, head_size=64, scale=1.0, num_kv_heads=num_kv_heads)
 
     slots = torch.tensor([0, 3, block_size, 5 * block_size + 63], dtype=torch.int64)
-    per_head = impl.kv_write_index(slots, torch.device("cpu"))
+    index = impl.kv_write_index(slots, torch.device("cpu"))
 
-    assert len(per_head) == num_kv_heads
-    for h, rows in enumerate(per_head):
-        assert rows.shape == slots.shape
-        # Its own allocation, not a row of a [KV, T] tensor (torch-spyre#3851).
-        assert rows.storage_offset() == 0
+    assert index.shape == (num_kv_heads, slots.numel())
+    for h in range(num_kv_heads):
         for t, slot in enumerate(slots.tolist()):
             block, offset = divmod(slot, block_size)
-            assert rows[t] == (block * num_kv_heads + h) * block_size + offset
+            assert index[h, t] == (block * num_kv_heads + h) * block_size + offset
     # Every destination distinct: two writes sharing a row would silently drop one.
-    stacked = torch.stack(per_head)
-    assert stacked.unique().numel() == stacked.numel()
+    assert index.unique().numel() == index.numel()
 
 
 def test_fp8_kv_cache_dtype(default_vllm_config):
@@ -2202,10 +2230,8 @@ def test_spyre_attn_store_fuses_to_one_kernel(default_vllm_config, num_kv_heads,
     value = convert(torch.randn(num_tokens, num_kv_heads, head_size, dtype=DTYPE), cache_device)
     slots = torch.arange(num_tokens, dtype=torch.int64)
     base = torch.div(slots, block_size, rounding_mode="floor") * num_kv_heads * block_size
-    rows = [
-        convert(base + slots % block_size + h * block_size, cache_device)
-        for h in range(num_kv_heads)
-    ]
+    heads = torch.arange(num_kv_heads).unsqueeze(1) * block_size
+    rows = convert(base + slots % block_size + heads, cache_device)
 
     # Its own compile, so the count covers this store alone rather than an artifact a
     # previous test already built.
@@ -2343,6 +2369,53 @@ def test_spyre_attn_one_kernel_serves_every_page_count(
             )
             assert len(_debug_get_cache_entry_list(kernel_code)) == 1, f"recompiled at {kv_len=}"
     assert walked == {16, 8}
+
+
+@pytest.mark.parametrize(
+    "configure_compilation",
+    [pytest.param("STOCK_TORCH_COMPILE", id="compiled")],
+    indirect=True,
+)
+@pytest.mark.parametrize(
+    "configure_device", [pytest.param("spyre", id="device_spyre")], indirect=True
+)
+def test_spyre_attn_ungrouped_prefill_walks_its_own_page_count(
+    default_vllm_config,
+    monkeypatch,
+    configure_compilation,
+    configure_device,
+):
+    """An ungrouped prefill walks its own page count, floored at two, on one compiled kernel."""
+    from torch._dynamo.eval_frame import _debug_get_cache_entry_list
+    from torch_spyre._inductor import config as ts_config
+
+    walked: set[int] = set()
+    run = SpyreAttentionImpl._run_page_attn
+
+    def recording(self, query, row_table, k_pages, v_pages, index_table, *args):
+        walked.add(index_table.shape[0])
+        return run(self, query, row_table, k_pages, v_pages, index_table, *args)
+
+    monkeypatch.setattr(SpyreAttentionImpl, "_run_page_attn", recording)
+    query_len = 64
+    kernel_code = spyre_attn.page_attn_prefill.__code__
+    # Restores the MIN_RESERVED_DIM_SIZE the bucketer sets. Not monkeypatch: its undo deletes a
+    # config-module entry, hiding it for later tests.
+    with ts_config.patch(min_reserved_dim_size=8):
+        for kv_len in (2048, query_len + 10, 300, 1000):
+            _run_spyre_attn_test(
+                seq_lens=[(query_len, kv_len)],
+                block_size=128,
+                sliding_window=None,
+                configure_compilation=configure_compilation,
+                configure_device=configure_device,
+                # 32 x 128 query heads are too wide for prefill page grouping.
+                num_query_heads=32,
+                num_kv_heads=8,
+            )
+            assert len(_debug_get_cache_entry_list(kernel_code)) == 1, f"recompiled at {kv_len=}"
+    # 16 pages for 2048, the two-page floor for one page, then 3 and 8 pages of their own.
+    assert walked == {16, 2, 3, 8}, walked
 
 
 @pytest.mark.parametrize(
@@ -3303,6 +3376,55 @@ def test_dispatch_declines_a_gather_spanning_the_cache(default_vllm_config, conf
         assert impl._batched_decode_preconditions_met(attn_metadata, pages) is reachable
 
 
+@pytest.mark.parametrize("k", [2, 5, 8])
+@pytest.mark.parametrize(
+    "layout",
+    [
+        pytest.param({}, id="gqa"),
+        # gpt-oss: sinks, and a window that starts mid-block.
+        pytest.param(
+            dict(
+                sliding_window=128, use_sinks=True, num_query_heads=64, num_kv_heads=8, head_size=64
+            ),
+            id="window128_sinks",
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    "configure_compilation",
+    [pytest.param("STOCK_TORCH_COMPILE", id="compiled")],
+    indirect=True,
+)
+@pytest.mark.parametrize(
+    "configure_device", [pytest.param("spyre", id="device_spyre")], indirect=True
+)
+def test_spyre_attn_verification_widths(
+    default_vllm_config,
+    speculative_decoding,
+    k,
+    layout,
+    configure_compilation,
+    configure_device,
+):
+    """Speculative verification on the per-sequence kernel, at its own 1 + k query bucket.
+
+    None of these widths is a power of two, and the kernel's int32 query-row index ends
+    mid-stick at each.
+    """
+    speculative_decoding(k)
+    _run_spyre_attn_test(
+        # Distinct first query rows, one verification across a page boundary, and one short of
+        # its k drafts, which pads up to the bucket.
+        seq_lens=[(1 + k, 256), (1 + k, 130), (2, 300), (1 + k, 388)],
+        block_size=128,
+        configure_compilation=configure_compilation,
+        configure_device=configure_device,
+        tolerance=(0.05, 0.05),
+        expect_query_widths={1 + k},
+        **{"sliding_window": None, **layout},
+    )
+
+
 @pytest.fixture()
 def batched_decode_calls(monkeypatch):
     """Count the batched dispatches.
@@ -3433,6 +3555,7 @@ def test_spyre_attn_warmup_records_a_batched_decode_variant(
     spec = AttentionSpec(
         block_size=block_size, num_kv_heads=num_kv_heads, head_size=head_size, dtype=DTYPE
     )
+    register_attn_layer(vllm_config, "layers.0.self_attn")
     builder = SpyreAttentionMetadataBuilder(
         kv_cache_spec=spec,
         layer_names=["layers.0.self_attn"],

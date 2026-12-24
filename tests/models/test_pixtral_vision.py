@@ -280,6 +280,128 @@ def test_loaded_vision_weights_are_reshaped_in_place(tp_group):
     assert not any("spyre_patch_weight" in n or "spyre_merge_weight" in n for n in names)
 
 
+_HF_PREFIXES = {
+    "vision_encoder.": "vision_tower.",
+    "patch_merger.": "multi_modal_projector.patch_merger.",
+    "pre_mm_projector_norm.": "multi_modal_projector.norm.",
+    "vision_language_adapter.w_in.": "multi_modal_projector.linear_1.",
+    "vision_language_adapter.w_out.": "multi_modal_projector.linear_2.",
+}
+
+
+def _hf_checkpoint(model: nn.Module) -> dict[str, torch.Tensor]:
+    """Vision and projector weights as Ministral-3's HF shards hold them, q/k in rotate-half."""
+    heads = model.vision_args.num_attention_heads
+    out = {}
+    for name, p in model.named_parameters():
+        prefix = next((k for k in _HF_PREFIXES if name.startswith(k)), None)
+        if prefix is None:
+            continue
+        hf = _HF_PREFIXES[prefix] + name.removeprefix(prefix)
+        if ".qkv_proj." in hf:
+            for shard, w in zip(("q", "k", "v"), p.detach().chunk(3), strict=True):
+                if shard != "v":
+                    # transformers' convert_pixtral_weights_to_hf permute_for_rope
+                    w = w.view(heads, -1, 2, w.shape[1]).transpose(1, 2).reshape(w.shape)
+                out[hf.replace(".qkv_proj.", f".{shard}_proj.")] = w.clone()
+        elif ".gate_up_proj." in hf:
+            for shard, w in zip(("gate", "up"), p.detach().chunk(2), strict=True):
+                out[hf.replace(".gate_up_proj.", f".{shard}_proj.")] = w.clone()
+        else:
+            out[hf] = p.detach().clone()
+    return out
+
+
+class _LanguageModel(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.model = nn.LayerNorm(8)
+
+    def load_weights(self, weights):
+        params = dict(self.named_parameters())
+        loaded = set()
+        for name, w in weights:
+            params[name].data.copy_(w)
+            loaded.add(name)
+        return loaded
+
+
+@pytest.mark.parametrize(
+    ("drop", "missing"),
+    [
+        (None, None),
+        ("multi_modal_projector.linear_1.weight", "vision_language_adapter.w_in.weight"),
+        ("model.language_model.weight", "language_model.model.weight"),
+    ],
+)
+def test_load_weights_places_and_reports_the_hf_keys(tp_group, drop, missing):
+    """Through upstream's load_weights, so a vLLM bump that un-permutes HF q/k itself fails here."""
+    from spyre_inference.model_loader import _check_all_weights_loaded
+    from spyre_inference.models.pixtral import SpyrePixtralForConditionalGeneration
+
+    args = _args()
+    model = SpyrePixtralForConditionalGeneration.__new__(SpyrePixtralForConditionalGeneration)
+    nn.Module.__init__(model)
+    model.vision_args = args
+    for name, mod in _upstream_modules(args).items():
+        setattr(model, name, mod)
+    model.language_model = _LanguageModel()
+    for p in model.language_model.parameters():
+        nn.init.normal_(p)
+    expected = {name: p.detach().clone() for name, p in model.named_parameters()}
+    checkpoint = _hf_checkpoint(model) | {
+        f"model.language_model.{n}": p.detach().clone()
+        for n, p in model.language_model.model.named_parameters()
+    }
+    assert drop is None or drop in checkpoint
+    checkpoint.pop(drop, None)
+
+    loaded = model.load_weights(checkpoint.items())
+
+    if drop is None:
+        assert loaded == set(expected)
+        _check_all_weights_loaded(model, loaded)
+        for name, p in model.named_parameters():
+            assert torch.equal(p, expected[name]), name
+    else:
+        assert set(expected) - loaded == {missing}
+        with pytest.raises(ValueError, match=missing):
+            _check_all_weights_loaded(model, loaded)
+
+
+def test_load_weights_drops_the_hf_vision_keys_without_a_tower(tp_group, monkeypatch):
+    from vllm.model_executor.models.utils import StageMissingLayer
+
+    import spyre_inference.models.pixtral as spyre_pixtral
+    from spyre_inference.model_loader import _check_all_weights_loaded
+
+    args = _args()
+    model = spyre_pixtral.SpyrePixtralForConditionalGeneration.__new__(
+        spyre_pixtral.SpyrePixtralForConditionalGeneration
+    )
+    nn.Module.__init__(model)
+    model.vision_args = args
+    for name, mod in _upstream_modules(args).items():
+        setattr(model, name, mod)
+    checkpoint = _hf_checkpoint(model)
+    for name, mod in list(model.named_children()):
+        setattr(model, name, StageMissingLayer("image", mod))
+    model.language_model = _LanguageModel()
+    checkpoint |= {
+        f"model.language_model.{n}": torch.ones_like(p)
+        for n, p in model.language_model.model.named_parameters()
+    }
+
+    def unpermute(*_):
+        raise AssertionError("un-permuted a placeholder tower's weights")
+
+    monkeypatch.setattr(spyre_pixtral, "unpermute_hf_vision_rope", unpermute)
+    loaded = model.load_weights(checkpoint.items())
+
+    assert loaded == {name for name, _ in model.named_parameters()}
+    _check_all_weights_loaded(model, loaded)
+
+
 def test_pipeline_matches_upstream_on_spyre(tp_group):
     """Same comparison with the encoder on the card, uncompiled (the eager path)."""
     if not spyre_available():
@@ -297,6 +419,7 @@ def test_pipeline_matches_upstream_on_spyre(tp_group):
 
 
 @pytest.mark.parametrize("token_budget", [32, 64])
+@pytest.mark.unit_smoke(rows=["32"])
 def test_compiled_pipeline_matches_upstream_on_spyre(tp_group, token_budget):
     """The three compiled graphs at one bucket, fed the way the manager feeds them."""
     if not spyre_available():
@@ -327,28 +450,18 @@ def test_compiled_pipeline_matches_upstream_on_spyre(tp_group, token_budget):
     assert _cosine(actual, expected) > 0.995
 
 
-def test_compiled_manager_runs_one_call_per_image_on_spyre(tp_group):
-    """Two images through ``SpyreEncoderGraphManager`` at compiled budgets: one budget
-    graph per image, and each output still matches upstream."""
-    if not spyre_available():
-        pytest.skip("Spyre device not available")
-
+def _manager(model, budgets=(), max_model_len=4096, device="cpu"):
     from spyre_inference.v1.worker.spyre_encoder_graph import SpyreEncoderGraphManager
 
-    args = _args()
-    images = _images()
-    model = _spyre_model(args).to("spyre")
-    model.compile_vision_graphs()
-    model.max_tokens_per_item = max(model.vision_item_tokens({"images": images}))
     vllm_config = SimpleNamespace(
         compilation_config=SimpleNamespace(
-            encoder_cudagraph_token_budgets=[],
+            encoder_cudagraph_token_budgets=list(budgets),
             encoder_cudagraph_max_token_budget=5120,
             encoder_cudagraph_max_vision_items_per_batch=0,
             encoder_cudagraph_max_frames_per_batch=None,
         ),
         model_config=SimpleNamespace(
-            max_model_len=4096,
+            max_model_len=max_model_len,
             multimodal_config=SimpleNamespace(
                 get_limit_per_prompt=lambda modality: 0 if modality == "video" else 2,
                 mm_encoder_tp_mode="weights",
@@ -356,7 +469,46 @@ def test_compiled_manager_runs_one_call_per_image_on_spyre(tp_group):
         ),
         parallel_config=SimpleNamespace(tensor_parallel_size=1),
     )
-    manager = SpyreEncoderGraphManager(vllm_config, torch.device("spyre"), torch.float16, model)
+    return SpyreEncoderGraphManager(vllm_config, torch.device(device), torch.float16, model)
+
+
+@pytest.mark.parametrize(
+    ("max_tokens", "max_model_len", "expected"),
+    [
+        # Ministral-3's largest image, 1540 px: 55 x 55 tokens.
+        (3025, 32768, [2048, 3040]),
+        (3025, 2048, [2048]),
+        (1000, 32768, [1008]),
+    ],
+)
+def test_default_budgets_start_at_the_floor(max_tokens, max_model_len, expected):
+    model = _spyre_model(_args(num_layers=1))
+    model.max_tokens_per_item = max_tokens
+    manager = _manager(model, max_model_len=max_model_len)
+    assert manager.token_budgets == expected
+    assert manager.max_batch_size == 1
+
+
+def test_listed_budgets_replace_the_default():
+    model = _spyre_model(_args(num_layers=1))
+    model.max_tokens_per_item = 3025
+    small = [256, 512, 1024]
+    assert _manager(model, (*small, 2048, 3025)).token_budgets == [*small, 2048, 3040]
+    assert _manager(model, (2048, 2560, 3025)).token_budgets == [2048, 2560, 3040]
+
+
+def test_compiled_manager_runs_one_call_per_image_on_spyre(tp_group):
+    """Two images through ``SpyreEncoderGraphManager`` at compiled budgets: one budget
+    graph per image, and each output still matches upstream."""
+    if not spyre_available():
+        pytest.skip("Spyre device not available")
+
+    args = _args()
+    images = _images()
+    model = _spyre_model(args).to("spyre")
+    model.compile_vision_graphs()
+    model.max_tokens_per_item = max(model.vision_item_tokens({"images": images}))
+    manager = _manager(model, device="spyre")
     assert manager.max_batch_size == 1
 
     with torch.inference_mode():
@@ -403,6 +555,22 @@ def test_compiled_graphs_match_eager_on_the_same_inputs_on_spyre(tp_group):
     torch.testing.assert_close(compiled.float(), eager.float(), atol=2e-2, rtol=2e-2)
 
 
+def test_layer_zero_reads_the_layout_every_block_returns_on_spyre(tp_group):
+    """Layer 0's input needs the blocks' layout, or every budget compiles the block twice."""
+    if not spyre_available():
+        pytest.skip("Spyre device not available")
+
+    images = _images()[:1]
+    model = _spyre_model(_args(num_layers=1)).to("spyre")
+    with torch.inference_mode():
+        model.compile_vision_graphs()
+        x, block_kwargs = model._spyre_vision_embed(_padded_device_inputs(model, images, 64))
+        out = model.vision_call_block(model.vision_blocks()[0], x, block_kwargs)
+
+    assert x.device_tensor_layout() == out.device_tensor_layout()
+
+
+@pytest.mark.unit_smoke
 def test_gather_table_gathers_exact_rows_on_spyre():
     """Rows gathered on the card, eager and inside a compiled graph, are exactly the table's
     rows. Compared with the table as the card holds it: uploading fp16 rounds to the card's

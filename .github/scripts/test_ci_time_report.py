@@ -21,6 +21,8 @@ import subprocess
 import sys
 import zipfile
 
+import yaml
+
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import ci_time_report as ctr  # noqa: E402
 
@@ -58,7 +60,7 @@ def test_a_rename_nets_out():
 
 
 def test_a_skipped_test_is_not_removed():
-    # Durations omit skipped tests, e.g. trunk-only ones in a regression-tier PR run.
+    # Durations omit skipped tests, e.g. ones a trunk-tier PR run deselects.
     trunk_only = "tests/e2e/test_xpress_batch.py::test_qwen3_xpress_batch_four[defaults]"
     base = _baseline(**{trunk_only: 320.0})
     pr = _pr({**_baseline(), "tests/e2e/test_xpress_batch.py::test_new": 600.0})
@@ -146,12 +148,22 @@ def test_suite_name_strips_shard_and_markup():
     assert ctr.suite_name("@@@") == "(unnamed leg)"
 
 
-def test_matrix_legs_of_the_real_matrix():
-    legs = ctr.matrix_legs((_REPO / ctr.MATRIX_PATH).read_text())
-    assert legs and all("cfg" in leg for leg in legs)
+def _local_file_at(repo, path, ref):
+    return (_REPO / path).read_text()
+
+
+def test_legs_of_the_real_matrix(monkeypatch):
+    monkeypatch.setattr(ctr, "file_at", _local_file_at)
+    legs = ctr.legs_at("o/r", "HEAD")
+    assert legs == ctr.plan.select_legs(ctr.plan.load_legs(), ctr.TIER, prebaked=False)
     counts = ctr.tier_leg_counts(legs)
     assert "Spyre attention smoke" not in counts
     assert counts["Non-distributed spyre tests"] >= 1
+
+
+def test_makefile_text_counts_match_make_print_shards():
+    makefile = (_REPO / "Makefile").read_text()
+    assert ctr.plan.makefile_text_shard_counts(makefile) == ctr.plan.makefile_shard_counts()
 
 
 def test_leg_delta_by_suite_survives_a_reshard():
@@ -299,7 +311,17 @@ def _fake_build(monkeypatch, pr_files, matrices, junit="baseline", legs_with_jun
     monkeypatch.setattr(ctr, "baseline_runs", lambda *a: [({"head_sha": "b"}, _baseline())] * 5)
     monkeypatch.setattr(ctr, "pr_changed_files", lambda repo, n: pr_files)
     monkeypatch.setattr(ctr, "base_only_test_files", lambda *a: set())
-    monkeypatch.setattr(ctr, "file_at", lambda repo, path, ref: matrices[ref])
+
+    def file_at(repo, path, ref):
+        matrix = matrices[ref]
+        if isinstance(matrix, dict):
+            return matrix[path]
+        if path != ctr.MATRIX_PATH:
+            # An inline matrix: a ref from before the planner.
+            raise subprocess.CalledProcessError(1, "gh")
+        return matrix
+
+    monkeypatch.setattr(ctr, "file_at", file_at)
     monkeypatch.setattr(ctr, "gh_json", lambda path, **kw: {"merge_base_commit": {"sha": "fork"}})
     return ctr.build_report("o/r", run, pr)
 
@@ -312,15 +334,57 @@ def test_new_legs_are_diffed_against_the_merge_base(monkeypatch):
         ("Smoke e2e (shard 1/1)", "integration"),
     )
     # The base tip gained a shard since the PR forked.
-    tip = _matrix(("Smoke (shard 1/2)", "regression trunk"), ("Smoke (shard 2/2)", "regression"))
+    tip = _matrix(("Smoke (shard 1/2)", "regression trunk"), ("Smoke (shard 2/2)", "trunk"))
     matrices = {"fork": fork, "head": head, "merge": tip}
     r = _fake_build(monkeypatch, {ctr.MATRIX_PATH}, matrices)
     assert r.leg_delta == {"Probes": 1}
     assert r.net_s == ctr.LEG_OVERHEAD_S
 
 
+def _planned(*suites, shards=1):
+    """A ref with .github/test-matrix.yaml: (cfg, test_types, sharded) per suite."""
+    entries = [
+        {
+            "cfg": c,
+            "test_types": t,
+            "cards": 1,
+            "test_target": f"test-s{i}-shard" if sh else f"t{i}",
+        }
+        | ({"sharded": True} if sh else {})
+        for i, (c, t, sh) in enumerate(suites)
+    ]
+    recipe = " ".join(
+        f"test-s{i}-shard $(S{i}_SHARDS)" for i, (_, _, sh) in enumerate(suites) if sh
+    )
+    defaults = "".join(f"S{i}_SHARDS ?= {shards}\n" for i, (_, _, sh) in enumerate(suites) if sh)
+    makefile = f"{defaults}\nprint-shards:\n\t@printf '%s %s\\n' {recipe}\n\nother:\n"
+    return {ctr.SUITES_PATH: yaml.safe_dump(entries), "Makefile": makefile}
+
+
+def test_planned_legs_index_only_the_tier_s_legs(monkeypatch):
+    matrix = _planned(
+        ("Smoke e2e", "integration", True),
+        ("Smoke", "trunk", True),
+        ("Enc", "trunk", False),
+        shards=2,
+    )
+    monkeypatch.setattr(ctr, "file_at", lambda repo, path, ref: matrix[path])
+    legs = ctr.legs_at("o/r", "merge")
+    assert [leg["cfg"] for leg in legs] == ["Smoke (shard 1/2)", "Smoke (shard 2/2)", "Enc"]
+    assert ctr.slot_suites(legs)["2"] == "Enc"
+
+
+def test_legs_from_the_inline_matrix_diff_against_planned_ones(monkeypatch):
+    fork = _matrix(("Smoke (shard 1/1)", "regression trunk"))
+    head = _planned(("Smoke", "regression trunk", True), ("Probes", "trunk", True))
+    r = _fake_build(monkeypatch, {ctr.SUITES_PATH}, {"fork": fork, "head": head, "merge": fork})
+    assert r.leg_delta == {"Probes": 1}
+    r = _fake_build(monkeypatch, {"tests/x.py"}, {"merge": head})
+    assert isinstance(r, str) and "uploaded no JUnit" in r and "Smoke (shard 1/1)" in r
+
+
 def test_a_pr_that_leaves_the_matrix_alone_adds_no_legs(monkeypatch):
-    tip = _matrix(("Smoke (shard 1/2)", "regression trunk"), ("Smoke (shard 2/2)", "regression"))
+    tip = _matrix(("Smoke (shard 1/2)", "regression trunk"), ("Smoke (shard 2/2)", "trunk"))
     r = _fake_build(monkeypatch, {"tests/x.py"}, {"merge": tip, "head": _matrix()})
     assert r.leg_delta == {} and r.net_s == 0
     assert "unchanged" in ctr.render_summary(r)
@@ -389,9 +453,9 @@ def test_read_json_artifact_survives_garbage(monkeypatch):
 
 def test_a_run_missing_a_legs_junit_is_skipped(monkeypatch):
     # A green run whose second leg never got a runner: no JUnit, so no verdict.
-    tip = _matrix(("Smoke (shard 1/2)", "regression trunk"), ("Smoke (shard 2/2)", "regression"))
+    tip = _matrix(("Smoke (shard 1/2)", "regression trunk"), ("Smoke (shard 2/2)", "trunk"))
     r = _fake_build(monkeypatch, {"tests/x.py"}, {"merge": tip}, legs_with_junit=1)
-    assert isinstance(r, str) and "1 regression legs" in r and "shard 2/2" in r
+    assert isinstance(r, str) and "1 trunk legs" in r and "shard 2/2" in r
 
 
 def test_an_unreadable_artifact_is_skipped(monkeypatch):
@@ -402,7 +466,7 @@ def test_an_unreadable_artifact_is_skipped(monkeypatch):
 
 def test_missing_legs_ignores_other_tiers():
     legs = ctr.matrix_legs(
-        _matrix(("A (shard 1/1)", "regression"), ("Smoke e2e (shard 1/1)", "integration"))
+        _matrix(("A (shard 1/1)", "trunk"), ("Smoke e2e (shard 1/1)", "integration"))
     )
     assert ctr.missing_legs(legs, {}) == ["A (shard 1/1)"]
     assert ctr.missing_legs(legs, {"junit-t0": {}}) == []
@@ -479,7 +543,7 @@ def test_a_new_test_in_a_file_both_sides_changed_is_not_charged():
 def test_slots_decode_with_the_matrix_the_run_executed(monkeypatch):
     # The base tip has since put "Quality" first; slot 0 of this run was still "Smoke".
     ran = _matrix(("Smoke (shard 1/1)", "regression trunk"))
-    tip = _matrix(("Quality (shard 1/1)", "regression trunk"), ("Smoke (shard 1/1)", "regression"))
+    tip = _matrix(("Quality (shard 1/1)", "regression trunk"), ("Smoke (shard 1/1)", "trunk"))
     pr = _pr({**_baseline(), "tests/c.py::test_new": 60.0})
     monkeypatch.setattr(
         ctr,

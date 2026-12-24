@@ -13,10 +13,13 @@
 # limitations under the License.
 
 """Host-side Transformers-backend checks: RoPE rebuild, padded QK logits, the rotary
-patch and Mistral/HF config parsing. No card needed."""
+patch, Mistral/HF config parsing and the encoder embedding/position patches. No card
+needed."""
 
 from __future__ import annotations
 
+import functools
+import inspect
 import json
 
 import pytest
@@ -349,3 +352,399 @@ def test_fix_generic_config_leaves_an_hf_format_repo_alone(tmp_path):
 
     assert vllm_config.model_config.hf_config is before
     assert vllm_config.load_config.load_format == "auto"
+
+
+def _patch_rope_on(model, monkeypatch):
+    from types import SimpleNamespace
+
+    from spyre_inference.transformers_backend import _SpyreTransformersMixin
+
+    modeling = __import__(type(model).__module__, fromlist=["apply_rotary_pos_emb"])
+    monkeypatch.setattr(modeling, "apply_rotary_pos_emb", modeling.apply_rotary_pos_emb)
+    owner = SimpleNamespace(model=model, _max_position=32)
+    _SpyreTransformersMixin._patch_rope(owner)  # ty: ignore[invalid-argument-type]
+    return modeling
+
+
+def test_patch_rope_finds_qwen2_rotary_embedding(monkeypatch):
+    """Qwen2 takes the Transformers backend by default since vLLM 0.35."""
+    from transformers import Qwen2Config
+    from transformers.models.qwen2.modeling_qwen2 import Qwen2Model
+
+    from spyre_inference.transformers_backend import _SpyreRotaryEmbedding
+
+    cfg = Qwen2Config(
+        vocab_size=64,
+        hidden_size=128,
+        intermediate_size=256,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+    )
+    model = Qwen2Model(cfg)
+    modeling = _patch_rope_on(model, monkeypatch)
+
+    assert isinstance(model.rotary_emb, _SpyreRotaryEmbedding)
+    assert getattr(modeling.apply_rotary_pos_emb, "_spyre_patched", False)
+
+
+def test_patch_rope_refuses_partial_rotary(monkeypatch):
+    from transformers import Phi3Config
+    from transformers.models.phi3.modeling_phi3 import Phi3Model
+
+    cfg = Phi3Config(
+        vocab_size=64,
+        hidden_size=128,
+        intermediate_size=256,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        partial_rotary_factor=0.75,
+        pad_token_id=0,
+    )
+    with pytest.raises(ValueError, match="partial_rotary_factor"):
+        _patch_rope_on(Phi3Model(cfg), monkeypatch)
+
+
+def test_default_transformers_archs_map_to_the_spyre_classes():
+    from vllm.model_executor.models.registry import _VLLM_MODELS
+
+    from spyre_inference.models import spyre_models
+
+    expected = {
+        "TransformersForCausalLM": (
+            "spyre_inference.transformers_backend:SpyreTransformersForCausalLM"
+        ),
+        "TransformersEmbeddingModel": (
+            "spyre_inference.transformers_encoder:SpyreTransformersEmbeddingModel"
+        ),
+        "TransformersForSequenceClassification": (
+            "spyre_inference.transformers_encoder:SpyreTransformersForSequenceClassification"
+        ),
+    }
+    models = spyre_models()
+    for arch, (module, cls_name) in _VLLM_MODELS.items():
+        if module != "transformers":
+            continue
+        if cls_name in expected:
+            assert models[arch] == expected[cls_name], arch
+        else:
+            # The MoE, MTP and multimodal classes are unsupported.
+            assert arch not in models
+    assert "Qwen2MoeForCausalLM" not in models
+
+
+def test_patch_encoder_gather_wraps_module_forward():
+    pytest.importorskip("transformers")
+    import torch.nn as nn
+    from transformers.models.roberta.modeling_roberta import RobertaConfig, RobertaEmbeddings
+
+    from spyre_inference.transformers_encoder import _patch_encoder_gather
+
+    cfg = RobertaConfig(
+        hidden_size=16,
+        num_attention_heads=2,
+        num_hidden_layers=1,
+        intermediate_size=32,
+        vocab_size=100,
+    )
+
+    class FakeModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.embeddings = RobertaEmbeddings(cfg)
+
+    model = FakeModel()
+    received_token_type_ids = []
+    orig_forward = model.embeddings.forward
+
+    @functools.wraps(orig_forward)
+    def intercept_forward(*args, **kwargs):
+        bound = inspect.signature(orig_forward).bind_partial(*args, **kwargs)
+        if "token_type_ids" in bound.arguments:
+            received_token_type_ids.append(bound.arguments["token_type_ids"])
+        return orig_forward(*args, **kwargs)
+
+    model.embeddings.forward = intercept_forward
+    _patch_encoder_gather(model)
+
+    assert model.embeddings.forward is not orig_forward
+
+    # 1. Keyword call with token_type_ids=None -> receives int32 zeros
+    x = torch.randint(0, 100, (1, 4))
+    out = model.embeddings(input_ids=x)
+    assert out.shape == (1, 4, 16)
+    assert len(received_token_type_ids) == 1
+    t = received_token_type_ids[0]
+    assert isinstance(t, torch.Tensor)
+    assert t.dtype == torch.int32
+    assert t.shape == (1, 4)
+    assert torch.equal(t, torch.zeros((1, 4), dtype=torch.int32))
+
+    # 2. Positional call (x, None)
+    received_token_type_ids.clear()
+    out = model.embeddings(x, None)
+    assert out.shape == (1, 4, 16)
+    assert len(received_token_type_ids) == 1
+    t = received_token_type_ids[0]
+    assert isinstance(t, torch.Tensor)
+    assert t.dtype == torch.int32
+    assert torch.equal(t, torch.zeros((1, 4), dtype=torch.int32))
+
+    # 3. Explicit non-zero segment ids preserved
+    received_token_type_ids.clear()
+    seg = torch.tensor([[0, 0, 1, 1]], dtype=torch.int32)
+    model.embeddings(input_ids=x, token_type_ids=seg)
+    assert len(received_token_type_ids) == 1
+    assert torch.equal(received_token_type_ids[0], seg)
+
+
+def test_patch_encoder_gather_wraps_bert_embeddings():
+    pytest.importorskip("transformers")
+    import torch.nn as nn
+    from transformers.models.bert.modeling_bert import BertConfig, BertEmbeddings
+
+    from spyre_inference.transformers_encoder import _patch_encoder_gather
+
+    cfg = BertConfig(
+        hidden_size=16,
+        num_attention_heads=2,
+        num_hidden_layers=1,
+        intermediate_size=32,
+        vocab_size=100,
+    )
+
+    class FakeModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.embeddings = BertEmbeddings(cfg)
+
+    model = FakeModel()
+    orig_forward = model.embeddings.forward
+
+    _patch_encoder_gather(model)
+
+    assert model.embeddings.forward is not orig_forward
+    x = torch.randint(0, 100, (1, 4))
+    out = model.embeddings(input_ids=x)
+    assert out.shape == (1, 4, 16)
+
+
+def test_patch_encoder_gather_wraps_albert_embeddings():
+    pytest.importorskip("transformers")
+    import torch.nn as nn
+    from transformers.models.albert.modeling_albert import AlbertConfig, AlbertEmbeddings
+
+    from spyre_inference.transformers_encoder import _patch_encoder_gather
+
+    cfg = AlbertConfig(
+        embedding_size=16,
+        hidden_size=16,
+        num_attention_heads=2,
+        num_hidden_layers=1,
+        intermediate_size=32,
+        vocab_size=100,
+    )
+
+    class FakeModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.embeddings = AlbertEmbeddings(cfg)
+
+    model = FakeModel()
+    x = torch.randint(0, 100, (1, 4))
+    ref = model.embeddings(input_ids=x)
+
+    _patch_encoder_gather(model)
+    out = model.embeddings(input_ids=x)
+    assert out.shape == (1, 4, 16)
+    assert torch.equal(out, ref)
+
+
+def test_patch_encoder_gather_noop_without_buffer():
+    import torch.nn as nn
+
+    from spyre_inference.transformers_encoder import _patch_encoder_gather
+
+    class FakeLayer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.linear = nn.Linear(8, 8)
+
+        def forward(self, x):
+            return self.linear(x)
+
+    model = FakeLayer()
+    _patch_encoder_gather(model)
+    assert "forward" not in model.__dict__
+    assert all("forward" not in m.__dict__ for m in model.modules())
+
+
+def _positions_reaching_hf(cls, model_type, pad_token_id, positions, architectures=None):
+    """Run ``cls.forward`` with a stand-in HF model; return what it got as ``position_ids``."""
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    import torch.nn as nn
+    from vllm.model_executor.models.interfaces_base import VllmModelForPooling
+    from vllm.model_executor.models.transformers.base import Base
+    from vllm.model_executor.models.transformers.pooling import (
+        EmbeddingMixin,
+        SequenceClassificationMixin,
+    )
+    from vllm.model_executor.models.utils import WeightsMapper
+
+    from spyre_inference.transformers_backend import _SpyreTransformersMixin
+
+    seen = {}
+
+    def hf_model(**kwargs):
+        seen.update(kwargs)
+        return (torch.zeros(1, kwargs["position_ids"].shape[-1], 4),)
+
+    # Only Base's heavy setup is replaced; LegacyMixin.__init__ and both forwards run for real.
+    def base_init(self, *, vllm_config, prefix=""):
+        nn.Module.__init__(self)
+        self.config = self.text_config = SimpleNamespace(
+            model_type=model_type, pad_token_id=pad_token_id, architectures=architectures
+        )
+        self.hf_to_vllm_mapper = WeightsMapper()
+        self.pp_group = SimpleNamespace(is_first_rank=True, is_last_rank=True)
+        self.model = hf_model
+        self.attention_instances = {}
+        self._output_aux_hidden_states_kwargs = {}
+        self._aux_hidden_states = []
+
+    def pooling_init(self, *, vllm_config, prefix=""):
+        super(VllmModelForPooling, self).__init__(vllm_config=vllm_config, prefix=prefix)
+
+    # vllm_config is None here; the Spyre mixin's own __init__ needs a real one.
+    def spyre_mixin_init(self, *, vllm_config, prefix=""):
+        self._max_position = 32
+        super(_SpyreTransformersMixin, self).__init__(vllm_config=vllm_config, prefix=prefix)
+
+    with (
+        patch.object(Base, "__init__", base_init),
+        patch.object(EmbeddingMixin, "__init__", pooling_init),
+        patch.object(SequenceClassificationMixin, "__init__", pooling_init),
+        patch.object(_SpyreTransformersMixin, "__init__", spyre_mixin_init),
+    ):
+        model = cls(vllm_config=None)
+    model.forward(input_ids=torch.tensor([5, 6, 7, 8, 9]), positions=positions)
+    return seen["position_ids"][0]
+
+
+@pytest.mark.parametrize(
+    "wrapper_name",
+    ["SpyreTransformersEmbeddingModel", "SpyreTransformersForSequenceClassification"],
+)
+@pytest.mark.parametrize(
+    ("model_type", "pad_token_id", "architectures"),
+    [
+        ("xlm-roberta", 1, ["XLMRobertaModel"]),
+        ("roberta", 1, ["RobertaModel"]),
+        ("bert", 0, ["BertModel"]),
+        # The runner doesn't recognise it, so upstream's offset must stay.
+        ("roberta", 1, None),
+    ],
+)
+def test_spyre_encoder_wrappers_offset_roberta_positions_once(
+    wrapper_name, model_type, pad_token_id, architectures
+):
+    """HF gets RoBERTa positions offset by padding_idx + 1 exactly once, runner or upstream."""
+    from types import SimpleNamespace
+
+    from spyre_inference import transformers_encoder
+    from spyre_inference.models.roberta import roberta_position_delta
+
+    config = SimpleNamespace(architectures=architectures, pad_token_id=pad_token_id)
+    runner_delta = roberta_position_delta(config)
+    expected = torch.arange(5) + (pad_token_id + 1 if "roberta" in model_type else 0)
+    got = _positions_reaching_hf(
+        getattr(transformers_encoder, wrapper_name),
+        model_type,
+        pad_token_id,
+        torch.arange(5) + runner_delta,
+        architectures,
+    )
+    assert torch.equal(got, expected)
+
+
+@pytest.mark.parametrize(("model_type", "shift"), [("xlm-roberta", 2), ("bert", 0)])
+def test_upstream_legacy_mixin_shifts_roberta_positions_again(model_type, shift):
+    """Control: without the Spyre override upstream adds padding_idx + 1 a second time."""
+    from vllm.model_executor.models.transformers import TransformersEmbeddingModel
+
+    pad_token_id = 1 if model_type == "xlm-roberta" else 0
+    positions = torch.arange(5) + shift
+    got = _positions_reaching_hf(TransformersEmbeddingModel, model_type, pad_token_id, positions)
+    assert torch.equal(got, positions + shift)
+
+
+def test_encoder_load_weights_patches_rope_per_backbone(monkeypatch):
+    """The pooling/classifier classes share the decoder's RoPE replacement: a RoPE
+    backbone must come out with a _SpyreRotaryEmbedding (llama, qwen2, mistral); an
+    absolute-position backbone (bert) must keep HF's position path without error."""
+    from transformers import BertConfig, BertModel, LlamaConfig, LlamaModel
+    from transformers.models.llama import modeling_llama
+
+    from spyre_inference import transformers_encoder
+    from spyre_inference.transformers_backend import _SpyreRotaryEmbedding
+
+    # Each _patch_rope wraps the modeling module's apply_rotary_pos_emb in place; restore
+    # it at teardown like _patch_rope_on does, since the wrap is never lifted.
+    monkeypatch.setattr(modeling_llama, "apply_rotary_pos_emb", modeling_llama.apply_rotary_pos_emb)
+
+    # Stub only the upstream loader; the Spyre mixins' load_weights chain runs for real.
+    monkeypatch.setattr(
+        transformers_encoder.TransformersEmbeddingModel,
+        "load_weights",
+        lambda self, weights: set(),
+    )
+
+    # __new__ skips the heavy __init__; nn.Module's bookkeeping still has to exist.
+    import torch.nn as nn
+
+    def bare_instance():
+        instance = transformers_encoder.SpyreTransformersEmbeddingModel.__new__(
+            transformers_encoder.SpyreTransformersEmbeddingModel
+        )
+        nn.Module.__init__(instance)
+        return instance
+
+    llama_cfg = LlamaConfig(
+        hidden_size=32,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        num_hidden_layers=1,
+        intermediate_size=64,
+        vocab_size=100,
+        head_dim=8,
+        max_position_embeddings=64,
+    )
+    bert_cfg = BertConfig(
+        hidden_size=16,
+        num_attention_heads=2,
+        num_hidden_layers=1,
+        intermediate_size=32,
+        vocab_size=100,
+        max_position_embeddings=64,
+    )
+
+    llama = bare_instance()
+    llama.model = LlamaModel(llama_cfg)
+    llama._max_position = 64
+    llama.load_weights([])
+
+    assert isinstance(llama.model.rotary_emb, _SpyreRotaryEmbedding)
+    assert getattr(modeling_llama.apply_rotary_pos_emb, "_spyre_patched", False)
+
+    bert = bare_instance()
+    bert.model = BertModel(bert_cfg)
+    bert._max_position = 64
+    bert.load_weights([])  # must not raise: no rotary_emb to find
+
+    assert not hasattr(bert.model, "rotary_emb")
+    assert "rotary_emb" not in dict(bert.model.named_modules())
+    # The encoder gather patch still runs on a ropeless backbone.
+    assert bert.model.embeddings.forward.__name__ == "_patched_forward"

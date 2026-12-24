@@ -36,6 +36,7 @@ from vllm.logger import init_logger
 from vllm.model_executor.models.interfaces_base import VllmModelForPooling
 from vllm.multimodal.encoder_budget import MultiModalBudget
 
+from spyre_inference import envs
 from spyre_inference.models._vision_encoder import SpyreVisionEncoderMixin
 from spyre_inference.v1.attention import attn_layer
 from spyre_inference.v1.attention.backends.spyre_attn import (
@@ -47,9 +48,13 @@ from spyre_inference.v1.attention.warmup import record_attention_graphs
 from spyre_inference.v1.core.vision_slices import SpyreVisionSliceConnector
 from spyre_inference.v1.pool import select_rows
 from spyre_inference.v1.pool.warmup import warm_pooler_row_widths
+from spyre_inference.v1.sample import device_greedy
 from spyre_inference.v1.worker.compile_granularity import compile_granularity
+from spyre_inference.v1.worker.parallel_precompile import precompile_in_workers
 from spyre_inference.v1.worker.spyre.model_wrapper import (
     _SpyreModelWrapper,
+    unwrap_model,
+    warm_greedy_ids,
     warm_sample_row_gathers,
 )
 from spyre_inference.v1.worker.spyre.spec_decode import SpyreDFlashSpeculator
@@ -137,6 +142,16 @@ def _warm_pooling(runner: "SpyreModelRunnerV2", hidden_states: torch.Tensor) -> 
         warm_pooler_row_widths(pooler, packed, rectangles, runner.max_num_reqs)
 
 
+@contextmanager
+def _max_model_len_at_least(runner: "SpyreModelRunnerV2", num_tokens: int):
+    previous = runner.max_model_len
+    runner.max_model_len = max(previous, num_tokens)
+    try:
+        yield
+    finally:
+        runner.max_model_len = previous
+
+
 def _warm_encoder_inline_paths(runner: "SpyreModelRunnerV2", bodies: set[int]) -> None:
     """One block graph per rectangle of a warmed body, plus the opaque-attention one.
 
@@ -148,9 +163,12 @@ def _warm_encoder_inline_paths(runner: "SpyreModelRunnerV2", bodies: set[int]) -
         return
     tables = encoder_shape_tables(runner.vllm_config)
     for extent, width in sorted(tables.rectangles, reverse=True):
-        if extent * width in bodies:
-            with forced_plan(rect=(extent, width)):
-                _dummy_run(runner, extent * width, skip_attn=False)
+        body = extent * width
+        if body in bodies:
+            # A serving step pads up to the body, past num_reqs * max_model_len, which
+            # _dummy_run clamps to (CLIP text: 77 tokens, a 128x1 rectangle).
+            with forced_plan(rect=(extent, width)), _max_model_len_at_least(runner, body):
+                _dummy_run(runner, body, skip_attn=False)
     for body, groups in tables.tier_groups:
         if groups and body in bodies:
             with forced_plan(ragged=True):
@@ -239,8 +257,9 @@ def _record_attention(runner: "SpyreModelRunnerV2") -> None:
             if isinstance(builder, SpyreAttentionMetadataBuilder):
                 builders.update(dict.fromkeys(group.layer_names, builder))
     causal_by_layer = dict.fromkeys(builders, True)
-    if runner.speculator is not None:
-        draft = runner.speculator.model
+    # Suffix decoding has no draft model.
+    draft = getattr(runner.speculator, "model", None)
+    if draft is not None:
         causal_by_layer.update(
             zip(draft.get_draft_kv_cache_layer_names(), draft.get_draft_attn_causal(), strict=True)
         )
@@ -250,6 +269,59 @@ def _record_attention(runner: "SpyreModelRunnerV2") -> None:
         builders,
         causal_by_layer=causal_by_layer,
     )
+
+
+def _warm_logits_widths(
+    runner: "SpyreModelRunnerV2", widest: torch.Tensor, greedy: bool = False
+) -> bool:
+    """The wrapper pads compute_logits onto these widths, so the lm_head and the sampler
+    compile one graph per width here instead of on first use.
+
+    With ``greedy``, the device argmax compiles per width too. Only the main process passes
+    it: at TP > 1 the device path runs a host all_gather, which the precompile pool replaces
+    with stand-ins. Returns whether device greedy is still usable."""
+    wrapper = cast(_SpyreModelWrapper, runner.model)
+    for rows in sorted(wrapper._logits_row_buckets, reverse=True):
+        if rows <= widest.shape[0]:
+            runner._dummy_sampler_run(widest[:rows])
+            if greedy:
+                greedy = warm_greedy_ids(wrapper, widest[:rows])
+        else:
+            # Wider than any sampled batch: the prompt-logprobs chunk, which only goes
+            # through compute_logits, never the sampler.
+            wrapper.compute_logits(widest.new_zeros(rows, widest.shape[1]))
+    return greedy
+
+
+def _precompile_in_workers(runner: "SpyreModelRunnerV2", calls: list[DummyCall], row_widths):
+    """The dummy runs once more, first, with their graphs compiled in forked workers."""
+    wrapper = cast(_SpyreModelWrapper, runner.model)
+
+    def trace(pool) -> bool:
+        widest = None
+        for call in calls:
+            hidden_states, sample_hidden_states = _dummy_run(
+                runner, call.num_tokens, call.skip_attn
+            )
+            warm_sample_row_gathers(wrapper, hidden_states, row_widths)
+            if pool.submitted == 0:
+                return True  # a restart: the first bucket found every graph cached
+            if widest is None:
+                widest = sample_hidden_states
+        if widest is not None:
+            _warm_logits_widths(runner, widest)
+        return False
+
+    def warm_regions() -> None:
+        # The regions behind the opaque MoE op compile when a block runs, which a stand-in
+        # block never does.
+        from spyre_inference.moe import warm_opaque_regions
+
+        warm_opaque_regions(
+            unwrap_model(runner.model), [c.num_tokens for c in calls], runner.spyre_device
+        )
+
+    return precompile_in_workers(trace, warm_regions)
 
 
 @contextmanager
@@ -278,6 +350,12 @@ def _set_spyre_compilation_settings(config: VllmConfig):
 def run(runner: "SpyreModelRunnerV2") -> None:
     """Execute plan(runner), then record attention and the sampler dummy."""
     allocate_staging_buffers(runner.compilation_config.static_forward_context, runner.spyre_device)
+    runner.device_greedy_ready = False
+    greedy = (
+        envs.SPYRE_DEVICE_GREEDY
+        and runner.pooling_runner is None
+        and device_greedy.model_supported(unwrap_model(runner.model))
+    )
     calls = plan(runner)
     logger.info("MRV2 warmup: %d dummy runs %s", len(calls), [c.num_tokens for c in calls])
     t0 = time.time()
@@ -291,7 +369,14 @@ def run(runner: "SpyreModelRunnerV2") -> None:
             bucketer.bucket_sizes, runner.max_num_reqs, runner.num_speculative_steps
         )
     )
+    check = None
     with _set_spyre_compilation_settings(runner.vllm_config), torch.inference_mode():
+        if (
+            envs.SPYRE_PARALLEL_WARMUP_PRECOMPILE > 0
+            and runner.pooling_runner is None
+            and not runner.model_config.enforce_eager  # nothing for the workers to compile
+        ):
+            check = _precompile_in_workers(runner, calls, row_widths)
         widest = None
         for call in calls:
             hidden_states, sample_hidden_states = _dummy_run(
@@ -300,11 +385,19 @@ def run(runner: "SpyreModelRunnerV2") -> None:
             if runner.pooling_runner is not None:
                 _warm_pooling(runner, hidden_states)
                 continue
-            warm_sample_row_gathers(
-                cast(_SpyreModelWrapper, runner.model), hidden_states, row_widths
+            greedy = warm_sample_row_gathers(
+                cast(_SpyreModelWrapper, runner.model), hidden_states, row_widths, greedy
             )
             if widest is None:
                 widest = sample_hidden_states
+        if check is not None:
+            # Before the paths the pool pass does not trace, so its counts are the pool's.
+            # The logits widths come after it: at TP > 1 their copies of the gathered logits
+            # follow a collective the pool replaces with stand-ins, so the pool never reaches
+            # them.
+            check.finish()
+        if widest is not None:
+            greedy = _warm_logits_widths(runner, widest, greedy)
         if isinstance(runner.speculator, SpyreDFlashSpeculator):
             runner.speculator.warm_draft_batches()
         if runner.pooling_runner is not None and not runner.model_config.enforce_eager:
@@ -312,21 +405,11 @@ def run(runner: "SpyreModelRunnerV2") -> None:
             _warm_encoder_embed_gather(runner, {c.num_tokens for c in calls})
         if not runner.model_config.enforce_eager:
             _warm_multimodal(runner, [c.num_tokens for c in calls])
-        if widest is not None:
-            # The wrapper pads compute_logits onto these widths, so the lm_head and the
-            # sampler compile one graph per width here instead of on first use.
-            wrapper = cast(_SpyreModelWrapper, runner.model)
-            for rows in sorted(wrapper._logits_row_buckets, reverse=True):
-                if rows <= widest.shape[0]:
-                    runner._dummy_sampler_run(widest[:rows])
-                else:
-                    # Wider than any sampled batch: the prompt-logprobs chunk, which
-                    # only goes through compute_logits, never the sampler.
-                    wrapper.compute_logits(widest.new_zeros(rows, widest.shape[1]))
         # The bench tooling (vllm-bench-serve's collect.py) parses this line.
         logger.info("Warmup complete in %.3fs for %d buckets.", time.time() - t0, len(calls))
         if runner.spyre_kv_caches:
             _record_attention(runner)
         if not runner.model_config.enforce_eager:
             _record_vision_graphs(runner, [c.num_tokens for c in calls])
+    runner.device_greedy_ready = bool(greedy) and widest is not None
     logger.info("MRV2 warmup done in %.3fs.", time.time() - t0)

@@ -179,6 +179,7 @@ def test_cpu_fallback_pooling_keeps_the_host_output_contract(monkeypatch):
     "offset,num_rows,stride",
     [(0, 1, 1), (0, 3, 1), (3, 3, 1), (4, 4, 1), (31, 33, 1), (1, 65, 1), (0, 4, 2), (3, 3, 2)],
 )
+@pytest.mark.unit_smoke(rows=["0-4-2"])
 def test_device_views_take_the_host_pad_path(monkeypatch, offset, num_rows, stride):
     from spyre_testing_plugin.pytest_plugin import spyre_available
 

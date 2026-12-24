@@ -974,6 +974,113 @@ def test_engine_args_budget_reaches_the_scheduler(monkeypatch, flag, budget, siz
     assert vllm_config.compilation_config.compile_sizes[-len(sizes) :] == sizes
 
 
+@pytest.mark.parametrize(
+    ("usage_context", "performance_mode", "max_num_seqs", "want"),
+    [
+        ("LLM_CLASS", "balanced", None, 32),
+        ("OPENAI_API_SERVER", "balanced", None, 32),
+        # Upstream would double the default.
+        ("LLM_CLASS", "throughput", None, 32),
+        # Not in upstream's table, whose SchedulerConfig fallback would give 128.
+        ("ENGINE_CONTEXT", "balanced", None, 32),
+        ("LLM_CLASS", "balanced", 64, 64),
+    ],
+)
+def test_engine_args_caps_an_unset_max_num_seqs(
+    usage_context, performance_mode, max_num_seqs, want
+):
+    """An unset --max-num-seqs stays at 32 in every context and mode; a user's value is kept."""
+    from vllm.engine.arg_utils import EngineArgs
+    from vllm.usage.usage_lib import UsageContext
+
+    vllm_config = EngineArgs(
+        model="Qwen/Qwen3-0.6B",
+        max_model_len=2048,
+        max_num_seqs=max_num_seqs,
+        performance_mode=performance_mode,
+    ).create_engine_config(usage_context=UsageContext[usage_context])
+
+    assert vllm_config.scheduler_config.max_num_seqs == want
+
+
+def _speculative_defaults_config(num_speculative_tokens: int, max_num_seqs: int) -> VllmConfig:
+    from vllm.config import SpeculativeConfig
+
+    vllm_config = _defaults_config(enforce_eager=False, mode=None)
+    vllm_config.compilation_config.compile_sizes = None
+    vllm_config.scheduler_config.max_num_seqs = max_num_seqs
+    vllm_config.speculative_config = SpeculativeConfig(
+        method="suffix",
+        num_speculative_tokens=num_speculative_tokens,
+    )
+    return vllm_config
+
+
+def test_compile_sizes_default_adds_verification_ladder_for_speculative_decoding():
+    """A decode step packs up to 1+k tokens per sequence; it must not pad to the prefill bucket."""
+    from spyre_inference.platform import TorchSpyrePlatform
+
+    vllm_config = _speculative_defaults_config(num_speculative_tokens=3, max_num_seqs=5)
+    TorchSpyrePlatform.apply_config_platform_defaults(vllm_config)
+
+    assert vllm_config.compilation_config.compile_sizes == [1, 2, 4, 5, 8, 16, 32, 512]
+
+
+@pytest.mark.parametrize("k", [5, 8])
+def test_compile_sizes_verification_ladder_rounds_up_to_powers_of_two(k):
+    """An exact n x (1+k) ladder would add six sizes here instead of three."""
+    from spyre_inference.platform import TorchSpyrePlatform
+
+    vllm_config = _speculative_defaults_config(num_speculative_tokens=k, max_num_seqs=32)
+    TorchSpyrePlatform.apply_config_platform_defaults(vllm_config)
+
+    sizes = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512]
+    assert vllm_config.compilation_config.compile_sizes == sizes
+
+
+def test_compile_sizes_are_not_rounded_without_speculative_decoding():
+    from spyre_inference.platform import TorchSpyrePlatform
+
+    vllm_config = _defaults_config(enforce_eager=False, mode=None)
+    vllm_config.compilation_config.compile_sizes = None
+    vllm_config.scheduler_config.max_num_seqs = 5
+    TorchSpyrePlatform.apply_config_platform_defaults(vllm_config)
+
+    assert vllm_config.compilation_config.compile_sizes == [1, 2, 4, 5, 512]
+
+
+def test_compile_sizes_verification_ladder_adapts_to_num_speculative_tokens():
+    from spyre_inference.platform import TorchSpyrePlatform
+
+    vllm_config = _speculative_defaults_config(num_speculative_tokens=1, max_num_seqs=4)
+    TorchSpyrePlatform.apply_config_platform_defaults(vllm_config)
+
+    # rungs {1,2,4} x (1+k=2) = {2,4,8}
+    assert vllm_config.compilation_config.compile_sizes == [1, 2, 4, 8, 512]
+
+
+def test_compile_sizes_verification_ladder_is_clamped_to_the_prefill_bucket():
+    from spyre_inference.platform import TorchSpyrePlatform
+
+    vllm_config = _speculative_defaults_config(num_speculative_tokens=3, max_num_seqs=256)
+    vllm_config.scheduler_config.max_num_batched_tokens = 512
+    TorchSpyrePlatform.apply_config_platform_defaults(vllm_config)
+
+    # 128 x 4 and 256 x 4 both land on the 512 cap and add nothing.
+    sizes = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512]
+    assert vllm_config.compilation_config.compile_sizes == sizes
+
+
+def test_compile_sizes_user_provided_wins_over_the_verification_ladder():
+    from spyre_inference.platform import TorchSpyrePlatform
+
+    vllm_config = _speculative_defaults_config(num_speculative_tokens=3, max_num_seqs=5)
+    vllm_config.compilation_config.compile_sizes = [8, 512]
+    TorchSpyrePlatform.apply_config_platform_defaults(vllm_config)
+
+    assert vllm_config.compilation_config.compile_sizes == [8, 512]
+
+
 def test_engine_args_honors_a_user_max_model_len_above_the_derived_cap():
     """``check_max_model_len`` caps only a derived length; a user's 128k passes through."""
     from vllm.engine.arg_utils import EngineArgs
@@ -1092,59 +1199,6 @@ def test_configure_threading_raises_when_undetectable(monkeypatch):
 
     with pytest.raises(RuntimeError, match="SPYRE_NUM_CPUS"):
         configure_threading(worker_count=1)
-
-
-# ---------------------------------------------------------------------------
-# Registry check — end-to-end through check_and_update_config + platform boot
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize(
-    ("model", "tp_size", "max_model_len", "expect_warn"),
-    [
-        # Exact registry hit (gemma-3-1b-it, tp=1, len=32768) — no warning.
-        ("google/gemma-3-1b-it", 1, 32768, False),
-        # Same model, wrong max_model_len — not a registered config, warns.
-        ("google/gemma-3-1b-it", 1, 4096, True),
-        # Same model, wrong tp_size — not a registered config, warns.
-        ("google/gemma-3-1b-it", 2, 32768, True),
-    ],
-)
-def test_registry_check_via_platform(model, tp_size, max_model_len, expect_warn, caplog):
-    """Full platform boot: check_and_update_config fires _warn_if_not_in_registry.
-    Uses a real VllmConfig (gemma-3-1b-it, cached on CI) so the plugin activates
-    and the log line is emitted for miss cases, and is absent for hit cases."""
-    import logging
-
-    from vllm.config import ParallelConfig
-
-    from spyre_inference.platform import TorchSpyrePlatform
-
-    vllm_config = VllmConfig(
-        model_config=ModelConfig(
-            model=model,
-            max_model_len=max_model_len,
-            dtype="auto",
-            trust_remote_code=True,
-            enforce_eager=True,
-        ),
-        cache_config=CacheConfig(block_size=128),
-        compilation_config=CompilationConfig(custom_ops=["all"]),
-        parallel_config=ParallelConfig(tensor_parallel_size=tp_size),
-    )
-
-    with caplog.at_level(logging.WARNING, logger="spyre_inference.platform"):
-        caplog.clear()
-        TorchSpyrePlatform.check_and_update_config(vllm_config)
-
-    registry_warnings = [
-        r for r in caplog.records if "not in the Spyre model registry" in r.message
-    ]
-    if expect_warn:
-        assert len(registry_warnings) >= 1
-        assert model in registry_warnings[0].message
-    else:
-        assert len(registry_warnings) == 0
 
 
 def _vision_config(

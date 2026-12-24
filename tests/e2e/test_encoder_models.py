@@ -30,6 +30,7 @@ from types import ModuleType
 import pytest
 import torch
 import torch.nn.functional as F
+from spyre_testing_plugin.hf_revisions import hf_revision
 from spyre_testing_plugin.tags import record_serving_capability
 from vllm import LLM
 from vllm.config import PoolerConfig
@@ -83,6 +84,7 @@ LONG_RERANK_DOCUMENTS = [
 # Token classification applies its own classifier after a head_dtype cast.
 # Same path as sequence-classify: fp16 x @ Wᵀ and bias on Spyre.
 TOKEN_CLASSIFY_MODEL = "dslim/bert-base-NER"
+TOKEN_CLASSIFY_REVISION = hf_revision(TOKEN_CLASSIFY_MODEL)
 TOKEN_CLASSIFY_PROMPTS = [
     "My name is Wolfgang and I live in Berlin",
     "George Washington went to Washington",
@@ -422,8 +424,10 @@ def test_encoder_token_classify() -> None:
     """Per-token scores match softmax(HF fp32 logits) and agree on every label."""
     from transformers import AutoModelForTokenClassification, AutoTokenizer
 
-    tok = AutoTokenizer.from_pretrained(TOKEN_CLASSIFY_MODEL)
-    hf = AutoModelForTokenClassification.from_pretrained(TOKEN_CLASSIFY_MODEL, dtype=torch.float32)
+    tok = AutoTokenizer.from_pretrained(TOKEN_CLASSIFY_MODEL, revision=TOKEN_CLASSIFY_REVISION)
+    hf = AutoModelForTokenClassification.from_pretrained(
+        TOKEN_CLASSIFY_MODEL, revision=TOKEN_CLASSIFY_REVISION, dtype=torch.float32
+    )
     hf.eval()
     with torch.inference_mode():
         refs = [
@@ -433,6 +437,8 @@ def test_encoder_token_classify() -> None:
 
     llm = LLM(
         model=TOKEN_CLASSIFY_MODEL,
+        revision=TOKEN_CLASSIFY_REVISION,
+        tokenizer_revision=TOKEN_CLASSIFY_REVISION,
         runner="pooling",
         max_model_len=MAX_MODEL_LEN,
         max_num_seqs=2,

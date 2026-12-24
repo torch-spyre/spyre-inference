@@ -143,10 +143,10 @@ Regenerate only when the *expected* output changes (a new model or prompt), neve
 failing test pass — that is the regression the gate exists to catch. Prompt sets are per
 model: see `MODEL_PROMPTS` and `MODEL_DOCUMENTS` in the generators.
 
-Every gated model is pinned to a revision, in the generator's `MODEL_REVISIONS` and in
-`.github/cache_config/hf_models_and_datasets.yaml`. Each generator records the revision it
-measured in its JSON and the test loads that one back, so bumping a pin means regenerating
-that model's reference.
+Every model a test loads is pinned in one place, `.github/cache_config/hf_models_and_datasets.yaml`;
+tests and generators read it through `spyre_testing_plugin.hf_revisions.hf_revision`. Each
+generator records the revision it measured in its JSON, and `tests/test_hf_revisions.py` fails
+when that differs from the pin, so bumping a pin means regenerating that model's reference.
 
 `SPYRE_TEST_MEAN_ABS_TOL` / `SPYRE_TEST_ABS_TOL` / `SPYRE_TEST_REL_TOL` (decoder
 probabilities) and `SPYRE_TEST_SCORE_ABS_TOL` / `SPYRE_TEST_SCORE_REL_TOL` (reranker scores)

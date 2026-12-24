@@ -107,27 +107,52 @@ class _SpyreHiddenStates(torch.Tensor):
         return out
 
 
+def warm_greedy_ids(model: _SpyreModelWrapper, hidden_states: torch.Tensor) -> bool:
+    """Run ``compute_greedy_ids`` once, compiling it for these rows. False, logged, when it
+    fails: device greedy is an optimization, so the host sampler serves instead of the
+    engine failing to start. Every TP rank fails alike (``combine_shards``)."""
+    try:
+        model.compute_greedy_ids(hidden_states)
+    except Exception:
+        logger.warning(
+            "Device greedy sampling failed during warmup; the host sampler serves.",
+            exc_info=True,
+        )
+        return False
+    return True
+
+
 def warm_sample_row_gathers(
-    model: _SpyreModelWrapper, hidden_states: torch.Tensor, row_widths: list[int]
-) -> None:
+    model: _SpyreModelWrapper,
+    hidden_states: torch.Tensor,
+    row_widths: list[int],
+    greedy: bool = False,
+) -> bool:
     """Compile the sampled-row gather and the lm_head on its output, per row bucket.
 
     A multi-row gather returns a padded device layout that ``_dummy_sampler_run``'s
-    rows lack, and the lm_head graph guards on layout.
+    rows lack, and the lm_head graph guards on layout. With ``greedy``, the device argmax
+    compiles on the same rows, as ``device_greedy.sample`` hands them over. Returns
+    whether device greedy is still usable (``warm_greedy_ids``).
     """
     if not isinstance(hidden_states, _SpyreHiddenStates):
-        return
+        return greedy
     for rows in row_widths:
         if rows <= hidden_states.shape[0]:
             indices = torch.arange(rows, dtype=torch.int64)
-            model.compute_logits(hidden_states[indices])
+            gathers = [indices]
             # On an exact body bucket, arange takes the decode path and reuses the body.
             # A mixed step can still gather there: tokens [1, 1, 2] give a 4-token body
             # and index [0, 1, 3], padded to [0, 1, 3, 3]. Warm that gather with a
             # reversed index; it compiles per shape, not per value. From two rows up:
             # without a 1 bucket, one sampled row pads to [1, 1].
             if rows == hidden_states.shape[0] and rows > 1:
-                model.compute_logits(hidden_states[indices.flip(0)])
+                gathers.append(indices.flip(0))
+            for index in gathers:
+                model.compute_logits(hidden_states[index])
+                if greedy:
+                    greedy = warm_greedy_ids(model, hidden_states[index])
+    return greedy
 
 
 class _SpyreModelWrapper:
@@ -245,26 +270,38 @@ class _SpyreModelWrapper:
         ``_apply_head`` at TP=1 and right after the all_gather in ``_gather_logits`` at TP>1.
         """
         num_rows = hidden_states.shape[0]
+        padded = self._padded_logits_rows(hidden_states)
+        logits = self._model.compute_logits(padded, *args, **kwargs)
+        if padded.shape[0] != num_rows and logits is not None:
+            logits = logits[:num_rows]
+        return logits
+
+    def compute_greedy_ids(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """``[B]`` greedy token ids for the rows ``compute_logits`` would project, the
+        argmax taken on the card. Only for a model where ``device_greedy.model_supported``
+        holds: its ``compute_logits`` is the logits processor over the lm_head, called here
+        directly."""
+        num_rows = hidden_states.shape[0]
+        padded = self._padded_logits_rows(hidden_states)
+        model = self._model
+        return model.logits_processor.greedy_token_ids(model.lm_head, padded)[:num_rows]
+
+    def _padded_logits_rows(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """The sampled rows on Spyre, padded to a warmed row bucket."""
+        num_rows = hidden_states.shape[0]
         buckets = self._logits_row_buckets
         idx = bisect.bisect_left(buckets, num_rows)
         padded_rows = buckets[idx] if idx < len(buckets) else num_rows
         gathered = getattr(hidden_states, "_spyre_padded_rows", None)
         if gathered is not None:
-            hidden_states = gathered
-        else:
-            if hidden_states.device.type == "spyre":
-                # A view of the body output (prompt logprobs) changes the head's work
-                # division, and with it the fp16 accumulation order.
-                hidden_states = convert(hidden_states, device="cpu")
-            if padded_rows != num_rows:
-                hidden_states = F.pad(hidden_states, (0, 0, 0, padded_rows - num_rows))
-            hidden_states = convert(hidden_states, device=self._spyre_device)
-
-        logits = self._model.compute_logits(hidden_states, *args, **kwargs)
-
-        if padded_rows != num_rows and logits is not None:
-            logits = logits[:num_rows]
-        return logits
+            return gathered
+        if hidden_states.device.type == "spyre":
+            # A view of the body output (prompt logprobs) changes the head's work
+            # division, and with it the fp16 accumulation order.
+            hidden_states = convert(hidden_states, device="cpu")
+        if padded_rows != num_rows:
+            hidden_states = F.pad(hidden_states, (0, 0, 0, padded_rows - num_rows))
+        return convert(hidden_states, device=self._spyre_device)
 
     def embed_multimodal(self, **kwargs):
         """Move float multimodal inputs (e.g. ``pixel_values``) onto Spyre.

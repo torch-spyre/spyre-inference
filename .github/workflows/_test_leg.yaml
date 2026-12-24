@@ -1,7 +1,8 @@
 name: Test matrix leg (reusable)
 
 # One _test_matrix.yaml `test` leg plus its pod-level retry. A separate workflow because a
-# job can only `needs:` a whole matrix, so a retry there waits for the slowest leg.
+# job can only `needs:` a whole matrix, so a retry there waits for the slowest leg. The resolve
+# job there schedules only legs that run, so a leg has no skip gate of its own.
 on:
   workflow_call:
     inputs:
@@ -38,15 +39,6 @@ on:
         required: false
         type: string
         default: ''
-      run_tests:
-        description: >-
-          The caller's change-detection result: false skips the leg unless
-          skip_if_no_changes is false.
-        required: true
-        type: boolean
-      skip_if_no_changes:
-        required: true
-        type: boolean
       use_prebaked_image:
         required: true
         type: boolean
@@ -136,47 +128,7 @@ jobs:
           repository: ${{ inputs.repository || github.repository }}
           ref: ${{ inputs.ref || github.ref }}
 
-      # Single run/skip decision for the build+test step below. A leg runs
-      # only when BOTH hold:
-      #   1. the dispatch flow (skip_if_no_changes=false) always passes; the PR
-      #      flow passes only when source files changed;
-      #   2. this config's test_types set contains the requested test_type
-      #      (so test_type selects a subset of the matrix; regression = every
-      #      config).
-      - name: Decide whether to run
-        id: gate
-        env:
-          RAW_TEST_TYPE: ${{ inputs.test_type }}
-        run: |
-          # `make print-test-type` is the single source of truth for TEST_TYPE
-          # resolution (empty -> regression) and rejects an unknown type: this
-          # workflow_call path accepts any string, and an unknown value would
-          # match no config and silently skip every leg -> a green run that
-          # tested nothing.
-          RESOLVED_TEST_TYPE="$(make -s print-test-type TEST_TYPE="${RAW_TEST_TYPE}")"
-          if [[ "${{ inputs.skip_if_no_changes }}" == "false" \
-             || "${{ inputs.run_tests }}" == "true" ]]; then
-            changed=true
-          else
-            changed=false
-          fi
-          # perf is not a matrix config (the perf job in _test_matrix.yaml runs it),
-          # so every leg skips when test_type=perf.
-          case " ${{ inputs.test_types }} " in
-            *" ${RESOLVED_TEST_TYPE} "*) selected=true ;;
-            *) selected=false ;;
-          esac
-          if [[ "${{ inputs.use_prebaked_image }}" == "true" && -n "${{ inputs.extra_groups }}" ]]; then
-            selected=false
-          fi
-          if [[ "$changed" == "true" && "$selected" == "true" ]]; then
-            echo "run=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "run=false" >> "$GITHUB_OUTPUT"
-          fi
-
       - name: Run matrix config
-        if: ${{ steps.gate.outputs.run == 'true' }}
         # Bounds the whole composite. Warm legs run 27-38min; a cold compile cache (any
         # lockfile change) pushes the gemma-4 vision shard to ~90min, so 150 leaves headroom.
         # NOTE: the runner's Linux kill is single-process, so this ends the job but does not
@@ -215,7 +167,7 @@ jobs:
         id: done
         run: echo "passed=true" >> "$GITHUB_OUTPUT"
 
-  # Fresh runner pod, no changed-files gate; failing again here is a genuine failure.
+  # Fresh runner pod; failing again here is a genuine failure.
   retry:
     name: build and run tests (${{ inputs.cfg }}) (pod-level retry)
     needs: attempt

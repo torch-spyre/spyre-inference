@@ -513,7 +513,6 @@ def test_kernel_blocks_are_cache_block_size(monkeypatch):
     into it, without padding either one's page."""
     from vllm.config import VllmConfig, set_current_vllm_config
     from vllm.v1.attention.backend import MultipleOf
-    from vllm.v1.kv_cache_interface import FullAttentionSpec
     from vllm.v1.worker.utils import customize_attention_spec, select_common_block_size
 
     from spyre_inference.v1.attention.backends import spyre_attn
@@ -526,9 +525,10 @@ def test_kernel_blocks_are_cache_block_size(monkeypatch):
         for block_size in (128, 256):
             spec = customize_attention_spec(
                 backend,
-                FullAttentionSpec(
+                AttentionSpec(
                     block_size=block_size, num_kv_heads=2, head_size=512, dtype=torch.float16
                 ),
+                "layers.0.self_attn",
             )
             assert select_common_block_size(block_size, [backend], [spec]) == 128
             assert spec.page_size_bytes % spec.get_block_stride_alignment() == 0
@@ -1243,7 +1243,7 @@ def test_batched_decode_chunking_covers_every_block(
 
     blocks_per_chunk is capped, not chosen as a divisor, so the block axis has to
     be padded up to a multiple of it. Neither bucket lattice is all powers of two
-    -- _powers_of_two_up_to appends n itself -- so an uneven pair is reachable
+    -- powers_of_two_up_to appends n itself -- so an uneven pair is reachable
     from ordinary engine args (max_model_len=1536 gives 12 blocks, and 8 does not
     divide 12). Getting this wrong drops the tail blocks and then raises on the
     mask reshape, i.e. crashes a decode step. Card-free on purpose: the
@@ -1749,19 +1749,15 @@ def test_spyre_attn_write_index(default_vllm_config):
     impl = SpyreAttentionImpl(num_heads=8, head_size=64, scale=1.0, num_kv_heads=num_kv_heads)
 
     slots = torch.tensor([0, 3, block_size, 5 * block_size + 63], dtype=torch.int64)
-    per_head = impl.kv_write_index(slots, torch.device("cpu"))
+    index = impl.kv_write_index(slots, torch.device("cpu"))
 
-    assert len(per_head) == num_kv_heads
-    for h, rows in enumerate(per_head):
-        assert rows.shape == slots.shape
-        # Its own allocation, not a row of a [KV, T] tensor (torch-spyre#3851).
-        assert rows.storage_offset() == 0
+    assert index.shape == (num_kv_heads, slots.numel())
+    for h in range(num_kv_heads):
         for t, slot in enumerate(slots.tolist()):
             block, offset = divmod(slot, block_size)
-            assert rows[t] == (block * num_kv_heads + h) * block_size + offset
+            assert index[h, t] == (block * num_kv_heads + h) * block_size + offset
     # Every destination distinct: two writes sharing a row would silently drop one.
-    stacked = torch.stack(per_head)
-    assert stacked.unique().numel() == stacked.numel()
+    assert index.unique().numel() == index.numel()
 
 
 def test_fp8_kv_cache_dtype(default_vllm_config):
@@ -2234,10 +2230,8 @@ def test_spyre_attn_store_fuses_to_one_kernel(default_vllm_config, num_kv_heads,
     value = convert(torch.randn(num_tokens, num_kv_heads, head_size, dtype=DTYPE), cache_device)
     slots = torch.arange(num_tokens, dtype=torch.int64)
     base = torch.div(slots, block_size, rounding_mode="floor") * num_kv_heads * block_size
-    rows = [
-        convert(base + slots % block_size + h * block_size, cache_device)
-        for h in range(num_kv_heads)
-    ]
+    heads = torch.arange(num_kv_heads).unsqueeze(1) * block_size
+    rows = convert(base + slots % block_size + heads, cache_device)
 
     # Its own compile, so the count covers this store alone rather than an artifact a
     # previous test already built.
@@ -3380,6 +3374,55 @@ def test_dispatch_declines_a_gather_spanning_the_cache(default_vllm_config, conf
     for num_pages, reachable in ((entries + 1, True), (entries, False), (entries - 1, False)):
         pages = torch.empty(num_pages)
         assert impl._batched_decode_preconditions_met(attn_metadata, pages) is reachable
+
+
+@pytest.mark.parametrize("k", [2, 5, 8])
+@pytest.mark.parametrize(
+    "layout",
+    [
+        pytest.param({}, id="gqa"),
+        # gpt-oss: sinks, and a window that starts mid-block.
+        pytest.param(
+            dict(
+                sliding_window=128, use_sinks=True, num_query_heads=64, num_kv_heads=8, head_size=64
+            ),
+            id="window128_sinks",
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    "configure_compilation",
+    [pytest.param("STOCK_TORCH_COMPILE", id="compiled")],
+    indirect=True,
+)
+@pytest.mark.parametrize(
+    "configure_device", [pytest.param("spyre", id="device_spyre")], indirect=True
+)
+def test_spyre_attn_verification_widths(
+    default_vllm_config,
+    speculative_decoding,
+    k,
+    layout,
+    configure_compilation,
+    configure_device,
+):
+    """Speculative verification on the per-sequence kernel, at its own 1 + k query bucket.
+
+    None of these widths is a power of two, and the kernel's int32 query-row index ends
+    mid-stick at each.
+    """
+    speculative_decoding(k)
+    _run_spyre_attn_test(
+        # Distinct first query rows, one verification across a page boundary, and one short of
+        # its k drafts, which pads up to the bucket.
+        seq_lens=[(1 + k, 256), (1 + k, 130), (2, 300), (1 + k, 388)],
+        block_size=128,
+        configure_compilation=configure_compilation,
+        configure_device=configure_device,
+        tolerance=(0.05, 0.05),
+        expect_query_widths={1 + k},
+        **{"sliding_window": None, **layout},
+    )
 
 
 @pytest.fixture()

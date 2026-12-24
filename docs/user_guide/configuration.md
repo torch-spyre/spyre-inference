@@ -10,7 +10,8 @@ export VLLM_PLUGINS=spyre_inference
 
 `spyre_inference` names both the platform plugin and the general plugin: the first
 activates the platform, and the second registers the OOT custom ops and the Spyre
-model adaptations, including the Spyre Transformers backend (used for
+model adaptations, including the Spyre Transformers backend (used for Llama, Qwen2 and
+the other architectures vLLM runs on its Transformers backend by default, and for
 `model_impl="transformers"`).
 
 ## Usage
@@ -36,19 +37,22 @@ Every Gemma-4 repository carries a `vision_config`, so `google/gemma-4-31B`,
 `Gemma4ForConditionalGeneration` and build a vision tower — weights to load and graphs to
 warm up that a text-only workload never runs.
 
-To use one of those repositories for text only, pin its decoder architecture:
+To use one of those repositories for text only, pass vLLM's `--language-model-only`
+(`language_model_only=True` offline). It sets every modality limit to 0, so the tower is
+neither built nor warmed up:
 
 ```python
 llm = LLM(
     model="google/gemma-4-26B-A4B",
-    hf_overrides={"architectures": ["Gemma4ForCausalLM"]},
+    language_model_only=True,
     tensor_parallel_size=2,
 )
 ```
 
-That is also the configuration the tensor-parallel and compile e2e tests run these
-checkpoints under. A repository with no vision tower gets the override by default, so
-this is only needed for the multimodal ones.
+The tensor-parallel and compile e2e tests instead pin the decoder architecture,
+`hf_overrides={"architectures": ["Gemma4ForCausalLM"]}`, which loads the decoder alone
+without the multimodal wrapper. A repository with no vision tower gets that override by
+default.
 
 ## Gemma-4: per-request image sizes
 
@@ -232,13 +236,19 @@ prefills don't pad up to the larger one:
 ```bash
 vllm serve google/gemma-4-26B-A4B -tp 4 --max-model-len 32768 \
     --max-num-batched-tokens 1024 \
-    --limit-mm-per-prompt '{"image": 0, "video": 0, "audio": 0}'
+    --language-model-only
 ```
 
 Warmup takes longer, and for prompts under a few thousand tokens it gains little; decode
 can get slightly slower. At a long `--max-model-len`, a 2048-token bucket can push the
 largest attention variants past torch-spyre's 60 s backend compile limit at warmup, so
 they are left to compile on first use (torch-spyre#5250 makes that limit configurable).
+
+**Speculative decoding.** A verification step is up to `1 + num_speculative_tokens`
+tokens per sequence, so the default query buckets also get that width (e.g. `[1, 4, 512]`
+at `num_speculative_tokens=3`), and the default `compile_sizes` get each sequence-count
+bucket times that width, rounded up to a power of two. An explicit
+`SPYRE_ATTN_QUERY_BUCKETS` or `compile_sizes` wins and must cover those widths itself.
 
 **Attention (query length).** Set the query buckets as a comma-separated list. Entries
 above `--max-num-batched-tokens` are dropped, and that limit is appended if missing, so every
@@ -396,9 +406,14 @@ Differences from the removed V1 runner:
 
 - Seeded sampling draws a different token sequence for the same seed, because MRV2
   seeds each position rather than one generator per request. Greedy output is unchanged.
-- These are refused at startup: speculative decoding other than DFlash/XPress,
-  batch-sharded sampling, `cudagraph_mm_encoder`, prefill context parallelism, and,
-  untested on Spyre, HiSparse, watermarking and AuxOutput (e.g. returning routed experts).
+- These are refused at startup: speculative decoding other than DFlash/XPress and suffix,
+  adaptive draft verification, batch-sharded sampling, `cudagraph_mm_encoder`, prefill
+  context parallelism, and, untested on Spyre, HiSparse, watermarking and AuxOutput (e.g.
+  returning routed experts).
+
+Suffix decoding (`"method": "suffix"`) runs upstream's V2 suffix speculator on host
+kernels. Like upstream, it always verifies all `num_speculative_tokens` drafts: when it
+finds fewer, the rest repeat the last sampled token.
 
 ## Multithreaded weight loading
 

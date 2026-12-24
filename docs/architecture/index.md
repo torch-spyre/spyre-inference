@@ -46,19 +46,21 @@ are built by the plugin itself, as `spyre_inference._C` (see
 
 ## Custom Op Replacement
 
+Why: [ADR 0003](adr/0003-smallest-plug-points.md).
+
 Most layers that require Spyre-specific handling are replaced via vLLM's
 `@ClassName.register_oot()` decorator (a few, like `SiluAndMul`, need no replacement and
 run upstream in the compiled graph). Most replacements are pure class swaps that run
 when the ops package is imported. `register_all()` additionally registers the `spyre_convert`
 custom op — the `convert` helper keeps device transfers invisible to `torch.compile`.
 RoPE registers no op — its rotation-cache gather and rotation (2×2, or split-free for a
-sub-stick half) run directly in the compiled graph (see below).
+sub-stick half or a partial rotary) run directly in the compiled graph (see below).
 
 | vLLM Layer | Spyre Replacement | Device | Notes |
 |---|---|---|---|
 | `RMSNorm` | `SpyreRMSNorm` | Spyre | Upstream's fp32 `forward_native`, unless the model file builds its norms inside `rms_norms_in_activation_dtype()` (Gemma-4's does). Those run `F.rms_norm`, which torch-spyre decomposes in the activation dtype: six ops (five without a weight) where `forward_native` takes eight. DLFloat16's range (~8.6e9) keeps `x * x` finite, but the reduction accumulates in 16 bits, which costs some models accuracy (Gemma-3-1b), so a model opts in once it has been measured against an fp32 reference. A variance over a channel prefix (`var_hidden_size`) keeps upstream's op. |
 | `GemmaRMSNorm` | `SpyreGemmaRMSNorm` | Spyre | A `maybe_compile` `forward_native`, so the fp32 promotion is kept. Like plain `RMSNorm`, it compiles only in compiled mode: Gemma's trailing fp32 `weight` multiply, a STANDARD `[hidden]` operand against a staggered-EA activation, lowers eagerly since torch-spyre's EA shuffle (torch-spyre#5495). Built inside `rms_norms_in_activation_dtype()`, it runs the same `F.rms_norm` as `SpyreRMSNorm` instead, with Gemma's `1 + w` folded into an fp16 buffer in `process_weights_after_loading` (vLLM runs it after every load and reload). If the fold never ran, the norm raises an error instead of silently normalizing without its weight. That happens when forward runs before the loader, or when the norm sits under a quantized module, whose children `finalize_model_weights` skips. No in-tree model opts a GemmaRMSNorm in yet. |
-| `RotaryEmbedding`, `Llama3RotaryEmbedding`, `YaRNScalingRotaryEmbedding`, `Gemma4RotaryEmbedding` | `SpyreRotaryEmbedding`, `SpyreLlama3RotaryEmbedding`, `SpyreYaRNScalingRotaryEmbedding`, `SpyreGemma4RotaryEmbedding` | Spyre | Fully on-device, no opaque op. A `[max_pos, 2, 2, rotary_dim//2]` rotation cache is built from `cos_sin_cache`, flattened to 2-D with the position axis outermost, and **primed on-device in `_apply` before `torch.compile`**; `forward_oot` then gathers this pass's per-token slice with `index_select` and applies the 2×2 rotation-matrix formulation (`_rotate_neox_2x2`) — both traced directly into the enclosing block graph. Priming before compile is the requirement: building the cache lazily inside the traced forward segfaults libsenlib during warmup, whereas a cache already materialized on-device indexes cleanly. Only neox-style full rotary is supported — other configs raise `NotImplementedError` at construction. The 2×2 form views a head as two halves, so it needs a stick-aligned `rotary_dim//2`. A head whose half is sub-stick (`head_size=64`) takes `_rotate_neox_split_free` instead: `x * cos + rotate_half(x) * sin`, with `rotate_half` as a matmul by a fixed signed permutation, so every view is a whole head. Its cache is `[max_pos, 2 * head_size]`, laid out `[cos \| cos \| sin \| sin]`. Head-dim padding then only has to make a head stick-aligned, so the native path pads to the next 64-multiple |
+| `RotaryEmbedding`, `Llama3RotaryEmbedding`, `YaRNScalingRotaryEmbedding`, `Gemma4RotaryEmbedding` | `SpyreRotaryEmbedding`, `SpyreLlama3RotaryEmbedding`, `SpyreYaRNScalingRotaryEmbedding`, `SpyreGemma4RotaryEmbedding` | Spyre | Fully on-device, no opaque op. A `[max_pos, 2, 2, rotary_dim//2]` rotation cache is built from `cos_sin_cache`, flattened to 2-D with the position axis outermost, and **primed on-device in `_apply` before `torch.compile`**; `forward_oot` then gathers this pass's per-token slice with `index_select` and applies the 2×2 rotation-matrix formulation (`_rotate_neox_2x2`) — both traced directly into the enclosing block graph. Priming before compile is the requirement: building the cache lazily inside the traced forward segfaults libsenlib during warmup, whereas a cache already materialized on-device indexes cleanly. Only neox-style rotary is supported — interleaved (GPT-J style) configs raise `NotImplementedError` at construction. The 2×2 form views a head as two halves, so it needs a stick-aligned `rotary_dim//2`. A head whose half is sub-stick (`head_size=64`) takes `_rotate_neox_split_free` instead: `x * cos + rotate_half(x) * sin`, with `rotate_half` as a matmul by a fixed signed permutation, so every view is a whole head. Its cache is `[max_pos, 2 * head_size]`, laid out `[cos \| cos \| sin \| sin]`. A partial rotary (`rotary_dim < head_size`: GLM-4.x, MiniMax-M3, Qwen3-Next) takes the same split-free form over whole heads: `rotate_half` acts on the first `rotary_dim` dims only, and the cache holds cos 1 and sin 0 past them, so the remaining dims pass through unchanged. Head-dim padding then only has to make a head stick-aligned, so the native path pads to the next 64-multiple |
 | `VocabParallelEmbedding` | `SpyreVocabParallelEmbedding` | Spyre (TP tables built on CPU at load) | The weight moves to Spyre with the model and the embedding gather runs on-device (`aten.embedding` now has a Spyre kernel, torch-spyre#420). TP=1 gathers directly. When TP>1, the per-vocab reindex/keep tables are built once on CPU at load and registered as device buffers; `forward` derives `masked_input`/`keep` from them on-device (`index_select`/`F.embedding`), applies the keep mask, and `all_reduce`s — no per-step CPU round-trip |
 | `ColumnParallelLinear`, `MergedColumnParallelLinear`, `QKVParallelLinear`, `RowParallelLinear`, `ReplicatedLinear` | `SpyreColumnParallelLinear`, `SpyreMergedColumnParallelLinear`, `SpyreQKVParallelLinear`, `SpyreRowParallelLinear`, `SpyreReplicatedLinear` | Spyre | All five swap in `SpyreUnquantizedLinearMethod` (the transposed-weight fast path below). `SpyreQKVParallelLinear` additionally asserts `gather_output=False`; `SpyreRowParallelLinear` (`o_proj`, `down_proj`) inherits upstream's `all_reduce` when `reduce_results=True` under TP>1 |
 | `SiluAndMul` | — (not replaced) | Spyre | No OOT class: vLLM's own `SiluAndMul` is traced into the compiled graph, so `silu(gate)·up` runs on Spyre and slices the fused `[..., 2*d]` on-device. The Spyre-specific piece is `mlp_pad.py`, which zero-pads `intermediate_size` to the 64-element stick at load time so that slice lands at a lowerable offset (inert since `silu(0) = 0`) |
@@ -106,6 +108,8 @@ compiled kernels, and materializes fused K/V views before cache writes (see
 [Attention Backend](#attention-backend)).
 
 ## Model adaptations
+
+Why: [ADR 0003](adr/0003-smallest-plug-points.md).
 
 Some models need more than a swapped-out layer: a different transport for an input, a buffer
 that has to follow `.to("spyre")`, an expert dispatch Spyre can lower. Those live in
@@ -180,10 +184,7 @@ Three adaptations worth knowing:
   compiled graph and hands each block its own offset-0 row through the `[:, layer_idx, :]`
   the backbone loop already does. A view of the packed tensor carries a different
   `storage_offset` per layer, which torch-spyre guards on, so every layer would compile
-  its own block. The multimodal wrapper allocates its PLE cache on the host as a plain
-  attribute, so `models/gemma4_mm.py` re-registers it as a buffer that follows the model
-  to the device; that runs even text-only, since the default load keeps the wrapper with
-  every modality at 0.
+  its own block.
 
 ### MoE expert weights
 
@@ -260,6 +261,8 @@ partial products before the activation, so decode rounds up to three more times 
 persistent form. Down's output slices are concatenated, not summed.
 
 ## Compilation Granularity
+
+Why: [ADR 0006](adr/0006-compiled-by-default-one-graph-per-block.md).
 
 Under `CompilationMode.STOCK_TORCH_COMPILE`, `compile_for_spyre` compiles each entry of
 the model's block `ModuleList` in place via `block.compile(backend="inductor",
@@ -412,6 +415,8 @@ Constraints the layout follows:
 
 ## Attention Backend
 
+Why: [ADR 0009](adr/0009-one-pytorch-native-paged-attention-backend.md).
+
 `SpyreAttentionBackend` is the decoder attention backend. It implements paged attention
 using pure PyTorch operations (no custom CUDA kernels). The KV cache holds two dense
 tensors per layer on Spyre, one each for K and V, both shaped
@@ -422,8 +427,8 @@ page by indexing the dense tensor with an int32 device tensor (an indirect acces
 compiled bundle carries a real index rather than a constant slice). A page arrives in the
 shape the matmuls want, so no per-page permute runs before them. The transpose moves to
 the write instead: a token's KV heads are `block_size` rows apart, so the store is one
-`index_copy_` per KV head (`kv_write_index` publishes one index per head) over a source
-materialized contiguously first.
+`index_copy_` per KV head (`kv_write_index` publishes a `[KV, T]` index, a row per
+head) over a source materialized contiguously first.
 
 | Step | Device | Operation |
 |---|---|---|
@@ -442,12 +447,10 @@ disagree.
 ### Cross-layer KV sharing
 
 A layer with a `kv_sharing_target_layer_name` (gemma-4 E2B / E4B) allocates no cache: the
-runner aliases its target's pages in `initialize_kv_cache_tensors`. vLLM adds such a layer to
-its target's KV cache group but not to that group's `UniformTypeKVCacheSpecs`, so the
-per-layer spec lookup in `initialize_attn_backend` would `KeyError`; the runner hands the
-attention backend a copy (`with_kv_sharing_layer_specs`) that maps it to the target's spec,
-leaving the retained config's specs, and so its `page_size_bytes`, physical. YOCO fast prefill
-(`kv_sharing_fast_prefill`) swaps in an attention backend Spyre does not provide and is rejected.
+runner aliases its target's pages in `initialize_kv_cache_tensors`. vLLM adds such a layer,
+under its target's spec, to its target's KV cache group before it builds the attention groups.
+YOCO fast prefill (`kv_sharing_fast_prefill`) swaps in an attention backend Spyre does not
+provide and is rejected.
 
 Because attention kernels are `dynamic=False` too, they are pre-compiled during warmup
 rather than lazily on first use: warmup records per-sequence variants from
@@ -654,6 +657,8 @@ the `finfo.min / 2` mask fill and the single attendable key a batch-pad lane get
 
 ## Encoder / embedding models: compile shape axes
 
+Why: [ADR 0004](adr/0004-every-compiled-shape-known-at-startup.md).
+
 The body always runs at `R` rows. Attention adds one rectangle per declared length on the
 rectangular path and one `(width, extent)` pair per group on the ragged one (a *group* being
 the requests that share one padded extent, attended together in one call). With
@@ -680,6 +685,8 @@ attention kernels.
 </figure>
 
 ## Device Placement Strategy
+
+Why: [ADR 0007](adr/0007-runner-on-host-model-on-spyre.md).
 
 `SpyreModelRunnerV2` (`v1/worker/spyre/model_runner.py`) subclasses Model Runner V2's
 `GPUModelRunner` (`vllm/v1/worker/gpu/model_runner.py`) on `device=cpu`: every MRV2 buffer,
@@ -731,6 +738,8 @@ rotation-cache gather and the embedding gather also run on-device.
 
 ## Host-side sampling
 
+Why: [ADR 0008](adr/0008-host-side-sampling-in-native-kernels.md).
+
 `SpyreLogitsProcessor` hands the sampler CPU logits, so every sampling step runs on the
 host, serially between device forwards, through MRV2's own sampler. Its Triton kernels
 (temperature, min-p, penalties, logit bias, the Gumbel draw, logprobs, rejection) run as
@@ -765,8 +774,14 @@ and one that lacks an op the runner binds (a stale build) fails the import of `k
 
 ## Transformers backend
 
-When `model_impl="transformers"`, `register_ops` swaps vLLM's `TransformersForCausalLM`
-for `SpyreTransformersForCausalLM` (`spyre_inference/transformers_backend.py`). vLLM's
+Every architecture vLLM resolves to its Transformers backend, by default (Llama, Qwen2,
+Phi-3 and the others vLLM lists so) or with `model_impl="transformers"`, is registered to
+`SpyreTransformersForCausalLM` (`spyre_inference/transformers_backend.py`), or, for the
+pooling/classifier architectures, to `SpyreTransformersEmbeddingModel` and
+`SpyreTransformersForSequenceClassification` (`spyre_inference/transformers_encoder.py`,
+which patches HF encoders' `token_type_ids` gather and applies the RoBERTa position offset
+once); the MoE variants are unsupported.
+Partial rotary embeddings (`partial_rotary_factor < 1`, e.g. Phi-2 and Phi-4-mini) are refused at load. vLLM's
 stock Transformers backend still handles model creation, weight loading, attention
 routing, the KV cache, and scheduling, and its fusers replace HF's linear/norm/GLU
 modules with vLLM layers — which the OOT registrations above then pick up automatically.
@@ -790,12 +805,13 @@ launches one Spyre program per op. Because the fusers key on class names, the OO
 
 ## Distributed (TP)
 
+Why: [ADR 0010](adr/0010-tensor-parallelism-only-lowered-collectives.md).
+
 `TorchSpyrePlatform.get_device_communicator_cls` returns `SpyreCommunicator`, a
 `DeviceCommunicatorBase` override in
 `spyre_inference/distributed/spyre_communicator.py`. The installed `libspyre_comms.so`
 now implements `barrier`, `broadcast`, `send`/`recv`, list-form `allgather`, `gather`,
-and `allreduce`; only `reduce` remains a throw-stub, and torch-spyre's spyreccl
-backend still stubs `_allgather_base` (so `dist.all_gather_into_tensor` doesn't work).
+and `allreduce`; only `reduce` remains a throw-stub.
 
 `SpyreCommunicator` therefore overrides:
 
@@ -804,9 +820,11 @@ backend still stubs `_allgather_base` (so `dist.all_gather_into_tensor` doesn't 
   `libspyre_comms` outside one, so one code path serves both modes.
 - **`all_gather`** — inside a compiled graph the functional collective lowers to
   `spyre::all_gather_async` and stays on device; eager keeps native list-form
-  `dist.all_gather`, because the functional entry point (`allgather_into_tensor_coalesced`)
-  is rejected outside a graph. CPU tensors route through the gloo half of the multi-backend
-  `cpu:gloo,spyre:spyreccl` group.
+  `dist.all_gather`, because the logits are a prefix view of the head's padded output,
+  which spyreccl's list-form allgather borrows and its single-buffer path
+  (`dist.all_gather_into_tensor`, and the functional op outside a graph) rejects. CPU
+  tensors route through the gloo half of the multi-backend `cpu:gloo,spyre:spyreccl`
+  group.
 - **`reduce_scatter`** — raises; it is not on the TP forward path.
 
 `gather` is not overridden — it works natively via `libspyre_comms`. The

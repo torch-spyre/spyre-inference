@@ -33,7 +33,7 @@ def reshape_and_cache_kernel(key, value, k_rows, v_rows, row_index, *, k_scale=N
     """Store one head at a time: head-major puts a token's heads block_size rows apart.
 
     k/v_rows are [num_blocks * num_kv_heads * block_size, head_size] views; row_index is
-    one [T] int64 tensor per KV head. A single index over a flattened (T, KV) source does
+    [KV, T], a row per KV head. A single index over a flattened (T, KV) source does
     not compile (UnalignedStickSplit on the merged row axis). With k/v_scale the rows are
     float8.
     """

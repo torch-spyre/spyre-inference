@@ -99,6 +99,9 @@ HOST_KERNELS: dict[str, str] = {
     "gpu.spec_decode.dflash.speculator._prepare_dflash_inputs_kernel": (
         "mrv2_prepare_dflash_inputs"
     ),
+    "gpu.spec_decode.suffix.speculator._suffix_local_scan_kernel": "mrv2_suffix_local_scan",
+    "gpu.spec_decode.suffix.speculator._suffix_finalize_kernel": "mrv2_suffix_finalize",
+    "gpu.spec_decode.suffix.speculator._suffix_ingest_kernel": "mrv2_suffix_ingest",
 }
 
 # A build that predates any of these ops is stale; fail on import, not on first use.
@@ -140,6 +143,8 @@ UNSUPPORTED_KERNELS: dict[str, str] = {
     # A sharded draft logits cache (row_mapping set) only exists with batch sharding.
     "gpu.spec_decode.draft_logits._assign_rows_kernel": "batch-sharded sampling",
     "gpu.spec_decode.draft_logits._stale_drafts_kernel": "batch-sharded sampling",
+    # Launched only on CUDA; update_requests refuses CoW block copies anyway.
+    "utils._copy_runs_kernel": "prefix-cache copy-on-write block copies (#1240)",
     "gpu.sample.watermark._repeated_context_mask_kernel": (
         "watermarking on a device tensor (upstream runs host tensors in torch)"
     ),
@@ -158,6 +163,14 @@ UNSUPPORTED_KERNELS: dict[str, str] = {
     "gpu.spec_decode.adaptive_verification._assign_draft_token_budget_kernel": (
         "adaptive draft verification"
     ),
+    # Spyre's DFlash path does not launch upstream's grouped-convolution cache or
+    # selector walk (kept in scan only because the DSpine speculator imports it).
+    "gpu.spec_decode.dflash2.speculator._cache_draft_logits_kernel": (
+        "upstream's DFlash2/DSpine speculator"
+    ),
+    "gpu.spec_decode.dflash2.speculator._selector_walk_kernel": (
+        "upstream's DFlash2/DSpine speculator"
+    ),
     # XPress's Triton Jacobi loop: the Spyre XPress model refines with its own head.
     "gpu.spec_decode.xpress.kernels._xpress_latent_kernel": "upstream's XPress Jacobi loop",
     "gpu.spec_decode.xpress.kernels._xpress_add_argmax_partial_kernel": (
@@ -169,6 +182,7 @@ UNSUPPORTED_KERNELS: dict[str, str] = {
     "gpu.spec_decode.xpress.kernels._xpress_topc_argmax_to_blk_kernel": (
         "upstream's XPress Jacobi loop"
     ),
+    "gpu.spec_decode.suffix.speculator._suffix_observe_kernel": "adaptive draft verification",
 }
 
 
@@ -305,6 +319,18 @@ def _module(name: str) -> Any:
     return importlib.import_module(f"{_WORKER}.{name.rpartition('.')[0]}")
 
 
+def _module_or_none(name: str) -> Any:
+    """The module holding ``name``, or None if vLLM no longer has it (bind_or_raise names
+    its kernels). A missing import inside the module still raises."""
+    path = f"{_WORKER}.{name.rpartition('.')[0]}"
+    try:
+        return importlib.import_module(path)
+    except ModuleNotFoundError as e:
+        if e.name is None or not (path == e.name or path.startswith(f"{e.name}.")):
+            raise
+        return None
+
+
 def kernel_params(kernel: object) -> list[str]:
     """The kernel's argument names, as the Triton launcher binds them."""
     fn = getattr(kernel, "fn", kernel)  # a JITFunction wraps the Python function
@@ -374,7 +400,6 @@ _REFUSED_SPECULATORS = frozenset(
         "multi_module_mtp",
         "ngram",
         "standalone_ar",
-        "suffix",
         "target_dependent_ar",
     }
 )
@@ -501,6 +526,11 @@ def launch_sites() -> frozenset[str]:
 # name -> (the module holding it, the upstream kernel, the stand-in registered over it).
 _bound: dict[str, tuple[Any, Any, Any]] = {}
 _top_k_top_p_originals: dict[str, Callable[..., Any]] = {}
+_SUFFIX_KERNELS = tuple(
+    name for name in HOST_KERNELS if name.startswith("gpu.spec_decode.suffix.speculator.")
+)
+# The suffix speculator's own HAS_TRITON before bind() set it, for unbind().
+_suffix_has_triton: bool | None = None
 
 
 def original(name: str) -> Any:
@@ -511,6 +541,7 @@ def original(name: str) -> Any:
 
 def bind(force_host: bool = False) -> set[str]:
     """Returns the names bound; ``force_host`` binds host ops under =triton too (parity)."""
+    global _suffix_has_triton
     bound = set()
     for site in _TOP_K_TOP_P_SITES:
         module = _module(f"{site}.x")
@@ -522,9 +553,9 @@ def bind(force_host: bool = False) -> set[str]:
 
     stand_ins: dict[str, Any] = {}
     for name, op_name in HOST_KERNELS.items():
-        module, attr = _module(name), name.rpartition(".")[2]
-        if name in _bound or not hasattr(module, attr):  # gone upstream: bind_or_raise names it
-            continue
+        module, attr = _module_or_none(name), name.rpartition(".")[2]
+        if name in _bound or module is None or not hasattr(module, attr):
+            continue  # gone upstream: bind_or_raise names it
         kernel = getattr(module, attr)
         stand_ins[name] = HostKernel(
             name,
@@ -534,8 +565,8 @@ def bind(force_host: bool = False) -> set[str]:
             kernel_heuristics(kernel),
         )
     for name, feature in UNSUPPORTED_KERNELS.items():
-        module, attr = _module(name), name.rpartition(".")[2]
-        if name in _bound or not hasattr(module, attr):
+        module, attr = _module_or_none(name), name.rpartition(".")[2]
+        if name in _bound or module is None or not hasattr(module, attr):
             continue
         stand_ins[name] = UnsupportedKernel(name, feature)
     if stand_ins:
@@ -550,6 +581,13 @@ def bind(force_host: bool = False) -> set[str]:
 
     if not hasattr(triton, "next_power_of_2"):
         triton.next_power_of_2 = _next_power_of_2
+    # The suffix speculator refuses to build without Triton: let it build once all of its
+    # kernels are bound, and only then (bind_or_raise names any that are not).
+    if all(name in _bound for name in _SUFFIX_KERNELS):
+        suffix_speculator = _module(_SUFFIX_KERNELS[0])
+        if _suffix_has_triton is None:
+            _suffix_has_triton = suffix_speculator.HAS_TRITON
+        suffix_speculator.HAS_TRITON = True
     return bound
 
 
@@ -573,6 +611,7 @@ def _next_power_of_2(n: int) -> int:
 
 def unbind() -> None:
     """Restore upstream's kernels (tests only)."""
+    global _suffix_has_triton
     for site, kernel in _top_k_top_p_originals.items():
         _module(f"{site}.x").apply_top_k_top_p = kernel
     _top_k_top_p_originals.clear()
@@ -582,6 +621,9 @@ def unbind() -> None:
 
     if getattr(triton, "next_power_of_2", None) is _next_power_of_2:
         del triton.next_power_of_2
+    if _suffix_has_triton is not None:
+        _module(_SUFFIX_KERNELS[0]).HAS_TRITON = _suffix_has_triton
+        _suffix_has_triton = None
 
 
 def check_launch_sites() -> None:

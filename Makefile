@@ -6,11 +6,12 @@ SHELL := /bin/bash
 # are literal, first-class values -- there is no alias-resolution layer:
 #   unit        — all spyre-native tests (per-op + attention + distributed);
 #                 excludes the heavy upstream-vLLM suites
-#   integration — the unit-level smoke tests (tests/e2e excluded) plus the
+#   integration — the opt-in unit_smoke tests (tests/e2e excluded) plus the
 #                 opt-in e2e_smoke and attention_smoke subsets (TEST_TYPE=smoke
 #                 by itself is rejected below)
-#   regression  — everything
-#   trunk       — same coverage as regression; push-to-main CI label
+#   regression  — integration plus the opt-in regression_extra set
+#                 (cross-repo dispatches)
+#   trunk       — everything; this repo's own PR, merge-queue and push CI
 #   perf        — vLLM benchmark suite (perf-tests target), not a pytest
 #                 marker subset
 # Empty / unset defaults to "regression". This Makefile is the single source
@@ -78,9 +79,10 @@ else
 COVERAGE_ENV :=
 endif
 
-# Map TEST_TYPE to a pytest -m marker expression. regression -> no filter
-# (all tests) plus --upstream, since upstream tests are opt-in and an empty
-# marker expression no longer selects them.
+# Map TEST_TYPE to a pytest -m marker expression. trunk -> no filter (all
+# tests) plus --upstream, since upstream tests are opt-in and an empty
+# marker expression no longer selects them; regression -> only the
+# regression_extra subset (the tests-regression target adds the integration combos).
 # MARK_OVERRIDE bypasses TEST_TYPE entirely for callers that
 # need a marker expression finer than the 3 coarse tiers (e.g. CI splitting
 # the "regression"-only upstream suites into separate parallel jobs) -- set
@@ -91,11 +93,14 @@ endif
 # `tests` target routes it to perf-tests. This keeps perf on the SAME
 # `make tests TEST_TYPE=...` entry point as the sibling repos (torch-spyre,
 # hf-adapters), so CI drives every suite through one knob.
+# The integration tier's unit-level selection: opt-in, like e2e_smoke (docs/contributing/integration-tier.md).
+SMOKE_UNIT_EXPR := unit_smoke and not (distributed or distributed_tp4 or upstream or probe or model_quality)
+
 ifneq ($(MARK_OVERRIDE),)
 MARK_EXPR := -m "$(MARK_OVERRIDE)"
 else ifeq ($(TEST_TYPE),regression)
-MARK_EXPR :=
-UPSTREAM_ARG := --upstream
+# Only the regression_extra part; `make tests` adds the integration combos (tests-regression).
+MARK_EXPR := -m "regression_extra and not (distributed or upstream)"
 else ifeq ($(TEST_TYPE),trunk)
 MARK_EXPR :=
 UPSTREAM_ARG := --upstream
@@ -103,10 +108,10 @@ else ifeq ($(TEST_TYPE),perf)
 MARK_EXPR :=
 else ifeq ($(TEST_TYPE),integration)
 # Unit-level part only: tests/e2e enters integration via e2e_smoke (see tests-integration).
-MARK_EXPR := -m "not (distributed or distributed_tp4 or upstream or attention or probe or model_quality)"
+MARK_EXPR := -m "$(SMOKE_UNIT_EXPR)"
 E2E_IGNORE_ARG := --ignore=tests/e2e
 else ifeq ($(TEST_TYPE),unit)
-# model_quality is scheduled regression/trunk only (_test_matrix.yaml), so it stays
+# model_quality is scheduled trunk only (_test_matrix.yaml), so it stays
 # out of the unit tier as well. distributed_tp4 has its own 4-card job.
 MARK_EXPR := -m "not (upstream or model_quality or distributed_tp4)"
 else
@@ -120,9 +125,10 @@ endif
 # one shot (ingest_xml.py globs `${RESULTS_DIR}/*.xml` non-recursively).
 RESULTS_DIR ?= .
 
-.PHONY: help test tests run-one aiu-setup perf-tests perf-legs coverage print-test-type \
+.PHONY: help test tests run-one aiu-setup perf-tests perf-legs coverage print-test-type print-shards \
         test-smoke test-smoke-shard test-smoke-unit-shard test-quality test-quality-shard \
         test-e2e-smoke test-e2e-smoke-shard test-e2e-smoke-dist-shard tests-integration \
+        test-regression-extra test-regression-extra-shard tests-regression \
         test-probes test-probes-shard \
         test-attention test-attention-shard test-attention-smoke test-triton-cpu \
         test-distributed test-distributed-shard test-distributed-tp4 \
@@ -136,7 +142,7 @@ help: ## Show this help message
 	@echo "Variables: TEST_TYPE=unit|integration|regression|trunk|perf (default regression), MARK_OVERRIDE (raw -m expr, bypasses TEST_TYPE),"
 	@echo "  PYTEST_ARGS (default '$(PYTEST_ARGS)'), JUNIT_XML (single-run path; unset = no JUnit file),"
 	@echo "  RESULTS_DIR (aggregate JUnit output dir for TEST_TYPE=regression/trunk, default '$(RESULTS_DIR)'),"
-	@echo "  PARALLEL=auto|N (regression/trunk: run the CI shards at once, one card set each),"
+	@echo "  PARALLEL=auto|N (trunk: run the CI shards at once, one card set each),"
 	@echo "  COVERAGE=1 (measure coverage during test runs), then \`make coverage\` to aggregate"
 	@echo "  (COVERAGE_DATA=dir of data files, COVERAGE_TOOL=coverage for a standalone runner)"
 
@@ -209,11 +215,11 @@ test-smoke-shard: ## Run one smoke shard (SMOKE_SHARDS=N SMOKE_SHARD_ID=i).
 test-smoke-shard-%:
 	$(MAKE) test-smoke-shard SMOKE_SHARD_ID=$* JUNIT_XML=$(JUNIT_XML)
 
-# The integration tier's unit-level jobs: the smoke expression without tests/e2e.
-SMOKE_UNIT_SHARDS ?= 8
+# The integration tier's unit-level jobs: SMOKE_UNIT_EXPR, tests/e2e excluded.
+SMOKE_UNIT_SHARDS ?= 3
 SMOKE_UNIT_SHARD_ID ?= 0
 test-smoke-unit-shard: ## Run one unit-level smoke shard, tests/e2e excluded (SMOKE_UNIT_SHARDS=N SMOKE_UNIT_SHARD_ID=i).
-	$(MAKE) run-one MARK_OVERRIDE='not (distributed or distributed_tp4 or upstream or attention or probe or model_quality)' \
+	$(MAKE) run-one MARK_OVERRIDE='$(SMOKE_UNIT_EXPR)' \
 	  PYTEST_ARGS='$(PYTEST_ARGS) --ignore=tests/e2e --smoke-unit-shards=$(SMOKE_UNIT_SHARDS) --smoke-unit-shard-id=$(SMOKE_UNIT_SHARD_ID)' \
 	  JUNIT_XML=$(JUNIT_XML)
 
@@ -225,7 +231,7 @@ test-smoke-unit-shard-%:
 test-e2e-smoke: ## Run the whole e2e_smoke subset in one process (TP=2 cases skip on a 1-card host).
 	$(MAKE) run-one MARK_OVERRIDE='e2e_smoke and not distributed_tp4' JUNIT_XML=$(JUNIT_XML)
 
-E2E_SMOKE_SHARDS ?= 3
+E2E_SMOKE_SHARDS ?= 4
 E2E_SMOKE_SHARD_ID ?= 0
 test-e2e-smoke-shard: ## Run one 1-card e2e_smoke shard (E2E_SMOKE_SHARDS=N E2E_SMOKE_SHARD_ID=i).
 	$(MAKE) run-one MARK_OVERRIDE='e2e_smoke and not (distributed or distributed_tp4)' \
@@ -235,7 +241,7 @@ test-e2e-smoke-shard: ## Run one 1-card e2e_smoke shard (E2E_SMOKE_SHARDS=N E2E_
 test-e2e-smoke-shard-%:
 	$(MAKE) test-e2e-smoke-shard E2E_SMOKE_SHARD_ID=$* JUNIT_XML=$(JUNIT_XML)
 
-E2E_SMOKE_DIST_SHARDS ?= 2
+E2E_SMOKE_DIST_SHARDS ?= 1
 E2E_SMOKE_DIST_SHARD_ID ?= 0
 test-e2e-smoke-dist-shard: ## Run one 2-card e2e_smoke shard (E2E_SMOKE_DIST_SHARDS=N E2E_SMOKE_DIST_SHARD_ID=i). Needs 2 cards.
 	$(MAKE) run-one MARK_OVERRIDE='e2e_smoke and distributed and not distributed_tp4' \
@@ -244,6 +250,21 @@ test-e2e-smoke-dist-shard: ## Run one 2-card e2e_smoke shard (E2E_SMOKE_DIST_SHA
 
 test-e2e-smoke-dist-shard-%:
 	$(MAKE) test-e2e-smoke-dist-shard E2E_SMOKE_DIST_SHARD_ID=$* JUNIT_XML=$(JUNIT_XML)
+
+# What the regression tier adds on top of integration (admission:
+# docs/contributing/integration-tier.md). Trunk runs these cases in the full suites.
+test-regression-extra: ## Run the regression_extra subset in one process. Needs 1 card.
+	$(MAKE) run-one MARK_OVERRIDE='regression_extra and not (distributed or upstream)' JUNIT_XML=$(JUNIT_XML)
+
+REGRESSION_EXTRA_SHARDS ?= 3
+REGRESSION_EXTRA_SHARD_ID ?= 0
+test-regression-extra-shard: ## Run one regression_extra shard (REGRESSION_EXTRA_SHARDS=N REGRESSION_EXTRA_SHARD_ID=i). Needs 1 card.
+	$(MAKE) run-one MARK_OVERRIDE='regression_extra and not (distributed or upstream)' \
+	  PYTEST_ARGS='$(PYTEST_ARGS) --regression-extra-shards=$(REGRESSION_EXTRA_SHARDS) --regression-extra-shard-id=$(REGRESSION_EXTRA_SHARD_ID)' \
+	  JUNIT_XML=$(JUNIT_XML)
+
+test-regression-extra-shard-%:
+	$(MAKE) test-regression-extra-shard REGRESSION_EXTRA_SHARD_ID=$* JUNIT_XML=$(JUNIT_XML)
 
 # The model-output quality gate. Two kinds of heavy case share it: the product-model output
 # checks (`model_quality`; local, every case compiles a product model, up to the 31B decoders)
@@ -398,6 +419,13 @@ done; \
 exit $$rc
 endef
 
+print-shards: ## Internal: print `<shard target> <count>` per sharded suite, which GHA's plan_test_matrix.py reads.
+	@printf '%s %s\n' test-smoke-shard $(SMOKE_SHARDS) test-smoke-unit-shard $(SMOKE_UNIT_SHARDS) \
+	  test-e2e-smoke-shard $(E2E_SMOKE_SHARDS) test-e2e-smoke-dist-shard $(E2E_SMOKE_DIST_SHARDS) \
+	  test-regression-extra-shard $(REGRESSION_EXTRA_SHARDS) test-quality-shard $(QUALITY_SHARDS) \
+	  test-attention-shard $(ATTN_SHARDS) test-distributed-shard $(DIST_SHARDS) \
+	  test-probes-shard $(PROBE_SHARDS) test-upstream-shard $(UPSTREAM_SHARDS)
+
 print-test-targets: ## Internal: print SINGLE_CARD_TARGETS then MULTI_CARD_TARGETS, one per line.
 	@printf '%s\n' $(SINGLE_CARD_TARGETS) $(MULTI_CARD_TARGETS)
 
@@ -411,6 +439,12 @@ tests-integration: ## Run the integration tier: unit-level smoke, e2e_smoke, att
 	mkdir -p "$(RESULTS_DIR)/junit-test-smoke-unit" && $(MAKE) run-one TEST_TYPE=integration JUNIT_XML="$(RESULTS_DIR)/junit-test-smoke-unit/junit-test-smoke-unit.xml" || rc=1; \
 	mkdir -p "$(RESULTS_DIR)/junit-test-e2e-smoke" && $(MAKE) test-e2e-smoke JUNIT_XML="$(RESULTS_DIR)/junit-test-e2e-smoke/junit-test-e2e-smoke.xml" || rc=1; \
 	mkdir -p "$(RESULTS_DIR)/junit-test-attention-smoke" && $(MAKE) test-attention-smoke JUNIT_XML="$(RESULTS_DIR)/junit-test-attention-smoke/junit-test-attention-smoke.xml" || rc=1; \
+	exit $$rc
+
+tests-regression: ## Run the regression tier: the integration tier plus regression_extra.
+	rc=0; \
+	$(MAKE) tests-integration RESULTS_DIR="$(RESULTS_DIR)" || rc=1; \
+	mkdir -p "$(RESULTS_DIR)/junit-test-regression-extra" && $(MAKE) test-regression-extra JUNIT_XML="$(RESULTS_DIR)/junit-test-regression-extra/junit-test-regression-extra.xml" || rc=1; \
 	exit $$rc
 
 tests-multi-card: ## Run the multi-card marker combos (distributed shards/upstream-distributed/probes/tp4). Needs 2 cards minimum; TP=4 tests skip gracefully on hosts with fewer than 4 cards.
@@ -427,19 +461,20 @@ tests-parallel: ##Run SINGLE_CARD_TARGETS + MULTI_CARD_TARGETS at once across th
 	  --cards "$(or $(PARALLEL),auto)" --results-dir "$(RESULTS_DIR)" \
 	  $(SINGLE_CARD_TARGETS) $(MULTI_CARD_TARGETS)
 
-# When MARK_OVERRIDE is unset and TEST_TYPE=regression (or trunk, same
-# coverage), GHA's _test_matrix.yaml runs this as 6 separate marker-combo
+# When MARK_OVERRIDE is unset and TEST_TYPE=trunk, GHA's _test_matrix.yaml runs this as 6 separate marker-combo
 # jobs, not one unfiltered run -- mirror that here so
-# `make test TEST_TYPE=regression` is GHA-parity, one flat JUnit file per
+# `make test TEST_TYPE=trunk` is GHA-parity, one flat JUnit file per
 # combo in RESULTS_DIR, same convention hf-adapters' Makefile uses.
-tests: ## Run tests. TEST_TYPE=unit|integration|regression|trunk|perf (default regression) or set MARK_OVERRIDE directly. PARALLEL=auto|N spreads regression/trunk across cards.
-	if [ -n "$(PARALLEL)" ] && { [ -n "$(MARK_OVERRIDE)" ] || { [ "$(TEST_TYPE)" != "regression" ] && [ "$(TEST_TYPE)" != "trunk" ]; }; }; then \
-	  echo "ERROR: PARALLEL needs TEST_TYPE=regression or trunk, and no MARK_OVERRIDE" >&2; exit 2; \
+tests: ## Run tests. TEST_TYPE=unit|integration|regression|trunk|perf (default regression) or set MARK_OVERRIDE directly. PARALLEL=auto|N spreads trunk across cards.
+	if [ -n "$(PARALLEL)" ] && { [ -n "$(MARK_OVERRIDE)" ] || [ "$(TEST_TYPE)" != "trunk" ]; }; then \
+	  echo "ERROR: PARALLEL needs TEST_TYPE=trunk and no MARK_OVERRIDE" >&2; exit 2; \
 	elif [ "$(TEST_TYPE)" = "perf" ]; then \
 	  $(MAKE) perf-tests RESULTS_DIR="$(RESULTS_DIR)"; \
 	elif [ -z "$(MARK_OVERRIDE)" ] && [ "$(TEST_TYPE)" = "integration" ]; then \
 	  $(MAKE) tests-integration RESULTS_DIR="$(RESULTS_DIR)"; \
-	elif [ -n "$(MARK_OVERRIDE)" ] || { [ "$(TEST_TYPE)" != "regression" ] && [ "$(TEST_TYPE)" != "trunk" ]; }; then \
+	elif [ -z "$(MARK_OVERRIDE)" ] && [ "$(TEST_TYPE)" = "regression" ]; then \
+	  $(MAKE) tests-regression RESULTS_DIR="$(RESULTS_DIR)"; \
+	elif [ -n "$(MARK_OVERRIDE)" ] || [ "$(TEST_TYPE)" != "trunk" ]; then \
 	  $(MAKE) run-one JUNIT_XML=$(JUNIT_XML); \
 	elif [ -n "$(PARALLEL)" ]; then \
 	  $(MAKE) tests-parallel RESULTS_DIR="$(RESULTS_DIR)"; \

@@ -91,6 +91,7 @@ classification models. See
 | `bert` / `roberta` | BERT, RoBERTa | `sentence-transformers/all-MiniLM-L6-v2`, `sentence-transformers/all-MiniLM-L12-v2`, `ibm-granite/granite-embedding-125m-english`, `ibm-granite/granite-embedding-30m-english`, `sentence-transformers/all-roberta-large-v1` | ✅ | 🚧 |  |
 | `xlm-roberta` | XLM-RoBERTa | `intfloat/multilingual-e5-large`, `ibm-granite/granite-embedding-278m-multilingual` | ✅ | 🚧 | |
 | `modernbert` | ModernBERT | `nomic-ai/modernbert-embed-base` | ✅ | 🚧 | Confirmed on real Spyre hardware. Needs no adapter — bidirectional, no token-type unpack issue. Applies to checkpoints whose config declares the bare `ModernBertModel` architecture; a `ModernBertForMaskedLM` checkpoint (e.g. `answerdotai/ModernBERT-base` itself) instead falls through to vLLM's generic Transformers-backend path, which fails independently of Spyre. |
+| `eurobert` | EuroBERT | `EuroBERT/EuroBERT-210m` | ✅ | 🚧 | No native registry entry; reached via vLLM's generic Transformers-backend fallback. Confirmed on real Spyre hardware with `--runner pooling --convert embed`. |
 
 ### Multimodal embedding
 

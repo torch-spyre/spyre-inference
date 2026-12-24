@@ -21,6 +21,7 @@ import os
 
 import pytest
 from spyre_testing_plugin.greedy_checks import Trace, assert_greedy_runs_agree, logprob_trace
+from spyre_testing_plugin.hf_revisions import hf_revision
 from spyre_testing_plugin.pytest_plugin import spyre_device_count
 from spyre_testing_plugin.tags import record_serving_capability
 from spyre_testing_plugin.vfio_reaper import wait_until_card_free
@@ -46,6 +47,8 @@ def _generate(
 
     llm = LLM(
         model=model,
+        revision=hf_revision(model),
+        tokenizer_revision=hf_revision(model),
         tensor_parallel_size=tp,
         dtype="float16",
         enforce_eager=enforce_eager,
@@ -243,6 +246,8 @@ def _generate_ministral(tp: int, model: str = MULTIMODAL_MODEL, images: int = 1)
     llm = LLM(
         model=model,
         config_format="mistral",
+        revision=hf_revision(model),
+        tokenizer_revision=hf_revision(model),
         tensor_parallel_size=tp,
         dtype="float16",
         max_model_len=MULTIMODAL_MAX_MODEL_LEN,

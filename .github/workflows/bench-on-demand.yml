@@ -1,0 +1,515 @@
+name: bench-on-demand
+run-name: ${{ inputs.selection != '' && format('bench-on-demand {0}', inputs.selection) || 'bench-on-demand' }}
+
+# On-demand benchmarks/ catalog run, one advisory job per case.
+on:
+  workflow_dispatch:
+    inputs:
+      # Jenkins dispatches these: dropping one 422s the dispatch.
+      ref:
+        description: Branch, tag, or SHA of spyre-inference to check out and benchmark
+        required: false
+        type: string
+        default: ''
+      repository:
+        description: Repository the ref belongs to (owner/name); empty = this one
+        required: false
+        type: string
+        default: ''
+      runner_label:
+        description: Runner-set label of the image to run in
+        required: false
+        type: string
+        default: image_torch_spyre
+      prebaked_image:
+        description: Image under test, recorded on the rows as the subject
+        required: false
+        type: string
+        default: ''
+      run_id:
+        description: Stored run id for the rows (the orchestrator's per-leg uuid); empty = derived
+        required: false
+        type: string
+        default: ''
+      test_type:
+        description: Trigger type recorded on the rows
+        required: false
+        type: string
+        default: perf
+      purpose:
+        description: BENCH_PURPOSE recorded on the rows (nightly, weekly, on-demand)
+        required: false
+        type: string
+        default: on-demand
+      selection:
+        description: >-
+          Selection of benchmarks/ to run: smoke, nightly-f1, perf-core, weekly-full,
+          parity-serving or rag-sweep. The named set, in place of flags nobody can read back.
+        required: false
+        type: string
+        default: perf-core
+      clickhouse_env:
+        description: >-
+          Which ClickHouse instance receives the rows: "prod" (default, the CLICKHOUSE_V2_*
+          login) or "dev" (the CLICKHOUSE_*_DEV set), matching vllm-benchmark.yml.
+        required: false
+        type: string
+        default: prod
+      triggering_repo:
+        description: Repository whose change triggered this run (recorded)
+        required: false
+        type: string
+        default: ''
+      triggering_sha:
+        description: Commit that triggered this run (recorded)
+        required: false
+        type: string
+        default: ''
+      subject_attrs:
+        description: >-
+          The commit every component of the run was pinned at, as subject.dep.<component>=<sha>
+          pairs in one comma-separated string. Only the orchestrator knows the others, so a leg
+          dispatched without this records its own commit alone.
+        required: false
+        type: string
+        default: ''
+      # This repository's own knobs
+      cases:
+        description: Comma-separated case names to run instead of the Selection's set
+        required: false
+        type: string
+        default: ''
+      # Not the ingest: that stays on the repo-wide reviewed rev (#1541).
+      engine_ref:
+        description: torch-spyre ref that provides spyre-bench
+        required: false
+        type: string
+        default: main
+      use_prebaked_image:
+        description: >-
+          Skip the Spyre RPM install so the image's baked stack is what runs, as
+          _test_matrix.yaml and vllm-benchmark.yml mean it.
+        required: false
+        type: boolean
+        default: false
+      # Off by default: writing to the shared store is opt-in.
+      ingest:
+        description: Write the results to ClickHouse (off = run and verdict only)
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: bench-on-demand-${{ github.run_id }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  BENCH_PURPOSE: ${{ inputs.purpose || 'on-demand' }}
+  BENCH_SELECTION: ${{ inputs.cases == '' && (inputs.selection || 'perf-core') || '' }}
+  BENCH_CASES: ${{ inputs.cases }}
+  BENCH_INVOKER: gha
+  BENCH_ARCH: x86_64
+  BENCH_QUIET: '1'
+
+jobs:
+  plan:
+    name: Plan the legs
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      legs: ${{ steps.legs.outputs.legs }}
+      count: ${{ steps.legs.outputs.count }}
+    steps:
+      - name: Validate
+        env:
+          REF_IN: ${{ inputs.ref }}
+          ENGINE_IN: ${{ inputs.engine_ref }}
+          LABEL_IN: ${{ inputs.runner_label }}
+          REPO_IN: ${{ inputs.repository }}
+          CH_IN: ${{ inputs.clickhouse_env }}
+          SELECTION_IN: ${{ inputs.selection }}
+          CASES_IN: ${{ inputs.cases }}
+          INGEST_IN: ${{ inputs.ingest }}
+          SUBJECT_IN: ${{ inputs.prebaked_image }}
+          ATTRS_IN: ${{ inputs.subject_attrs }}
+        run: |
+          set -eu
+          bad_ref() {
+            [[ ! "$1" =~ ^([A-Za-z0-9][A-Za-z0-9._/-]*)?$ || "$1" == *..* || "$1" == */ || "$1" == refs/* || "$1" == *.lock ]]
+          }
+          bad_ref "${REF_IN}" && { echo "::error::ref is a branch, tag or commit name."; exit 1; }
+          bad_ref "${ENGINE_IN}" && { echo "::error::engine_ref is a branch, tag or commit name."; exit 1; }
+          [[ "${LABEL_IN}" =~ ^image_[a-z0-9_]{1,60}$ ]] || { echo "::error::runner_label is a runner-set label such as image_torch_spyre."; exit 1; }
+          [[ -z "${REPO_IN}" || "${REPO_IN}" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || { echo "::error::repository is owner/name."; exit 1; }
+          [[ "${CASES_IN}" =~ ^[A-Za-z0-9._,-]*$ ]] || { echo "::error::cases is a comma-separated list of case names."; exit 1; }
+          # No space or quote: the pairs are split on ',' and '=', and the engine drops a value holding either.
+          [[ "${ATTRS_IN}" =~ ^[A-Za-z0-9._=,/-]*$ ]] || { echo "::error::subject_attrs is KEY=VALUE pairs, comma separated."; exit 1; }
+          case "${CH_IN,,}" in dev|prod|"") ;; *) echo "::error::clickhouse_env must be dev or prod."; exit 1 ;; esac
+          # Without it every leg installs its stack and then refuses to run.
+          [[ "${INGEST_IN}" != "true" || -n "${SUBJECT_IN}" ]] || { echo "::error::ingest needs prebaked_image: it is the subject the stored rows are attributed to. Pass the image, or dispatch with ingest=false."; exit 1; }
+          if [ -z "${CASES_IN}" ]; then
+            case "${SELECTION_IN}" in
+              smoke|nightly-f1|perf-core|weekly-full|parity-serving|rag-sweep|"") ;;
+              *) echo "::error::selection must be one of: smoke, nightly-f1, perf-core, weekly-full, parity-serving, rag-sweep"; exit 1 ;;
+            esac
+          fi
+
+      - name: Checkout
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          repository: ${{ inputs.repository || github.repository }}
+          ref: ${{ inputs.ref || github.sha }}
+
+      - uses: actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548 # v6.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Install the engine
+        env:
+          ENGINE_REF: ${{ inputs.engine_ref || 'main' }}
+        run: |
+          set -eux
+          python3 -m venv .bench-venv
+          ./.bench-venv/bin/pip install -q \
+            "spyre-bench[jsonschema] @ git+https://github.com/torch-spyre/torch-spyre@${ENGINE_REF}#subdirectory=extensions/spyre-bench" \
+            "spyre-clickhouse-ingest @ git+https://github.com/torch-spyre/torch-spyre@c67778f6c3229193592851c6963bca49c00f4976#subdirectory=extensions/clickhouse-ingest"
+          echo "${PWD}/.bench-venv/bin" >> "$GITHUB_PATH"
+
+      - name: Validate the catalog and the stored ids
+        run: |
+          set -eux
+          make bench-validate BENCH_REQUIRED=1
+          ./.bench-venv/bin/python benchmarks/tools/check_identity_ids.py
+
+      - name: Plan
+        run: make bench-plan BENCH_REQUIRED=1 BENCH_REUSE=never BENCH_CARDS=4 BENCH_RESULTS_DIR="${PWD}/bench-plan"
+
+      - name: Legs
+        id: legs
+        run: |
+          set -eu
+          ./.bench-venv/bin/python - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, os, pathlib, sys
+          plan = json.loads(pathlib.Path("bench-plan/plan/plan.json").read_text())
+          runnable = [c for c in plan.get("cases", []) if c.get("action") == "run"]
+          # A card count with no runner label would queue forever.
+          known = {1, 4}
+          bad = sorted({c["accelerators"] for c in runnable} - known)
+          if bad:
+              print(f"::error::no runner label for {bad} card(s); known: {sorted(known)}", file=sys.stderr)
+              raise SystemExit(1)
+          legs = [
+              {
+                  "case": c["name"],
+                  "accelerators": c["accelerators"],
+                  # The engine spends its per-case budget per repeat; +60 for a cold compile.
+                  "timeout": int(c.get("timeout_min") or 60) * int(c.get("repeats") or 1) + 60,
+              }
+              for c in runnable
+          ]
+          print(f"legs={json.dumps(legs)}")
+          print(f"count={len(legs)}")
+          PY
+          sed -n 's/^count=/planned legs: /p' "$GITHUB_OUTPUT"
+
+      - name: Nothing to run
+        if: ${{ steps.legs.outputs.count == '0' }}
+        run: |
+          echo "::error::the plan has no case to run: check the selection or the cases input"
+          exit 1
+
+  # The image under test, so the rows name a real subject. No card; never fails the run.
+  artifact-identity:
+    name: Derive artifact identity
+    runs-on:
+      - x86_64
+      - spyre_pf_x0
+      - linux
+      - ${{ inputs.runner_label }}
+    timeout-minutes: 10
+    continue-on-error: true
+    outputs:
+      record: >-
+        ${{ steps.derive.outputs.artifact_id != '' && format('{0}|{1}|{2}',
+        steps.derive.outputs.artifact_id, steps.derive.outputs.base_artifact_id, steps.delta.outputs.installed) || '' }}
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          repository: ${{ inputs.repository || github.repository }}
+          ref: ${{ inputs.ref || github.sha }}
+          sparse-checkout: spyre-rpms.lock
+          sparse-checkout-cone-mode: false
+
+      # Same SHA the v2 ingest steps call, so both use one id formula.
+      - name: Checkout the identity library
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          repository: torch-spyre/torch-spyre
+          ref: c67778f6c3229193592851c6963bca49c00f4976 # main pinned 2026-12-23
+          path: .torch-spyre-identity
+          sparse-checkout: |
+            .github/actions/derive-gha-artifact-id
+            .github/scripts/derive_artifact_id.py
+            extensions/clickhouse-ingest
+          sparse-checkout-cone-mode: false
+
+      # Same token set as _test_matrix.yaml and the perf ingest's leg_installed(), so a leg's
+      # functional and performance verdicts land on one artifact.
+      - name: Describe what this run installs on top of the image
+        id: delta
+        env:
+          PREBAKED: ${{ inputs.use_prebaked_image }}
+        run: |
+          SHA="$(git rev-parse HEAD)"
+          TOKENS="spyre-inference@${SHA:0:12}"
+          if [[ "${PREBAKED}" != "true" ]]; then
+            TOKENS="${TOKENS} spyre-rpms.lock@$(sha256sum spyre-rpms.lock | cut -c1-12)"
+          fi
+          echo "installed on top: ${TOKENS}"
+          echo "installed=${TOKENS}" >> "$GITHUB_OUTPUT"
+
+      # Local path: a cross-repo uses: downloads through codeload, which times out on these runners.
+      - name: Derive and upload the artifact identity
+        id: derive
+        uses: ./.torch-spyre-identity/.github/actions/derive-gha-artifact-id
+        with:
+          component: spyre-inference
+          arch: x86_64
+          installed: ${{ steps.delta.outputs.installed }}
+          library-dir: ${{ github.workspace }}/.torch-spyre-identity
+
+  bench:
+    name: ${{ matrix.case }} (${{ matrix.accelerators }} card)
+    needs: [plan, artifact-identity]
+    if: ${{ !cancelled() && needs.plan.result == 'success' }}
+    strategy:
+      fail-fast: false
+      # One case per runner pod: no cache or server bleeds over.
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.legs) }}
+    runs-on:
+      - x86_64
+      - spyre_pf_x${{ matrix.accelerators }}
+      - linux
+      - ${{ inputs.runner_label }}
+    timeout-minutes: ${{ matrix.timeout }}
+    continue-on-error: true
+    env:
+      # Same device and harness environment the legacy perf job runs with.
+      CI: ''
+      DTLOG_LEVEL: error
+      FLEX_COMPUTE: SENTIENT
+      FLEX_DEVICE: PF
+      AIU_SETUP_MULTI_AIU: '1'
+      TOKENIZERS_PARALLELISM: 'false'
+      SAVE_TO_PYTORCH_BENCHMARK_FORMAT: '1'
+      VLLM_PLUGINS: spyre_inference
+      DEVICE_NAME: spyre
+      DEVICE_TYPE: IBM_Spyre
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+      # Traces are cached on the RWX PVC every runner pod mounts.
+      STORAGE_1_DIR: /storage-1/spyre-inference
+      SPYRE_BENCH_DATA_DIR: /storage-1/spyre-inference/.cache/artifacts
+      ARTIFACTORY_BASE_URL: ${{ secrets.ARTIFACTORY_BASE_URL }}
+      ARTIFACTORY_DATA_PATH: ${{ secrets.ARTIFACTORY_DATA_PATH }}
+      ARTIFACTORY_DATASETS_PATH: ${{ secrets.ARTIFACTORY_DATASETS_PATH }}
+      ARTIFACTORY_TOKEN: ${{ secrets.ARTIFACTORY_TOKEN }}
+      # bench-case resolves its own dataset, so the fetch needs these.
+      BENCH_PASS_ENV: HOME,HF_TOKEN,VIRTUAL_ENV,CI,DTLOG_LEVEL,FLEX_COMPUTE,FLEX_DEVICE,AIU_SETUP_MULTI_AIU,TOKENIZERS_PARALLELISM,SAVE_TO_PYTORCH_BENCHMARK_FORMAT,VLLM_PLUGINS,DEVICE_NAME,DEVICE_TYPE,STORAGE_1_DIR
+      BENCH_PASS_ENV_PREFIXES: SPYRE_,ARTIFACTORY_,TORCH,UV_,HF_,AIU_,SEN
+      BENCH_INGEST_PASS_ENV: CLICKHOUSE_HOST,CLICKHOUSE_PORT,CLICKHOUSE_USER,CLICKHOUSE_PASS,CLICKHOUSE_DB_V2
+      BENCH_RUN_ID: ${{ inputs.run_id }}
+      CLICKHOUSE_HOST: ${{ inputs.clickhouse_env != 'dev' && (secrets.CLICKHOUSE_V2_HOST || secrets.CLICKHOUSE_HOST) || inputs.clickhouse_env == 'dev' && secrets.CLICKHOUSE_HOST_DEV || '' }}
+      CLICKHOUSE_PORT: ${{ inputs.clickhouse_env != 'dev' && (secrets.CLICKHOUSE_V2_HOST && secrets.CLICKHOUSE_V2_PORT || !secrets.CLICKHOUSE_V2_HOST && secrets.CLICKHOUSE_PORT) || inputs.clickhouse_env == 'dev' && secrets.CLICKHOUSE_PORT_DEV || '' }}
+      CLICKHOUSE_USER: ${{ inputs.clickhouse_env != 'dev' && secrets.CLICKHOUSE_V2_USER || inputs.clickhouse_env == 'dev' && secrets.CLICKHOUSE_USER_DEV || '' }}
+      CLICKHOUSE_PASS: ${{ inputs.clickhouse_env != 'dev' && secrets.CLICKHOUSE_V2_PASSWORD || inputs.clickhouse_env == 'dev' && secrets.CLICKHOUSE_PASS_DEV || '' }}
+      CLICKHOUSE_DB_V2: ${{ inputs.clickhouse_env == 'dev' && secrets.CLICKHOUSE_DB_V2_DEV || inputs.clickhouse_env != 'dev' && 'spyre_v2' || '' }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          repository: ${{ inputs.repository || github.repository }}
+          ref: ${{ inputs.ref || github.sha }}
+
+      - name: Install Spyre RPMs
+        if: ${{ !inputs.use_prebaked_image }}
+        uses: ./.github/actions/spyre-rpm-install
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: false
+
+      - name: uv cache (NFS)
+        if: ${{ !inputs.use_prebaked_image }}
+        uses: ./.github/actions/uv-nfs-cache
+        with:
+          storage-root: ${{ env.STORAGE_1_DIR }}/.cache/uv
+
+      - name: Install spyre-inference
+        run: |
+          source "$HOME/.bashrc"
+          source /etc/profile.d/ibm-aiu-setup.sh
+          uv sync --frozen --group dev
+          uv pip show torch torch-spyre vllm spyre-inference 2>/dev/null || true
+
+      - name: Activate the freshly-built venv
+        if: ${{ !inputs.use_prebaked_image }}
+        run: |
+          echo "VIRTUAL_ENV=${GITHUB_WORKSPACE}/.venv" >> "$GITHUB_ENV"
+          echo "${GITHUB_WORKSPACE}/.venv/bin" >> "$GITHUB_PATH"
+
+      # Its own venv: the engine must survive the tree's `uv sync`.
+      - name: Install the engine
+        env:
+          ENGINE_REF: ${{ inputs.engine_ref || 'main' }}
+        run: |
+          set -eux
+          python3 -m venv "${GITHUB_WORKSPACE}/.bench-venv"
+          "${GITHUB_WORKSPACE}/.bench-venv/bin/pip" install -q \
+            "spyre-bench[jsonschema] @ git+https://github.com/torch-spyre/torch-spyre@${ENGINE_REF}#subdirectory=extensions/spyre-bench" \
+            "spyre-clickhouse-ingest @ git+https://github.com/torch-spyre/torch-spyre@c67778f6c3229193592851c6963bca49c00f4976#subdirectory=extensions/clickhouse-ingest"
+
+      # The results ingest only looks the subject up; nothing else writes the row.
+      # `;component=` is required: a gha: record omits the component it hashed.
+      - name: Record the leg's artifact
+        if: ${{ needs.artifact-identity.outputs.record != '' && (inputs.ingest == true || inputs.ingest == 'true') }}
+        env:
+          ARTIFACT_RECORD: ${{ needs.artifact-identity.outputs.record }}
+        run: |
+          set -eu
+          "${GITHUB_WORKSPACE}/.bench-venv/bin/python" -m spyre_clickhouse_ingest.artifacts ensure \
+            --artifact "gha:${ARTIFACT_RECORD};component=spyre-inference" \
+            --arch x86_64 \
+            --run-url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+
+      # Cleanliness, node and subject for the run below. The engine reads these from the
+      # ENVIRONMENT, not as make variables, so they go to $GITHUB_ENV once here.
+      - name: Describe the runner and the subject
+        env:
+          ARTIFACT_RECORD: ${{ needs.artifact-identity.outputs.record }}
+          PREBAKED_IMAGE: ${{ inputs.prebaked_image }}
+          REF_IN: ${{ inputs.ref }}
+          BRANCH_IN: ${{ github.ref_name }}
+          ATTRS_IN: ${{ inputs.subject_attrs }}
+        run: |
+          set -eu
+          # The commit actually checked out, so a branch ref still records a sha.
+          TARGET_SHA="$(git -C "${GITHUB_WORKSPACE}" rev-parse HEAD 2>/dev/null || true)"
+          export TARGET_SHA
+          python3 - "${GITHUB_WORKSPACE}/bench-env.json" <<'PY'
+          import json, os, re, socket, sys
+
+          # Shared node: cleanliness `none` is a value, not a gap.
+          node = os.environ.get("RUNNER_NAME") or socket.gethostname()
+          os.makedirs(os.path.dirname(sys.argv[1]), exist_ok=True)
+          with open(sys.argv[1], "w") as f:
+              json.dump({"fingerprint": {}, "observations": {}, "node": node, "qualified": False,
+                         "clean": {"exclusive": "none", "co_tenants": "unknown", "node": node}},
+                        f, indent=2, sort_keys=True)
+
+          # The WHOLE record, not its first field: the ingest registers a `<id>|<base>|<installed>`
+          # record as a gha: spec, while a bare uuid must already be a row in spyre_v2.
+          record = (os.environ.get("ARTIFACT_RECORD") or "").strip()
+          subject_id = record or os.environ.get("PREBAKED_IMAGE", "")
+
+          # That id names the IMAGE; subject.dep.<component> and subject.lineage name the
+          # spyre-inference commit riding on it, spelled as the orchestrator spells them
+          # (spyre-frameworks bench_nightly.py).
+          ref = os.environ.get("REF_IN", "")
+          lineage = ref if ref and not re.fullmatch(r"[0-9a-f]{7,40}", ref) else os.environ.get("BRANCH_IN", "")
+          attrs = {"subject.dep.spyre-inference": os.environ.get("TARGET_SHA", ""), "subject.lineage": lineage}
+          # The dispatcher's own pin map, when it sent one, wins: it names every component of the
+          # run, so a row can say which of them moved, and its spyre-inference pin IS this checkout.
+          for pair in os.environ.get("ATTRS_IN", "").split(","):
+              key, sep, value = pair.partition("=")
+              if sep and key.strip().startswith("subject."):
+                  attrs[key.strip()] = value.strip()
+          # One KEY=VALUE,... string: a value holding a comma, an equals sign or a space reads
+          # back as a different attribute, so drop it rather than record a wrong one.
+          attrs = {k: v for k, v in sorted(attrs.items()) if v and not re.search(r"[,=\s]", v)}
+
+          with open(os.environ["GITHUB_ENV"], "a") as f:
+              f.write(f"BENCH_ENV_FILE={sys.argv[1]}\n")
+              f.write(f"BENCH_SUBJECT_ID={subject_id}\n")
+              f.write("BENCH_SUBJECT_ATTRS=" + ",".join(f"{k}={v}" for k, v in attrs.items()) + "\n")
+          print(f"node={node}; subject={subject_id or '(none)'}; attrs={attrs}")
+          PY
+
+      - name: Run the case
+        id: bench
+        env:
+          CASE: ${{ matrix.case }}
+        run: |
+          set -eu
+          BENCH="${GITHUB_WORKSPACE}/.bench-venv/bin/spyre-bench"
+          # A dispatched boolean is a string; 'false' is truthy (actions/runner#1483).
+          make bench-run BENCH_REQUIRED=1 BENCH="${BENCH}" BENCH_MK="${BENCH}" \
+            BENCH_SELECTION= BENCH_CASES="${CASE}" BENCH_REUSE=never \
+            BENCH_CARDS='${{ matrix.accelerators }}' \
+            BENCH_INGEST="${{ (inputs.ingest == true || inputs.ingest == 'true') && '1' || '0' }}" \
+            BENCH_RESULTS_DIR="${GITHUB_WORKSPACE}/bench-results"
+
+      - name: Collect the case reports
+        if: ${{ !cancelled() }}
+        run: make bench-collect BENCH_RESULTS_DIR="${GITHUB_WORKSPACE}/bench-results"
+
+      # Not gated on ingest: a verdict reads the store, never writes.
+      - name: Verdict
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: |
+          set -eu
+          RESULTS="${GITHUB_WORKSPACE}/bench-results"
+          # --run-dir reads run.json's stored ids; bench-verdict shells out to a script we do not ship.
+          if [ -n "${BENCH_RUN_ID}" ]; then
+            set -- --run-id "${BENCH_RUN_ID}"
+          else
+            set -- --run-dir "${RESULTS}"
+          fi
+          "${GITHUB_WORKSPACE}/.bench-venv/bin/spyre-bench" verdict "$@" --json \
+            | tee "${RESULTS}/verdict.json"
+
+      - name: Why the case failed
+        if: ${{ !cancelled() && steps.bench.outcome == 'failure' }}
+        run: |
+          run_json="${GITHUB_WORKSPACE}/bench-results/run.json"
+          if [ -e "${run_json}" ]; then
+            echo "::group::run.json: why the run exited"
+            "${GITHUB_WORKSPACE}/.bench-venv/bin/python" - "${run_json}" <<'PY' || true
+          import json, sys
+          m = json.load(open(sys.argv[1]))
+          print("exit:", m.get("exit_code"), m.get("exit_reason"))
+          for key in ("ingest", "rows_landed"):
+              print(f"--- {key}:", json.dumps(m.get(key, {}), indent=2)[:4000])
+          PY
+            echo "::endgroup::"
+          fi
+          for f in "${GITHUB_WORKSPACE}"/bench-results/cases/*/raw/*/*_server.log; do
+            [ -e "$f" ] || continue
+            echo "::group::$(basename "$f")"
+            grep -nE "Error|Traceback|FallbackWarning" "$f" | tail -40 || true
+            tail -50 "$f"
+            echo "::endgroup::"
+          done
+
+      - name: Job Summary
+        if: ${{ always() }}
+        env:
+          CASE: ${{ matrix.case }}
+        run: |
+          {
+            echo "### ${CASE} (${{ matrix.accelerators }} card)"
+            echo "- run: \`${{ steps.bench.outcome }}\`"
+            for f in "${GITHUB_WORKSPACE}"/bench-results/cases/*/raw/*/*.json; do
+              [ -e "$f" ] || continue
+              echo "- \`$(basename "$f")\`"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"

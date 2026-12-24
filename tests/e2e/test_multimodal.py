@@ -19,13 +19,17 @@ No upstream VLM generation test runs on Spyre (see the test_pixtral.py entry in
 no meaningful reference string, so this only asserts the path runs and decodes text.
 """
 
+import gc
 import importlib.util
 import io
+import os
 import pathlib
 import sys
 
 import pytest
+from spyre_testing_plugin.hf_revisions import hf_revision
 from spyre_testing_plugin.pytest_plugin import spyre_device_count
+from spyre_testing_plugin.vfio_reaper import wait_until_card_free
 
 _helpers_path = pathlib.Path(__file__).parent / "_helpers.py"
 _spec = importlib.util.spec_from_file_location("_e2e_helpers", _helpers_path)
@@ -39,10 +43,7 @@ MODEL = "mistralai/Ministral-3-14B-Instruct-2512-BF16"
 # Stock transformers vision tower + Gemma-4 MoE decoder, the second vision path here.
 # `-it`: the base checkpoint ships no chat template.
 GEMMA4_MODEL = "google/gemma-4-26B-A4B-it"
-# The CI cache config pins this repo by commit sha, and a sha-pinned `snapshot_download`
-# writes no `refs/main` — so the offline runner can only resolve it by that same sha.
-# Keep in sync with .github/cache_config/hf_models_and_datasets.yaml.
-GEMMA4_REVISION = "4d7ae4984b7db7de8f8457170b3f1a419ee76d52"
+GEMMA4_REVISION = hf_revision(GEMMA4_MODEL)
 
 # Short, so warmup records attention and token buckets only up to it: these prompts carry
 # at most two 176x176 images (Pixtral) or one image of at most 280 tokens (Gemma 4).
@@ -94,16 +95,16 @@ def _llm(
     model: str = MODEL,
     config_format: str = "mistral",
     dtype: str = "float16",
-    revision: str | None = None,
     max_model_len: int = MAX_MODEL_LEN,
     encoder_budgets: tuple[int, ...] = (),
+    load_format: str = "auto",
 ):
     from vllm import LLM
 
     return LLM(
         model=model,
-        revision=revision,
-        tokenizer_revision=revision,
+        revision=hf_revision(model),
+        tokenizer_revision=hf_revision(model),
         # Explicit, not `auto`: auto's mistral probe is a live Hub call, so the
         # offline CI runner silently loads the unpatched HF tower instead.
         config_format=config_format,
@@ -117,6 +118,7 @@ def _llm(
         dtype=dtype,
         enforce_eager=enforce_eager,
         limit_mm_per_prompt={"image": images_per_prompt},
+        load_format=load_format,
     )
 
 
@@ -190,6 +192,34 @@ def test_two_image_prompt_produces_output():
 
 
 @pytest.mark.multimodal
+@pytest.mark.uses_subprocess
+@pytest.mark.timeout(3600)
+@pytest.mark.parametrize("images", [1, 0])
+def test_spyre_loader_matches_stock_loader(images):
+    """The spyre loader reads the HF-format shards, the stock one consolidated* (#1886)."""
+    if spyre_device_count() == 0:
+        pytest.skip("no Spyre card")
+    from vllm import SamplingParams
+
+    from tests.e2e.test_loader_parity import _assert_same_greedy_output
+
+    sp = SamplingParams(max_tokens=2, temperature=0.0, logprobs=5)
+    outputs = {}
+    # `mistral` pins the stock loader to consolidated.safetensors on every host.
+    for load_format in ("spyre", "mistral"):
+        llm = _llm(enforce_eager=True, images_per_prompt=images, load_format=load_format)
+        try:
+            uris = [_synthetic_image_data_uri()] * images
+            outputs[load_format] = llm.chat([_conversation(*uris)], sp)
+        finally:
+            llm.llm_engine.engine_core.shutdown(timeout=60)
+            del llm
+            gc.collect()
+            assert wait_until_card_free(exclude_pids={os.getpid()}, timeout=60)
+    _assert_same_greedy_output(0, outputs["spyre"][0], outputs["mistral"][0])
+
+
+@pytest.mark.multimodal
 @pytest.mark.gemma4_vision
 @pytest.mark.uses_subprocess
 @pytest.mark.timeout(3600)
@@ -208,7 +238,7 @@ def test_gemma4_single_image_prompt_produces_output(monkeypatch):
     from vllm import SamplingParams
     from vllm.exceptions import VLLMValidationError
 
-    llm = _llm(False, model=GEMMA4_MODEL, config_format="hf", revision=GEMMA4_REVISION)
+    llm = _llm(False, model=GEMMA4_MODEL, config_format="hf")
     conversation = [_conversation(_synthetic_image_data_uri())]
     params = SamplingParams(max_tokens=MAX_TOKENS, temperature=0.0)
     (output,) = llm.chat(conversation, params)
@@ -237,9 +267,7 @@ def test_gemma4_sliced_vision_pass_matches_one_shot(monkeypatch):
     monkeypatch.setenv("SPYRE_MAX_NUM_PARTIAL_PREFILLS", "1")
     monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
 
-    llm = _llm(
-        False, max_num_seqs=2, model=GEMMA4_MODEL, config_format="hf", revision=GEMMA4_REVISION
-    )
+    llm = _llm(False, max_num_seqs=2, model=GEMMA4_MODEL, config_format="hf")
     _helpers.check_sliced_image_behind_decode(
         llm, _conversation(), _conversation(_synthetic_image_data_uri()), MAX_TOKENS
     )
@@ -291,7 +319,6 @@ def test_gemma4_request_max_soft_tokens_replays_warmed_budgets(monkeypatch):
         max_num_seqs=2,
         model=GEMMA4_MODEL,
         config_format="hf",
-        revision=GEMMA4_REVISION,
         max_model_len=2048,  # room for the 1120-token image
         # Only what the asserts reach: 280 (the default and the pack size), 576 for 560
         # and 1152 for 1120. Each budget is a full tower compile on a cold cache.

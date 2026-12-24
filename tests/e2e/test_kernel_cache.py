@@ -25,6 +25,7 @@ import textwrap
 from pathlib import Path
 
 import pytest
+from spyre_testing_plugin.hf_revisions import hf_revision
 from spyre_testing_plugin.pytest_plugin import spyre_device_count
 from spyre_testing_plugin.vfio_reaper import wait_until_card_free
 
@@ -33,6 +34,7 @@ from spyre_testing_plugin.vfio_reaper import wait_until_card_free
 pytestmark = pytest.mark.uses_subprocess
 
 _MODEL = "ibm-ai-platform/micro-g3.3-8b-instruct-1b"
+MODEL_REVISION = hf_revision(_MODEL)
 _PROMPT = "What are IBMs main businesses?"
 
 _RUN_SCRIPT = textwrap.dedent(
@@ -41,9 +43,12 @@ _RUN_SCRIPT = textwrap.dedent(
     from vllm import LLM, SamplingParams
     from vllm.config import CompilationConfig
 
-    model, tp, prompt, out_path = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4]
+    model, revision, tp, prompt, out_path = sys.argv[1:6]
+    tp = int(tp)
     llm = LLM(
         model=model,
+        revision=revision,
+        tokenizer_revision=revision,
         tensor_parallel_size=tp,
         enforce_eager=False,
         max_model_len=128,
@@ -111,7 +116,16 @@ def _run(
         with open(log_path, "w") as log:
             # A new session lets a timeout kill the EngineCore and TP workers too.
             proc = subprocess.Popen(
-                [sys.executable, "-c", _RUN_SCRIPT, _MODEL, str(tp), _PROMPT, str(out_path)],
+                [
+                    sys.executable,
+                    "-c",
+                    _RUN_SCRIPT,
+                    _MODEL,
+                    MODEL_REVISION,
+                    str(tp),
+                    _PROMPT,
+                    str(out_path),
+                ],
                 env=env,
                 stdout=log,
                 stderr=subprocess.STDOUT,

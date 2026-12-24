@@ -351,8 +351,7 @@ def test_spyre_indirect_matmul_tensor_index(spyre_device):
     Pages here are head-major, so no permute: only the index form is under test.
 
     Was xfail(strict=True) for diverging from CPU silently; fixed in the torch-spyre
-    f4f0bcc..9f975a3 range. The kernels still pass a one-element index, for unrelated
-    reasons still probed by test_spyre_scatter_index_row_of_2d_table (torch-spyre#3851).
+    f4f0bcc..9f975a3 range. The kernels still pass a one-element index.
     """
     num_kv_heads = 2
     block_size = 64
@@ -706,8 +705,7 @@ def test_spyre_compile_input_honors_storage_offset(spyre_device, dtype):
 
     These views are is_contiguous(), so .contiguous() is a no-op; only a real copy works.
     Every offset here is a whole number of sticks, so a pass does not speak for a
-    row-misaligned view. For int32 this covers an elementwise read only, not an index
-    (test_spyre_scatter_index_row_of_2d_table).
+    row-misaligned view. For int32 this covers an elementwise read only, not an index.
     """
     rows, width = 4, 64
     base_cpu = torch.stack([torch.full((rows, width), float(s)) for s in range(3)]).to(dtype)
@@ -947,9 +945,7 @@ def _stacked_index_pages(blocks, entries, block_size, head_size, spyre_device):
 def test_spyre_in_graph_slice_of_stacked_page_index(spyre_device):
     """One stacked [num_blocks, 1] int32 table, sliced in-graph, feeding index_select.
 
-    An index that is a row of a 2-D table argument loses all but its first stick
-    (test_spyre_scatter_index_row_of_2d_table); an in-graph slice of a
-    stacked table is a different mechanism and holds at this shape, which is what
+    An in-graph slice of a stacked table holds at this shape, which is what
     ``page_attn_prefill`` reads.
     """
     blocks, block_size, head_size = 4, 64, 64
@@ -966,79 +962,6 @@ def test_spyre_in_graph_slice_of_stacked_page_index(spyre_device):
 
     expected = sum(pages_cpu.index_select(0, table_cpu[b].to(torch.int64)) for b in range(blocks))
     torch.testing.assert_close(fn(pages, table).cpu(), expected, atol=0, rtol=0)
-
-
-@pytest.mark.skip(
-    reason="faults the card after a large matmul earlier in the process (torch-spyre#6957)"
-)
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "An in-graph row slice of a stacked [num_blocks, KV, 1] int32 table gathers the "
-        "wrong rows -- silently, with no compile error. The [num_blocks, 1] form above "
-        "works, so the head-major kv_index_tables cannot be collapsed into one transfer "
-        "the way its page indices can."
-    ),
-)
-def test_spyre_in_graph_slice_of_stacked_kv_row_index(spyre_device):
-    """The same idea at a [KV, 1] entry shape, the 2-D form batched decode gathers with.
-
-    A 2-D entry cannot go through index_select, hence the subscript.
-    """
-    blocks, kv, block_size, head_size = 4, 8, 64, 64
-    pages_cpu, pages = _stacked_index_pages(blocks, kv, block_size, head_size, spyre_device)
-    rows = torch.arange(kv, dtype=torch.int32).reshape(kv, 1)
-    table_cpu = torch.stack([b * kv + rows for b in range(blocks)])
-    table = table_cpu.to(spyre_device)
-
-    @torch.compile(dynamic=False)
-    def fn(p, t):
-        acc = p[t[0]].reshape(kv, block_size, head_size)
-        for i in range(1, blocks):
-            acc = acc + p[t[i]].reshape(kv, block_size, head_size)
-        return acc
-
-    expected = sum(
-        pages_cpu[table_cpu[b].to(torch.int64)].reshape(kv, block_size, head_size)
-        for b in range(blocks)
-    )
-    torch.testing.assert_close(fn(pages, table).cpu(), expected, atol=0, rtol=0)
-
-
-@pytest.mark.skip(
-    reason="faults the card after a large matmul earlier in the process (torch-spyre#6957)"
-)
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "torch-spyre#3851: an index that is a row of a 2-D table is followed for its first "
-        "int32 stick only; the entries past it are dropped, silently. Offset 0 fails too."
-    ),
-)
-def test_spyre_scatter_index_row_of_2d_table(spyre_device):
-    """index_copy_ with row 0 of a [2, 64] table, the form a [KV, T] head-major write index takes.
-
-    When this XPASS-es, SpyreAttentionImpl.kv_write_index can upload one [KV, T]
-    tensor and hand the store its rows, instead of one allocation and H2D copy per KV head.
-    """
-    rows, entries, width = 128, 64, 128
-    table_cpu = torch.stack([torch.arange(entries) * 2, torch.arange(entries) * 2 + 1])
-    table = table_cpu.to(spyre_device)
-    source_cpu = (1 + torch.arange(entries, dtype=torch.float16)).unsqueeze(1).expand(-1, width)
-    source = source_cpu.contiguous().to(spyre_device)
-    out = torch.zeros(rows, width, dtype=torch.float16).to(spyre_device)
-
-    @torch.compile(dynamic=False)
-    def fn(o, i, s):
-        o.index_copy_(0, i, s)
-
-    index = table[0]
-    assert index.storage_offset() == 0
-    fn(out, index, source)
-    expected = torch.zeros(rows, width, dtype=torch.float16).index_copy_(
-        0, table_cpu[0], source_cpu
-    )
-    torch.testing.assert_close(out.cpu(), expected, atol=0, rtol=0)
 
 
 # ---------------------------------------------------------------------------

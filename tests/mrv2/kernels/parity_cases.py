@@ -32,12 +32,14 @@ from spyre_inference.v1.worker.spyre import kernels
 CASES: dict[str, Callable[[torch.Generator], tuple[Callable[[], Any], dict[str, Any]]]] = {}
 
 
-def case(*kernel_names: str):
-    """Register a case covering ``kernel_names`` (keys of kernels.HOST_KERNELS)."""
+def case(*kernel_names: str, serial: bool = False):
+    """Register a case covering ``kernel_names`` (keys of kernels.HOST_KERNELS). A ``serial``
+    case runs on one OpenMP thread, so triton-cpu runs its programs in grid order."""
 
     def register(fn):
         CASES[fn.__name__] = fn
         fn.kernels = kernel_names
+        fn.serial = serial
         return fn
 
     return register
@@ -870,8 +872,7 @@ def num_nans(g):
     return lambda s: ml.get_num_nans(logits), {}
 
 
-@case("gpu.mm.rope._prepare_rope_positions_kernel")
-def rope_positions(g):
+def _rope_positions(g, qsl):
     rope = _m("mm.rope")
     st = rope.RopeState(3, 6, 64, 80, torch.device("cpu"))
     for r in range(6):
@@ -881,11 +882,25 @@ def rope_positions(g):
             )
     st.prefill_delta.np[:] = torch.randint(-5, 5, (6,), generator=g).numpy()
     st.apply_staged_writes()
-    qsl = _ragged(g, 4, 12)
-    idx = _perm(g, 6, 4)
+    idx = _perm(g, 6, len(qsl) - 1)
     prefill = torch.randint(5, 40, (6,), generator=g, dtype=torch.int32)
-    computed = torch.randint(0, 50, (6,), generator=g, dtype=torch.int32)
-    return lambda s: st.prepare_positions(idx, qsl, prefill, computed), {"positions": st.positions}
+    starts = torch.randint(0, 50, (len(qsl) - 1,), generator=g)
+    input_positions = torch.cat(
+        [torch.arange(int(s), int(s) + int(e - b)) for s, b, e in zip(starts, qsl[:-1], qsl[1:])]
+    )
+    return lambda s: st.prepare_positions(idx, qsl, prefill, input_positions), {
+        "positions": st.positions
+    }
+
+
+@case("gpu.mm.rope._prepare_rope_positions_kernel")
+def rope_positions(g):
+    return _rope_positions(g, _ragged(g, 4, 12))
+
+
+@case("gpu.mm.rope._prepare_rope_positions_kernel")
+def rope_positions_empty_query(g):
+    return _rope_positions(g, torch.tensor([0, 5, 5, 11], dtype=torch.int32))
 
 
 @case("gpu.model_states.prompt_embeds._apply_prompt_embeds_kernel")

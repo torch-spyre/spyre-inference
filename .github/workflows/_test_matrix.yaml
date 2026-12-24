@@ -1,7 +1,7 @@
 name: Test matrix (reusable)
 
 # ---------------------------------------------------------------------------
-# Reusable workflow — not triggered directly. Defines the build + the 6-config
+# Reusable workflow — not triggered directly. Defines the build + the planned
 # test matrix once; two entrypoints call it with the same tests but slightly
 # different setup:
 #
@@ -93,9 +93,9 @@ on:
         description: |
           Suite subset to run: unit | integration | regression (default) |
           trunk | perf. These are literal, first-class values -- no
-          alias-resolution layer. Selects which of the matrix configs below
-          run — each entry declares the test_types it belongs to, and a job
-          is skipped unless test_type is in its set:
+          alias-resolution layer. Selects which suites of
+          .github/test-matrix.yaml run — each declares the test_types it
+          belongs to, and only legs whose set holds test_type are scheduled:
             unit        — all spyre-native tests (per-op + attention +
                           distributed), excludes the heavy upstream-vLLM
                           suites
@@ -109,9 +109,8 @@ on:
                           queue and pushes run (test_each_commit.yaml)
           Same knob and vocabulary as the sibling repos (torch-spyre,
           hf-adapters); the mapping to configs is repo-internal. Validated
-          and defaulted (empty -> regression) once in the "Decide whether to
-          run" step below, so every caller (Jenkins, config.yaml) sees the
-          same behavior.
+          and defaulted (empty -> regression) once in the resolve job below,
+          so every caller (Jenkins, config.yaml) sees the same behavior.
           The perf value runs the dedicated perf job below (the vLLM benchmark
           suite), not any of the pytest matrix configs.
         required: false
@@ -179,14 +178,15 @@ permissions:
   actions: read
 
 jobs:
-  # Resolve the user-facing tier alias once, at the job level, so the perf job
-  # (which is not one of the matrix configs) can gate on it. Mirrors the sibling
-  # torch-spyre workflow's generate_matrix.resolved_test_type output.
+  # Resolve the tier once and plan the pytest legs it selects (.github/test-matrix.yaml), so
+  # only legs that will run take a runner: a PR that changed no source file schedules none.
   resolve:
-    name: Resolve test type
+    name: Resolve test type and plan legs
     runs-on: ubuntu-latest
     outputs:
       resolved_test_type: ${{ steps.resolve.outputs.resolved_test_type }}
+      test_matrix: ${{ steps.plan.outputs.test_matrix }}
+      has_tests: ${{ steps.plan.outputs.has_tests }}
     steps:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
         with:
@@ -204,6 +204,54 @@ jobs:
           # vocabulary is the Makefile.
           RESOLVED_TEST_TYPE="$(make -s print-test-type TEST_TYPE="${RAW_TEST_TYPE}")"
           echo "resolved_test_type=${RESOLVED_TEST_TYPE}" >> "$GITHUB_OUTPUT"
+
+      # git, not tj-actions/changed-files: the action's base fetch hung past the job timeout on
+      # fork PRs. Fail-open: uncertainty reports "changed" so the suite runs.
+      - name: Get changed source files
+        id: changed-src-files
+        if: ${{ inputs.skip_if_no_changes }}
+        env:
+          BASE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before || '' }}
+          FILES: |
+            .github/workflows/test_each_commit.yaml
+            .github/workflows/_test_matrix.yaml
+            .github/workflows/_test_leg.yaml
+            .github/test-matrix.yaml
+            .github/scripts/plan_test_matrix.py
+            .github/actions/override-spyre-rpms/action.yml
+            .github/actions/run-matrix-config/action.yml
+            .github/actions/spyre-rpm-install/action.yml
+            Makefile
+            pyproject.toml
+            uv.lock
+            spyre-rpms.lock
+            tests/**/*.py
+            tests/**/*.yaml
+            tests/data/**
+            spyre_inference/**/*.py
+            spyre_inference/**/*.yaml
+            csrc/**
+            cmake/**
+            CMakeLists.txt
+            setup.py
+        run: python3 .github/scripts/changed_source_files.py
+
+      - uses: actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548 # v6.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Plan test legs
+        id: plan
+        env:
+          TEST_TYPE: ${{ steps.resolve.outputs.resolved_test_type }}
+          NO_CHANGES: ${{ inputs.skip_if_no_changes && steps.changed-src-files.outputs.src_changed != 'true' }}
+          PREBAKED: ${{ inputs.use_prebaked_image }}
+        run: |
+          pip install pyyaml
+          args=()
+          if [[ "${NO_CHANGES}" == "true" ]]; then args+=(--no-changes); fi
+          if [[ "${PREBAKED}" == "true" ]]; then args+=(--prebaked); fi
+          python3 .github/scripts/plan_test_matrix.py --test-type "${TEST_TYPE}" "${args[@]}"
 
       # The threaded run_id has to reach push-to-clickhouse.yaml, which runs on workflow_run
       # AFTER this workflow and so cannot take a dispatch input. An artifact is the channel that
@@ -232,8 +280,8 @@ jobs:
   # fails the workflow.
   resolve_durations:
     name: Resolve test durations pin
-    # perf runs only the perf legs below, so no functional job takes a runner for it.
-    if: ${{ inputs.test_type != 'perf' }}
+    needs: resolve
+    if: ${{ needs.resolve.outputs.has_tests == 'true' }}
     runs-on: ubuntu-latest
     continue-on-error: true
     outputs:
@@ -255,11 +303,11 @@ jobs:
 
   # One `artifact-id` record per run for push-to-clickhouse's v2 ingest; every matrix leg shares
   # the image and install inputs. Must run on the image under test: the base id lives in its
-  # filesystem, but no card, so it takes the cardless pool. The perf job links its own artifact, so it is skipped there.
+  # filesystem, but no card, so it takes the cardless pool. Only a run with pytest legs needs it.
   artifact_identity:
     name: Derive artifact identity
     needs: resolve
-    if: ${{ needs.resolve.outputs.resolved_test_type != 'perf' }}
+    if: ${{ needs.resolve.outputs.has_tests == 'true' }}
     continue-on-error: true
     runs-on: ${{ fromJSON(format('["x86_64","spyre_pf_x0","linux","{0}"]', inputs.runner_label || (github.event_name == 'merge_group' && 'image_torch_spyre_mq') || 'image_torch_spyre')) }}
     timeout-minutes: 10
@@ -271,14 +319,15 @@ jobs:
           sparse-checkout: spyre-rpms.lock
           sparse-checkout-cone-mode: false
 
-      # The same rev as the v2 ingest install, so both use one id formula (test_torch_spyre_pins.py).
+      # Same SHA the v2 ingest steps call, so both use one id formula.
       - name: Checkout the identity library
         uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
         with:
           repository: torch-spyre/torch-spyre
-          ref: b7f5b4596e5fad7063a3c21f14b8964a0055aac2 # main pinned 2026-12-15
+          ref: c67778f6c3229193592851c6963bca49c00f4976 # main pinned 2026-12-23
           path: .torch-spyre-identity
           sparse-checkout: |
+            .github/actions/derive-gha-artifact-id
             .github/scripts/derive_artifact_id.py
             extensions/clickhouse-ingest
           sparse-checkout-cone-mode: false
@@ -311,8 +360,9 @@ jobs:
           echo "installed on top: ${TOKENS}"
           echo "installed=${TOKENS}" >> "$GITHUB_OUTPUT"
 
+      # Local path: a cross-repo uses: downloads through codeload, which times out on these runners.
       - name: Derive and upload the artifact identity
-        uses: torch-spyre/torch-spyre/.github/actions/derive-gha-artifact-id@b7f5b4596e5fad7063a3c21f14b8964a0055aac2 # main pinned 2026-12-15
+        uses: ./.torch-spyre-identity/.github/actions/derive-gha-artifact-id
         with:
           component: spyre-inference
           arch: x86_64
@@ -322,63 +372,24 @@ jobs:
   # Builds the csrc/ sampling kernels once, before any test job: a broken build fails CI here
   # instead of every test job silently falling back to PyTorch sampling, and the test jobs
   # (and their pod-level retries) download this build instead of compiling their own copy.
-  # It also owns the changed-files detection the test jobs gate on.
+  # A prebaked image's legs build nothing, so neither does this.
   build_kernels:
     name: Build csrc/ sampling kernels
-    if: ${{ inputs.test_type != 'perf' }}
+    needs: resolve
+    if: ${{ needs.resolve.outputs.has_tests == 'true' && !inputs.use_prebaked_image }}
     # Same image as the x86_64 test configs, so compiler, glibc and Python match. A compile needs
     # no card, so it takes the card-less pool, which only carries the standing image label.
     runs-on: ${{ fromJSON(format('["x86_64","{0}","linux","{1}"]', (inputs.runner_label || github.event_name == 'merge_group') && 'spyre_pf_x1' || 'spyre_pf_x0', inputs.runner_label || (github.event_name == 'merge_group' && 'image_torch_spyre_mq') || 'image_torch_spyre')) }}
     timeout-minutes: 30
     env:
       STORAGE_1_DIR: /storage-1/spyre-inference
-    outputs:
-      src_changed: ${{ steps.changed-src-files.outputs.any_changed }}
     steps:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
         with:
           repository: ${{ inputs.repository || github.repository }}
           ref: ${{ inputs.ref || github.ref }}
 
-      - name: Get changed source files
-        id: changed-src-files
-        uses: tj-actions/changed-files@9426d40962ed5378910ee2e21d5f8c6fcbf2dd96 # v47.0.6
-        with:
-          # Avoid using single or double quotes for multiline patterns.
-          files: |
-            .github/workflows/test_each_commit.yaml
-            .github/workflows/_test_matrix.yaml
-            .github/actions/override-spyre-rpms/action.yml
-            .github/actions/run-matrix-config/action.yml
-            .github/actions/spyre-rpm-install/action.yml
-            pyproject.toml
-            uv.lock
-            spyre-rpms.lock
-            tests/**/*.py
-            tests/**/*.yaml
-            tests/data/**
-            spyre_inference/**/*.py
-            spyre_inference/**/*.yaml
-            csrc/**
-            cmake/**
-            CMakeLists.txt
-            setup.py
-
-      # Build whenever any test job may run: skipped only for a prebaked image (no workspace build)
-      # or a PR that changed no source files (every test job skips too).
-      - name: Decide whether to build
-        id: gate
-        run: |
-          if [[ "${{ inputs.use_prebaked_image }}" != "true" ]] \
-             && [[ "${{ inputs.skip_if_no_changes }}" == "false" \
-                   || "${{ steps.changed-src-files.outputs.any_changed }}" == "true" ]]; then
-            echo "run=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "run=false" >> "$GITHUB_OUTPUT"
-          fi
-
       - name: Key the kernels ccache on this machine's arch
-        if: ${{ steps.gate.outputs.run == 'true' }}
         id: arch
         run: echo "arch=$(uname -m)" >> "$GITHUB_OUTPUT"
 
@@ -387,7 +398,6 @@ jobs:
       # run-unique key never exact-matches, so the prefix restores the newest entry and the save
       # below can publish a refreshed one (cache entries are immutable).
       - name: Restore kernels ccache
-        if: ${{ steps.gate.outputs.run == 'true' }}
         id: ccache-restore
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -397,7 +407,6 @@ jobs:
             spyre-kernels-ccache-${{ steps.arch.outputs.arch }}-
 
       - name: Set up uv
-        if: ${{ steps.gate.outputs.run == 'true' }}
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           enable-cache: false
@@ -405,7 +414,6 @@ jobs:
       # Own root, keyed on pyproject.toml ([build-system] requires): this job runs before every
       # test job, so saving into .cache/uv would publish its slimmer cache under their key first.
       - name: uv cache (NFS)
-        if: ${{ steps.gate.outputs.run == 'true' }}
         uses: ./.github/actions/uv-nfs-cache
         with:
           storage-root: ${{ env.STORAGE_1_DIR }}/.cache/uv-kernels
@@ -414,7 +422,6 @@ jobs:
       # setup.py only warns on a failed build (the samplers fall back to PyTorch), so check
       # the wheel actually carries the extensions and fail here.
       - name: Build kernels wheel
-        if: ${{ steps.gate.outputs.run == 'true' }}
         id: build
         shell: bash
         run: |
@@ -468,7 +475,6 @@ jobs:
           key: ${{ steps.ccache-restore.outputs.cache-primary-key }}
 
       - name: Upload kernels wheel
-        if: ${{ steps.gate.outputs.run == 'true' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sampling-kernels-wheel
@@ -477,462 +483,18 @@ jobs:
           # retention must outlast the run's legs and their pod retries, which download this
           retention-days: 14
 
+  # One leg per entry the resolve job planned from .github/test-matrix.yaml.
   test:
     name: '${{ matrix.cfg }}'
-    needs: [resolve_durations, build_kernels]
-    if: ${{ inputs.test_type != 'perf' }}
+    needs: [resolve, resolve_durations, build_kernels]
+    # build_kernels is skipped on a prebaked image; resolve_durations never fails.
+    if: >-
+      ${{ !cancelled()
+          && needs.resolve.outputs.has_tests == 'true'
+          && (needs.build_kernels.result == 'success' || needs.build_kernels.result == 'skipped' && inputs.use_prebaked_image) }}
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          # Smoke set, sharded across parallel jobs. This carries the compiled
-          # (enforce_eager=False) tests/e2e/test_compile.py cases -- once a
-          # separate "Spyre compile tests" job -- which the plugin's weighted
-          # partition (e2e paths weighted heavy) spreads across the shards so no
-          # single shard eats the ~20 min the compile job used to.
-          # Not `integration`: that tier runs the smoke-unit and e2e_smoke shards below.
-          # Adding/removing a shard = add/remove an entry here and bump
-          # SMOKE_SHARDS (Makefile default). Marker expression owned by the
-          # Makefile (test-<name> target); see that target's comment.
-          - cfg: Non-distributed spyre tests (shard 1/11)
-            test_types: unit trunk
-            runs_on:
-              - x86_64
-              - spyre_pf_x1
-              - linux
-            image_label: image_torch_spyre
-            test_target: test-smoke-shard-0
-          - cfg: Non-distributed spyre tests (shard 2/11)
-            test_types: unit trunk
-            runs_on:
-              - x86_64
-              - spyre_pf_x1
-              - linux
-            image_label: image_torch_spyre
-            test_target: test-smoke-shard-1
-          - cfg: Non-distributed spyre tests (shard 3/11)
-            test_types: unit trunk
-            runs_on:
-              - x86_64
-              - spyre_pf_x1
-              - linux
-            image_label: image_torch_spyre
-            test_target: test-smoke-shard-2
-          - cfg: Non-distributed spyre tests (shard 4/11)
-            test_types: unit trunk
-            runs_on:
-              - x86_64
-              - spyre_pf_x1
-              - linux
-            image_label: image_torch_spyre
-            test_target: test-smoke-shard-3
-          - cfg: Non-distributed spyre tests (shard 5/11)
-            test_types: unit trunk
-            runs_on:
-              - x86_64
-              - spyre_pf_x1
-              - linux
-            image_label: image_torch_spyre
-            test_target: test-smoke-shard-4
-          - cfg: Non-distributed spyre tests (shard 6/11)
-            test_types: unit trunk
-            runs_on:
-              - x86_64
-              - spyre_pf_x1
-              - linux
-            image_label: image_torch_spyre
-            test_target: test-smoke-shard-5
-          - cfg: Non-distributed spyre tests (shard 7/11)
-            test_types: unit trunk
-            runs_on:
-              - x86_64
-              - spyre_pf_x1
-              - linux
-            image_label: image_torch_spyre
-            test_target: test-smoke-shard-6
-          - cfg: Non-distributed spyre tests (shard 8/11)
-            test_types: unit trunk
-            runs_on:
-              - x86_64
-              - spyre_pf_x1
-              - linux
-            image_label: image_torch_spyre
-            test_target: test-smoke-shard-7
-          - cfg: Non-distributed spyre tests (shard 9/11)
-            test_types: unit trunk
-            runs_on:
-              - x86_64
-              - spyre_pf_x1
-              - linux
-            image_label: image_torch_spyre
-            test_target: test-smoke-shard-8
-          - cfg: Non-distributed spyre tests (shard 10/11)
-            test_types: unit trunk
-            runs_on:
-              - x86_64
-              - spyre_pf_x1
-              - linux
-            image_label: image_torch_spyre
-            test_target: test-smoke-shard-9
-          - cfg: Non-distributed spyre tests (shard 11/11)
-            test_types: unit trunk
-            runs_on:
-              - x86_64
-              - spyre_pf_x1
-              - linux
-            image_label: image_torch_spyre
-            test_target: test-smoke-shard-10
-          # Integration tier, also run by regression: tests/e2e enters only via the opt-in
-          # e2e_smoke marker (docs/contributing/integration-tier.md); trunk runs the full shards.
-          - cfg: Unit-level spyre tests (shard 1/3)
-            test_types: integration regression
-            runs_on:
-              - x86_64
-              - spyre_pf_x1
-              - linux
-            image_label: image_torch_spyre
-            test_target: test-smoke-unit-shard-0
-          - cfg: Unit-level spyre tests (shard 2/3)
-            test_types: integration regression
-            runs_on:
-              - x86_64
-              - spyre_pf_x1
-              - linux
-            image_label: image_torch_spyre
-            test_target: test-smoke-unit-shard-1
-          - cfg: Unit-level spyre tests (shard 3/3)
-            test_types: integration regression
-            runs_on:
-              - x86_64
-              - spyre_pf_x1
-              - linux
-            image_label: image_torch_spyre
-            test_target: test-smoke-unit-shard-2
-          - cfg: Spyre e2e smoke (shard 1/4)
-            test_types: integration regression
-            runs_on:
-              - x86_64
-              - spyre_pf_x1
-              - linux
-            image_label: image_torch_spyre
-            test_target: test-e2e-smoke-shard-0
-          - cfg: Spyre e2e smoke (shard 2/4)
-            test_types: integration regression
-            runs_on:
-              - x86_64
-              - spyre_pf_x1
-              - linux
-            image_label: image_torch_spyre
-            test_target: test-e2e-smoke-shard-1
-          - cfg: Spyre e2e smoke (shard 3/4)
-            test_types: integration regression
-            runs_on:
-              - x86_64
-              - spyre_pf_x1
-              - linux
-            image_label: image_torch_spyre
-            test_target: test-e2e-smoke-shard-2
-          - cfg: Spyre e2e smoke (shard 4/4)
-            test_types: integration regression
-            runs_on:
-              - x86_64
-              - spyre_pf_x1
-              - linux
-            image_label: image_torch_spyre
-            test_target: test-e2e-smoke-shard-3
-          - cfg: Spyre e2e smoke TP=2 (shard 1/1)
-            test_types: integration regression
-            runs_on:
-              - x86_64
-              - spyre_pf_x2
-              - linux
-            image_label: image_torch_spyre
-            test_target: test-e2e-smoke-dist-shard-0
-          # What regression adds on top of integration: the opt-in regression_extra set.
-          # REGRESSION_EXTRA_SHARDS (Makefile) is the count.
-          - cfg: Spyre regression extra (shard 1/3)
-            test_types: regression
-            runs_on:
-              - x86_64
-              - spyre_pf_x1
-              - linux
-            image_label: image_torch_spyre
-            test_target: test-regression-extra-shard-0
-          - cfg: Spyre regression extra (shard 2/3)
-            test_types: regression
-            runs_on:
-              - x86_64
-              - spyre_pf_x1
-              - linux
-            image_label: image_torch_spyre
-            test_target: test-regression-extra-shard-1
-          - cfg: Spyre regression extra (shard 3/3)
-            test_types: regression
-            runs_on:
-              - x86_64
-              - spyre_pf_x1
-              - linux
-            image_label: image_torch_spyre
-            test_target: test-regression-extra-shard-2
-          # Model-output quality gate: the product-model output checks (model_quality)
-          # plus the GSM8K accuracy evals (gsm8k). Its own jobs and not in `integration`,
-          # since every case compiles a product model or starts a vLLM server. Sharded
-          # across parallel 1-card jobs like smoke/attention, bounded by the slowest single
-          # case. The plugin owns the weighted partition; QUALITY_SHARDS (Makefile default)
-          # is the count. Adding/removing a shard = add/remove an entry here and bump that
-          # default. (The gsm8k evals need the upstream vLLM checkout; the combo's marker
-          # expression pulls it in automatically, no --upstream flag.)
-          - cfg: Spyre quality gate (shard 1/5)
-            test_types: trunk
-            runs_on:
-              - x86_64
-              - spyre_pf_x1
-              - linux
-            image_label: image_torch_spyre
-            test_target: test-quality-shard-0
-          - cfg: Spyre quality gate (shard 2/5)
-            test_types: trunk
-            runs_on:
-              - x86_64
-              - spyre_pf_x1
-              - linux
-            image_label: image_torch_spyre
-            test_target: test-quality-shard-1
-          - cfg: Spyre quality gate (shard 3/5)
-            test_types: trunk
-            runs_on:
-              - x86_64
-              - spyre_pf_x1
-              - linux
-            image_label: image_torch_spyre
-            test_target: test-quality-shard-2
-          - cfg: Spyre quality gate (shard 4/5)
-            test_types: trunk
-            runs_on:
-              - x86_64
-              - spyre_pf_x1
-              - linux
-            image_label: image_torch_spyre
-            test_target: test-quality-shard-3
-          - cfg: Spyre quality gate (shard 5/5)
-            test_types: trunk
-            runs_on:
-              - x86_64
-              - spyre_pf_x1
-              - linux
-            image_label: image_torch_spyre
-            test_target: test-quality-shard-4
-          # Decoder attention, sharded across parallel jobs. The compiled
-          # (STOCK on device) cases dominate runtime and grow HBM within a
-          # process, so each shard is its own job on its own card: wall-clock
-          # drops to the slowest shard and per-process HBM growth stays bounded
-          # (each shard holds only ~1/N of the compiled cases). The plugin owns
-          # the weighted partition; ATTN_SHARDS (Makefile default) is the count.
-          # Adding/removing a shard = add/remove an entry here and bump that
-          # default. The encoder split runs below.
-          - cfg: Spyre attention tests (shard 1/8)
-            test_types: unit trunk
-            runs_on:
-              - x86_64
-              - spyre_pf_x1
-              - linux
-            image_label: image_torch_spyre
-            test_target: test-attention-shard-0
-          - cfg: Spyre attention tests (shard 2/8)
-            test_types: unit trunk
-            runs_on:
-              - x86_64
-              - spyre_pf_x1
-              - linux
-            image_label: image_torch_spyre
-            test_target: test-attention-shard-1
-          - cfg: Spyre attention tests (shard 3/8)
-            test_types: unit trunk
-            runs_on:
-              - x86_64
-              - spyre_pf_x1
-              - linux
-            image_label: image_torch_spyre
-            test_target: test-attention-shard-2
-          - cfg: Spyre attention tests (shard 4/8)
-            test_types: unit trunk
-            runs_on:
-              - x86_64
-              - spyre_pf_x1
-              - linux
-            image_label: image_torch_spyre
-            test_target: test-attention-shard-3
-          - cfg: Spyre attention tests (shard 5/8)
-            test_types: unit trunk
-            runs_on:
-              - x86_64
-              - spyre_pf_x1
-              - linux
-            image_label: image_torch_spyre
-            test_target: test-attention-shard-4
-          - cfg: Spyre attention tests (shard 6/8)
-            test_types: unit trunk
-            runs_on:
-              - x86_64
-              - spyre_pf_x1
-              - linux
-            image_label: image_torch_spyre
-            test_target: test-attention-shard-5
-          - cfg: Spyre attention tests (shard 7/8)
-            test_types: unit trunk
-            runs_on:
-              - x86_64
-              - spyre_pf_x1
-              - linux
-            image_label: image_torch_spyre
-            test_target: test-attention-shard-6
-          - cfg: Spyre attention tests (shard 8/8)
-            test_types: unit trunk
-            runs_on:
-              - x86_64
-              - spyre_pf_x1
-              - linux
-            image_label: image_torch_spyre
-            test_target: test-attention-shard-7
-          - cfg: Encoder attention tests
-            test_types: unit trunk
-            runs_on:
-              - x86_64
-              - spyre_pf_x1
-              - linux
-            image_label: image_torch_spyre
-            test_target: test-encoder-attention
-          # Small decoder-attention subset carrying attention coverage into the integration
-          # tier, which the full test-attention-shard-* suite above is excluded from. Hence
-          # integration/regression only: trunk/unit already run the full shards.
-          - cfg: Spyre attention smoke
-            test_types: integration regression
-            runs_on:
-              - x86_64
-              - spyre_pf_x1
-              - linux
-            image_label: image_torch_spyre
-            test_target: test-attention-smoke
-          # The only job that installs triton; every other job runs triton-free, like Power and Z.
-          # CPU-only, but a card-less (spyre_pf_x0) pod loses its runner partway through (likely memory).
-          - cfg: MRV2 triton-cpu parity
-            test_types: unit trunk
-            runs_on:
-              - x86_64
-              - spyre_pf_x1
-              - linux
-            image_label: image_torch_spyre
-            test_target: test-triton-cpu
-            extra_groups: triton-cpu
-          # Distributed (TP=2) suite, sharded across parallel 2-card jobs. Each
-          # case spawns a TP=2 subprocess pair, so the model-run cases dominate;
-          # the plugin's weighted partition balances by recorded runtime.
-          # Not `integration` (it uses the e2e_smoke TP=2 shards). Probes are excluded
-          # (dedicated probe job below). Adding/removing a shard = add/remove an entry
-          # here and bump DIST_SHARDS.
-          - cfg: Distributed spyre tests (shard 1/3)
-            test_types: unit trunk
-            runs_on:
-              - x86_64
-              - spyre_pf_x2
-              - linux
-            image_label: image_torch_spyre
-            test_target: test-distributed-shard-0
-          - cfg: Distributed spyre tests (shard 2/3)
-            test_types: unit trunk
-            runs_on:
-              - x86_64
-              - spyre_pf_x2
-              - linux
-            image_label: image_torch_spyre
-            test_target: test-distributed-shard-1
-          - cfg: Distributed spyre tests (shard 3/3)
-            test_types: unit trunk
-            runs_on:
-              - x86_64
-              - spyre_pf_x2
-              - linux
-            image_label: image_torch_spyre
-            test_target: test-distributed-shard-2
-          # TP=4 distributed suite. Runs on the 4-card runner (spyre_pf_x4).
-          # A distinct marker (distributed_tp4) keeps these out of the 2-card
-          # distributed job, which would silently skip them.
-          - cfg: Distributed TP4 spyre tests
-            test_types: unit trunk
-            runs_on:
-              - x86_64
-              - spyre_pf_x4
-              - linux
-            image_label: image_torch_spyre
-            test_target: test-distributed-tp4
-          # torch-spyre backend probes (strict-xfail signals for backend readiness),
-          # sharded across parallel 2-card jobs. Deliberately NOT in `integration`: a
-          # strict-xfail flipping to xpass means the backend team shipped support and must
-          # not block integration runs. Shares the 2-card runner (some probes are TP=2
-          # native-collective probes). Adding/removing a shard = add/remove an entry here
-          # and bump PROBE_SHARDS (Makefile default).
-          - cfg: Spyre probe tests (shard 1/1)
-            test_types: unit trunk
-            runs_on:
-              - x86_64
-              - spyre_pf_x2
-              - linux
-            image_label: image_torch_spyre
-            test_target: test-probes-shard-0
-          # Non-distributed upstream-vLLM suites, sharded across parallel jobs.
-          # The heavy model tests (under a models/ path) were once a separate
-          # "Upstream model vLLM tests" job; the plugin's weighted partition
-          # (models/ paths weighted heavy) now balances them across the shards.
-          # Excluded from integration/unit (heavy). Adding/removing a shard =
-          # add/remove an entry here and bump UPSTREAM_SHARDS (Makefile default).
-          - cfg: Upstream vLLM tests (shard 1/5)
-            test_types: trunk
-            runs_on:
-              - x86_64
-              - spyre_pf_x1
-              - linux
-            image_label: image_torch_spyre
-            test_target: test-upstream-shard-0
-          - cfg: Upstream vLLM tests (shard 2/5)
-            test_types: trunk
-            runs_on:
-              - x86_64
-              - spyre_pf_x1
-              - linux
-            image_label: image_torch_spyre
-            test_target: test-upstream-shard-1
-          - cfg: Upstream vLLM tests (shard 3/5)
-            test_types: trunk
-            runs_on:
-              - x86_64
-              - spyre_pf_x1
-              - linux
-            image_label: image_torch_spyre
-            test_target: test-upstream-shard-2
-          - cfg: Upstream vLLM tests (shard 4/5)
-            test_types: trunk
-            runs_on:
-              - x86_64
-              - spyre_pf_x1
-              - linux
-            image_label: image_torch_spyre
-            test_target: test-upstream-shard-3
-          - cfg: Upstream vLLM tests (shard 5/5)
-            test_types: trunk
-            runs_on:
-              - x86_64
-              - spyre_pf_x1
-              - linux
-            image_label: image_torch_spyre
-            test_target: test-upstream-shard-4
-          - cfg: Upstream distributed vLLM tests
-            test_types: trunk
-            runs_on:
-              - x86_64
-              - spyre_pf_x2
-              - linux
-            image_label: image_torch_spyre
-            test_target: test-upstream-distributed
+      matrix: ${{ fromJSON(needs.resolve.outputs.test_matrix) }}
     uses: ./.github/workflows/_test_leg.yaml
     secrets: inherit
     with:
@@ -945,8 +507,6 @@ jobs:
       image_label: ${{ matrix.image_label }}
       job_index: ${{ strategy.job-index }}
       durations_run_id: ${{ needs.resolve_durations.outputs.durations_run_id }}
-      run_tests: ${{ needs.build_kernels.outputs.src_changed == 'true' }}
-      skip_if_no_changes: ${{ inputs.skip_if_no_changes }}
       use_prebaked_image: ${{ inputs.use_prebaked_image }}
       extra_groups: ${{ matrix.extra_groups || '' }}
       image_rpms: ${{ inputs.image_rpms }}
@@ -961,14 +521,23 @@ jobs:
   # A leg fails only when its pod-level retry fails too (_test_leg.yaml).
   test_result:
     name: Test matrix result
-    needs: [build_kernels, test]
+    needs: [resolve, build_kernels, test]
     if: ${{ always() && inputs.test_type != 'perf' }}
     runs-on: ubuntu-latest
     steps:
       - name: Evaluate combined result
         run: |
+          if [[ "${{ needs.resolve.result }}" != "success" ]]; then
+            echo "::error::Planning the test legs failed (result: ${{ needs.resolve.result }})."
+            exit 1
+          fi
+          if [[ "${{ needs.resolve.outputs.has_tests }}" != "true" ]]; then
+            echo "No test leg was scheduled (no source file changed)."
+            exit 0
+          fi
           # A failed kernel build skips every test job, which would otherwise read as a pass.
-          if [[ "${{ needs.build_kernels.result }}" != "success" ]]; then
+          if [[ "${{ needs.build_kernels.result }}" != "success" \
+                && ! ( "${{ needs.build_kernels.result }}" == "skipped" && "${{ inputs.use_prebaked_image }}" == "true" ) ]]; then
             echo "::error::Building the csrc/ sampling kernels failed (result: ${{ needs.build_kernels.result }})."
             exit 1
           fi
@@ -986,8 +555,8 @@ jobs:
   # ---------------------------------------------------------------------------
   coverage:
     name: Aggregate coverage
-    needs: [test]
-    if: ${{ always() && inputs.test_type != 'perf' }}
+    needs: [resolve, test]
+    if: ${{ always() && needs.resolve.outputs.has_tests == 'true' }}
     # Informational -- must never fail the reusable workflow (and thus the
     # callers' required-check gate).
     continue-on-error: true
@@ -1063,8 +632,8 @@ jobs:
   # ---------------------------------------------------------------------------
   durations:
     name: Aggregate test durations
-    needs: [test]
-    if: ${{ always() && inputs.test_type != 'perf' }}
+    needs: [resolve, test]
+    if: ${{ always() && needs.resolve.outputs.has_tests == 'true' }}
     continue-on-error: true
     runs-on: ubuntu-latest
     steps:
@@ -1117,8 +686,8 @@ jobs:
   # ---------------------------------------------------------------------------
   test-report:
     name: Aggregate test report
-    needs: [test, perf]
-    if: always()
+    needs: [resolve, test, perf]
+    if: ${{ always() && (needs.resolve.outputs.has_tests == 'true' || needs.perf.result != 'skipped') }}
     continue-on-error: true
     runs-on: ubuntu-latest
     steps:

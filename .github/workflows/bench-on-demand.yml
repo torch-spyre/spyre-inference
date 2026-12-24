@@ -402,9 +402,10 @@ jobs:
                          "clean": {"exclusive": "none", "co_tenants": "unknown", "node": node}},
                         f, indent=2, sort_keys=True)
 
-          # The derived id when the identity job produced one, else the image the caller named.
-          fields = (os.environ.get("ARTIFACT_RECORD") or "").split("|")
-          subject_id = fields[0] or os.environ.get("PREBAKED_IMAGE", "")
+          # The WHOLE record, not its first field: the ingest registers a `<id>|<base>|<installed>`
+          # record as a gha: spec, while a bare uuid must already be a row in spyre_v2.
+          record = (os.environ.get("ARTIFACT_RECORD") or "").strip()
+          subject_id = record or os.environ.get("PREBAKED_IMAGE", "")
 
           # That id names the IMAGE; subject.dep.<component> and subject.lineage name the
           # spyre-inference commit riding on it, spelled as the orchestrator spells them

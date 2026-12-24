@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""build_kernels detects changed source with git, not tj-actions/changed-files."""
+"""The resolve job detects changed source with git, not tj-actions/changed-files."""
 
 from __future__ import annotations
 
@@ -31,7 +31,7 @@ _WORKFLOW = pathlib.Path(__file__).resolve().parents[1] / "workflows" / "_test_m
 
 
 def _step() -> dict:
-    steps = yaml.safe_load(_WORKFLOW.read_text())["jobs"]["build_kernels"]["steps"]
+    steps = yaml.safe_load(_WORKFLOW.read_text())["jobs"]["resolve"]["steps"]
     [step] = [s for s in steps if s.get("name") == "Get changed source files"]
     return step
 

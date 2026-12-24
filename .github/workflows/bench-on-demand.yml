@@ -209,8 +209,8 @@ jobs:
               {
                   "case": c["name"],
                   "accelerators": c["accelerators"],
-                  # The engine's own per-case budget, plus room for a cold compile.
-                  "timeout": int(c.get("timeout_min") or 60) + 60,
+                  # The engine spends its per-case budget per repeat; +60 for a cold compile.
+                  "timeout": int(c.get("timeout_min") or 60) * int(c.get("repeats") or 1) + 60,
               }
               for c in runnable
           ]
@@ -377,6 +377,19 @@ jobs:
             "spyre-bench[jsonschema] @ git+https://github.com/torch-spyre/torch-spyre@${ENGINE_REF}#subdirectory=extensions/spyre-bench" \
             "spyre-clickhouse-ingest @ git+https://github.com/torch-spyre/torch-spyre@c67778f6c3229193592851c6963bca49c00f4976#subdirectory=extensions/clickhouse-ingest"
 
+      # The results ingest only looks the subject up; nothing else writes the row.
+      # `;component=` is required: a gha: record omits the component it hashed.
+      - name: Record the leg's artifact
+        if: ${{ needs.artifact-identity.outputs.record != '' && (inputs.ingest == true || inputs.ingest == 'true') }}
+        env:
+          ARTIFACT_RECORD: ${{ needs.artifact-identity.outputs.record }}
+        run: |
+          set -eu
+          "${GITHUB_WORKSPACE}/.bench-venv/bin/python" -m spyre_clickhouse_ingest.artifacts ensure \
+            --artifact "gha:${ARTIFACT_RECORD};component=spyre-inference" \
+            --arch x86_64 \
+            --run-url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+
       # Cleanliness, node and subject for the run below. The engine reads these from the
       # ENVIRONMENT, not as make variables, so they go to $GITHUB_ENV once here.
       - name: Describe the runner and the subject
@@ -402,9 +415,10 @@ jobs:
                          "clean": {"exclusive": "none", "co_tenants": "unknown", "node": node}},
                         f, indent=2, sort_keys=True)
 
-          # The derived id when the identity job produced one, else the image the caller named.
-          fields = (os.environ.get("ARTIFACT_RECORD") or "").split("|")
-          subject_id = fields[0] or os.environ.get("PREBAKED_IMAGE", "")
+          # The WHOLE record, not its first field: the ingest registers a `<id>|<base>|<installed>`
+          # record as a gha: spec, while a bare uuid must already be a row in spyre_v2.
+          record = (os.environ.get("ARTIFACT_RECORD") or "").strip()
+          subject_id = record or os.environ.get("PREBAKED_IMAGE", "")
 
           # That id names the IMAGE; subject.dep.<component> and subject.lineage name the
           # spyre-inference commit riding on it, spelled as the orchestrator spells them

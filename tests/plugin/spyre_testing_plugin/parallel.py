@@ -14,7 +14,7 @@
 
 """Run `make tests`' CI shard targets at once, each on its own cards (`PARALLEL=auto|N`).
 
-Card counts come from the spyre_pf_x<N> runner labels in _test_matrix.yaml. Every target is
+Card counts come from the CI suites in .github/test-matrix.yaml. Every target is
 collected first; empty, duplicated or dropped tests stop the run before it starts."""
 
 from __future__ import annotations
@@ -50,20 +50,16 @@ def log(msg: str) -> None:
     print(f"[parallel] {msg}", flush=True)
 
 
-def card_needs_from_matrix(matrix_path: Path) -> dict[str, int]:
-    """Map each x86_64 test_target in _test_matrix.yaml to its spyre_pf_x<N> card count."""
+def card_needs_from_matrix(matrix_path: Path, targets: list[str]) -> dict[str, int]:
+    """Map each target to its suite's card count in test-matrix.yaml, shards included."""
     import yaml
 
-    doc = yaml.safe_load(matrix_path.read_text())
+    suites = {s["test_target"]: s for s in yaml.safe_load(matrix_path.read_text())}
     needs: dict[str, int] = {}
-    for entry in doc["jobs"]["test"]["strategy"]["matrix"]["include"]:
-        labels = entry.get("runs_on", [])
-        if "x86_64" not in labels:
-            continue
-        for label in labels:
-            m = re.fullmatch(r"spyre_pf_x(\d+)", label)
-            if m:
-                needs[entry["test_target"]] = int(m.group(1))
+    for t in targets:
+        suite = suites.get(t) or suites.get(re.sub(r"-\d+$", "", t))
+        if suite and bool(suite.get("sharded")) == (suite["test_target"] != t):
+            needs[t] = int(suite["cards"])
     return needs
 
 
@@ -334,17 +330,16 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("targets", nargs="+", help="make targets, as the serial run lists them")
     ap.add_argument("--cards", default="auto", help="auto, or how many cards to use")
     ap.add_argument("--results-dir", type=Path, default=Path("."))
-    ap.add_argument("--matrix", type=Path, default=Path(".github/workflows/_test_matrix.yaml"))
+    ap.add_argument("--matrix", type=Path, default=Path(".github/test-matrix.yaml"))
     ap.add_argument("--make", default=os.environ.get("MAKE", "make"))
     args = ap.parse_args(argv)
 
     make = [args.make, "--no-print-directory"]
-    needs_all = card_needs_from_matrix(args.matrix)
-    unknown = [t for t in args.targets if t not in needs_all]
+    needs = card_needs_from_matrix(args.matrix, args.targets)
+    unknown = [t for t in args.targets if t not in needs]
     if unknown:
-        log(f"ERROR: no spyre_pf_x<N> runner in {args.matrix} for: {' '.join(unknown)}")
+        log(f"ERROR: no suite in {args.matrix} for: {' '.join(unknown)}")
         return 2
-    needs = {t: needs_all[t] for t in args.targets}
     try:
         devices = detect_devices(dict(os.environ), args.cards)
     except ValueError as e:

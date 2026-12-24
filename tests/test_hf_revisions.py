@@ -14,6 +14,7 @@
 
 """CPU-only checks that the CI cache config is the one place a test model is pinned."""
 
+import ast
 import json
 import re
 from pathlib import Path
@@ -67,3 +68,19 @@ def test_unpinned_models_flags_only_unpinned_hub_ids(tmp_path: Path):
     assert unpinned_models({"model": "no-such/model", "dtype": "half"}) == ["no-such/model"]
     assert unpinned_models({"model_id": "facebook/opt-125m"}) == []
     assert unpinned_models({"model_name": str(tmp_path)}) == []
+
+
+def test_e2e_engines_pass_a_revision():
+    # A local checkpoint (`model=str(path)`) has no Hub revision to pin.
+    missing = []
+    for path in sorted((Path(__file__).parent / "e2e").glob("*.py")):
+        for node in ast.walk(ast.parse(path.read_text())):
+            func = getattr(node, "func", None)
+            if getattr(func, "id", getattr(func, "attr", None)) != "LLM":
+                continue
+            kwargs = {k.arg: k.value for k in node.keywords}
+            model = kwargs.get("model", node.args[0] if node.args else None)
+            local = isinstance(model, ast.Call) and getattr(model.func, "id", None) == "str"
+            if "revision" not in kwargs and None not in kwargs and not local:
+                missing.append(f"{path.name}:{node.lineno}")
+    assert not missing, f"LLM(...) without revision=hf_revision(model): {missing}"

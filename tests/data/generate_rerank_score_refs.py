@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any
 
 import torch
+from spyre_testing_plugin.hf_revisions import hf_revision
 from transformers import AutoModelForSequenceClassification, AutoTokenizer
 
 # Model ids must match tests/e2e/test_encoder_models.py.
@@ -34,11 +35,6 @@ RERANKER_MODELS = [
     "BAAI/bge-reranker-v2-m3",
     "BAAI/bge-reranker-large",
 ]
-
-MODEL_REVISIONS = {
-    "BAAI/bge-reranker-v2-m3": "953dc6f6f85a1b2dbfca4c34a2796e7dde08d41e",
-    "BAAI/bge-reranker-large": "55611d7bca2a7133960a6d3b71e083071bbfc312",
-}
 
 # Most relevant first. The ranking gate needs neighbours farther apart than the tolerance
 # each score may drift, so the documents have to separate widely.
@@ -119,7 +115,7 @@ def main() -> None:
     data = json.loads(args.out.read_text()) if args.out.exists() else {}
     for model_id in args.models:
         print(f"Scoring {model_id} ...", flush=True)
-        data[model_id] = generate_reference(model_id, MODEL_REVISIONS[model_id])
+        data[model_id] = generate_reference(model_id, hf_revision(model_id))
         args.out.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n")
         print(f"Wrote {args.out}", flush=True)
 

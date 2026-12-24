@@ -120,9 +120,9 @@ def test_hybrid_kv_cache_manager_setting_survives_config_init(
     ("feature", "configure"),
     [
         pytest.param(
-            "speculative decoding other than DFlash/XPress and suffix",
-            lambda c: setattr(c, "speculative_config", SimpleNamespace(method="ngram")),
-            id="spec-decode-ngram",
+            "speculative decoding other than DFlash/XPress, N-gram and suffix",
+            lambda c: setattr(c, "speculative_config", SimpleNamespace(method="eagle3")),
+            id="spec-decode-unsupported",
         ),
         pytest.param(
             "adaptive draft verification",
@@ -188,6 +188,16 @@ def test_suffix_decoding_passes_the_v2_feature_check(
     _set_runner(monkeypatch, "v2")
     vllm_config.speculative_config = SimpleNamespace(  # ty: ignore[invalid-assignment]
         method="suffix"
+    )
+    TorchSpyrePlatform._reject_unsupported_v2_features(vllm_config)
+
+
+def test_ngram_decoding_passes_the_v2_feature_check(
+    monkeypatch: pytest.MonkeyPatch, vllm_config: VllmConfig
+) -> None:
+    _set_runner(monkeypatch, "v2")
+    vllm_config.speculative_config = SimpleNamespace(  # ty: ignore[invalid-assignment]
+        method="ngram"
     )
     TorchSpyrePlatform._reject_unsupported_v2_features(vllm_config)
 

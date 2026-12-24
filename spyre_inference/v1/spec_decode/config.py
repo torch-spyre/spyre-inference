@@ -21,12 +21,15 @@ SUPPORTED_DRAFTS = frozenset({"DFlashDraftModel", "Qwen3XPressModel", "DFlashQwe
 
 
 def normalize_speculative_config(engine_args) -> None:
+    from spyre_inference.v1.spec_decode.ngram import normalize_ngram_config
+
+    normalize_ngram_config(engine_args)
     spec = engine_args.speculative_config
     if not isinstance(spec, dict):
         return
     method = spec.get("method")
+    model = str(spec.get("model", "")).lower()
     if method is None:
-        model = str(spec.get("model", "")).lower()
         # Match vLLM's name-based detection before it applies cache defaults.
         if "dflash" in model and "eagle-" not in model and "eagle3" not in model:
             method = "dflash"

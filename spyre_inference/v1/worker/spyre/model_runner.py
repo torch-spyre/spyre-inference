@@ -18,7 +18,7 @@ A thin coordinator: every method here delegates to the component module
 that owns the concern.
 """
 
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, nullcontext
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -37,9 +37,15 @@ from spyre_inference.v1.attention.backends.spyre_attn import (
 )
 from spyre_inference.v1.sample import device_greedy
 from spyre_inference.v1.spec_decode.config import validate_dflash_config
+from spyre_inference.v1.spec_decode.ngram import (
+    is_ngram,
+    spyre_ngram_speculator_override,
+    validate_ngram_config,
+)
 from spyre_inference.v1.worker.model_load import rewarm_after_reload
 from spyre_inference.v1.worker.spyre import bucketing, kv_cache, load, warmup
 from spyre_inference.v1.worker.spyre.model_wrapper import unwrap_model
+from spyre_inference.v1.worker.spyre.ngram import SpyreNgramSpeculator
 from spyre_inference.v1.worker.spyre.pool import output as pool_output
 from spyre_inference.v1.worker.spyre.pool.pooling_runner import SpyrePoolingRunner
 from spyre_inference.v1.worker.spyre.spec_decode import SpyreDFlashSpeculator
@@ -53,10 +59,20 @@ class SpyreModelRunnerV2(GPUModelRunner):
     """MRV2: vllm/v1/worker/gpu/model_runner.py:GPUModelRunner, on device=cpu."""
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device) -> None:
+        spec = getattr(vllm_config, "speculative_config", None)
         validate_dflash_config(vllm_config)
-        super().__init__(vllm_config, torch.device("cpu"))
+        validate_ngram_config(vllm_config)
+        override = spyre_ngram_speculator_override() if is_ngram(spec) else nullcontext()
+        with override:
+            super().__init__(vllm_config, torch.device("cpu"))
         self.spyre_device = device
-        if isinstance(self.speculator, DFlashSpeculator):
+        if is_ngram(spec):
+            if not isinstance(self.speculator, SpyreNgramSpeculator):
+                raise RuntimeError(
+                    "Spyre N-gram speculator override did not reach the model "
+                    "runner; check spyre_ngram_speculator_override()."
+                )
+        elif isinstance(self.speculator, DFlashSpeculator):
             self.speculator = SpyreDFlashSpeculator(vllm_config, self.device, device)
         # Filled by initialize_kv_cache; warmup records the attention kernels against them.
         self.spyre_kv_caches: dict[str, SpyrePagedKVCache] = {}

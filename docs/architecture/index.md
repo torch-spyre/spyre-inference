@@ -92,7 +92,8 @@ linear subclasses install it in `__init__`, but only when `quant_method` is an
 pure-PyTorch equivalent of torch-spyre's `[1,0]` weight layout, which only fires
 for `nn.Linear` and so misses every vLLM parallel-linear. FP8 checkpoints use
 `SpyreFp8LinearKernel` (`custom_ops/fp8_linear_kernel.py`) rather than `F.linear`:
-load DMAs the checkpoint FP8 weight into `qfp8wt`, and the GEMM is `qfp8ch` +
+load DMAs the checkpoint FP8 weight into `qfp8wt` (the direct-to-device loader writes each
+q/k/v, gate/up or TP shard into its place in it, with no host fuse), and the GEMM is `qfp8ch` +
 `spyre.scaled_mm`.
 `SpyreUnquantizedLMHeadMethod` reuses the same base with `WEIGHT_T_ATTR="padded_weight_t"` and
 `ROW_ALIGN=64*32`, so the fast path and the padding/un-pad logic are defined once.

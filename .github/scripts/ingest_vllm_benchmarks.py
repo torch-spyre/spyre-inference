@@ -107,6 +107,16 @@ def parse_args() -> Any:
         help="Tier for the run_id hash. 'perf' for a benchmark leg.",
     )
     parser.add_argument(
+        "--purpose",
+        type=str,
+        default=os.environ.get("BENCH_PURPOSE", ""),
+        help=(
+            "Cadence recorded as run.purpose on the run (nightly, weekly, merge, on-demand, pr-check). "
+            "Only nightly, weekly and merge join verdict baselines. Empty records none, which the "
+            "verdict views read as baseline-eligible."
+        ),
+    )
+    parser.add_argument(
         "--rpm-lock",
         type=str,
         default=os.environ.get("SPYRE_RPM_LOCK", "spyre-rpms.lock"),
@@ -355,15 +365,43 @@ IDENTITY_GOLDENS = (
 )
 
 
-def _write_v2_benchmarks(client, db: str, rows, run_id_value: str, leg_key: str = "") -> None:
-    """benchmarks + benchmark_runs for this leg."""
-    if leg_key:
-        # Dedup per leg, not per run: legs share the run_id, and only the first would land.
-        write_benchmarks(
-            client, db, rows, run_id_value, row_props={"upload_id": leg_key}, append=True
+def purpose_value(raw: str) -> str:
+    """The validated, lower-cased run purpose, or '' when none was given.
+
+    Same shape the ingest library enforces for its own --purpose, so a value this script accepts is one
+    the warehouse accepts too, and a typo fails here instead of landing as a purpose nothing matches.
+    """
+    value = (raw or "").strip().lower()
+    if value and not (
+        len(value) <= 32
+        and value[0].isalpha()
+        and all(c.isascii() and (c.isalnum() or c in "-_") for c in value)
+    ):
+        raise SystemExit(
+            f"--purpose {raw!r} is not a purpose: up to 32 characters, starting with a letter, "
+            "of letters, digits, '-' and '_'"
         )
-    else:
-        write_benchmarks(client, db, rows, run_id_value)
+    return value
+
+
+def _write_v2_benchmarks(
+    client, db: str, rows, run_id_value: str, leg_key: str = "", purpose: str = ""
+) -> None:
+    """benchmarks + benchmark_runs for this leg.
+
+    `row_props` lands in benchmark_runs.props, which the views expose as run_props -- the same column
+    the library's own --purpose writes to, so a dashboard reading run.purpose sees these rows too.
+    """
+    # Dedup per leg, not per run: legs share the run_id, and only the first would land. The purpose
+    # rides in the same map, and must be set on the unkeyed call too or a leg without one drops it.
+    props = {}
+    if leg_key:
+        props["upload_id"] = leg_key
+    if purpose:
+        props["run.purpose"] = purpose
+    write_benchmarks(
+        client, db, rows, run_id_value, row_props=props or None, append=bool(leg_key)
+    )
 
 
 def insert_to_clickhouse(
@@ -371,6 +409,7 @@ def insert_to_clickhouse(
     v2_run_id_value: str = "",
     leg: Any = None,
     leg_key: str = "",
+    purpose: str = "",
 ) -> None:
     """Write rows to the v2 database named by CLICKHOUSE_DB_V2, over the env-configured login."""
     clickhouse_env_vars = {
@@ -412,7 +451,7 @@ def insert_to_clickhouse(
         )
     if leg is not None:
         _write_artifact_results(client, v2db, rows, v2_run_id_value, leg)
-    _write_v2_benchmarks(client, v2db, rows, v2_run_id_value, leg_key)
+    _write_v2_benchmarks(client, v2db, rows, v2_run_id_value, leg_key, purpose)
 
 
 def main() -> None:
@@ -447,7 +486,11 @@ def main() -> None:
 
     try:
         insert_to_clickhouse(
-            rows, resolve_v2_run_id(args), args if links_artifact(args) else None, args.leg_key
+            rows,
+            resolve_v2_run_id(args),
+            args if links_artifact(args) else None,
+            args.leg_key,
+            purpose_value(args.purpose),
         )
     except Exception as exc:
         if not denied_grant(exc):

@@ -377,6 +377,19 @@ jobs:
             "spyre-bench[jsonschema] @ git+https://github.com/torch-spyre/torch-spyre@${ENGINE_REF}#subdirectory=extensions/spyre-bench" \
             "spyre-clickhouse-ingest @ git+https://github.com/torch-spyre/torch-spyre@c67778f6c3229193592851c6963bca49c00f4976#subdirectory=extensions/clickhouse-ingest"
 
+      # The results ingest only looks the subject up; nothing else writes the row.
+      # `;component=` is required: a gha: record omits the component it hashed.
+      - name: Record the leg's artifact
+        if: ${{ needs.artifact-identity.outputs.record != '' && (inputs.ingest == true || inputs.ingest == 'true') }}
+        env:
+          ARTIFACT_RECORD: ${{ needs.artifact-identity.outputs.record }}
+        run: |
+          set -eu
+          "${GITHUB_WORKSPACE}/.bench-venv/bin/python" -m spyre_clickhouse_ingest.artifacts ensure \
+            --artifact "gha:${ARTIFACT_RECORD};component=spyre-inference" \
+            --arch x86_64 \
+            --run-url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+
       # Cleanliness, node and subject for the run below. The engine reads these from the
       # ENVIRONMENT, not as make variables, so they go to $GITHUB_ENV once here.
       - name: Describe the runner and the subject

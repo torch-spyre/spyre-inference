@@ -209,8 +209,8 @@ jobs:
               {
                   "case": c["name"],
                   "accelerators": c["accelerators"],
-                  # The engine's own per-case budget, plus room for a cold compile.
-                  "timeout": int(c.get("timeout_min") or 60) + 60,
+                  # The engine spends its per-case budget per repeat; +60 for a cold compile.
+                  "timeout": int(c.get("timeout_min") or 60) * int(c.get("repeats") or 1) + 60,
               }
               for c in runnable
           ]

@@ -171,6 +171,8 @@ class SpyreGraniteSpeechProcessingInfo(granite_speech.GraniteSpeechProcessingInf
     """Upstream's, with the torchaudio-free feature extractor and scipy resampling."""
 
     def get_hf_processor(self, **kwargs: object) -> GraniteSpeechProcessor:
+        # kwargs would only override construction (mel settings, fixed by the checkpoint);
+        # call_hf_processor still hands mm_processor_kwargs to the processor's __call__.
         processor = self.__dict__.get("_spyre_processor")
         if processor is None:
             model_config = self.ctx.model_config

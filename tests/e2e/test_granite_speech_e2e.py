@@ -30,6 +30,12 @@ MAX_MODEL_LEN = 512
 MAX_TOKENS = 64
 MAX_WER = 0.1
 INSTRUCTION = "can you transcribe the speech into a written format?"
+# transformers' own processor, torchaudio features, fp32 CPU, greedy; cut by MAX_TOKENS.
+UPSTREAM_TRANSCRIPT = (
+    "for timothy was a spoiled cat and he allowed no one to interfere everybody waited upon "
+    "him moving their chairs even for he was monarch of the hearth dinarzade la nuit suivante "
+    "appela sa soeur quand il en fut temps si vous ne dormez pas ma soeur lui dit-elle je vous p"
+)
 
 
 def _audio() -> np.ndarray:
@@ -87,6 +93,13 @@ def reference() -> tuple[np.ndarray, str, str]:
     text = tokenizer.decode(out[0, inputs["input_ids"].shape[1] :], skip_special_tokens=True)
     del model
     return audio, prompt, text
+
+
+@pytest.mark.granite_speech_e2e
+@pytest.mark.multimodal
+def test_reference_matches_upstream(reference):
+    """The torchaudio-free features transcribe exactly as upstream's do."""
+    assert reference[2].strip() == UPSTREAM_TRANSCRIPT
 
 
 @pytest.mark.granite_speech_e2e

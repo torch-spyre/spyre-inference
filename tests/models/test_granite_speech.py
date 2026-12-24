@@ -327,14 +327,6 @@ def test_features_give_the_frames_the_placeholders_count(samples, tmp_path):
     assert tokens == out["audio_embed_sizes"][0]
 
 
-def test_mel_spectrogram_matches_torchaudio():
-    torchaudio = pytest.importorskip("torchaudio")
-    fe = _feature_extractor()
-    audio = torch.rand(2, 16000 * 2) - 0.5
-    want = torchaudio.transforms.MelSpectrogram(**fe.melspec_kwargs)(audio)
-    torch.testing.assert_close(fe.mel_filters(audio), want, rtol=1e-4, atol=1e-5)
-
-
 @pytest.mark.skipif(
     platform.machine() in ("s390x", "ppc64le"), reason="soundfile is pre-installed on Power/Z"
 )

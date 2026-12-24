@@ -78,6 +78,12 @@ corpus instead of a trained drafter, so it has no row in this table. See the
 | Gemma 4 (encoder-free + full-vision + MoE) | — | `google/gemma-4-26B-A4B-it` | ✅ | 🚧 | |
 | Muse Glimmer (multimodal) | — | — | ✅ | 🚧 | |
 
+### Generative models (audio → text)
+
+| Architecture | Models | Example HF Models | Spyre Support | LoRA | Notes |
+| --- | --- | --- | --- | --- | --- |
+| Granite Speech 5.0 | — | `ibm-granite/granite-speech-5.0-2b` | ✅ | 🚧 | Audio features are computed on the host without torchaudio. On s390x/ppc64le, decoding HTTP audio (`input_audio`, `audio_url`) needs `soundfile` pre-installed. |
+
 ## Pooling models
 
 Set `--runner pooling` to serve these architectures as embedding or

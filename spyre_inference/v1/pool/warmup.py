@@ -34,6 +34,7 @@ from spyre_inference.v1.pool.spyre_pooler import (
     _iter_modules,
     _mean_pool_grid_reduce,
     _mean_pool_row_mask_mul,
+    _mean_pool_segment_matmul,
     select_rows,
 )
 
@@ -84,6 +85,7 @@ def warm_pooler_row_widths(
     hidden_states: torch.Tensor,
     rectangles: list[tuple[int, int]],
     max_num_seqs: int,
+    packed: tuple[tuple[int, int], ...] = (),
 ) -> None:
     """Compile the pooler's row gather at every row count serving can present.
 
@@ -133,6 +135,10 @@ def warm_pooler_row_widths(
             embeddings = head.projector(pooled) if head.projector is not None else pooled
             if head.activation is not None:
                 head.activation(embeddings)
+    if mean_pooling and any(extent * lanes == rows for extent, lanes in packed):
+        for width in widths:
+            weights = convert(torch.zeros(width, rows, dtype=torch.float16), hidden_states.device)
+            _mean_pool_segment_matmul(weights, hidden_states)
     if grid_shapes:
         device = hidden_states.device
         mask = convert(torch.zeros(rows, 1, dtype=torch.float16), device)

@@ -88,12 +88,7 @@ def rect_pooling_method(
     pooling = sub.pooling if isinstance(sub, SequencePooler) else sub
     if not isinstance(pooling, SpyreCLSPool | SpyreMeanPool):
         return None
-    # MEAN reduces whole lanes, so it needs one request per lane; CLS reads row starts.
-    extent, _width, query_lens, row_starts = grid
-    if isinstance(pooling, SpyreMeanPool) and row_starts != encoder_lane_starts(
-        len(query_lens), extent
-    ):
-        return None
+    # CLS reads row starts; MEAN reduces whole lanes, or segments on a bin-packed step.
     cursor = pooling_metadata.get_pooling_cursor()
     counts = cursor.num_scheduled_tokens_cpu if cursor is not None else None
     if counts is None or int(counts.numel()) != len(grid[2]):
@@ -120,6 +115,9 @@ def pool_rows_for(
         pooling_metadata.pooling_cursor = SpyrePoolingCursor(
             **{f.name: getattr(cursor, f.name) for f in dataclasses.fields(PoolingCursor)},
             spyre_grid_extent=grid[0],
+            spyre_row_starts=None
+            if grid[3] == encoder_lane_starts(len(grid[2]), grid[0])
+            else list(grid[3]),
         )
         return hidden_states
     # Not a crop: the row count stays the buffer's. On the rectangular path this

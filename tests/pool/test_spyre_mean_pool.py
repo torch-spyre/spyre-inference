@@ -39,10 +39,13 @@ def spyre_device():
     return torch.device("spyre")
 
 
-def _mean_cursor(lens: torch.Tensor, grid_extent: int | None = None):
+def _mean_cursor(
+    lens: torch.Tensor, grid_extent: int | None = None, row_starts: list[int] | None = None
+):
     class _Cursor:
         prompt_lens_cpu = lens
         spyre_grid_extent = grid_extent
+        spyre_row_starts = row_starts
 
         def is_partial_prefill(self) -> bool:
             return False
@@ -202,5 +205,51 @@ def test_rectangular_mean_step_copies_a_slotted_cursor():
     assert pool_rows_for(hidden, SpyreMeanPool(), meta, (2, 8, [3, 5], [0, 2])) is hidden
     assert isinstance(meta.pooling_cursor, SpyrePoolingCursor)
     assert meta.pooling_cursor.spyre_grid_extent == 2
+    assert meta.pooling_cursor.spyre_row_starts is None
     for f in fields:
         assert getattr(meta.pooling_cursor, f.name) is getattr(cursor, f.name)
+
+
+def test_bin_packed_mean_step_keeps_the_row_starts():
+    """A lane holding several requests reduces per segment, so the cursor carries the starts."""
+    lens = torch.tensor([3, 2, 5], dtype=torch.int64)
+    cursor = PoolingCursor(
+        first_token_indices_gpu=torch.tensor([0, 3, 8]),
+        last_token_indices_gpu=torch.tensor([2, 4, 12]),
+        prompt_lens_cpu=lens,
+        seq_lens_cpu=lens,
+        num_scheduled_tokens_cpu=lens,
+        partial_prefill=False,
+        finished_mask=[True, True, True],
+    )
+    meta = SimpleNamespace(tasks=["embed"] * 3, pooling_cursor=cursor)
+    meta.get_pooling_cursor = lambda: meta.pooling_cursor
+    hidden = torch.zeros(16, 4)
+
+    assert pool_rows_for(hidden, SpyreMeanPool(), meta, (8, 2, [3, 2, 5], [0, 3, 8])) is hidden
+    assert meta.pooling_cursor.spyre_row_starts == [0, 3, 8]
+
+
+@pytest.mark.parametrize(
+    "starts,lens",
+    [
+        pytest.param([0, 3, 64, 70], [3, 40, 6, 58], id="two-per-lane"),
+        pytest.param([0, 1, 2, 64, 100], [1, 1, 61, 30, 2], id="bucket-pads-to-eight"),
+    ],
+)
+def test_spyre_mean_pool_packed_lanes_match_cpu_fp32(spyre_device, starts, lens):
+    """On a bin-packed step each request is a segment of a lane, reduced on device."""
+    extent, lanes, hidden_size = 64, 2, 128
+    rows = torch.arange(lanes * extent, dtype=torch.float32).unsqueeze(1)
+    cols = torch.arange(hidden_size, dtype=torch.float32).unsqueeze(0)
+    hidden_cpu = ((rows % 13) + (cols % 5) - 6).to(torch.float16)
+    meta = _mean_cursor(
+        torch.tensor(lens, dtype=torch.int64), grid_extent=extent, row_starts=starts
+    )
+    out = SpyreMeanPool().forward(hidden_cpu.to(spyre_device), meta)
+    expected = torch.stack(
+        [hidden_cpu[s : s + n].to(torch.float32).mean(0) for s, n in zip(starts, lens)]
+    )
+    assert out.dtype == torch.float16
+    assert out.shape[0] == len(lens)
+    torch.testing.assert_close(out.cpu().to(torch.float32), expected, atol=1e-2, rtol=1e-3)

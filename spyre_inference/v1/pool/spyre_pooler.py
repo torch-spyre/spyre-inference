@@ -252,8 +252,19 @@ def _mean_pool_grid_reduce(prod: torch.Tensor, lens: torch.Tensor, extent: int) 
     return (grid.to(torch.float32).sum(dim=1) / lens).to(prod.dtype)
 
 
+@torch.compile(backend="inductor", dynamic=False)
+def _mean_pool_segment_matmul(weights: torch.Tensor, hidden_states: torch.Tensor) -> torch.Tensor:
+    """``[R, T]`` segment weights (``1/len`` over each request's rows) times ``[T, H]``.
+
+    A bin-packed lane holds several requests, so the lane reduce does not apply. fp16: the
+    device has no fp32 matmul, and the pre-scaled weights keep the partial sums small.
+    """
+    return torch.matmul(weights, hidden_states)
+
+
 compile_guard.watch(_mean_pool_row_mask_mul, "mean-pool rectangle row mask")
 compile_guard.watch(_mean_pool_grid_reduce, "mean-pool rectangle fp32 sum")
+compile_guard.watch(_mean_pool_segment_matmul, "mean-pool packed segment matmul")
 
 
 @dataclass
@@ -261,6 +272,8 @@ class SpyrePoolingCursor(PoolingCursor):
     """``PoolingCursor`` plus the rectangle extent; set only on a rectangular MEAN step."""
 
     spyre_grid_extent: int | None = None
+    # Each request's first row, on a bin-packed step only.
+    spyre_row_starts: list[int] | None = None
 
 
 class SpyreMeanPool(MeanPool):
@@ -300,6 +313,16 @@ class SpyreMeanPool(MeanPool):
             return pooled[row_idx] if self.defer_trim and num_seqs else pooled
 
         device = hidden_states.device
+        row_starts = getattr(cursor, "spyre_row_starts", None)
+        if row_starts is not None:
+            weights = torch.zeros(num_seqs, hidden_states.shape[0], dtype=torch.float32)
+            for i, (start, n) in enumerate(zip(row_starts, prompt_lens.tolist())):
+                weights[i, start : start + n] = 1.0 / max(n, 1)
+            weights = convert(weights[row_idx].to(torch.float16), device)
+            pooled = _mean_pool_segment_matmul(weights, hidden_states)
+            if self.defer_trim:
+                return pooled
+            return pooled[:n_rows] if pooled.shape[0] != n_rows else pooled
         lanes = hidden_states.shape[0] // extent
         # A non-power-of-two grid can be narrower than the bucket; lanes past the real
         # count are dropped by the trim either way.

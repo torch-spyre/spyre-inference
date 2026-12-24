@@ -125,13 +125,15 @@ def _warm_pooling(runner: "SpyreModelRunnerV2", hidden_states: torch.Tensor) -> 
     runner.pooling_runner.dummy_pooler_run(hidden_states)
     if not runner.pooling_on_spyre:
         return
-    rectangles = list(encoder_shape_tables(runner.vllm_config).rectangles)
+    tables = encoder_shape_tables(runner.vllm_config)
+    rectangles = list(tables.rectangles)
     pooler = cast(VllmModelForPooling, runner.get_model()).pooler
     warm_pooler_row_widths(
         pooler,
         hidden_states,
         rectangles,
         runner.max_num_reqs,
+        packed=tables.packed,
     )
     if rectangles:
         # pool_rows_for's re-compaction gather keeps the buffer's row count.

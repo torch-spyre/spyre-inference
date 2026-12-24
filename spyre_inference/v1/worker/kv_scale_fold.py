@@ -21,7 +21,6 @@ layout pass), so each distinct pair compiles its own graphs; folded layers share
 import math
 from collections import Counter
 from collections.abc import Callable, Iterator
-from functools import partial
 from typing import Any, cast
 
 import torch
@@ -69,13 +68,30 @@ def _out_features(layer: nn.Module) -> int | None:
     return None
 
 
-def _scaled(t: torch.Tensor, factors: torch.Tensor | float) -> torch.Tensor:
-    # Always a copy: ``t`` may be a broadcast view, which cannot be written.
-    host = t.detach().to("cpu", torch.float32, copy=True)
-    if isinstance(factors, torch.Tensor):
-        host[..., : factors.numel()] *= factors
-        return host
-    return host * factors
+_LEDGER = "_spyre_kv_fold"
+
+
+def _fingerprint(stored: torch.Tensor) -> torch.Tensor:
+    # Column sums keep a large weight's record small; a reload rewrites every scaled column.
+    return stored.reshape(-1, stored.shape[-1]).sum(0) if stored.dim() > 1 else stored.clone()
+
+
+def _applied(owner: nn.Module, name: str, host: torch.Tensor) -> torch.Tensor | float:
+    """The factor ``host`` holds: the last fold's, or 1.0 once a reload has rewritten it."""
+    record = getattr(owner, _LEDGER, {}).get(name)
+    if record is None or not torch.equal(_fingerprint(host), record[1]):
+        return 1.0
+    return record[0]
+
+
+def refresh_fold_fingerprints(model: nn.Module) -> None:
+    """Re-record folded tensors' fingerprints once they are on Spyre, which keeps fp16 as
+    DLFloat16, so the move after the fold can shift a value by one ULP."""
+    for module in model.modules():
+        ledger = module.__dict__.get(_LEDGER, {})
+        for name, (factors, _) in ledger.items():
+            host = getattr(module, name).detach().to("cpu", torch.float32)
+            ledger[name] = (factors, _fingerprint(host))
 
 
 def _check(label: str, values: torch.Tensor, *, is_scale: bool) -> None:
@@ -87,15 +103,48 @@ def _check(label: str, values: torch.Tensor, *, is_scale: bool) -> None:
         raise _Skip(f"{label} would fall below fp16's normal range")
 
 
-def _write_in_place(t: torch.Tensor, host: torch.Tensor) -> None:
-    # In place, so a tensor already streamed to Spyre keeps its device layout.
-    t.data.copy_(host.to(t.dtype))
+def _tensor_update(
+    owner: nn.Module,
+    name: str,
+    factors: torch.Tensor | float,
+    label: str,
+    *,
+    is_scale: bool,
+    replace: bool = False,
+    width: int | None = None,
+) -> Callable[[], None] | None:
+    """Scale ``owner.name`` so it holds ``factors`` in all, whatever an earlier fold left.
 
+    ``replace`` swaps in a new Parameter, so a [1] scale can grow to ``width`` channels;
+    otherwise the write is in place, so a tensor already on Spyre keeps its device layout.
+    """
+    t = getattr(owner, name)
+    # Always a copy: ``t`` may be a broadcast view, which cannot be written.
+    host = t.detach().to("cpu", torch.float32, copy=True)
+    ratio = factors / _applied(owner, name, host)
+    if isinstance(ratio, torch.Tensor):
+        if bool((ratio == 1).all()):
+            return None
+        if width is not None and host.numel() == 1:
+            host = host.reshape(1, 1).expand(1, width).clone()
+        host[..., : ratio.numel()] *= ratio
+    else:
+        if ratio == 1.0:
+            return None
+        host *= ratio
+    _check(f"{label}.{name}", host, is_scale=is_scale)
+    stored = host.to(t.dtype)
 
-def _write_param(owner: nn.Module, name: str, host: torch.Tensor) -> None:
-    old = getattr(owner, name)
-    new = convert(host.to(old.dtype), device=old.device)
-    setattr(owner, name, Parameter(new, requires_grad=False))
+    def update() -> None:
+        if replace:
+            setattr(owner, name, Parameter(convert(stored, device=t.device), requires_grad=False))
+        else:
+            t.data.copy_(stored)
+        # Spyre keeps fp16 as DLFloat16, so the fingerprint must come from the read-back tensor.
+        written = getattr(owner, name).detach().to("cpu", torch.float32)
+        owner.__dict__.setdefault(_LEDGER, {})[name] = (factors, _fingerprint(written))
+
+    return update
 
 
 def _linear_updates(
@@ -107,37 +156,35 @@ def _linear_updates(
     updates = []
     weight = getattr(layer, "weight", None)
     if isinstance(weight, torch.Tensor) and weight.dtype == torch.float8_e4m3fn:
-        n_out = weight.shape[-1]
-        weight_scale = cast(torch.Tensor, layer.weight_scale)
-        scale = weight_scale.detach().cpu().float().reshape(1, -1).expand(1, n_out)
-        scale = _scaled(scale, factors)
-        _check(f"{label}.weight_scale", scale, is_scale=True)
-        updates.append(partial(_write_param, layer, "weight_scale", scale))
-        input_scale = getattr(layer, "input_scale", None)
+        updates.append(
+            _tensor_update(
+                layer,
+                "weight_scale",
+                factors,
+                label,
+                is_scale=True,
+                replace=True,
+                width=weight.shape[-1],
+            )
+        )
         # A static input_scale follows its folded input, so the quantized activation is unchanged.
-        if input_factor is not None and input_scale is not None:
-            static = _scaled(input_scale, input_factor)
-            _check(f"{label}.input_scale", static, is_scale=True)
-            updates.append(partial(_write_param, layer, "input_scale", static))
+        if input_factor is not None and getattr(layer, "input_scale", None) is not None:
+            updates.append(
+                _tensor_update(
+                    layer, "input_scale", input_factor, label, is_scale=True, replace=True
+                )
+            )
     else:
         method = cast(SpyreTransposedWeightMethod, layer.quant_method)
-        weight_t = getattr(layer, method.WEIGHT_T_ATTR)
-        scaled = _scaled(weight_t, factors)
-        _check(f"{label}.weight", scaled, is_scale=False)
-        updates.append(partial(_write_in_place, weight_t, scaled))
-    bias = getattr(layer, "bias", None)
-    if isinstance(factors, torch.Tensor) and isinstance(bias, torch.Tensor):
-        scaled = _scaled(bias, factors)
-        _check(f"{label}.bias", scaled, is_scale=False)
-        updates.append(partial(_write_in_place, bias, scaled))
-    return updates
+        updates.append(_tensor_update(layer, method.WEIGHT_T_ATTR, factors, label, is_scale=False))
+    if isinstance(factors, torch.Tensor) and isinstance(getattr(layer, "bias", None), torch.Tensor):
+        updates.append(_tensor_update(layer, "bias", factors, label, is_scale=False))
+    return [u for u in updates if u is not None]
 
 
-def _norm_update(norm: nn.Module, factor: float, label: str) -> Callable[[], None]:
-    weight = cast(torch.Tensor, norm.weight)
-    scaled = _scaled(weight, factor)
-    _check(f"{label}.weight", scaled, is_scale=False)
-    return partial(_write_in_place, weight, scaled)
+def _norm_update(norm: nn.Module, factor: float, label: str) -> list[Callable[[], None]]:
+    update = _tensor_update(norm, "weight", factor, label, is_scale=False)
+    return [] if update is None else [update]
 
 
 def _qk_norms(attn_module: nn.Module, stores_kv: bool) -> tuple[nn.Module | None, nn.Module | None]:
@@ -191,15 +238,23 @@ def _layer_updates(
         updates += _linear_updates(qkv, factors, "qkv_proj")
     else:
         # The norms undo any row scaling of Q and K, so they carry it; V has no norm.
-        updates.append(_norm_update(q_norm, k_scale, "q_norm"))
+        updates += _norm_update(q_norm, k_scale, "q_norm")
         if stores_kv:
             assert k_norm is not None
-            updates.append(_norm_update(k_norm, 1.0 / k_scale, "k_norm"))
+            updates += _norm_update(k_norm, 1.0 / k_scale, "k_norm")
             factors = qkv_fold_factors(*sizes, 1.0, v_scale, stores_kv=True)
             updates += _linear_updates(qkv, factors, "qkv_proj")
     # P·V now yields attn_out / v_scale; o_proj multiplies it back.
     updates += _linear_updates(o_proj, v_scale, "o_proj", input_factor=1.0 / v_scale)
     return updates
+
+
+def _unfold_updates(module: nn.Module, stores_kv: bool) -> list[Callable[[], None]]:
+    """Undo an earlier fold in tensors a reload left alone, so the layer runs at its own scales."""
+    try:
+        return _layer_updates(module, 1.0, 1.0, stores_kv)
+    except _Skip:
+        return []
 
 
 def reference_scales(pairs: list[tuple[float, float]]) -> tuple[float, float]:
@@ -216,7 +271,11 @@ def reference_scales(pairs: list[tuple[float, float]]) -> tuple[float, float]:
 def fold_kv_scales(
     model: nn.Module, static_forward_context: dict[str, Any]
 ) -> dict[str, tuple[float, float]]:
-    """Fold each float8-cache layer it can to a shared (k, v); call once per weight load."""
+    """Fold each float8-cache layer it can to a shared (k, v); run after every weight load.
+
+    Each folded tensor records the factor it holds, so running again (after a full or
+    partial reload) scales a tensor only by what changed and never folds it twice.
+    """
     layers = []
     for name, module, attn in _attention_modules(model):
         if not attn.impl.kv_cache_fp8:
@@ -231,22 +290,30 @@ def fold_kv_scales(
     if not all(k > 0 and v > 0 for *_, k, v in layers):
         logger.warning("fp8 KV cache has a non-positive scale; its scales are not folded.")
         return {}
-    reference = reference_scales([(k, v) for *_, k, v in layers])
+    # Fixed at the first load: a reload then refolds only the layers whose tensors or
+    # scales it changed, and folded layers keep their constants.
+    reference = model.__dict__.setdefault(
+        "_spyre_kv_fold_reference", reference_scales([(k, v) for *_, k, v in layers])
+    )
     folded = {}
     skipped: Counter[str] = Counter()
     example: dict[str, str] = {}
     for name, module, attn, stores_kv, k_scale, v_scale in layers:
         k_ratio, v_ratio = k_scale / reference[0], v_scale / reference[1]
-        if (k_ratio, v_ratio) != (1.0, 1.0):
-            try:
-                updates = _layer_updates(module, k_ratio, v_ratio, stores_kv)
-            except _Skip as reason:
+        try:
+            updates = _layer_updates(module, k_ratio, v_ratio, stores_kv)
+            folds = True
+        except _Skip as reason:
+            # At the reference there is nothing to fold, so the layer runs there anyway.
+            folds = (k_ratio, v_ratio) == (1.0, 1.0)
+            if not folds:
                 skipped[str(reason)] += 1
                 example.setdefault(str(reason), name)
-                continue
-            for update in updates:
-                update()
-        folded[attn.layer_name] = reference
+            updates = _unfold_updates(module, stores_kv)
+        for update in updates:
+            update()
+        if folds:
+            folded[attn.layer_name] = reference
     for reason, count in skipped.items():
         logger.warning(
             "fp8 KV cache scales of %d attention layers (e.g. %s) not folded: %s. They "

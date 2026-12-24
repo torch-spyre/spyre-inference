@@ -558,12 +558,23 @@ impl passes them. The attention math itself stays fp16.
 The scales are per-tensor and per-layer, read from the layer's `_k_scale_float` /
 `_v_scale_float` (1.0 for a checkpoint without a `kv_cache_scheme`) at model load and
 again after `reload_weights`, which re-warms when they change, and passed to the kernels
-as Python floats, skipped entirely at 1.0. A KV-sharing layer takes its target's scales. A `[1]` scale tensor would let layers
-with different scales share one compiled block, but its broadcast fails torch-spyre's
-pointwise layout pass. Baking them in costs one attention variant set per distinct scale
-pair at warmup, and one block compile per distinct pair in the model graph: free for a
-checkpoint without KV scales, where every layer is 1.0, and up to one per layer for a
-calibrated one.
+as Python floats, skipped entirely at 1.0. A `[1]` scale tensor would let layers with
+different scales share one compiled block, but its broadcast fails torch-spyre's pointwise
+layout pass, so each distinct scale pair costs an attention variant set at warmup and a
+block compile in the model graph. To keep that to one pair, load folds every layer's scales
+into its projections (`v1/worker/kv_scale_fold.py`), relative to a shared power-of-two
+reference pair fixed at the first load: K and V divide out the layer's ratio to the
+reference and Q takes the K ratio back (in `qkv_proj`'s columns, or in the q/k RMSNorm
+weights, which would undo a column scale), and `o_proj` multiplies the V ratio back, so the
+cache still holds
+`K / k_scale` and `V / v_scale` and every folded layer runs at the reference. Each folded
+tensor records the factor it holds, so a full or partial `reload_weights` refolds only the
+tensors or scales it changed. A KV-sharing layer folds only its query and reads its target's
+pages at the reference; one that cannot fold reads them with its target's raw scales. A
+layer is left unfolded, keeping its own constants, when it has no fused `qkv_proj` and
+`o_proj`, an attention norm other than a weighted `RMSNorm` `q_norm` / `k_norm` pair (Gemma's
+`(1 + w)` norms, a weightless `v_norm` or `qk_norm`), or a fold that would push a weight past
+fp16's range or a scale below its normal range; load logs each skip.
 
 Key constraints:
 

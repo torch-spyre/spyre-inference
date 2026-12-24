@@ -19,11 +19,13 @@ import torch
 import torch.nn as nn
 from torch.nn.parameter import Parameter
 from vllm.model_executor.layers.attention.attention import Attention
+from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import QKVParallelLinear
 
 from spyre_inference.custom_ops.linear import SpyreUnquantizedLinearMethod
 from spyre_inference.v1.attention.backends.spyre_attn import SpyreAttentionImpl
 from spyre_inference.v1.worker.kv_scale_fold import (
+    _layer_updates,
     _linear_updates,
     _qk_norms,
     _Skip,
@@ -41,10 +43,15 @@ def _fp8(x: torch.Tensor) -> torch.Tensor:
     return x.clamp(-448, 448).to(torch.float8_e4m3fn).float()
 
 
-def _attention(x, w_qkv, w_o, k_scale, v_scale):
+def _rms(t: torch.Tensor, weight: torch.Tensor | None) -> torch.Tensor:
+    return t if weight is None else t * t.pow(2).mean(-1, keepdim=True).add(1e-6).rsqrt() * weight
+
+
+def _attention(x, w_qkv, w_o, k_scale, v_scale, q_norm=None, k_norm=None):
     """Causal GQA over a float8 cache holding K / k_scale and V / v_scale."""
     q, k, v = (x @ w_qkv).split([HEADS * D, KV_HEADS * D, KV_HEADS * D], dim=-1)
-    q = q.view(T, HEADS, D).transpose(0, 1)
+    q = _rms(q.view(T, HEADS, D), q_norm).transpose(0, 1)
+    k = _rms(k.view(T, KV_HEADS, D), k_norm).reshape(T, KV_HEADS * D)
     k = (_fp8(k / k_scale) * k_scale).view(T, KV_HEADS, D).transpose(0, 1)
     v = (_fp8(v / v_scale) * v_scale).view(T, KV_HEADS, D).transpose(0, 1)
     k = k.repeat_interleave(HEADS // KV_HEADS, 0)
@@ -102,6 +109,49 @@ def test_a_calibrated_scale_folds_without_leaving_fp16s_normal_range() -> None:
     assert layer.weight_scale.min().item() >= torch.finfo(torch.float16).tiny
 
 
+def _rms_norm(weight: torch.Tensor) -> RMSNorm:
+    norm = RMSNorm.__new__(RMSNorm)
+    nn.Module.__init__(norm)
+    norm.weight = Parameter(weight.half(), False)
+    norm.has_weight = True
+    return norm
+
+
+@pytest.mark.parametrize(
+    "k_scale, v_scale, k_ref, v_ref", [(3.0, 0.5, 2.0, 0.5), (0.2, 7.0, 0.25, 8.0)]
+)
+def test_folded_attention_with_qk_norms_matches_the_scaled_cache(
+    k_scale, v_scale, k_ref, v_ref
+) -> None:
+    """Per-head RMSNorms on Q and K carry the k factor, folded through _layer_updates."""
+    torch.manual_seed(0)
+    x = torch.randn(T, HIDDEN)
+    block = _block(_attn("l0", k_scale, v_scale))
+    block.qkv_proj.weight.data.mul_(0.1)
+    block.qkv_proj.weight.data[:, (HEADS + KV_HEADS) * D :] *= v_scale * 30
+    block.o_proj.weight.data.mul_(0.1)
+    # Normalized K is unit RMS, so a k_norm weight near k_scale * 30 fills the cache's range.
+    block.q_norm = _rms_norm(1 + 0.1 * torch.randn(D))
+    block.k_norm = _rms_norm((1 + 0.1 * torch.randn(D)) * k_scale * 30)
+
+    def run(ks, vs):
+        return _attention(
+            x,
+            block.qkv_proj.weight.float(),
+            block.o_proj.weight.float(),
+            ks,
+            vs,
+            block.q_norm.weight.float(),
+            block.k_norm.weight.float(),
+        )
+
+    want = run(k_scale, v_scale)
+    _apply(_layer_updates(block, k_scale / k_ref, v_scale / v_ref, stores_kv=True))
+    got = run(k_ref, v_ref)
+
+    torch.testing.assert_close(got, want, rtol=2e-2, atol=2e-2 * want.abs().max().item())
+
+
 def test_a_kv_sharing_layer_folds_only_its_query() -> None:
     factors = qkv_fold_factors(4, 2, 2, 0.5, 0.25, stores_kv=False)
     assert factors.tolist() == [0.5] * 4 + [1.0] * 4
@@ -151,10 +201,7 @@ def test_a_static_input_scale_follows_the_folded_input() -> None:
     _apply(_linear_updates(layer, v_scale, "o_proj", input_factor=1.0 / v_scale))
     torch.testing.assert_close(layer.input_scale.float(), torch.tensor([2.0]))
     torch.testing.assert_close(
-        (layer.input_scale.float() * layer.weight_scale.float()).flatten(),
-        product.expand(6),
-        rtol=1e-3,
-        atol=0,
+        layer.input_scale.float() * layer.weight_scale.float(), product, rtol=1e-3, atol=0
     )
 
 
@@ -272,3 +319,46 @@ def test_a_folded_sharing_layer_scales_only_its_query_and_o_proj() -> None:
     want = (qkv[:, : HEADS * D] * (0.05 / k_ref)).half().float()
     torch.testing.assert_close(got[:, : HEADS * D], want)
     assert torch.equal(got[:, HEADS * D :], qkv[:, HEADS * D :])
+
+
+def test_resolving_twice_folds_once() -> None:
+    a, b = _attn("l0", 0.05, 0.02), _attn("l1", 0.1, 0.04)
+    model = nn.ModuleList([_block(a), _block(b)])
+    context = {"l0": a, "l1": b}
+    resolve_kv_scales(model, context)
+    once = [t.clone() for t in model.parameters()]
+
+    assert not resolve_kv_scales(model, context)
+
+    for got, want in zip(model.parameters(), once):
+        assert torch.equal(got, want)
+
+
+def test_a_partial_reload_refolds_only_the_tensors_it_rewrote() -> None:
+    """A reload rewrites l0's qkv_proj in place and l1's scales; the rest keep their fold."""
+    a, b = _attn("l0", 0.05, 0.02), _attn("l1", 0.1, 0.04)
+    model = nn.ModuleList([_block(a), _block(b)])
+    context = {"l0": a, "l1": b}
+    raw = [blk.qkv_proj.weight.clone() for blk in model]
+    raw_o = [blk.o_proj.weight.clone() for blk in model]
+    resolve_kv_scales(model, context)
+    k_ref, v_ref = a.impl._kv_scales
+
+    model[0].qkv_proj.weight.data.copy_(raw[0])
+    b._k_scale_float, b._v_scale_float = 0.12, 0.03
+    assert not resolve_kv_scales(model, context)
+
+    def folded(w, ks, vs):
+        sizes = (HEADS * D, KV_HEADS * D, KV_HEADS * D)
+        factors = qkv_fold_factors(*sizes, ks / k_ref, vs / v_ref, stores_kv=True)
+        return w.float() * factors
+
+    # A refolded layer rounds twice; below fp16's normal range one step is a large ratio.
+    tiny = torch.finfo(torch.float16).tiny
+    for blk, w, w_o, (ks, vs) in zip(model, raw, raw_o, [(0.05, 0.02), (0.12, 0.03)]):
+        torch.testing.assert_close(
+            blk.qkv_proj.weight.float(), folded(w, ks, vs), rtol=2e-3, atol=tiny
+        )
+        torch.testing.assert_close(
+            blk.o_proj.weight.float(), w_o.float() * (vs / v_ref), rtol=2e-3, atol=tiny
+        )

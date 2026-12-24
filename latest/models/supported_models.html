@@ -3590,6 +3590,14 @@ classification models. See
 <td>🚧</td>
 <td>Confirmed on real Spyre hardware. Needs no adapter — bidirectional, no token-type unpack issue. Applies to checkpoints whose config declares the bare <code>ModernBertModel</code> architecture; a <code>ModernBertForMaskedLM</code> checkpoint (e.g. <code>answerdotai/ModernBERT-base</code> itself) instead falls through to vLLM's generic Transformers-backend path, which fails independently of Spyre.</td>
 </tr>
+<tr>
+<td><code>eurobert</code></td>
+<td>EuroBERT</td>
+<td><code>EuroBERT/EuroBERT-210m</code></td>
+<td>✅</td>
+<td>🚧</td>
+<td>No native registry entry; reached via vLLM's generic Transformers-backend fallback. Confirmed on real Spyre hardware with <code>--runner pooling --convert embed</code>.</td>
+</tr>
 </tbody>
 </table>
 <h3 id="multimodal-embedding">Multimodal embedding<a class="headerlink" href="#multimodal-embedding" title="Permanent link">&para;</a></h3>

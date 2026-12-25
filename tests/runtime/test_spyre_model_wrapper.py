@@ -297,3 +297,98 @@ def test_the_copy_of_a_buffer_prefix_has_a_fresh_tensors_layout_on_spyre():
     fresh = torch.zeros(4, hidden, dtype=torch.float16).to("spyre")
     assert buf[:4].device_tensor_layout() != fresh.device_tensor_layout()
     assert model.seen[0].device_tensor_layout() == fresh.device_tensor_layout()
+
+
+def _wrapped(rows: int, width: int, buckets: list[int]):
+    base = torch.arange(rows * width, dtype=torch.float32).reshape(rows, width)
+    return mr._SpyreHiddenStates.wrap(base, buckets), base
+
+
+def test_gather_rows_zero_rows_returns_an_empty_plain_tensor():
+    hs, base = _wrapped(6, 3, [4, 8])
+    out = hs[torch.empty(0, dtype=torch.int64)]
+    assert type(out) is torch.Tensor
+    assert out.shape == (0, 3)
+    assert out.dtype == base.dtype
+    assert not hasattr(out, "_spyre_padded_rows")
+
+
+def test_gather_rows_full_arange_reuses_the_padded_body_without_gathering():
+    # Decode: one row per request on a body bucket, indexed by arange; the gather
+    # would only replay the body, so the source is returned as is.
+    hs, base = _wrapped(8, 3, [4, 8])
+    out = hs[torch.arange(8, dtype=torch.int64)]
+    assert type(out) is torch.Tensor
+    assert out.data_ptr() == base.data_ptr()
+    assert torch.equal(out, base)
+    # compute_logits projects the padded gather, not the prefix view.
+    assert out._spyre_padded_rows.data_ptr() == base.data_ptr()
+
+
+def test_gather_rows_arange_shorter_than_the_source_still_gathers_and_pads():
+    # Same arange index, but the padded width falls below the source height, so
+    # this is not the decode identity case.
+    hs, base = _wrapped(8, 3, [4, 8])
+    out = hs[torch.arange(3, dtype=torch.int64)]
+    padded = out._spyre_padded_rows
+    assert padded.shape == (4, 3)
+    assert torch.equal(padded, base[torch.tensor([0, 1, 2, 2])])
+    assert out.shape == (3, 3)
+    assert out.data_ptr() == padded.data_ptr()
+    assert torch.equal(out, base[torch.tensor([0, 1, 2])])
+
+
+def test_gather_rows_pads_to_the_next_warmed_bucket():
+    hs, base = _wrapped(9, 2, [1, 2, 4, 8])
+    idx = torch.tensor([3, 0, 2, 1, 5], dtype=torch.int64)
+    out = hs[idx]
+    padded = out._spyre_padded_rows
+    # bisect picks 8 over 5; the tail repeats the last index to reach it.
+    assert padded.shape == (8, 2)
+    assert torch.equal(padded, base[torch.tensor([3, 0, 2, 1, 5, 5, 5, 5])])
+    assert torch.equal(out, base[idx])
+
+
+def test_gather_rows_exact_bucket_width_pads_nothing():
+    hs, base = _wrapped(9, 2, [1, 2, 4, 8])
+    idx = torch.tensor([7, 1], dtype=torch.int64)
+    out = hs[idx]
+    padded = out._spyre_padded_rows
+    assert padded.shape == (2, 2)
+    assert torch.equal(padded, base[idx])
+
+
+def test_gather_rows_beyond_the_largest_bucket_uses_the_index_length():
+    hs, base = _wrapped(9, 2, [2, 4])
+    idx = torch.tensor([8, 0, 7, 1, 6, 3], dtype=torch.int64)
+    out = hs[idx]
+    padded = out._spyre_padded_rows
+    assert padded.shape == (6, 2)
+    assert torch.equal(padded, base[idx])
+
+
+def test_gather_rows_int32_indices_are_accepted():
+    hs, base = _wrapped(6, 2, [2, 4])
+    out = hs[torch.tensor([4, 2], dtype=torch.int32)]
+    assert torch.equal(out, base[torch.tensor([4, 2], dtype=torch.int64)])
+
+
+def test_getitem_routes_one_d_integer_indices_through_the_gather():
+    hs, base = _wrapped(6, 2, [2, 4, 8])
+    out = hs[torch.tensor([4, 2], dtype=torch.int64)]
+    assert hasattr(out, "_spyre_padded_rows")
+    assert torch.equal(out, base[torch.tensor([4, 2])])
+
+
+def test_getitem_leaves_slices_and_grids_on_the_plain_path():
+    hs, base = _wrapped(6, 2, [2, 4, 8])
+    via_slice = hs[1:3]
+    assert type(via_slice) is torch.Tensor
+    assert not hasattr(via_slice, "_spyre_padded_rows")
+    assert torch.equal(via_slice, base[1:3])
+
+    grid = torch.tensor([[0, 2], [1, 3]], dtype=torch.int64)
+    via_grid = hs[grid]
+    assert type(via_grid) is torch.Tensor
+    assert not hasattr(via_grid, "_spyre_padded_rows")
+    assert torch.equal(via_grid, base[grid])

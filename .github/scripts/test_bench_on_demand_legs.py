@@ -20,6 +20,7 @@ The snippet is read out of the YAML and executed, not reimplemented here.
 from __future__ import annotations
 
 import json
+import os
 import pathlib
 import re
 import subprocess
@@ -32,14 +33,18 @@ import yaml
 _WF = pathlib.Path(__file__).resolve().parents[1] / "workflows/bench-on-demand.yml"
 
 
+def _heredoc(step, what: str) -> str:
+    m = re.search(r"<<'PY'[^\n]*\n(.*?)\n\s*PY\b", step["run"], re.DOTALL)
+    assert m, f"the {what} step no longer runs a PY heredoc"
+    return textwrap.dedent(m.group(1))
+
+
 def _legs_snippet() -> str:
     doc = yaml.safe_load(_WF.read_text())
     for job in doc["jobs"].values():
         for step in job.get("steps") or []:
             if step.get("id") == "legs":
-                m = re.search(r"<<'PY'[^\n]*\n(.*?)\n\s*PY\b", step["run"], re.DOTALL)
-                assert m, "the Legs step no longer runs a PY heredoc"
-                return textwrap.dedent(m.group(1))
+                return _heredoc(step, "Legs")
     pytest.fail("no step with id 'legs' in bench-on-demand.yml")
 
 
@@ -105,3 +110,43 @@ def test_only_one_route_ingests_the_run(route, engine_ingests):
     (bundle,) = [s for s in steps if "bench bundle" in s["name"]]
     assert "inputs.route == 'native'" in bundle["if"]
     assert "inputs.ingest" in bundle["if"]
+
+
+_UUID = "6ddf01a8-b5e6-5192-ba6c-034804a4d55a"
+_RECORD = f"{_UUID}|df728617-b025-5f34-9d2e-9b326d421ae2|spyre-inference@50a9be760245"
+
+
+def _subject(tmp_path, route) -> str:
+    steps = yaml.safe_load(_WF.read_text())["jobs"]["bench"]["steps"]
+    (step,) = [s for s in steps if s["name"] == "Describe the runner and the subject"]
+    (tmp_path / "subject.py").write_text(_heredoc(step, "subject"))
+    gh_env = tmp_path / "gh_env"
+    gh_env.touch()
+    env = {
+        **os.environ,
+        "PROBE_JSON": "{}",
+        "ARTIFACT_RECORD": _RECORD,
+        "ROUTE_IN": route,
+        "PREBAKED_IMAGE": "icr.io/x:amd64-dev",
+        "REF_IN": "",
+        "BRANCH_IN": "main",
+        "ATTRS_IN": "",
+        "TARGET_SHA": "0" * 40,
+        "GITHUB_ENV": str(gh_env),
+    }
+    p = subprocess.run(
+        [sys.executable, "subject.py", str(tmp_path / "env.json")],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert p.returncode == 0, p.stderr
+    (line,) = [x for x in gh_env.read_text().splitlines() if x.startswith("BENCH_SUBJECT_ID=")]
+    return line.partition("=")[2]
+
+
+@pytest.mark.parametrize(("route", "expected"), [("native", _UUID), ("vllm", _RECORD)])
+def test_the_bundle_route_names_its_subject_by_uuid(tmp_path, route, expected):
+    # The sealer needs a uuid; the vLLM ingest needs the record.
+    assert _subject(tmp_path, route) == expected

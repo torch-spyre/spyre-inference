@@ -89,3 +89,19 @@ def test_a_card_count_with_no_runner_label_fails_the_plan(tmp_path):
     code, _out, err = _run(tmp_path, [_case(accelerators=2, repeats=1)])
     assert code == 1
     assert "no runner label" in err
+
+
+@pytest.mark.parametrize(("route", "engine_ingests"), [("vllm", True), ("native", False)])
+def test_only_one_route_ingests_the_run(route, engine_ingests):
+    # One leg derives one run id, so both routes would write two rows under it.
+    steps = yaml.safe_load(_WF.read_text())["jobs"]["bench"]["steps"]
+    (run,) = [s for s in steps if s.get("id") == "bench"]
+    m = re.search(r"BENCH_INGEST=\"\$\{\{(.+?)\}\}\"", run["run"])
+    assert m, "the Run step no longer sets BENCH_INGEST from an expression"
+    py = m.group(1).replace("&&", " and ").replace("||", " or ")
+    py = re.sub(r"\binputs\.(\w+)", r"inputs['\1']", py)
+    ns = {"inputs": {"ingest": "true", "route": route}, "true": True, "false": False}
+    assert (eval(py, {}, ns) == "1") is engine_ingests  # noqa: S307 - our own workflow text
+    (bundle,) = [s for s in steps if "bench bundle" in s["name"]]
+    assert "inputs.route == 'native'" in bundle["if"]
+    assert "inputs.ingest" in bundle["if"]

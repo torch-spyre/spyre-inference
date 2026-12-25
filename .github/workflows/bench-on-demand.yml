@@ -98,6 +98,19 @@ on:
         required: false
         type: boolean
         default: false
+      route:
+        description: >-
+          Which ingest records this run, as torch-spyre spells it. vllm hands the producer's raw
+          *.json to the unchanged vLLM measurement ingest (the report_kind='vllm' rows the
+          dashboards read); native seals the engine's own result.json as a bench bundle instead,
+          the only thing that records the environment fingerprint, the placement, cleanliness and
+          the run.clean.*/run.exec.* props. Exclusive, because one leg has one derived run id:
+          running both would write two rows under the same (run, benchmark) key. native is for
+          testing the bundle path, not yet for the nightly.
+        required: false
+        type: choice
+        options: [vllm, native]
+        default: vllm
 
 concurrency:
   group: bench-on-demand-${{ github.run_id }}
@@ -326,6 +339,8 @@ jobs:
       BENCH_PASS_ENV_PREFIXES: SPYRE_,ARTIFACTORY_,TORCH,UV_,HF_,AIU_,SEN
       BENCH_INGEST_PASS_ENV: CLICKHOUSE_HOST,CLICKHOUSE_PORT,CLICKHOUSE_USER,CLICKHOUSE_PASS,CLICKHOUSE_DB_V2
       BENCH_RUN_ID: ${{ inputs.run_id }}
+      # Native route only: the vLLM rows carry no run.exec.* to record it on.
+      BENCH_CPU_PINNING: ${{ inputs.route == 'native' && 'device_local' || '' }}
       CLICKHOUSE_HOST: ${{ inputs.clickhouse_env != 'dev' && (secrets.CLICKHOUSE_V2_HOST || secrets.CLICKHOUSE_HOST) || inputs.clickhouse_env == 'dev' && secrets.CLICKHOUSE_HOST_DEV || '' }}
       CLICKHOUSE_PORT: ${{ inputs.clickhouse_env != 'dev' && (secrets.CLICKHOUSE_V2_HOST && secrets.CLICKHOUSE_V2_PORT || !secrets.CLICKHOUSE_V2_HOST && secrets.CLICKHOUSE_PORT) || inputs.clickhouse_env == 'dev' && secrets.CLICKHOUSE_PORT_DEV || '' }}
       CLICKHOUSE_USER: ${{ inputs.clickhouse_env != 'dev' && secrets.CLICKHOUSE_V2_USER || inputs.clickhouse_env == 'dev' && secrets.CLICKHOUSE_USER_DEV || '' }}
@@ -454,12 +469,41 @@ jobs:
           make bench-run BENCH_REQUIRED=1 BENCH="${BENCH}" BENCH_MK="${BENCH}" \
             BENCH_SELECTION= BENCH_CASES="${CASE}" BENCH_REUSE=never \
             BENCH_CARDS='${{ matrix.accelerators }}' \
-            BENCH_INGEST="${{ (inputs.ingest == true || inputs.ingest == 'true') && '1' || '0' }}" \
+            BENCH_INGEST="${{ (inputs.ingest == true || inputs.ingest == 'true') && inputs.route != 'native' && '1' || '0' }}" \
             BENCH_RESULTS_DIR="${GITHUB_WORKSPACE}/bench-results"
 
       - name: Collect the case reports
         if: ${{ !cancelled() }}
         run: make bench-collect BENCH_RESULTS_DIR="${GITHUB_WORKSPACE}/bench-results"
+
+      # Instead of the engine's own vLLM ingest above, never beside it.
+      - name: Ingest the Results as a bench bundle
+        if: ${{ !cancelled() && inputs.route == 'native' && (inputs.ingest == true || inputs.ingest == 'true') }}
+        env:
+          ARTIFACT_RECORD: ${{ needs.artifact-identity.outputs.record }}
+          TRIGGER_TYPE: ${{ inputs.test_type || 'perf' }}
+          BRANCH_IN: ${{ inputs.ref || github.ref_name }}
+          SHA_IN: ${{ inputs.ref || github.sha }}
+        run: |
+          set -eu
+          RESULTS="${GITHUB_WORKSPACE}/bench-results"
+          if [ -z "$(find "${RESULTS}" -name result.json -print -quit 2>/dev/null)" ]; then
+            echo "::notice::no Result to ingest: the case wrote none"
+            exit 0
+          fi
+          # `ci` keeps the engine's own purpose, validity and clean claims.
+          "${GITHUB_WORKSPACE}/.bench-venv/bin/python" -m spyre_clickhouse_ingest results \
+            --bench-dir "${RESULTS}" \
+            --channel-trust ci \
+            --arch x86_64 \
+            --component spyre-inference \
+            --trigger-type "${TRIGGER_TYPE}" \
+            --workflow bench-on-demand \
+            --branch "${BRANCH_IN}" \
+            --sha "${SHA_IN}" \
+            --gha-run-id "${GITHUB_RUN_ID}" \
+            --artifact-id "${ARTIFACT_RECORD}" \
+            --run-url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
 
       # Not gated on ingest: a verdict reads the store, never writes.
       - name: Verdict
@@ -507,7 +551,7 @@ jobs:
         run: |
           {
             echo "### ${CASE} (${{ matrix.accelerators }} card)"
-            echo "- run: \`${{ steps.bench.outcome }}\`"
+            echo "- run: \`${{ steps.bench.outcome }}\`; route: \`${{ inputs.route || 'vllm' }}\`"
             for f in "${GITHUB_WORKSPACE}"/bench-results/cases/*/raw/*/*.json; do
               [ -e "$f" ] || continue
               echo "- \`$(basename "$f")\`"

@@ -419,14 +419,23 @@ jobs:
           # The commit actually checked out, so a branch ref still records a sha.
           TARGET_SHA="$(git -C "${GITHUB_WORKSPACE}" rev-parse HEAD 2>/dev/null || true)"
           export TARGET_SHA
+          # The probe ships with the engine; without it the empty maps stand.
+          PROBE_JSON="$("${GITHUB_WORKSPACE}/.bench-venv/bin/python" -m spyre_bench.spyre.probe 2>/dev/null || echo '{}')"
+          export PROBE_JSON
           python3 - "${GITHUB_WORKSPACE}/bench-env.json" <<'PY'
           import json, os, re, socket, sys
 
           # Shared node: cleanliness `none` is a value, not a gap.
           node = os.environ.get("RUNNER_NAME") or socket.gethostname()
+          try:
+              probe = json.loads(os.environ.get("PROBE_JSON") or "{}")
+          except ValueError:
+              probe = {}
           os.makedirs(os.path.dirname(sys.argv[1]), exist_ok=True)
           with open(sys.argv[1], "w") as f:
-              json.dump({"fingerprint": {}, "observations": {}, "node": node, "qualified": False,
+              json.dump({"fingerprint": probe.get("fingerprint") or {},
+                         "observations": probe.get("observations") or {},
+                         "node": node, "qualified": False,
                          "clean": {"exclusive": "none", "co_tenants": "unknown", "node": node}},
                         f, indent=2, sort_keys=True)
 

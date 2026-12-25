@@ -414,6 +414,7 @@ jobs:
           REF_IN: ${{ inputs.ref }}
           BRANCH_IN: ${{ github.ref_name }}
           ATTRS_IN: ${{ inputs.subject_attrs }}
+          ROUTE_IN: ${{ inputs.route }}
         run: |
           set -eu
           # The commit actually checked out, so a branch ref still records a sha.
@@ -441,7 +442,10 @@ jobs:
 
           # The WHOLE record, not its first field: the ingest registers a `<id>|<base>|<installed>`
           # record as a gha: spec, while a bare uuid must already be a row in spyre_v2.
+          # The bundle route excepted: its subject is a bare uuid.
           record = (os.environ.get("ARTIFACT_RECORD") or "").strip()
+          if os.environ.get("ROUTE_IN") == "native":
+              record = record.split("|", 1)[0]
           subject_id = record or os.environ.get("PREBAKED_IMAGE", "")
 
           # That id names the IMAGE; subject.dep.<component> and subject.lineage name the
@@ -486,8 +490,9 @@ jobs:
         run: make bench-collect BENCH_RESULTS_DIR="${GITHUB_WORKSPACE}/bench-results"
 
       # Instead of the engine's own vLLM ingest above, never beside it.
+      # No record, no artifact row: the bundle has no subject.
       - name: Ingest the Results as a bench bundle
-        if: ${{ !cancelled() && inputs.route == 'native' && (inputs.ingest == true || inputs.ingest == 'true') }}
+        if: ${{ !cancelled() && inputs.route == 'native' && needs.artifact-identity.outputs.record != '' && (inputs.ingest == true || inputs.ingest == 'true') }}
         env:
           ARTIFACT_RECORD: ${{ needs.artifact-identity.outputs.record }}
           TRIGGER_TYPE: ${{ inputs.test_type || 'perf' }}

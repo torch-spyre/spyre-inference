@@ -388,7 +388,7 @@ runs:
         REPLACED_XML: ${{ runner.temp }}/replaced-junit/junit-${{ inputs.test_target }}.xml
         # Stdlib-only, so fetched by path rather than installed. Pinned with the
         # ingest installs; test_torch_spyre_pins.py keeps them on one rev (#1541).
-        MARK_RETRIED_URL: https://raw.githubusercontent.com/torch-spyre/torch-spyre/c67778f6c3229193592851c6963bca49c00f4976/extensions/clickhouse-ingest/spyre_clickhouse_ingest/mark_retried.py
+        MARK_RETRIED_URL: https://raw.githubusercontent.com/torch-spyre/torch-spyre/4ecce23d95198a795f342d5659467d2200853a20/extensions/clickhouse-ingest/spyre_clickhouse_ingest/mark_retried.py
       run: |
         warn() {
           echo "::warning::$1"

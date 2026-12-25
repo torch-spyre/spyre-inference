@@ -192,7 +192,7 @@ jobs:
           python3 -m venv .bench-venv
           ./.bench-venv/bin/pip install -q \
             "spyre-bench[jsonschema] @ git+https://github.com/torch-spyre/torch-spyre@${ENGINE_REF}#subdirectory=extensions/spyre-bench" \
-            "spyre-clickhouse-ingest @ git+https://github.com/torch-spyre/torch-spyre@4ecce23d95198a795f342d5659467d2200853a20#subdirectory=extensions/clickhouse-ingest"
+            "spyre-clickhouse-ingest @ git+https://github.com/torch-spyre/torch-spyre@896950577e23d6ad0f682280a0b0af8759bb0b71#subdirectory=extensions/clickhouse-ingest"
           echo "${PWD}/.bench-venv/bin" >> "$GITHUB_PATH"
 
       - name: Validate the catalog and the stored ids
@@ -265,7 +265,7 @@ jobs:
         uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
         with:
           repository: torch-spyre/torch-spyre
-          ref: 4ecce23d95198a795f342d5659467d2200853a20 # main pinned 2026-12-25
+          ref: 896950577e23d6ad0f682280a0b0af8759bb0b71 # main pinned 2026-12-25
           path: .torch-spyre-identity
           sparse-checkout: |
             .github/actions/derive-gha-artifact-id
@@ -390,7 +390,7 @@ jobs:
           python3 -m venv "${GITHUB_WORKSPACE}/.bench-venv"
           "${GITHUB_WORKSPACE}/.bench-venv/bin/pip" install -q \
             "spyre-bench[jsonschema] @ git+https://github.com/torch-spyre/torch-spyre@${ENGINE_REF}#subdirectory=extensions/spyre-bench" \
-            "spyre-clickhouse-ingest @ git+https://github.com/torch-spyre/torch-spyre@4ecce23d95198a795f342d5659467d2200853a20#subdirectory=extensions/clickhouse-ingest"
+            "spyre-clickhouse-ingest @ git+https://github.com/torch-spyre/torch-spyre@896950577e23d6ad0f682280a0b0af8759bb0b71#subdirectory=extensions/clickhouse-ingest"
 
       # The results ingest only looks the subject up; nothing else writes the row.
       # `;component=` is required: a gha: record omits the component it hashed.

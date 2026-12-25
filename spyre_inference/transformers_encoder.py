@@ -11,8 +11,11 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Spyre adaptation of vLLM's Transformers backend for HF encoder models.
+"""Spyre adaptation of vLLM's Transformers backend for pooling/classification models.
 
+The decoder-backbone ones (Llama, Qwen2, Mistral) carry HF's rotary embedding like the
+causal decoders do, so they get the same RoPE replacement; ``_patch_rope`` skips
+absolute-position encoders (BERT, RoBERTa, XLM-R), which keep their HF position path.
 Kept apart from ``transformers_backend`` so the encoder classes are imported only when an
 encoder is served: a vLLM without them must not break the decoder path.
 """
@@ -32,6 +35,7 @@ from vllm.model_executor.models.transformers import (
 )
 
 from spyre_inference.models.roberta import roberta_position_delta
+from spyre_inference.transformers_backend import _SpyreTransformersMixin
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -79,15 +83,21 @@ def _patch_encoder_gather(model: nn.Module) -> None:
         )
 
 
-class _SpyreTransformersEncoderMixin:
-    """Mixin for Transformers-backend encoder models with Spyre-specific fixes."""
+class _SpyreTransformersEncoderMixin(_SpyreTransformersMixin):
+    """Mixin for Transformers-backend pooling/classification models with Spyre fixes.
+
+    The RoPE replacement comes from ``_SpyreTransformersMixin`` and no-ops on a
+    backbone without ``rotary_emb``, so absolute-position encoders keep their
+    HF position path.
+    """
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
-        super().__init__(vllm_config=vllm_config, prefix=prefix)  # ty: ignore[unknown-argument]
+        super().__init__(vllm_config=vllm_config, prefix=prefix)
         # Keep LegacyMixin's RoBERTa offset only where the runner doesn't add it on the host.
         self.is_roberta = self.is_roberta and roberta_position_delta(self.config) == 0
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        # super() applies (or skips) the RoPE patch; this adds the gather fix on top.
         result = super().load_weights(weights)
         _patch_encoder_gather(self.model)
         return result

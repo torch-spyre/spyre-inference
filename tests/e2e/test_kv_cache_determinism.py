@@ -29,6 +29,7 @@ import os
 from collections.abc import Iterator
 
 import pytest
+from spyre_testing_plugin.hf_revisions import hf_revision
 from spyre_testing_plugin.vfio_reaper import wait_until_card_free
 
 # enforce_eager=False spawns an EngineCore subprocess, which cannot claim the Spyre card if
@@ -36,6 +37,7 @@ from spyre_testing_plugin.vfio_reaper import wait_until_card_free
 pytestmark = pytest.mark.uses_subprocess
 
 _MODEL = "ibm-ai-platform/micro-g3.3-8b-instruct-1b"
+MODEL_REVISION = hf_revision(_MODEL)
 # Short, so most of its single 128-slot KV block stays masked.
 _PROBE_PROMPT = "What are IBMs main businesses?"
 # Long, so its KV lands on the slots the probe leaves masked; both must fit _PREFILL_BUCKET.
@@ -63,6 +65,11 @@ def _engine(**kwargs) -> Iterator:
     """
     from vllm import LLM
 
+    # The CI cache only holds sha-pinned snapshots (see
+    # .github/cache_config/hf_models_and_datasets.yaml); a default-revision lookup cannot
+    # resolve against those offline.
+    kwargs.setdefault("revision", MODEL_REVISION)
+    kwargs.setdefault("tokenizer_revision", MODEL_REVISION)
     engine = LLM(**kwargs)
     try:
         yield engine
@@ -107,7 +114,7 @@ def _assert_fits_prefill(prompts: list[str]) -> None:
     """Past _PREFILL_BUCKET a prompt chunks, which is not what these tests measure."""
     from transformers import AutoTokenizer
 
-    tokenizer = AutoTokenizer.from_pretrained(_MODEL)
+    tokenizer = AutoTokenizer.from_pretrained(_MODEL, revision=MODEL_REVISION)
     for prompt in prompts:
         num_tokens = len(tokenizer(prompt).input_ids)
         assert num_tokens <= _PREFILL_BUCKET, (

@@ -20,6 +20,7 @@ import gc
 import os
 
 import pytest
+from spyre_testing_plugin.hf_revisions import hf_revision
 from spyre_testing_plugin.vfio_reaper import wait_until_card_free
 
 # enforce_eager=False spawns an EngineCore subprocess, which cannot claim the Spyre card if
@@ -42,6 +43,8 @@ def _greedy(kv_cache_dtype: str) -> list[list[dict[int, float]]]:
 
     engine = LLM(
         model=_MODEL,
+        revision=hf_revision(_MODEL),
+        tokenizer_revision=hf_revision(_MODEL),
         enforce_eager=False,
         max_model_len=_MAX_MODEL_LEN,
         max_num_seqs=len(_PROMPTS),

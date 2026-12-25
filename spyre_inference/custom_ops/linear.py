@@ -27,6 +27,7 @@ import torch
 import torch.nn.functional as F
 from torch.nn.parameter import Parameter
 from vllm.logger import init_logger
+from vllm.model_executor.layers import linear as vllm_linear
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     MergedColumnParallelLinear,
@@ -114,6 +115,10 @@ class SpyreTransposedWeightMethod:
     def build_weight_t(self, layer: torch.nn.Module, w: torch.Tensor) -> None:
         """Pad and transpose `w` into `WEIGHT_T_ATTR`. `w` need not be `layer.weight`:
         a tied lm-head builds from a host copy, after the device move."""
+        # A dropped pooling head (StageMissingLayer) leaves `weight` on meta;
+        # transposing it would only produce an equally meta WEIGHT_T_ATTR.
+        if w.is_meta:
+            return
         # SpyreModelLoader streams weights in [in, out] order, so the transpose is free.
         if w.device.type == "spyre" and self.ROW_ALIGN is None:
             layer.spyre_row_padding = 0
@@ -190,6 +195,20 @@ class SpyrePaddedRowsLinearMethod(SpyreUnquantizedLinearMethod):
                 layer.__class__.__name__,
                 _PAD_ROWS,
             )
+
+
+_upstream_apply_flattened = vllm_linear.apply_flattened
+
+
+def _apply_flattened(fn, x):
+    # Upstream views back with -1, which torch-spyre's _unflatten_mm_to_bmm cannot compile.
+    if not isinstance(x, torch.Tensor) or x.ndim <= 2 or not x.is_contiguous():
+        return _upstream_apply_flattened(fn, x)
+    out = fn(x.view(-1, x.shape[-1]))
+    return out.view(*x.shape[:-1], out.shape[-1])
+
+
+vllm_linear.apply_flattened = _apply_flattened  # ty: ignore[invalid-assignment]
 
 
 class _SpyreTransposedLinearMixin:

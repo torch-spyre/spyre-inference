@@ -6,6 +6,11 @@
 # artifactory_datasets: Pre-populated via the same manual dispatch so fork PR
 #   benchmarks can use cached traces without Artifactory credentials. Other
 #   runs can fetch missing or corrupt traces when credentials are available.
+#
+# Every model entry carries a revision, and tests read it from here
+# (spyre_testing_plugin.hf_revisions). The prefetch also points each cached repo's
+# refs/main at its pin, so an offline load that names no revision (upstream tests,
+# `vllm serve`) gets the pinned snapshot too. Add a model here before a test loads it.
 
 gated_models:
   - repo: meta-llama/Meta-Llama-3-8B
@@ -49,7 +54,10 @@ public_models:
   - repo: ibm-granite/granite-embedding-278m-multilingual
     revision: a9cb5338491faf32b73dd17b714a31821c021bbf
   # Upstream test_pooling's classifier and the Transformers-backend NER compile test.
-  - repo: vllm-project/xlm-roberta-base-language-detection
+  # The hub renamed the vllm-project org and the offline lookup keys on the requested
+  # repo id, so list the vllm/ id. Upstream loads it at the default revision, which
+  # resolves to the pin through refs/main.
+  - repo: vllm/xlm-roberta-base-language-detection
     revision: a8925cf2a489c238ed5c27945aff17b2735d36a6
   - repo: dslim/bert-base-NER
     revision: d1a3e8f13f8c3566299d95fcfc9a8d2382a9affc
@@ -98,3 +106,11 @@ public_models:
     revision: 0838545005645c02abbc8b7184add582760d8501
   - repo: qwrt/Swedish0.1M
     revision: c1170477ad2b10d8b9b21bcf80b1d1d7f96703c1
+  # Upstream Transformers test_backend / test_common allow-lists and the TP probe
+  # suite (tests/probes/) load these at the default revision, which resolves to the
+  # pin through the refs/main the prefetch writes. Qwen/Qwen3-0.6B is also the
+  # ModelConfig used across the attention, MRV2 and runtime test suites.
+  - repo: facebook/opt-125m
+    revision: 27dcfa74d334bc871f3234de431e71c6eeba5dd6
+  - repo: Qwen/Qwen3-0.6B
+    revision: c1899de289a04d12100db370d81485cdf75e47ca

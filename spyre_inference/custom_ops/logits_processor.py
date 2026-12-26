@@ -20,7 +20,7 @@ from vllm.distributed import get_tp_group, tensor_model_parallel_all_gather
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 
 from spyre_inference import envs
-from spyre_inference.v1.sample import device_greedy
+from spyre_inference.v1.sample import device_greedy, device_reductions
 
 from .lazy_compile import CompileOutermost, maybe_compile
 from .utils import convert
@@ -29,6 +29,20 @@ from .vocab_parallel_embedding import promote_tied_lm_head
 
 @LogitsProcessor.register_oot(name="LogitsProcessor")
 class SpyreLogitsProcessor(CompileOutermost, LogitsProcessor):
+    def unsupported_reason(self, reductions: bool) -> str | None:
+        """Why the device sampling paths cannot decide on this processor's logits,
+        or None when they can: the named form of the two gates below, so a refused
+        arming says why in the warmup log instead of staying silent."""
+        if self.logits_as_input:
+            return "the logits are an input"
+        if self.soft_cap is not None:
+            return f"the logits are soft-capped ({self.soft_cap})"
+        if not 0 < self.scale <= 1 or math.frexp(self.scale)[0] != 0.5:
+            return f"the logit scale is {self.scale}"
+        if reductions and self.scale != 1.0:
+            return f"the logit scale is {self.scale}"
+        return None
+
     def greedy_supported(self) -> bool:
         """Whether the argmax of the head's raw logits is the argmax of ``forward``'s.
 
@@ -38,12 +52,65 @@ class SpyreLogitsProcessor(CompileOutermost, LogitsProcessor):
         two below it: the fp16 multiply rounds, and can tie distinct logits too. A power of
         two below 1 is exact down to fp16's normal range, and cannot overflow.
         """
-        return (
-            not self.logits_as_input
-            and self.soft_cap is None
-            and 0 < self.scale <= 1
-            and math.frexp(self.scale)[0] == 0.5
-        )
+        return self.unsupported_reason(False) is None
+
+    def reductions_supported(self) -> bool:
+        """Whether the verify reductions see exactly the logits ``forward`` returns.
+
+        ``greedy_supported``'s power-of-two scale keeps every argmax, but it moves
+        every logprob -- the rejection test compares them -- so the reduced path
+        needs the raw logits to be the final ones: scale 1 and no soft-cap."""
+        return self.unsupported_reason(True) is None
+
+    def verify_reductions(self, lm_head, hidden_states, embedding_bias=None):
+        """``(values, ids, lse, logits)``: unit 1's on-card verify reductions per row
+        of the head's logits, and those device logits (this rank's shard at TP > 1)
+        for the full-row fallback's row transfer. The logits never reach the host
+        here. Only for a processor where ``reductions_supported`` holds."""
+        promote_tied_lm_head(lm_head)
+        rows = hidden_states.shape[0]
+        if lm_head.tp_size <= 1:
+            logits = LogitsProcessor._apply_head(self, lm_head, hidden_states, embedding_bias)
+            values, ids, lse = device_reductions.shard_reductions(
+                logits, self._real_columns(logits, self.org_vocab_size)
+            )
+            # Same-dtype D2H, then the cast on the host: a cast riding a device
+            # copy is silently wrong (probes/probe_row_d2h.py P7/P8). The card's
+            # topk returns its indices as floats, so the host restores the
+            # integer ids, as combine_reductions does for the TP path.
+            return (
+                convert(values, device="cpu").to(torch.float32),
+                convert(ids, device="cpu").to(torch.int64),
+                convert(lse, device="cpu").to(torch.float32),
+                logits,
+            )
+        shard = lm_head.shard_indices
+        start = shard.org_vocab_start_index
+        num_real = min(shard.org_vocab_end_index, self.org_vocab_size) - start
+        stashed: list[torch.Tensor] = []
+
+        def local():
+            # The head runs inside the pack, as in _tp_greedy_ids: a rank-local
+            # failure lands in the status row instead of skipping the gather the
+            # other ranks joined, and combine_reductions fails every rank alike.
+            logits = LogitsProcessor._apply_head(self, lm_head, hidden_states, embedding_bias)
+            values, ids, lse = device_reductions.shard_reductions(
+                logits, self._real_columns(logits, num_real)
+            )
+            # The pack converts to float64 on the host; the D2H stays same-dtype.
+            stashed.append(logits)
+            return (
+                convert(values, device="cpu"),
+                convert(ids, device="cpu"),
+                convert(lse, device="cpu"),
+            )
+
+        packed = device_reductions.pack_reductions(local, start, rows)
+        tp = get_tp_group()
+        gathered = [torch.empty_like(packed) for _ in range(tp.world_size)]
+        dist.all_gather(gathered, packed, group=tp.cpu_group)  # ty: ignore[possibly-missing-attribute]
+        values, ids, lse = device_reductions.combine_reductions(gathered, rows)
+        return values.to(torch.float32), ids, lse.to(torch.float32), stashed[0]
 
     def greedy_token_ids(self, lm_head, hidden_states, embedding_bias=None) -> torch.Tensor:
         """``[B]`` token ids on the host: the argmax of ``forward``'s logits, taken on the

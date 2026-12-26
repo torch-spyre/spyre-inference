@@ -511,18 +511,24 @@ class TorchSpyrePlatform(CpuPlatform):
                     )
                 num_seqs = min(vllm_config.scheduler_config.max_num_seqs, max_capture_size)
                 seq_ladder = powers_of_two_up_to(num_seqs)
-                sizes = {max_capture_size, *seq_ladder}
+                # With speculative decoding every decode step verifies n * (1 + k) tokens,
+                # so the plain 1, 2, 4... sizes are never used. verify_len is 1 without it.
+                verify_len = max_decode_query_len(vllm_config)
+                decode_sizes = seq_ladder
+                if verify_len > 1:
+                    verify_sizes = {
+                        min(next_power_of_2(n * verify_len), max_capture_size) for n in seq_ladder
+                    }
+                    # A per-batch-size k drops below the widest k at larger batches, so a
+                    # step can carry fewer tokens than that: keep the plain sizes too.
+                    if vllm_config.speculative_config.num_speculative_tokens_per_batch_size:
+                        decode_sizes = {*seq_ladder, *verify_sizes}
+                    else:
+                        decode_sizes = verify_sizes
+                sizes = {max_capture_size, *decode_sizes}
                 # Short prefills keep a default-size bucket instead of padding up.
                 if max_capture_size > prefill:
                     sizes.add(prefill)
-                # A verification step packs up to 1 + k tokens per sequence; without these
-                # it pads up to the prefill bucket. Rounded to powers of two, most of them
-                # are already in the ladder, so warmup compiles fewer extra body graphs.
-                verify_len = max_decode_query_len(vllm_config)
-                if verify_len > 1:
-                    sizes |= {
-                        min(next_power_of_2(n * verify_len), max_capture_size) for n in seq_ladder
-                    }
                 compile_sizes = sorted(sizes)
                 vllm_config.compilation_config.compile_sizes = compile_sizes
 

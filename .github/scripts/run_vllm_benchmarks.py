@@ -472,6 +472,75 @@ def _make_sampler() -> ContainerSampler:
         return _Noop()  # type: ignore[return-value]
 
 
+# Named as spyre_clickhouse_ingest.vllm names them, so one measurement keeps one
+# name whether the leg lands by the vLLM route or as a sealed bench bundle.
+_LATENCY_METRICS = ("avg_latency",)
+_THROUGHPUT_METRICS = ("elapsed_time", "requests_per_second", "tokens_per_second")
+_SERVE_METRICS = (
+    "request_throughput",
+    "output_throughput",
+    "total_token_throughput",
+    "mean_ttft_ms",
+    "median_ttft_ms",
+    "p99_ttft_ms",
+    "mean_tpot_ms",
+    "median_tpot_ms",
+    "p99_tpot_ms",
+    "mean_itl_ms",
+    "median_itl_ms",
+    "p99_itl_ms",
+    "mean_e2el_ms",
+    "median_e2el_ms",
+    "p99_e2el_ms",
+)
+
+
+def metric_samples(record: dict) -> dict[str, list[float]]:
+    """The record's scalar metrics, dispatched on the vLLM schema its fields name."""
+    samples: dict[str, list[float]] = {}
+
+    def add(name: str, value: object) -> None:
+        if not isinstance(value, bool) and isinstance(value, (int, float)):
+            samples[name] = [float(value)]
+
+    if "avg_latency" in record:
+        for key in _LATENCY_METRICS:
+            add(key, record.get(key))
+        percentiles = record.get("percentiles")
+        for pct, value in percentiles.items() if isinstance(percentiles, dict) else ():
+            add(f"p{pct}_latency", value)
+    elif "requests_per_second" in record or "tokens_per_second" in record:
+        for key in _THROUGHPUT_METRICS:
+            add(key, record.get(key))
+    elif "request_throughput" in record or "output_throughput" in record:
+        for key in _SERVE_METRICS:
+            add(key, record.get(key))
+    return samples
+
+
+def write_metrics_sidecar(test_name: str, results_dir: Path) -> None:
+    """Write the repeat's metrics.json, the only source of a sealed Result's samples."""
+    repeat_dir = os.environ.get("BENCH_REPEAT_DIR")
+    if not repeat_dir:
+        return
+    result_file = results_dir / f"{test_name}.json"
+    try:
+        samples = metric_samples(json.loads(result_file.read_text()))
+    except (OSError, ValueError) as e:
+        log.warning("Could not read %s for the metrics sidecar: %s", result_file.name, e)
+        return
+    if not samples:
+        # Else the sealed Result is an ok repeat that measured nothing.
+        log.warning("%s: no vLLM metrics recognised, so no sidecar is written", test_name)
+        return
+    try:
+        sidecar = Path(repeat_dir) / "metrics.json"
+        sidecar.parent.mkdir(parents=True, exist_ok=True)
+        sidecar.write_text(json.dumps({"samples": samples}, indent=2, sort_keys=True))
+    except OSError as e:
+        log.warning("Could not write the metrics sidecar for %s: %s", test_name, e)
+
+
 def run_benchmark(
     bench_type: str,
     test_name: str,
@@ -514,6 +583,7 @@ def run_benchmark(
 
     if result.returncode != 0:
         return _bench_failure(test_name, result)
+    write_metrics_sidecar(test_name, results_dir)
     log.info("Test %s passed", test_name)
     return None
 
@@ -839,6 +909,7 @@ def run_serve_benchmark(
         # The benchmark itself succeeded.
         log.warning("Could not add server_startup_sec to %s: %s", result_file.name, e)
 
+    write_metrics_sidecar(test_name, results_dir)
     log.info("Serve test %s passed (server startup %.1fs)", test_name, server_startup_sec)
     return None
 

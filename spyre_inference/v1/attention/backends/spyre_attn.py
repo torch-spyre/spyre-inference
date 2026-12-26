@@ -83,6 +83,7 @@ if TYPE_CHECKING:
         EncoderGroupPlan,
         EncoderRectPlan,
     )
+    from spyre_inference.v1.attention.fast_prefill import FastPrefillRows
 
 logger = init_logger(__name__)
 
@@ -686,6 +687,9 @@ class SpyreAttentionMetadata(AttentionMetadata):
     # of groups for the ragged one. Imported under TYPE_CHECKING only -- the encoder
     # backend imports from this module, not the other way round.
     encoder_plan: "EncoderRectPlan | list[EncoderGroupPlan] | None" = None
+
+    # Set by the fast prefill builder (fast_prefill.py) on a step with a prefill.
+    fast_prefill_rows: "FastPrefillRows | None" = None
 
     @property
     def query_lens(self) -> torch.Tensor:

@@ -449,8 +449,17 @@ disagree.
 A layer with a `kv_sharing_target_layer_name` (gemma-4 E2B / E4B) allocates no cache: the
 runner aliases its target's pages in `initialize_kv_cache_tensors`. vLLM adds such a layer,
 under its target's spec, to its target's KV cache group before it builds the attention groups.
-YOCO fast prefill (`kv_sharing_fast_prefill`) swaps in an attention backend Spyre does not
-provide and is rejected.
+
+YOCO fast prefill (`--kv-sharing-fast-prefill`) is supported for gemma-4 only, and rejected
+with speculative decoding (a drafter reads every token's hidden state) and with
+`prompt_logprobs` (per request). On a prefill step the trailing KV-sharing layers run only on
+the logits rows. The card has no int64 gather, so the Spyre fast-prefill builder works out the
+rows and their positions on the host, and one compiled graph gathers the hidden states and the
+shared layers' PLE rows. The body then returns only the logits rows, and the model wrapper maps
+the sampler's indices onto them. vLLM gives the shared layers attention groups of their own;
+on a step without prefill, each reuses the build of a base group over the same KV spec,
+window and heads instead of building again on the host. Warmup arms one dummy batch per
+reachable (body bucket, logits-row bucket) pair, so nothing compiles while serving.
 
 Because attention kernels are `dynamic=False` too, they are pre-compiled during warmup
 rather than lazily on first use: warmup records per-sequence variants from

@@ -66,7 +66,10 @@ def windows(monkeypatch: pytest.MonkeyPatch):
 
 
 def _config() -> types.SimpleNamespace:
-    return types.SimpleNamespace(parallel_config=types.SimpleNamespace(use_ubatching=False))
+    return types.SimpleNamespace(
+        parallel_config=types.SimpleNamespace(use_ubatching=False),
+        cache_config=types.SimpleNamespace(kv_sharing_fast_prefill=False),
+    )
 
 
 def test_each_window_gets_a_group_with_its_own_builders(windows, monkeypatch) -> None:

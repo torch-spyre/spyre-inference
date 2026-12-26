@@ -71,6 +71,11 @@ class SlotMapping:
             return
         self.slots = self._write_index(slot_mapping.clamp(min=_NULL_SLOT), device)
 
+    def mirror(self, other: "SlotMapping") -> None:
+        """Take ``other``'s slots for this step instead of uploading the same mapping again."""
+        if self._resolve_device() is not None:
+            self.slots = other.slots
+
     def publish_null(self, num_tokens: int) -> None:
         device = self._resolve_device()
         if device is None:

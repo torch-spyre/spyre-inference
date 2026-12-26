@@ -328,6 +328,9 @@ class SpyreEncoderGraphManager(EncoderCudaGraphManager):
             finished[mm_hash] = self.finish_item(state, mm_kwargs)
         return finished
 
-    def _upload(self, values: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
-        """Copy host buffers to the encoder's device."""
+    def _upload(self, values: dict[str, torch.Tensor]) -> dict[str, Any]:
+        """Copy host buffers to the encoder's device (as row tiles for a row-tiled encoder)."""
+        tiles = getattr(self._vision, "vision_upload_tiles", None)
+        if tiles is not None and getattr(self._vision, "vision_row_tile", 0):
+            return tiles(values, self.device)
         return {key: convert(value, device=self.device) for key, value in values.items()}

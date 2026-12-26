@@ -37,7 +37,8 @@ Vocabulary:
 - A *chunk* is what the batched decode kernel reads in one loop step: the next
   ``blocks_per_chunk`` pages of every sequence in the batch. ``_chunk_width`` picks
   ``blocks_per_chunk`` so that a chunk holds about 32 pages, one per core, and at least
-  one page of each sequence. A batch runs as many chunks as its longest sequence needs;
+  one page of each sequence; speculative verification can widen it
+  (``_whole_stick_width``). A batch runs as many chunks as its longest sequence needs;
   shorter sequences are masked past their end.
 - A *block slot* is one of a chunk's pages. Each block slot keeps its own running
   softmax across chunks, and a sequence's block slots merge after the last one. The
@@ -55,6 +56,7 @@ Vocabulary:
 from __future__ import annotations
 
 import bisect
+import math
 import os
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -65,6 +67,7 @@ from vllm.logger import init_logger
 from vllm.v1.attention.backend import max_decode_query_len
 
 from spyre_inference import envs
+from spyre_inference.v1.attention.ops.layout import INT32_ELEMS_PER_STICK
 from spyre_inference.v1.worker.spyre_shape_bucketer import _align_up_pow2, powers_of_two_up_to
 
 logger = init_logger(__name__)
@@ -103,6 +106,18 @@ def shared_block_slots(num_kv_heads: int, head_size: int, num_pages: int | None 
     return per_core * _SPYRE_CORE_COUNT
 
 
+def _shared_slot_seq_limit(slots: int, num_seqs_buckets: list[int], verify_len: int) -> int | None:
+    """The most sequences one shared-slot call serves.
+
+    Verification stops at the largest bucket with no more output rows than block slots, plain
+    decode's own bound: the merge holds every block slot's state once per sequence, and that
+    state is ``verify_len`` times as large. None when no bucket is that small.
+    """
+    if verify_len == 1:
+        return min(slots, num_seqs_buckets[-1])
+    return max((n for n in num_seqs_buckets if n * verify_len <= slots), default=None)
+
+
 class DynamicRange(TypedDict):
     """The sizes one dynamic kernel is compiled for: ``min`` to ``max`` in steps of
     ``granularity``. A dict, since it is passed as is to torch-spyre's
@@ -113,22 +128,48 @@ class DynamicRange(TypedDict):
     granularity: int
 
 
-def _chunk_width(b_seqs: int) -> int:
+def _whole_stick_width(width: int, b_seqs: int, verify_len: int) -> int:
+    """``width`` pages per sequence, rounded up so that a verification's query row index,
+    ``verify_len`` rows per page, fills whole int32 sticks.
+
+    Spyre gathers wrong rows for an index that ends mid-stick. Padding the index and dropping
+    the extra rows in the kernel is no way around it: at ``verify_len`` 3 or 6 that returned wrong
+    attention outputs on the device.
+    """
+    if verify_len == 1:
+        return width
+    step = INT32_ELEMS_PER_STICK // math.gcd(INT32_ELEMS_PER_STICK, b_seqs * verify_len)
+    return -(-width // step) * step
+
+
+def _chunk_width(b_seqs: int, verify_len: int = 1) -> int:
     """The pages per sequence in one chunk: ``32 // b_seqs``, so that a chunk gives each
-    of the 32 cores one page, but at least 1."""
-    return max(1, _SPYRE_CORE_COUNT // b_seqs)
+    of the 32 cores one page, but at least 1; see ``_whole_stick_width`` for verification."""
+    return _whole_stick_width(max(1, _SPYRE_CORE_COUNT // b_seqs), b_seqs, verify_len)
 
 
-def batched_decode_chunking(b_seqs: int, b_blocks: int) -> tuple[int, int]:
+def batched_decode_chunking(b_seqs: int, b_blocks: int, verify_len: int = 1) -> tuple[int, int]:
     """``(blocks_per_chunk, num_chunks)`` for a bucketed ``(num_seqs, num_blocks)`` pair.
 
     ``entries = b_seqs * blocks_per_chunk`` targets the cores: fewer under-fills
     them, more than one stick's worth hits a backend axis-merge limit. The block
-    axis pads up to a whole chunk, so ``blocks_per_chunk * num_chunks >= b_blocks``.
+    axis pads up to a whole chunk, so ``blocks_per_chunk * num_chunks >= b_blocks``;
+    under verification ``blocks_per_chunk`` can exceed ``b_blocks`` (``_whole_stick_width``).
     """
-    blocks_per_chunk = min(_chunk_width(b_seqs), b_blocks)
+    blocks_per_chunk = min(
+        _chunk_width(b_seqs, verify_len), _whole_stick_width(b_blocks, b_seqs, verify_len)
+    )
     num_chunks = (b_blocks + blocks_per_chunk - 1) // blocks_per_chunk
     return blocks_per_chunk, num_chunks
+
+
+def batched_decode_query_len(vllm_config: VllmConfig) -> int:
+    """Query rows per sequence the batched decode kernel serves: 1, or the widest
+    verification. A per-batch-size k has no single width, so it stays on 1."""
+    spec = vllm_config.speculative_config
+    if spec is None or not spec.num_speculative_tokens:
+        return 1
+    return 1 if spec.num_speculative_tokens_per_batch_size else max_decode_query_len(vllm_config)
 
 
 def share_block_slots(blocks: list[int], slots: int) -> tuple[int, list[int]]:
@@ -202,9 +243,11 @@ class SpyreAttnBatchedDecodeBucket:
     blocks_per_chunk: int
     num_chunks: int
     dynamic_chunks: bool = False
-    # A shared-slot kernel: num_seqs is its output row count, blocks_per_chunk its block slots,
-    # and it serves every batch of up to num_seqs sequences.
+    # A shared-slot kernel: blocks_per_chunk is its block slots, and it serves every batch of
+    # up to num_seqs sequences.
     shared_slots: bool = False
+    # Query rows per sequence: 1, or 1 + k under speculative decoding.
+    verify_len: int = 1
 
 
 class BatchedDecodePlan(NamedTuple):
@@ -302,7 +345,7 @@ def _prefill_page_range(
 
 
 def _declared_chunk_ranges(
-    page_range: DynamicRange, num_seqs_buckets: list[int]
+    page_range: DynamicRange, num_seqs_buckets: list[int], verify_len: int = 1
 ) -> dict[int, DynamicRange]:
     """For each num_seqs bucket, the chunk counts its dynamic batched decode kernel runs:
     from the chunks ``page_range["min"]`` pages need up to those ``page_range["max"]``
@@ -313,7 +356,7 @@ def _declared_chunk_ranges(
     """
     ranges: dict[int, DynamicRange] = {}
     for num_seqs in num_seqs_buckets:
-        width = _chunk_width(num_seqs)
+        width = _chunk_width(num_seqs, verify_len)
         min_chunks = -(-page_range["min"] // width)
         max_chunks = -(-page_range["max"] // width)
         # A range needs at least two sizes; a range with min == max does not compile.
@@ -456,13 +499,20 @@ class SpyreAttnBucketer:
             lambda: sorted({1, verify_len, *range(step, max_batched + 1, step), max_batched}),
         )
 
+        self._batched_decode_query_len = batched_decode_query_len(vllm_config)
+        self._max_num_batched_tokens = max_batched
+
         # num_blocks is what the kernel specializes on: the most pages a sequence walks,
         # those of max_model_len, or under a sliding window those its widest query's
-        # windows touch. A decode sequence's one-token window touches fewer.
+        # windows touch. A decode sequence's windows, one token's or a verification's
+        # 1 + k, touch fewer.
         context_pages = (max_model_len + block_size - 1) // block_size
         decode_pages = prefill_pages = context_pages
         if sliding_window is not None:
-            decode_pages = min(context_pages, _window_pages(sliding_window, 1, block_size))
+            decode_pages = min(
+                context_pages,
+                _window_pages(sliding_window, self._batched_decode_query_len, block_size),
+            )
             prefill_pages = min(
                 context_pages, _window_pages(sliding_window, self._query_buckets[-1], block_size)
             )
@@ -486,13 +536,15 @@ class SpyreAttnBucketer:
         # Up to this many decode sequences share a chunk's block slots by length, so the one
         # kernel that runs them does not depend on the batch size. Per layer group, so the
         # builder that dispatches and the recorder that walks this instance agree on every
-        # group's chunks.
+        # group's chunks. Verification takes fewer sequences; see _shared_slot_seq_limit.
+        verify_rows = self._batched_decode_query_len
         self._shared_slots: int | None = None
         self._shared_slot_seqs = 0
         self._shared_slot_chunk_range: DynamicRange | None = None
         if self._page_range is not None:
             assert kv_row is not None
             slots = shared_block_slots(*kv_row, num_pages=kv_pages)
+            seq_limit = _shared_slot_seq_limit(slots, self._num_seqs_buckets, verify_rows)
             if kv_pages is not None and slots >= kv_pages:
                 logger.info_once(
                     "No shared-slot batched decode: one chunk's %d block slots would gather "
@@ -500,14 +552,24 @@ class SpyreAttnBucketer:
                     slots,
                     kv_pages,
                 )
+            elif verify_rows > 1 and (seq_limit is None or slots * verify_rows > max_batched):
+                logger.info_once(
+                    "No shared-slot batched decode: %d block slots cannot verify %d tokens per "
+                    "sequence in a step of %d.",
+                    slots,
+                    verify_rows,
+                    max_batched,
+                )
             else:
+                assert seq_limit is not None
                 self._shared_slots = slots
-                self._shared_slot_seqs = min(slots, max_num_seqs)
+                self._shared_slot_seqs = seq_limit
                 self._shared_slot_chunk_range = _shared_slot_chunk_range(
                     self._page_range,
                     self._shared_slot_seqs,
                     slots,
-                    envs.SPYRE_ATTN_SHARED_SLOT_MAX_CHUNKS,
+                    # A verification runs as one call: a split scatters one row per sequence.
+                    envs.SPYRE_ATTN_SHARED_SLOT_MAX_CHUNKS if verify_rows == 1 else 0,
                 )
         if self._shared_slot_chunk_range is not None:
             logger.info(
@@ -525,7 +587,9 @@ class SpyreAttnBucketer:
         if self._page_range is not None:
             served = self.shared_slot_seqs or 0
             self._chunk_ranges = _declared_chunk_ranges(
-                self._page_range, [n for n in self._num_seqs_buckets if n > served]
+                self._page_range,
+                [n for n in self._num_seqs_buckets if n > served],
+                self._batched_decode_query_len,
             )
 
         logger.info(
@@ -550,6 +614,10 @@ class SpyreAttnBucketer:
     @property
     def num_seqs_buckets(self) -> list[int]:
         return self._num_seqs_buckets
+
+    @property
+    def batched_decode_query_len(self) -> int:
+        return self._batched_decode_query_len
 
     def find_query_bucket(self, query_len: int) -> int | None:
         return self._round_up(query_len, self._query_buckets)
@@ -610,9 +678,11 @@ class SpyreAttnBucketer:
         chunk_range = self._chunk_ranges.get(num_seqs_bucket)
         if chunk_range is None:
             return BatchedDecodePlan(
-                b_blocks, *batched_decode_chunking(num_seqs_bucket, b_blocks), None
+                b_blocks,
+                *batched_decode_chunking(num_seqs_bucket, b_blocks, self._batched_decode_query_len),
+                None,
             )
-        width = _chunk_width(num_seqs_bucket)
+        width = _chunk_width(num_seqs_bucket, self._batched_decode_query_len)
         num_chunks = max(-(-num_blocks // width), chunk_range["min"])
         return BatchedDecodePlan(num_blocks, width, num_chunks, chunk_range)
 
@@ -789,6 +859,9 @@ class SpyreAttnBucketer:
             pairs.extend((nb, num_seqs) for nb in self.batched_blocks_buckets(num_seqs))
         out: list[SpyreAttnBatchedDecodeBucket] = []
         for num_blocks, num_seqs in sorted(pairs, reverse=True):
+            # Wider than a step can schedule.
+            if num_seqs * self._batched_decode_query_len > self._max_num_batched_tokens:
+                continue
             plan = self.batched_decode_plan(num_seqs, num_blocks)
             assert plan is not None
             out.append(
@@ -798,6 +871,7 @@ class SpyreAttnBucketer:
                     blocks_per_chunk=plan.blocks_per_chunk,
                     num_chunks=plan.num_chunks,
                     dynamic_chunks=plan.chunk_range is not None,
+                    verify_len=self._batched_decode_query_len,
                 )
             )
         return out
@@ -821,5 +895,6 @@ class SpyreAttnBucketer:
                 num_chunks=plan.num_chunks,
                 dynamic_chunks=True,
                 shared_slots=True,
+                verify_len=self._batched_decode_query_len,
             )
         ]

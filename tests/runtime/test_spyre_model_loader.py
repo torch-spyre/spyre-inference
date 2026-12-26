@@ -30,20 +30,24 @@ from safetensors.torch import save_file
 from spyre_testing_plugin.pytest_plugin import spyre_available
 from vllm.config import LoadConfig, ModelConfig, ParallelConfig, VllmConfig
 from vllm.model_executor.layers.linear import MergedColumnParallelLinear, QKVParallelLinear
+from vllm.model_executor.layers.quantization.kv_cache import BaseKVCacheMethod
 from vllm.model_executor.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from vllm.model_executor.model_loader import get_model_loader
 from vllm.model_executor.models.utils import WeightsMapper
-from vllm.model_executor.parameter import BasevLLMParameter
+from vllm.model_executor.parameter import BasevLLMParameter, ModelWeightParameter
 
 import spyre_inference.model_loader as loader_mod
 import spyre_inference.platform as plat_mod
 from spyre_inference.model_loader import (
+    SpyreFp8CardWeight,
     SpyreModelLoader,
     _check_all_weights_loaded,
+    _fp8_card_writes,
     _get_host_loaded_param_names,
     _hf_to_vllm_name,
     _iter_tp_sharded_weights,
     _param_name_for,
+    _place_fp8_weights_on_card,
     _read_ahead,
     _resolve_module,
     _shard_plan,
@@ -138,11 +142,13 @@ def _make_ns(
     transformers_backend=False,
     moe=False,
     multimodal=False,
+    quant_cfg=None,
 ):
     """Build a minimal SimpleNamespace config for _spyre_loader_supported tests."""
     model_config = SimpleNamespace(
         runner_type=runner_type,
         quantization=quantization,
+        hf_config=SimpleNamespace(quantization_config=quant_cfg),
         hf_text_config=SimpleNamespace(num_experts=8) if moe else SimpleNamespace(),
         multimodal_config=object() if multimodal else None,
     )
@@ -172,7 +178,7 @@ def test_spyre_loader_supported_accepts_tp_and_multimodal(kwargs):
     [
         ({"runner_type": "pooling"}, "pooling runner"),
         ({"runner_type": "unknown_future_runner"}, "unknown runner type"),
-        ({"quantization": "fp8"}, "quantized"),
+        ({"quantization": "awq", "quant_cfg": {"quant_method": "awq"}}, "quantized"),
         ({"transformers_backend": True}, "transformers backend"),
         ({"moe": True}, "MoE"),
     ],
@@ -180,6 +186,31 @@ def test_spyre_loader_supported_accepts_tp_and_multimodal(kwargs):
 def test_spyre_loader_supported_rejects_unsupported(kwargs, description):
     """_spyre_loader_supported returns False for each excluded config class."""
     assert not _spyre_loader_supported(_make_ns(**kwargs)), description
+
+
+def _ct_groups(*strategies, num_bits=8):
+    return {
+        f"group_{i}": {"weights": {"type": "float", "num_bits": num_bits, "strategy": strategy}}
+        for i, strategy in enumerate(strategies)
+    }
+
+
+@pytest.mark.parametrize(
+    ("quantization", "quant_cfg", "supported"),
+    [
+        ("fp8", {"quant_method": "fp8"}, True),
+        ("fp8", {"quant_method": "fp8", "weight_block_size": [128, 128]}, False),
+        ("compressed-tensors", {"config_groups": _ct_groups("channel", "channel")}, True),
+        ("compressed-tensors", {"config_groups": _ct_groups("tensor")}, False),
+        ("compressed-tensors", {"config_groups": _ct_groups("channel", "tensor")}, False),
+        ("compressed-tensors", {"config_groups": _ct_groups("channel", num_bits=4)}, False),
+        ("compressed-tensors", {"config_groups": {}}, False),
+    ],
+    ids=["fp8", "fp8-block", "ct-channel", "ct-tensor", "ct-mixed", "ct-4bit", "ct-no-groups"],
+)
+def test_spyre_loader_supported_fp8(quantization, quant_cfg, supported):
+    ns = _make_ns(quantization=quantization, quant_cfg=quant_cfg)
+    assert _spyre_loader_supported(ns) is supported
 
 
 def test_platform_load_format_stays_auto_transformers_backend():
@@ -835,6 +866,23 @@ def test_pool_is_capped_at_the_device_stream_count(tmp_path, monkeypatch, tp_gro
     assert widths == [32]
 
 
+def test_quantized_keys_without_a_parameter_are_read_on_the_host(
+    tmp_path, monkeypatch, tp_group, host_only
+):
+    weights = {"weight": torch.zeros(1, 4), "k_proj.output_scale": torch.ones(1)}
+    _recorded_checkpoint(tmp_path, monkeypatch, weights)
+    reads = {}
+    monkeypatch.setattr(loader_mod, "_read_ahead", lambda r, *_: iter(reads.update(r) or ()))
+
+    model_config = SimpleNamespace(dtype=torch.float16, quantization="fp8")
+    model = nn.Linear(4, 1, bias=False)
+    list(_extra_config_loader({}).get_all_weights(model_config, model))
+
+    assert {name for name, read in reads.items() if isinstance(read, loader_mod._CardRead)} == {
+        "weight"
+    }
+
+
 def test_closing_get_all_weights_early_stops_the_pool(tmp_path, monkeypatch, tp_group, host_only):
     _recorded_checkpoint(tmp_path, monkeypatch, {f"w{i}": torch.zeros(4) for i in range(8)})
     loaded = _extra_config_loader({}).get_all_weights(
@@ -1043,3 +1091,175 @@ def test_card_read_alloc_defers_to_the_hook(tmp_path, name, tensor):
 
     with ExitStack() as stack:
         assert _card_read(tmp_path, stack, name, tensor).alloc() is None
+
+
+def _fp8_weight(rows, cols):
+    data = torch.randint(0, 256, (rows, cols), dtype=torch.uint8)
+    return data.view(torch.float8_e4m3fn)
+
+
+def _vllm_fp8_param(rows, cols, tp_rank=0):
+    param = ModelWeightParameter(
+        data=torch.zeros(rows, cols, dtype=torch.float8_e4m3fn),
+        weight_loader=lambda *args: None,
+        output_dim=0,
+        input_dim=1,
+    )
+    param.tp_rank = tp_rank
+    return param
+
+
+def _host_card_weight(rows, cols, tp_rank=0):
+    data = torch.zeros(rows, cols, dtype=torch.float8_e4m3fn)
+    param = torch.Tensor._make_subclass(SpyreFp8CardWeight, data, False)
+    param.strips = torch.zeros(rows // 64, cols, 64, dtype=torch.float8_e4m3fn)
+    param.write = lambda src, dst: dst.copy_(src)
+    param.tp_rank = tp_rank
+    return param
+
+
+def _load_qkv(param, q, k, v, q_size, kv_size, ranks_per_kv_head=1):
+    offset = 0
+    for shard_id, weight, size in (("q", q, q_size), ("k", k, kv_size), ("v", v, kv_size)):
+        param.load_qkv_weight(
+            weight,
+            shard_id=shard_id,
+            shard_size=size,
+            shard_offset=offset,
+            num_heads=ranks_per_kv_head,
+        )
+        offset += size
+
+
+@pytest.mark.parametrize("tp_rank", [0, 1, 3])
+@pytest.mark.parametrize("ranks_per_kv_head", [1, 2])
+def test_fp8_card_weight_loads_what_vllms_parameter_loads(tp_group, tp_rank, ranks_per_kv_head):
+    kv_rows = 4 // ranks_per_kv_head * 64
+    q, k, v = _fp8_weight(512, 128), _fp8_weight(kv_rows, 128), _fp8_weight(kv_rows, 128)
+    gate, up = _fp8_weight(512, 128), _fp8_weight(512, 128)
+    row = _fp8_weight(128, 512)
+
+    def loaded(make):
+        qkv, gate_up, column, row_param = (
+            make(rows, 128, tp_rank) for rows in (128 + 2 * 64, 2 * 128, 128, 128)
+        )
+        _load_qkv(qkv, q, k, v, 128, 64, ranks_per_kv_head)
+        gate_up.load_merged_column_weight(gate, shard_size=128, shard_offset=0)
+        gate_up.load_merged_column_weight(up, shard_size=128, shard_offset=128)
+        column.load_column_parallel_weight(gate)
+        row_param.load_row_parallel_weight(row)
+        return qkv, gate_up, column, row_param
+
+    for card, vllm in zip(loaded(_host_card_weight), loaded(_vllm_fp8_param)):
+        matrix = card.strips.transpose(1, 2).reshape(vllm.shape)
+        assert torch.equal(matrix.view(torch.uint8), vllm.data.view(torch.uint8))
+
+
+def _fp8_model():
+    model = nn.Module()
+    model.fp8, model.fp16, model.attn = nn.Module(), nn.Module(), nn.Module()
+    model.fp8.weight = nn.Parameter(torch.zeros(64, 64, dtype=torch.float8_e4m3fn), False)
+    model.fp8.weight_scale = nn.Parameter(torch.ones(64), False)
+    model.fp16.weight = nn.Parameter(torch.zeros(64, 64, dtype=torch.float16), False)
+    model.attn.quant_method = BaseKVCacheMethod(None)
+    model.attn.k_scale = nn.Parameter(torch.tensor(1.0), False)
+    return model
+
+
+def test_fp8_linears_and_kv_scales_are_host_loaded():
+    names = _get_host_loaded_param_names(_fp8_model())
+    assert {"fp8.weight", "fp8.weight_scale", "attn.k_scale"} <= names
+    assert "fp16.weight" not in names
+
+
+def test_check_all_weights_loaded_lets_only_kv_scales_be_missing():
+    _check_all_weights_loaded(_fp8_model(), {"fp8.weight", "fp8.weight_scale", "fp16.weight"})
+    with pytest.raises(ValueError, match=r"\['fp8.weight_scale'\]"):
+        _check_all_weights_loaded(_fp8_model(), {"fp8.weight", "fp16.weight"})
+
+
+def test_fp8_card_writes_finish_before_the_checkpoint_closes(monkeypatch):
+    leaving, events = threading.Event(), []
+
+    def copy(src, dst, non_blocking):
+        assert leaving.wait(30)
+        events.append("written")
+
+    monkeypatch.setattr("torch_spyre._C.copy_tensor", copy)
+    model = nn.Module()
+    model.weight = _host_card_weight(64, 64)
+    with _pool() as pool:
+        with _fp8_card_writes(model, pool, 2):
+            model.weight.load_column_parallel_weight(_fp8_weight(64, 64))
+            threading.Timer(0.2, leaving.set).start()
+        events.append("closed")
+    assert events == ["written", "closed"]
+
+
+def test_fp8_card_writes_are_capped(monkeypatch):
+    release, capped = threading.Event(), threading.Event()
+    monkeypatch.setattr(
+        "torch_spyre._C.copy_tensor", lambda src, dst, non_blocking: release.wait(30)
+    )
+    model = nn.Module()
+    model.weight = _host_card_weight(64, 64)
+    submitted = []
+
+    def load():
+        for i in range(3):
+            model.weight.load_column_parallel_weight(_fp8_weight(64, 64))
+            submitted.append(i)
+        capped.set()
+
+    with _pool() as pool, _fp8_card_writes(model, pool, 2):
+        loading = threading.Thread(target=load)
+        loading.start()
+        assert not capped.wait(0.5)
+        assert submitted == [0, 1]
+        release.set()
+        loading.join(30)
+    assert submitted == [0, 1, 2]
+
+
+def test_fp8_card_writes_raise_a_failed_write(monkeypatch):
+    def copy(src, dst, non_blocking):
+        raise RuntimeError("bad write")
+
+    monkeypatch.setattr("torch_spyre._C.copy_tensor", copy)
+    model = nn.Module()
+    model.weight = _host_card_weight(64, 64)
+    with (
+        _pool() as pool,
+        pytest.raises(RuntimeError, match="bad write"),
+        _fp8_card_writes(model, pool, 2),
+    ):
+        model.weight.load_column_parallel_weight(_fp8_weight(64, 64))
+
+
+@pytest.mark.parametrize("pooled", [False, True], ids=["serial", "pool"])
+def test_fp8_shards_on_card_match_the_whole_weight_dma(tp_group, pooled):
+    if not spyre_available():
+        pytest.skip("Spyre device not available")
+    from torch_spyre.model_utils import _start_upload_thread
+
+    from spyre_inference.custom_ops.fp8_linear_kernel import _dma_checkpoint_qfp8wt
+
+    q, k, v = _fp8_weight(256, 192), _fp8_weight(128, 192), _fp8_weight(128, 192)
+    model = nn.Module()
+    model.qkv_proj = _bare(QKVParallelLinear, logical_widths=[256, 128, 128])
+    model.qkv_proj.weight = _vllm_fp8_param(512, 192)
+    torch.empty(1, device="spyre")
+    _place_fp8_weights_on_card(model)
+    param = model.qkv_proj.weight
+    assert isinstance(param, SpyreFp8CardWeight)
+
+    pool = ThreadPoolExecutor(
+        2, initializer=_start_upload_thread, initargs=(torch.spyre.current_device(),)
+    )
+    with pool, _fp8_card_writes(model, pool if pooled else None, 2):
+        _load_qkv(param, q, k, v, 256, 128)
+
+    whole = _dma_checkpoint_qfp8wt(torch.cat([q, k, v]).t().contiguous())
+    written = param.data.t()
+    assert written.device_tensor_layout() == whole.device_tensor_layout()
+    assert torch.equal(written.cpu().view(torch.uint8), whole.cpu().view(torch.uint8))

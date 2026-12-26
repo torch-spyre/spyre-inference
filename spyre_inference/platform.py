@@ -187,13 +187,14 @@ def _padding_active(vllm_config) -> bool:
 def _spyre_loader_supported(vllm_config) -> bool:
     """Return True when SpyreModelLoader is safe to use for this config.
 
-    Allow-list: only runner_type="generate", unquantized, dense, non-MoE,
+    Allow-list: only runner_type="generate", unquantized or FP8, dense, non-MoE,
     non-transformers-backend models are supported. Any config outside that set
     stays on the stock loader until explicitly validated.
     Excluded:
       - runner_type != "generate": pooling and any future runner types are
         excluded; their host-residency needs are not yet covered (torch-spyre#2971).
-      - quantized: FP8 and other quant schemes have their own weight layout logic.
+      - quantized other than ``_fp8_streams_to_card``: the weights need a requant or a
+        layout the loader does not write.
       - transformers backend: uses a different model class hierarchy.
       - padded head_dim / intermediate_size: the pad passes need the
         full tensor on the host, but the direct path yields Spyre-resident (TP1)
@@ -212,7 +213,9 @@ def _spyre_loader_supported(vllm_config) -> bool:
     model_config = getattr(vllm_config, "model_config", None)
     if model_config is None:
         return False
-    if getattr(model_config, "quantization", None) is not None:
+    if getattr(model_config, "quantization", None) is not None and not _fp8_streams_to_card(
+        model_config
+    ):
         return False
     if getattr(model_config, "runner_type", None) != "generate":
         return False
@@ -226,6 +229,25 @@ def _spyre_loader_supported(vllm_config) -> bool:
     return not (
         _hf_config_has_moe(getattr(model_config, "hf_text_config", None))
         or _padding_active(vllm_config)
+    )
+
+
+def _fp8_streams_to_card(model_config) -> bool:
+    """Not with block scales, which no Spyre kernel runs, nor per-tensor compressed-tensors
+    weights, which vLLM requantizes on the host after loading."""
+    quant_cfg = getattr(model_config.hf_config, "quantization_config", None) or getattr(
+        model_config.hf_text_config, "quantization_config", None
+    )
+    if not isinstance(quant_cfg, dict):
+        return False
+    if model_config.quantization == "fp8":
+        return not quant_cfg.get("weight_block_size")
+    if model_config.quantization != "compressed-tensors":
+        return False
+    weights = [g.get("weights") or {} for g in (quant_cfg.get("config_groups") or {}).values()]
+    return bool(weights) and all(
+        w.get("type") == "float" and w.get("num_bits") == 8 and w.get("strategy") == "channel"
+        for w in weights
     )
 
 
@@ -1064,7 +1086,9 @@ class TorchSpyrePlatform(CpuPlatform):
         ):
             raise ValueError(
                 "--load-format spyre is not supported for this configuration. "
-                "Supported: unquantized, dense, non-MoE, generate-only, "
+                "Supported: unquantized, fp8 without block scales, or per-channel FP8 "
+                "compressed-tensors; "
+                "dense, non-MoE, generate-only, "
                 "non-transformers-backend models without head_dim / "
                 "intermediate_size padding or speculative decoding. "
                 "Use --load-format auto or --load-format safetensors instead."

@@ -44,6 +44,7 @@ from spyre_inference.moe import prepare_moe_layers_on_threads
 from spyre_inference.multimodal import check_multimodal_towers
 from spyre_inference.v1.pool import configure_pooling_for_spyre
 from spyre_inference.v1.worker.compile_granularity import compile_for_spyre
+from spyre_inference.v1.worker.kv_scale_fold import refresh_fold_fingerprints
 from spyre_inference.v1.worker.model_load import (
     fix_padded_model,
     install_pad_loaders,
@@ -129,6 +130,7 @@ class _SpyreModelLoaderWrapper:
         # guard on their unset value and the first real prefill recompiles the block.
         resolve_kv_scales(model, vllm_config.compilation_config.static_forward_context)
         move_model_to_spyre(model, runner.spyre_device)
+        refresh_fold_fingerprints(model)
 
         # CLS/LAST gather on Spyre. MEAN reduces each rectangle lane on Spyre and
         # falls back to the host elsewhere. FP32 linear heads stay on CPU.

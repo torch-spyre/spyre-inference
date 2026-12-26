@@ -567,3 +567,6 @@ perf-legs: ## Print the CI perf legs (one per selected model and TP, with the ca
 		--tps "$(TPS)" \
 		--bench-types "$(BENCH_TYPES)" \
 		--suite "$(BENCH_SUITE)"
+
+# bench-* runs the same benchmarks as perf-tests; the catalog picks which cases.
+include mk/bench.mk

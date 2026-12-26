@@ -11,6 +11,8 @@ per `(model, shape)`:
 - `serve-tests.yaml` → `vllm bench serve` (starts a server, waits for health,
   then benchmarks against it)
 
+A `make perf-tests` run reads only the three files above (or their `-<BENCH_SUITE>` variants) plus `multimodal-serve-tests.yaml`, so what a schedule picks up is exactly what they list. The subdirectories — `serve_tests/`, `serve-tests/`, `ppc64le_tests/` — hold entries that are run by name: a caller naming `--tests` (`make bench-case CASE=...`, which is how a `benchmarks/` catalog case runs) is the only one that reaches them, and a name is taken from the first file that defines it.
+
 `latency-tests-dev.yaml`, `throughput-tests-dev.yaml` and `serve-tests-dev.yaml` are not run in CI. The offline ones run the offline benchmarks at the serve context lengths, and the serve one holds every `serve-tests.yaml` entry plus a 32k entry per model replaying the `all_sequences` trace. Each takes hours per model, so run them on your own pod with `make perf-tests BENCH_SUITE=dev`. `SPYRE_DEVICES` / `AIU_WORLD_SIZE` are derived from each entry's tensor-parallel size rather than spelled out per test.
 
 Serve entries replay a recorded agentic trace: real router prompts, each request keeping the output length it actually produced, in recorded order. A trace rather than a fixed prompt shape is what makes prefill chunking, prefix reuse, and KV-block pressure visible. A serve entry's trailing suffix names the trace it replays.

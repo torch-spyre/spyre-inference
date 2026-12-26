@@ -36,6 +36,7 @@ from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 from vllm.v1.worker.utils import request_memory
 
 from spyre_inference.v1.worker.spyre import model_runner
+from spyre_inference.v1.worker.spyre import worker as worker_module
 from spyre_inference.v1.worker.spyre.model_runner import SpyreModelRunnerV2
 from spyre_inference.v1.worker.spyre.worker import SpyreWorkerV2
 
@@ -72,9 +73,18 @@ def _worker(
     dtype: torch.dtype = torch.float16,
     layer_configs: dict | None = None,
     hybrid_kv_cache_manager: bool = False,
+    free_extents: list[int] | None = None,
 ) -> SpyreWorkerV2:
-    """A worker that started on an empty card and whose model now leaves free_after_load."""
+    """A worker that started on an empty card and whose model now leaves free_after_load,
+    in free_extents if given, else wherever the KV tensors need it."""
     card = SimpleNamespace(free=TOTAL)
+    monkeypatch.setattr(
+        worker_module,
+        "_kv_tensors_fit",
+        lambda tensor_bytes, blocks, _device: (
+            free_extents is None or _first_fit([blocks * b for b in tensor_bytes], free_extents)
+        ),
+    )
     monkeypatch.setattr(torch.accelerator, "get_memory_info", lambda *_: (card.free, TOTAL))
     monkeypatch.setattr(torch.accelerator, "memory_stats", lambda *_: {})
     monkeypatch.setattr(torch.accelerator, "memory_reserved", lambda *_: 0)
@@ -99,6 +109,7 @@ def _worker(
     worker.scheduler_config = vllm_config.scheduler_config
     worker.model_runner = SimpleNamespace(
         get_kv_cache_layer_configs=lambda: dict(configs),
+        spyre_device=torch.device("cpu"),
         profile_run=lambda **_: None,
         model_memory_usage=0,
     )
@@ -153,6 +164,36 @@ def _pack(tensor_bytes: list[int], free_regions: list[int]) -> bool:
             return False
         free_regions[i] -= nbytes
     return True
+
+
+def _first_fit(tensor_bytes: list[int], free_extents: list[int]) -> bool:
+    """Place each tensor, in order, in the first free extent it fits."""
+    free = list(free_extents)
+    for nbytes in tensor_bytes:
+        i = next((i for i, room in enumerate(free) if room >= nbytes), None)
+        if i is None:
+            return False
+        free[i] -= nbytes
+    return True
+
+
+def test_kv_tensors_fit_the_gaps_the_weights_leave(monkeypatch):
+    """Free bytes split into gaps between the weights hold fewer large tensors than their
+    sum: four layers' eight K/V tensors in 2 GiB gaps of 40 GiB free, at the most blocks
+    that still place."""
+    extents = [2 * GiB] * 20
+    worker = _worker(
+        monkeypatch,
+        free_after_load=40 * GiB,
+        layer_configs=_full_layers(num_layers=4),
+        free_extents=extents,
+    )
+    worker.requested_memory = TOTAL
+
+    blocks = worker.determine_available_memory() // (4 * BLOCK_BYTES)
+
+    assert _first_fit([blocks * BLOCK_BYTES // 2] * 8, extents)
+    assert not _first_fit([(blocks + 1) * BLOCK_BYTES // 2] * 8, extents)
 
 
 @pytest.mark.parametrize("weights_region", [0, 5])

@@ -48,7 +48,7 @@ from spyre_inference.v1.attention.warmup import record_attention_graphs
 from spyre_inference.v1.core.vision_slices import SpyreVisionSliceConnector
 from spyre_inference.v1.pool import select_rows
 from spyre_inference.v1.pool.warmup import warm_pooler_row_widths
-from spyre_inference.v1.sample import device_greedy
+from spyre_inference.v1.sample import device_greedy, device_random
 from spyre_inference.v1.worker.compile_granularity import compile_granularity
 from spyre_inference.v1.worker.parallel_precompile import precompile_in_workers
 from spyre_inference.v1.worker.spyre.model_wrapper import (
@@ -293,6 +293,16 @@ def _warm_logits_widths(
     return greedy
 
 
+def _warm_device_random(runner: "SpyreModelRunnerV2", widest: torch.Tensor) -> bool:
+    """Compile the device random draw at each warmed row width. False keeps the host
+    sampler: a width did not take the device path, or its draw failed."""
+    wrapper = cast(_SpyreModelWrapper, runner.model)
+    for rows in sorted(wrapper._logits_row_buckets, reverse=True):
+        if rows <= widest.shape[0] and not device_random.warm(runner, widest[:rows]):
+            return False
+    return True
+
+
 def _precompile_in_workers(runner: "SpyreModelRunnerV2", calls: list[DummyCall], row_widths):
     """The dummy runs once more, first, with their graphs compiled in forked workers."""
     wrapper = cast(_SpyreModelWrapper, runner.model)
@@ -370,6 +380,7 @@ def run(runner: "SpyreModelRunnerV2") -> None:
         )
     )
     check = None
+    random_ok = envs.SPYRE_DEVICE_RANDOM and runner.pooling_runner is None
     with _set_spyre_compilation_settings(runner.vllm_config), torch.inference_mode():
         if (
             envs.SPYRE_PARALLEL_WARMUP_PRECOMPILE > 0
@@ -398,6 +409,9 @@ def run(runner: "SpyreModelRunnerV2") -> None:
             check.finish()
         if widest is not None:
             greedy = _warm_logits_widths(runner, widest, greedy)
+            # Only the main process checks the device draw: the pool pass above compiles
+            # the graphs in forked workers that do not run it.
+            random_ok = random_ok and _warm_device_random(runner, widest)
         if isinstance(runner.speculator, SpyreDFlashSpeculator):
             runner.speculator.warm_draft_batches()
         if runner.pooling_runner is not None and not runner.model_config.enforce_eager:
@@ -412,4 +426,5 @@ def run(runner: "SpyreModelRunnerV2") -> None:
         if not runner.model_config.enforce_eager:
             _record_vision_graphs(runner, [c.num_tokens for c in calls])
     runner.device_greedy_ready = bool(greedy) and widest is not None
+    runner.device_random_ready = random_ok and widest is not None
     logger.info("MRV2 warmup done in %.3fs.", time.time() - t0)

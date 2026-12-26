@@ -273,7 +273,12 @@ class _SpyreModelWrapper:
         padded = self._padded_logits_rows(hidden_states)
         logits = self._model.compute_logits(padded, *args, **kwargs)
         if padded.shape[0] != num_rows and logits is not None:
-            logits = logits[:num_rows]
+            # The device random draw takes the bucket-sized rows and drops the extras
+            # itself, so its kernel sees only warmed row counts.
+            from spyre_inference.v1.sample import device_random
+
+            if not device_random.sampling_active():
+                logits = logits[:num_rows]
         return logits
 
     def compute_greedy_ids(self, hidden_states: torch.Tensor) -> torch.Tensor:

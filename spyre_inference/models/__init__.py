@@ -52,6 +52,10 @@ _ADAPTED_ARCHS: dict[str, str] = {
     ),
     "Gemma4ForCausalLM": "spyre_inference.models.gemma4:SpyreGemma4ForCausalLM",
     "GptOssForCausalLM": "spyre_inference.models.gpt_oss:SpyreGptOssForCausalLM",
+    # vLLM serves granitemoe_swa checkpoints with GraniteMoeSharedForCausalLM.
+    "GraniteMoeSWAForCausalLM": (
+        "spyre_inference.models.granitemoe:SpyreGraniteMoeSharedForCausalLM"
+    ),
     "Granite4VisionForConditionalGeneration": (
         "spyre_inference.models.granite4_vision:SpyreGranite4VisionForConditionalGeneration"
     ),

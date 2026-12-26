@@ -406,6 +406,21 @@ class SpyreVisionEncoderMixin:
         taps = [state.hidden[t % depth] for t in self.vision_taps]
         return convert(project(state.x, taps), device="cpu")
 
+    def vision_capture(self, inputs: dict[str, torch.Tensor]) -> None:
+        """Compile or load every graph ``encoder_cudagraph_forward`` runs at this budget
+        without running all the blocks: graph 1, layers 0 and 1 (layer 0 reads
+        ``vision_embed``'s output, layer 1 a block's, so both input layouts are seen even where
+        layer 0 does not share the block graph; every later layer has layer 1's inputs), then
+        graph 3 on taps with the layouts of the full pass, and the output's host copy, which
+        surfaces device errors."""
+        state = self.vision_start(inputs)
+        self.vision_advance(state, 2)
+        project = getattr(self, "_spyre_vision_project", self.vision_project)
+        depth = len(self.vision_blocks()) + 1
+        # A tap past the blocks run reads the last block output, as a deeper layer's would.
+        taps = [state.hidden.get(t % depth, state.x) for t in self.vision_taps]
+        convert(project(state.x, taps), device="cpu")
+
     def encoder_eager_forward(
         self, mm_kwargs: dict[str, Any], path: str = "default"
     ) -> torch.Tensor:

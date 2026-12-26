@@ -48,6 +48,7 @@ if TYPE_CHECKING:
     SPYRE_PARALLEL_WARMUP_PRECOMPILE: int = 0
     SPYRE_UPDATE_THREAD_CONFIG: bool = True
     SPYRE_VISION_BLOCKS_PER_STEP: int | None = None
+    SPYRE_VISION_WARMUP_TWO_BLOCKS: bool = False
 
 _cache: dict[str, Any] = {}
 
@@ -157,6 +158,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # vision towers only.
     "SPYRE_VISION_BLOCKS_PER_STEP": lambda: (
         int(value) if (value := os.getenv("SPYRE_VISION_BLOCKS_PER_STEP")) else None
+    ),
+    # When "1", warmup compiles each vision encoder budget through its first two blocks
+    # instead of all of them: the other blocks reuse those blocks' graph, so the rest of
+    # the pass is device work whose output is thrown away. A model that overrides the
+    # encoder's forward pieces still runs the full pass. Default "0".
+    "SPYRE_VISION_WARMUP_TWO_BLOCKS": lambda: bool(
+        int(os.getenv("SPYRE_VISION_WARMUP_TWO_BLOCKS", "0"))
     ),
 }
 # --8<-- [end:env-vars-definition]

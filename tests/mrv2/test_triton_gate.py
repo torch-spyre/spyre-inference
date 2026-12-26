@@ -126,6 +126,13 @@ _V2_CONFIG_WITHOUT_TRITON = """
 import importlib.util
 import platform
 
+# Before faking the machine: soundfile (imported by transformers) loads its bundled
+# libsndfile by platform.machine(), so a faked one finds no library and raises OSError.
+try:
+    import soundfile
+except ImportError:
+    pass
+
 platform.machine = lambda: {machine!r}
 real = importlib.util.find_spec
 importlib.util.find_spec = lambda name, *a: None if name == "triton" else real(name, *a)

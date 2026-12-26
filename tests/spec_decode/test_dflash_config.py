@@ -40,9 +40,9 @@ def test_dflash_bridge_disables_only_the_default_prefix_cache():
 
 
 def test_other_methods_pass_through():
-    args = NS(speculative_config=dict(method="ngram"), enable_prefix_caching=None)
+    args = NS(speculative_config=dict(method="eagle3"), enable_prefix_caching=None)
     normalize_speculative_config(args)
-    assert args.speculative_config == dict(method="ngram")
+    assert args.speculative_config == dict(method="eagle3")
     assert args.enable_prefix_caching is None
 
 

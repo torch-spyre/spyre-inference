@@ -475,11 +475,18 @@ def test_unpermute_hf_vision_rope_leaves_other_weights_alone(name):
     assert next(unpermute_hf_vision_rope([(name, w)], args))[1] is w
 
 
-def test_spyre_loader_supported_rejects_speculative_decoding():
+def test_spyre_loader_supported_rejects_draft_model_speculation():
     """The draft model reuses the target's load_config; drafters need host tensors."""
     ns = _make_ns()
     ns.speculative_config = object()
     assert not _spyre_loader_supported(ns)
+
+
+def test_spyre_loader_supported_accepts_ngram():
+    """N-gram has no draft model, so the direct loader stays safe."""
+    ns = _make_ns()
+    ns.speculative_config = SimpleNamespace(method="ngram")
+    assert _spyre_loader_supported(ns)
 
 
 def test_spyre_loader_supported_accepts_no_speculative_config():

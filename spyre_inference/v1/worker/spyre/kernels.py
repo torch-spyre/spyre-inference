@@ -98,6 +98,9 @@ HOST_KERNELS: dict[str, str] = {
     "gpu.spec_decode.dflash.speculator._prepare_dflash_inputs_kernel": (
         "mrv2_prepare_dflash_inputs"
     ),
+    # N-gram matching: upstream's two Triton kernels, host-transliterated for Power/Z.
+    "gpu.spec_decode.ngram.speculator._ngram_scan_kernel": "mrv2_ngram_scan",
+    "gpu.spec_decode.ngram.speculator._ngram_finalize_kernel": "mrv2_ngram_finalize",
     "gpu.spec_decode.suffix.speculator._suffix_local_scan_kernel": "mrv2_suffix_local_scan",
     "gpu.spec_decode.suffix.speculator._suffix_finalize_kernel": "mrv2_suffix_finalize",
     "gpu.spec_decode.suffix.speculator._suffix_ingest_kernel": "mrv2_suffix_ingest",
@@ -436,7 +439,6 @@ _REFUSED_SPECULATORS = frozenset(
         "lilicorr",
         "mtp",
         "multi_module_mtp",
-        "ngram",
         "standalone_ar",
         "target_dependent_ar",
     }
@@ -590,14 +592,18 @@ def bind(force_host: bool = False) -> set[str]:
         return bound
 
     stand_ins: dict[str, Any] = {}
+    namespace = _host_namespace()
     for name, op_name in HOST_KERNELS.items():
         module, attr = _module_or_none(name), name.rpartition(".")[2]
         if name in _bound or module is None or not hasattr(module, attr):
             continue  # gone upstream: bind_or_raise names it
+        op = getattr(namespace, op_name, None)
+        if op is None:  # stale extension: bind_or_raise names it
+            continue
         kernel = getattr(module, attr)
         stand_ins[name] = HostKernel(
             name,
-            getattr(_host_namespace(), op_name),
+            op,
             kernel_params(kernel),
             op_params(op_name),
             kernel_heuristics(kernel),

@@ -406,14 +406,15 @@ Differences from the removed V1 runner:
 
 - Seeded sampling draws a different token sequence for the same seed, because MRV2
   seeds each position rather than one generator per request. Greedy output is unchanged.
-- These are refused at startup: speculative decoding other than DFlash/XPress and suffix,
-  adaptive draft verification, batch-sharded sampling, `cudagraph_mm_encoder`, prefill
-  context parallelism, and, untested on Spyre, HiSparse, watermarking and AuxOutput (e.g.
-  returning routed experts).
+- These are refused at startup: speculative decoding other than DFlash/XPress, N-gram
+  and suffix, adaptive draft verification, batch-sharded sampling, `cudagraph_mm_encoder`,
+  prefill context parallelism, and, untested on Spyre, HiSparse, watermarking and
+  AuxOutput (e.g. returning routed experts).
 
-Suffix decoding (`"method": "suffix"`) runs upstream's V2 suffix speculator on host
-kernels. Like upstream, it always verifies all `num_speculative_tokens` drafts: when it
-finds fewer, the rest repeat the last sampled token.
+N-gram (`"method": "ngram"`) and suffix decoding (`"method": "suffix"`) run upstream's V2
+speculators on host kernels and have no draft model. Suffix always verifies all
+`num_speculative_tokens` drafts: when it finds fewer, the rest repeat the last sampled
+token. See [Speculative decoding](speculative_decoding.md).
 
 ## Multithreaded weight loading
 

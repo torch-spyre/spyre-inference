@@ -732,3 +732,82 @@ def suffix_propose_scenarios(g):
             ),
         ]
     )
+
+def _pow2(n: int) -> int:
+    return 1 << (n - 1).bit_length()
+
+
+@case(
+    "gpu.spec_decode.ngram.speculator._ngram_scan_kernel",
+    "gpu.spec_decode.ngram.speculator._ngram_finalize_kernel",
+)
+def ngram_match(g):
+    mod = _m("spec_decode.ngram.speculator")
+    max_reqs, num_reqs, max_len = 8, 5, 96
+    k, min_n, max_n, block_l = 4, 2, 4, 32
+    n_blocks = -(-max_len // block_l)
+
+    tokens = torch.randint(0, 11, (max_reqs, max_len), generator=g, dtype=torch.int32)
+    total_len = torch.randint(min_n + 1, max_len + 1, (max_reqs,), generator=g, dtype=torch.int32)
+    # Plant an earlier copy at each row's tail so every row has a candidate match.
+    for r in range(max_reqs):
+        seq_len = int(total_len[r])
+        n = int(torch.randint(min_n, max_n + 1, (1,), generator=g))
+        dst = seq_len - n
+        src = int(torch.randint(0, max(1, dst - n), (1,), generator=g))
+        if src + n <= dst:
+            tokens[r, dst : dst + n] = tokens[r, src : src + n]
+
+    num_sampled = torch.ones(num_reqs, dtype=torch.int32)
+    num_sampled[-1] = 0
+    order = torch.randperm(max_reqs, generator=g)[:num_reqs]
+    idx = torch.tensor([0, 2, 3, 5, 7], dtype=torch.int64)[torch.argsort(order)]
+    last = torch.randint(0, 11, (max_reqs,), generator=g)
+    state = dict(
+        tokens=tokens,
+        total_len=total_len,
+        num_sampled=num_sampled,
+        idx=idx,
+        last=last,
+        scratch=torch.zeros(num_reqs, n_blocks, dtype=torch.int64),
+        drafts=torch.zeros(num_reqs, k, dtype=torch.int64),
+    )
+
+    def run(s):
+        mod._ngram_scan_kernel[(num_reqs, n_blocks)](
+            s["tokens"],
+            s["tokens"].stride(0),
+            s["idx"],
+            s["total_len"],
+            s["num_sampled"],
+            s["scratch"],
+            s["scratch"].stride(0),
+            max_len,
+            min_n,
+            max_n,
+            _pow2(max_n),
+            block_l,
+            num_warps=4,
+            num_stages=2,
+        )
+        mod._ngram_finalize_kernel[(num_reqs,)](
+            s["tokens"],
+            s["tokens"].stride(0),
+            s["idx"],
+            s["total_len"],
+            s["num_sampled"],
+            s["last"].view(-1),
+            s["scratch"],
+            s["scratch"].stride(0),
+            s["drafts"],
+            max_len,
+            n_blocks,
+            k,
+            _pow2(k),
+            _pow2(n_blocks),
+            num_warps=2,
+            num_stages=1,
+        )
+        return {"scratch": s["scratch"], "drafts": s["drafts"]}
+
+    return run, state

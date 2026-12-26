@@ -130,6 +130,8 @@ env:
   BENCH_INVOKER: gha
   BENCH_ARCH: x86_64
   BENCH_QUIET: '1'
+  # Nightly only: a serve case logs tens of thousands of iteration lines.
+  BENCH_SERVE_STEP_TRACE: ${{ contains(fromJSON('["nightly"]'), inputs.purpose) && '1' || '0' }}
 
 jobs:
   plan:
@@ -335,7 +337,8 @@ jobs:
       ARTIFACTORY_DATASETS_PATH: ${{ secrets.ARTIFACTORY_DATASETS_PATH }}
       ARTIFACTORY_TOKEN: ${{ secrets.ARTIFACTORY_TOKEN }}
       # bench-case resolves its own dataset, so the fetch needs these.
-      BENCH_PASS_ENV: HOME,HF_TOKEN,VIRTUAL_ENV,CI,DTLOG_LEVEL,FLEX_COMPUTE,FLEX_DEVICE,AIU_SETUP_MULTI_AIU,TOKENIZERS_PARALLELISM,SAVE_TO_PYTORCH_BENCHMARK_FORMAT,VLLM_PLUGINS,DEVICE_NAME,DEVICE_TYPE,STORAGE_1_DIR
+      # An inherited BENCH_* reaches no command unless it is named here.
+      BENCH_PASS_ENV: HOME,HF_TOKEN,VIRTUAL_ENV,CI,DTLOG_LEVEL,FLEX_COMPUTE,FLEX_DEVICE,AIU_SETUP_MULTI_AIU,TOKENIZERS_PARALLELISM,SAVE_TO_PYTORCH_BENCHMARK_FORMAT,VLLM_PLUGINS,DEVICE_NAME,DEVICE_TYPE,STORAGE_1_DIR,BENCH_SERVE_STEP_TRACE
       BENCH_PASS_ENV_PREFIXES: SPYRE_,ARTIFACTORY_,TORCH,UV_,HF_,AIU_,SEN
       BENCH_INGEST_PASS_ENV: CLICKHOUSE_HOST,CLICKHOUSE_PORT,CLICKHOUSE_USER,CLICKHOUSE_PASS,CLICKHOUSE_DB_V2
       BENCH_RUN_ID: ${{ inputs.run_id }}
@@ -488,6 +491,48 @@ jobs:
       - name: Collect the case reports
         if: ${{ !cancelled() }}
         run: make bench-collect BENCH_RESULTS_DIR="${GITHUB_WORKSPACE}/bench-results"
+
+      # A serve case's step axis, from the iteration lines the server was asked for.
+      # Not ingested: the one bundle ingest here is route-exclusive, nightly is vllm.
+      - name: Fold the per-step engine trace
+        id: step_trace
+        if: ${{ !cancelled() && env.BENCH_SERVE_STEP_TRACE == '1' }}
+        continue-on-error: true
+        env:
+          CASE: ${{ matrix.case }}
+          # The cards the leg ran on, as BENCH_CARDS above.
+          CARDS: ${{ matrix.accelerators }}
+        run: |
+          set -eu
+          RESULTS="${GITHUB_WORKSPACE}/bench-results"
+          PY="${GITHUB_WORKSPACE}/.bench-venv/bin/python"
+          # The module lands with the ingest pin; absent, there is nothing to fold.
+          if ! "${PY}" -c 'import spyre_clickhouse_ingest.step_trace' 2>/dev/null; then
+            echo "::notice::the pinned ingest carries no step_trace module; nothing folded"
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          folded=0
+          for log in "${RESULTS}"/cases/*/raw/*/*_server.log; do
+            [ -e "${log}" ] || continue
+            # The cold start serves no request: a start, not a step axis.
+            case "${log}" in *_cold_server.log) continue ;; esac
+            raw="$(dirname "${log}")"
+            out="${RESULTS}/step-trace/${raw#"${RESULTS}/cases/"}"
+            # --force: a re-run folds the same raw dir again.
+            if "${PY}" -m spyre_clickhouse_ingest.step_trace "${log}" \
+                --out "${out}" --case "${CASE}" --world-size "${CARDS}" --force; then
+              folded=$((folded + 1))
+            fi
+          done
+          ready=false
+          if [ "${folded}" -gt 0 ]; then
+            ready=true
+          else
+            echo "::notice::nothing to fold: the case logged no engine iteration"
+          fi
+          echo "folded ${folded} step trace(s) under ${RESULTS}/step-trace"
+          echo "ready=${ready}" >> "$GITHUB_OUTPUT"
 
       # Instead of the engine's own vLLM ingest above, never beside it.
       # No record, no artifact row: the bundle has no subject.

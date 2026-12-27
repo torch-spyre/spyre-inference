@@ -119,7 +119,8 @@ class SpyreTransposedWeightMethod:
         # transposing it would only produce an equally meta WEIGHT_T_ATTR.
         if w.is_meta:
             return
-        # SpyreModelLoader streams weights in [in, out] order, so the transpose is free.
+        # SpyreModelLoader loads such a weight as the transpose of an [in, out] tensor, so
+        # the transpose is free.
         if w.device.type == "spyre" and self.ROW_ALIGN is None:
             layer.spyre_row_padding = 0
             setattr(layer, self.WEIGHT_T_ATTR, Parameter(w.t().contiguous(), requires_grad=False))

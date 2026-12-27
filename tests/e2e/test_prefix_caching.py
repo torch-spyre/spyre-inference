@@ -16,12 +16,14 @@
 
 import pytest
 from spyre_testing_plugin.greedy_checks import assert_greedy_runs_agree, logprob_trace
+from spyre_testing_plugin.hf_revisions import hf_revision
 from transformers import AutoTokenizer
 from vllm import LLM, SamplingParams
 from vllm.config import AttentionConfig
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
 _MODEL = "ibm-ai-platform/micro-g3.3-8b-instruct-1b"
+MODEL_REVISION = hf_revision(_MODEL)
 
 # Spyre KV-cache block size; the shared prefix must span at least two full
 # blocks so partial-hit paths in the attention bucketer are exercised.
@@ -73,7 +75,7 @@ def _build_prefix(tokenizer: AutoTokenizer) -> str:
 @pytest.fixture(scope="module")
 def shared_prefix() -> str:
     """Module-scoped prefix string guaranteed to span at least two KV blocks."""
-    tokenizer = AutoTokenizer.from_pretrained(_MODEL)
+    tokenizer = AutoTokenizer.from_pretrained(_MODEL, revision=MODEL_REVISION)
     prefix = _build_prefix(tokenizer)
     # Sanity-check: the trimmed prefix must still meet the threshold.
     n = len(tokenizer.encode(prefix))
@@ -87,6 +89,8 @@ def shared_prefix() -> str:
 def _make_llm(*, enable_prefix_caching: bool, enforce_eager: bool) -> LLM:
     return LLM(
         model=_MODEL,
+        revision=MODEL_REVISION,
+        tokenizer_revision=MODEL_REVISION,
         enforce_eager=enforce_eager,
         dtype="float16",
         max_model_len=512,

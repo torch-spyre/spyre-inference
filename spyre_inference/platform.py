@@ -1131,11 +1131,6 @@ class TorchSpyrePlatform(CpuPlatform):
         logger.info("Loading scheduler from: %s", scheduler_class)
         scheduler_config.scheduler_cls = scheduler_class
 
-        # The hybrid KV cache manager is off unless asked for (None is vLLM's unset
-        # default, resolved after this hook).
-        if scheduler_config.disable_hybrid_kv_cache_manager is None:
-            scheduler_config.disable_hybrid_kv_cache_manager = True
-
         # CpuPlatform would turn any value, 0 included, into --kv-cache-memory-bytes,
         # overriding the flag; a size would also skip the measurement and hand out a
         # fixed budget whatever the card has free.

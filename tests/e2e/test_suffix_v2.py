@@ -22,6 +22,7 @@ import subprocess
 import sys
 
 import pytest
+from spyre_testing_plugin.hf_revisions import hf_revision
 
 pytestmark = [pytest.mark.model_quality, pytest.mark.uses_subprocess]
 
@@ -63,6 +64,8 @@ def _engine_outputs(speculative: bool) -> dict:
 
     llm = LLM(
         model=MODEL,
+        revision=hf_revision(MODEL),
+        tokenizer_revision=hf_revision(MODEL),
         dtype="float16",
         enable_prefix_caching=False,
         disable_log_stats=False,

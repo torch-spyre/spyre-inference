@@ -130,6 +130,8 @@ env:
   BENCH_INVOKER: gha
   BENCH_ARCH: x86_64
   BENCH_QUIET: '1'
+  # Nightly only: a serve case logs tens of thousands of iteration lines.
+  BENCH_SERVE_STEP_TRACE: ${{ contains(fromJSON('["nightly"]'), inputs.purpose) && '1' || '0' }}
 
 jobs:
   plan:
@@ -335,7 +337,8 @@ jobs:
       ARTIFACTORY_DATASETS_PATH: ${{ secrets.ARTIFACTORY_DATASETS_PATH }}
       ARTIFACTORY_TOKEN: ${{ secrets.ARTIFACTORY_TOKEN }}
       # bench-case resolves its own dataset, so the fetch needs these.
-      BENCH_PASS_ENV: HOME,HF_TOKEN,VIRTUAL_ENV,CI,DTLOG_LEVEL,FLEX_COMPUTE,FLEX_DEVICE,AIU_SETUP_MULTI_AIU,TOKENIZERS_PARALLELISM,SAVE_TO_PYTORCH_BENCHMARK_FORMAT,VLLM_PLUGINS,DEVICE_NAME,DEVICE_TYPE,STORAGE_1_DIR
+      # An inherited BENCH_* reaches no command unless it is named here.
+      BENCH_PASS_ENV: HOME,HF_TOKEN,VIRTUAL_ENV,CI,DTLOG_LEVEL,FLEX_COMPUTE,FLEX_DEVICE,AIU_SETUP_MULTI_AIU,TOKENIZERS_PARALLELISM,SAVE_TO_PYTORCH_BENCHMARK_FORMAT,VLLM_PLUGINS,DEVICE_NAME,DEVICE_TYPE,STORAGE_1_DIR,BENCH_SERVE_STEP_TRACE
       BENCH_PASS_ENV_PREFIXES: SPYRE_,ARTIFACTORY_,TORCH,UV_,HF_,AIU_,SEN
       BENCH_INGEST_PASS_ENV: CLICKHOUSE_HOST,CLICKHOUSE_PORT,CLICKHOUSE_USER,CLICKHOUSE_PASS,CLICKHOUSE_DB_V2
       BENCH_RUN_ID: ${{ inputs.run_id }}
@@ -488,6 +491,138 @@ jobs:
       - name: Collect the case reports
         if: ${{ !cancelled() }}
         run: make bench-collect BENCH_RESULTS_DIR="${GITHUB_WORKSPACE}/bench-results"
+
+      # A serve case's step axis, from the iteration lines the server was asked for.
+      # Its own run, linked to the measured one: a bundle cannot share a run id.
+      - name: Fold the per-step engine trace
+        id: step_trace
+        if: ${{ !cancelled() && env.BENCH_SERVE_STEP_TRACE == '1' }}
+        continue-on-error: true
+        env:
+          CASE: ${{ matrix.case }}
+          # The cards the leg ran on, as BENCH_CARDS above.
+          CARDS: ${{ matrix.accelerators }}
+        run: |
+          set -eu
+          RESULTS="${GITHUB_WORKSPACE}/bench-results"
+          PY="${GITHUB_WORKSPACE}/.bench-venv/bin/python"
+          # The module lands with the ingest pin; absent, there is nothing to fold.
+          if ! "${PY}" -c 'import spyre_clickhouse_ingest.step_trace' 2>/dev/null; then
+            echo "::notice::the pinned ingest carries no step_trace module; nothing folded"
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # The id the measured rows landed under, as the Verdict step reads it.
+          MEASURED="$("${PY}" - "${RESULTS}/run.json" <<'PY' || true
+          import json, os, sys, uuid
+
+          try:
+              manifest = json.load(open(sys.argv[1]))
+          except (OSError, ValueError):
+              manifest = {}
+          stored = [s for s in (manifest.get("stored_run_ids") or []) if s]
+          # Several stored ids are several runs; one step trace points at one.
+          pick = stored[0] if len(stored) == 1 else os.environ.get("BENCH_RUN_ID", "")
+          # A non-uuid is no link: step_trace refuses one and folds nothing.
+          try:
+              print(uuid.UUID(pick.strip()))
+          except ValueError:
+              print("")
+          PY
+          )"
+          # The flag rides with a newer ingest pin than the module itself does.
+          HELP="$("${PY}" -m spyre_clickhouse_ingest.step_trace --help 2>/dev/null || true)"
+          LINK=""
+          case "${HELP}" in
+            *--measured-run-id*)
+              if [ -n "${MEASURED}" ]; then
+                LINK="${MEASURED}"
+              else
+                echo "::notice::this leg stored no single run id; the step rows name no measured run"
+              fi
+              ;;
+            *)
+              echo "::notice::the pinned ingest takes no --measured-run-id; the step rows name no measured run"
+              ;;
+          esac
+          folded=0
+          for log in "${RESULTS}"/cases/*/raw/*/*_server.log; do
+            [ -e "${log}" ] || continue
+            # The cold start serves no request: a start, not a step axis.
+            case "${log}" in *_cold_server.log) continue ;; esac
+            raw="$(dirname "${log}")"
+            out="${RESULTS}/step-trace/${raw#"${RESULTS}/cases/"}"
+            # --force: a re-run folds the same raw dir again.
+            set -- "${log}" --out "${out}" --case "${CASE}" \
+              --world-size "${CARDS}" --force
+            if [ -n "${LINK}" ]; then
+              set -- "$@" --measured-run-id "${LINK}"
+            fi
+            # One log's failure is one log's: the others still fold and ingest.
+            if ! "${PY}" -m spyre_clickhouse_ingest.step_trace "$@"; then
+              echo "::warning::${log}: no step trace was folded from this log"
+              continue
+            fi
+            # trace_bundle refuses a non-empty results/; a re-run reseals it.
+            rm -rf "${out}/bundle"
+            # A placeholder: the ingest below writes its own bundle.json.
+            if "${PY}" -m spyre_clickhouse_ingest.trace_bundle "${out}/trace.json" \
+                --out "${out}/bundle" --arch x86_64 \
+                --artifact-id 00000000-0000-0000-0000-000000000000; then
+              folded=$((folded + 1))
+            else
+              echo "::warning::${log}: the step trace did not seal into a bundle"
+            fi
+          done
+          ready=false
+          if [ "${folded}" -gt 0 ]; then
+            ready=true
+          else
+            echo "::notice::nothing to fold: the case logged no engine iteration"
+          fi
+          echo "folded ${folded} step trace(s) under ${RESULTS}/step-trace"
+          echo "ready=${ready}" >> "$GITHUB_OUTPUT"
+
+      # results/, not the bundle: this ingest writes its own bundle.json.
+      # Beside either route's measured rows: these carry their own run id.
+      - name: Ingest the per-step engine trace into ClickHouse
+        if: ${{ !cancelled() && steps.step_trace.outputs.ready == 'true' && needs.artifact-identity.outputs.record != '' && (inputs.ingest == true || inputs.ingest == 'true') }}
+        continue-on-error: true
+        env:
+          ARTIFACT_RECORD: ${{ needs.artifact-identity.outputs.record }}
+          TRIGGER_TYPE: ${{ inputs.test_type || 'perf' }}
+          BRANCH_IN: ${{ inputs.ref || github.ref_name }}
+          SHA_IN: ${{ inputs.ref || github.sha }}
+        run: |
+          set -eu
+          RESULTS="${GITHUB_WORKSPACE}/bench-results"
+          PY="${GITHUB_WORKSPACE}/.bench-venv/bin/python"
+          ok=0
+          failed=0
+          # One bundle per folded log, each its own run, so each its own ingest.
+          for dir in "${RESULTS}"/step-trace/*/raw/*/bundle/results; do
+            [ -d "${dir}" ] || continue
+            [ -n "$(find "${dir}" -name '*.json' -print -quit 2>/dev/null)" ] || continue
+            # `ci` is the trust the measured rows beside these already carry.
+            if "${PY}" -m spyre_clickhouse_ingest results \
+                --benchmarks-dir "${dir}" \
+                --channel-trust ci \
+                --arch x86_64 \
+                --component spyre-inference \
+                --trigger-type "${TRIGGER_TYPE}" \
+                --workflow bench-on-demand \
+                --branch "${BRANCH_IN}" \
+                --sha "${SHA_IN}" \
+                --gha-run-id "${GITHUB_RUN_ID}" \
+                --artifact-id "${ARTIFACT_RECORD}" \
+                --run-url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"; then
+              ok=$((ok + 1))
+            else
+              failed=$((failed + 1))
+              echo "::warning::${dir}: the step rows were not recorded"
+            fi
+          done
+          echo "recorded ${ok} step trace(s); ${failed} failed"
 
       # Instead of the engine's own vLLM ingest above, never beside it.
       # No record, no artifact row: the bundle has no subject.

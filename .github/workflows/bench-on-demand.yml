@@ -229,6 +229,11 @@ jobs:
               }
               for c in runnable
           ]
+          # A job timeout CANCELS the leg, and Collect, Verdict and the failure dump are all
+          # `!cancelled()`, so an overrun landed no rows and no verdict (#2200). Stop the run
+          # step 10 min earlier instead: a step timeout fails the leg, keeping all three.
+          for leg in legs:
+              leg["step_timeout"] = leg["timeout"] - 10
           print(f"legs={json.dumps(legs)}")
           print(f"count={len(legs)}")
           PY
@@ -476,6 +481,8 @@ jobs:
 
       - name: Run the case
         id: bench
+        # Under the job's budget on purpose: see where the plan derives it.
+        timeout-minutes: ${{ matrix.step_timeout }}
         env:
           CASE: ${{ matrix.case }}
         run: |

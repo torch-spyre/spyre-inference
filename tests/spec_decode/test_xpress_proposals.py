@@ -98,7 +98,9 @@ def upstream_xpress_model(monkeypatch):
     )
     vllm_config = SimpleNamespace(
         speculative_config=SimpleNamespace(draft_model_config=SimpleNamespace(hf_config=config)),
-        model_config=SimpleNamespace(get_num_layers=lambda _: 4, get_vocab_size=lambda: 73),
+        model_config=SimpleNamespace(
+            get_total_num_hidden_layers=lambda: 4, get_vocab_size=lambda: 73
+        ),
         parallel_config=None,
         scheduler_config=SimpleNamespace(max_num_seqs=1),
     )

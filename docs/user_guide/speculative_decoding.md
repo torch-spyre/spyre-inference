@@ -1,4 +1,12 @@
-# XPress speculative decoding
+# Speculative decoding
+
+The V2 runner supports two speculative decoding methods on Spyre: **XPress**
+(`"method": "dflash"`), a trained drafter model, and **suffix decoding**
+(`"method": "suffix"`), which drafts from the request's own history and a
+cross-request corpus instead of a model. Both run through the same refused-at-startup
+checks described in [Model runner](configuration.md#model-runner).
+
+## XPress speculative decoding
 
 XPress runs a DFlash backbone once, refines a block of draft tokens, and lets
 the target model verify the proposals. The experimental Spyre integration loads
@@ -10,7 +18,7 @@ active requests, and prefix caching disabled. The checkpoint fixes the block at 
 The four-request cap reflects the batches validated on Spyre so far. Larger
 batches require additional device validation before raising this limit.
 
-## Run Qwen3-8B
+### Run Qwen3-8B
 
 ```bash
 export SPYRE_ATTN_QUERY_BUCKETS=1,16,64
@@ -52,7 +60,7 @@ attention buckets, compilation sizes and the default single partial prefill.
 | 3 | 93 |
 | 4 | 124 |
 
-## Run Gemma 4 26B A4B
+### Run Gemma 4 26B A4B
 
 The Gemma-trained checkpoint uses the same Qwen3 XPress draft architecture,
 with four sliding causal layers and one full non-causal layer. Spyre preserves
@@ -76,7 +84,7 @@ The explicit `xpress_topc=128` overrides this checkpoint's 512-candidate default
 The draft shares the target's raw embedding and output-head weights, matching
 upstream; Gemma's embedding scaling and logit softcap remain in the target.
 
-## Refinement and compatibility
+### Refinement and compatibility
 
 The refiner follows [merged vLLM XPress](https://github.com/vllm-project/vllm/pull/54448):
 a fixed anchor, causal Jacobi updates, a block-wide hidden summary, and candidate
@@ -115,7 +123,7 @@ On the V2 runner, upstream's DFlash speculator does the draft bookkeeping, and
 its Triton kernels run through triton-cpu, so V2 speculative decoding is x86-only
 for now ([#1238](https://github.com/torch-spyre/spyre-inference/issues/1238)).
 
-## Validation
+### Validation
 
 ```bash
 uv run --no-sync pytest tests/spec_decode -m 'not upstream'
@@ -149,3 +157,37 @@ are collected by the test worker; the serving loop has no timing counters.
 The batch-four test enables `SPYRE_COMPILE_GUARD=error`, including for partial
 prefill and shrinking batches. Warmup compiles the draft context KV stores at
 each target row bucket using the reserved null page.
+
+## Suffix decoding
+
+Suffix decoding (`"method": "suffix"`) runs upstream's V2 suffix speculator unchanged:
+it matches draft continuations against the request's own prompt and output history and,
+unless disabled, a cross-request corpus of finished responses. There is no draft model
+or checkpoint to load, so warmup has no draft KV cache to compile.
+
+Its local-scan, finalize and corpus-ingest kernels are bound to host implementations, so,
+unlike XPress/DFlash above, it runs on real Spyre hardware directly rather than being
+x86-only. Adaptive draft verification (`enable_adaptive_verification`) is refused at
+startup for every method, suffix included: its acceptance-statistics kernel has no host
+implementation. The corpus size, match depth and cache-eviction knobs
+(`suffix_decoding_max_tree_depth`, `suffix_decoding_max_cached_requests`,
+`suffix_decoding_corpus_tokens`) are plain vLLM `speculative_config` fields; Spyre does
+not override their defaults.
+
+```bash
+uv run --no-sync vllm serve ibm-ai-platform/micro-g3.3-8b-instruct-1b \
+  --dtype float16 --tensor-parallel-size 1 \
+  --max-num-seqs 4 --max-model-len 512 \
+  --no-enable-prefix-caching \
+  --speculative-config '{"method": "suffix", "num_speculative_tokens": 3}'
+```
+
+Validated with greedy sampling on Spyre: outputs match the target running alone, and
+replaying a request's prompt after its earlier response has entered the corpus raises
+acceptance over the same request drafting from its own history alone. The same
+speculative configuration works with `vllm.LLM`.
+
+```bash
+uv run --no-sync pytest tests/mrv2/spec_decode/test_suffix_speculator.py -m 'not upstream'
+uv run --no-sync pytest tests/e2e/test_suffix_v2.py -m model_quality -s
+```

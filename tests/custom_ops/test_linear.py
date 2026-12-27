@@ -137,6 +137,53 @@ def test_weight_stored_transposed(tp_group):
 
 
 @pytest.mark.mlp
+def test_process_weights_after_loading_skips_meta_weight(tp_group):
+    """A meta weight (StageMissingLayer-dropped head) must not be transposed."""
+    hidden, inter = 128, 256
+    mlp = _make_mlp_module(hidden, inter)
+    mlp.down_proj.weight = torch.nn.Parameter(
+        torch.empty(hidden, inter, dtype=torch.float16, device="meta"), requires_grad=False
+    )
+    original = mlp.down_proj.weight
+
+    mlp.down_proj.quant_method.process_weights_after_loading(mlp.down_proj)
+
+    assert mlp.down_proj.weight.is_meta
+    # WEIGHT_T_ATTR is "weight" here, so the fix is observable only as "untouched".
+    assert mlp.down_proj.weight is original
+
+
+def test_flattened_linear_restores_the_batch_dims_without_minus_one():
+    """vLLM 0.35 flattens N-D activations; torch-spyre's _unflatten_mm_to_bmm builds its
+    bmm from the output view's literal shape, so that view must name the width."""
+    from vllm.model_executor.layers import linear as vllm_linear
+
+    from spyre_inference.custom_ops import linear as spyre_linear
+
+    assert vllm_linear.apply_flattened is spyre_linear._apply_flattened
+    weight = torch.randn(32, 48)
+    seen, views = [], []
+
+    def fn(x):
+        seen.append(x.dim())
+        return x @ weight
+
+    def capture(gm, example_inputs):
+        views.extend(
+            n.args[1:] for n in gm.graph.nodes if n.op == "call_method" and n.target == "view"
+        )
+        return gm
+
+    x = torch.randn(2, 5, 32)
+    out = torch.compile(lambda x: spyre_linear._apply_flattened(fn, x), backend=capture)(x)
+
+    assert out.shape == (2, 5, 48)
+    torch.testing.assert_close(out, x @ weight)
+    assert seen == [2]
+    assert views[-1] == (2, 5, 48)
+
+
+@pytest.mark.mlp
 def test_unquantized_layers_get_spyre_method(tp_group):
     """Unquantized linears get `SpyreUnquantizedLinearMethod` swapped in.
 

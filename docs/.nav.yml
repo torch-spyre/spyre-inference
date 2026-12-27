@@ -17,6 +17,8 @@ nav:
         - "0008 Host-side sampling": architecture/adr/0008-host-side-sampling-in-native-kernels.md
         - "0009 Paged attention": architecture/adr/0009-one-pytorch-native-paged-attention-backend.md
         - "0010 TP only": architecture/adr/0010-tensor-parallelism-only-lowered-collectives.md
+    - Models:
+      - Supported Models: models/supported_models.md
     - Examples:
       - Offline Inference: examples/offline_inference
     - User Guide:
@@ -45,6 +47,8 @@ nav:
       - "0008 Host-side sampling": architecture/adr/0008-host-side-sampling-in-native-kernels.md
       - "0009 Paged attention": architecture/adr/0009-one-pytorch-native-paged-attention-backend.md
       - "0010 TP only": architecture/adr/0010-tensor-parallelism-only-lowered-collectives.md
+  - Models:
+    - Supported Models: models/supported_models.md
   - Examples:
     - Offline Inference: examples/offline_inference
   - User Guide:

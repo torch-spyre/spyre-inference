@@ -280,6 +280,128 @@ def test_loaded_vision_weights_are_reshaped_in_place(tp_group):
     assert not any("spyre_patch_weight" in n or "spyre_merge_weight" in n for n in names)
 
 
+_HF_PREFIXES = {
+    "vision_encoder.": "vision_tower.",
+    "patch_merger.": "multi_modal_projector.patch_merger.",
+    "pre_mm_projector_norm.": "multi_modal_projector.norm.",
+    "vision_language_adapter.w_in.": "multi_modal_projector.linear_1.",
+    "vision_language_adapter.w_out.": "multi_modal_projector.linear_2.",
+}
+
+
+def _hf_checkpoint(model: nn.Module) -> dict[str, torch.Tensor]:
+    """Vision and projector weights as Ministral-3's HF shards hold them, q/k in rotate-half."""
+    heads = model.vision_args.num_attention_heads
+    out = {}
+    for name, p in model.named_parameters():
+        prefix = next((k for k in _HF_PREFIXES if name.startswith(k)), None)
+        if prefix is None:
+            continue
+        hf = _HF_PREFIXES[prefix] + name.removeprefix(prefix)
+        if ".qkv_proj." in hf:
+            for shard, w in zip(("q", "k", "v"), p.detach().chunk(3), strict=True):
+                if shard != "v":
+                    # transformers' convert_pixtral_weights_to_hf permute_for_rope
+                    w = w.view(heads, -1, 2, w.shape[1]).transpose(1, 2).reshape(w.shape)
+                out[hf.replace(".qkv_proj.", f".{shard}_proj.")] = w.clone()
+        elif ".gate_up_proj." in hf:
+            for shard, w in zip(("gate", "up"), p.detach().chunk(2), strict=True):
+                out[hf.replace(".gate_up_proj.", f".{shard}_proj.")] = w.clone()
+        else:
+            out[hf] = p.detach().clone()
+    return out
+
+
+class _LanguageModel(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.model = nn.LayerNorm(8)
+
+    def load_weights(self, weights):
+        params = dict(self.named_parameters())
+        loaded = set()
+        for name, w in weights:
+            params[name].data.copy_(w)
+            loaded.add(name)
+        return loaded
+
+
+@pytest.mark.parametrize(
+    ("drop", "missing"),
+    [
+        (None, None),
+        ("multi_modal_projector.linear_1.weight", "vision_language_adapter.w_in.weight"),
+        ("model.language_model.weight", "language_model.model.weight"),
+    ],
+)
+def test_load_weights_places_and_reports_the_hf_keys(tp_group, drop, missing):
+    """Through upstream's load_weights, so a vLLM bump that un-permutes HF q/k itself fails here."""
+    from spyre_inference.model_loader import _check_all_weights_loaded
+    from spyre_inference.models.pixtral import SpyrePixtralForConditionalGeneration
+
+    args = _args()
+    model = SpyrePixtralForConditionalGeneration.__new__(SpyrePixtralForConditionalGeneration)
+    nn.Module.__init__(model)
+    model.vision_args = args
+    for name, mod in _upstream_modules(args).items():
+        setattr(model, name, mod)
+    model.language_model = _LanguageModel()
+    for p in model.language_model.parameters():
+        nn.init.normal_(p)
+    expected = {name: p.detach().clone() for name, p in model.named_parameters()}
+    checkpoint = _hf_checkpoint(model) | {
+        f"model.language_model.{n}": p.detach().clone()
+        for n, p in model.language_model.model.named_parameters()
+    }
+    assert drop is None or drop in checkpoint
+    checkpoint.pop(drop, None)
+
+    loaded = model.load_weights(checkpoint.items())
+
+    if drop is None:
+        assert loaded == set(expected)
+        _check_all_weights_loaded(model, loaded)
+        for name, p in model.named_parameters():
+            assert torch.equal(p, expected[name]), name
+    else:
+        assert set(expected) - loaded == {missing}
+        with pytest.raises(ValueError, match=missing):
+            _check_all_weights_loaded(model, loaded)
+
+
+def test_load_weights_drops_the_hf_vision_keys_without_a_tower(tp_group, monkeypatch):
+    from vllm.model_executor.models.utils import StageMissingLayer
+
+    import spyre_inference.models.pixtral as spyre_pixtral
+    from spyre_inference.model_loader import _check_all_weights_loaded
+
+    args = _args()
+    model = spyre_pixtral.SpyrePixtralForConditionalGeneration.__new__(
+        spyre_pixtral.SpyrePixtralForConditionalGeneration
+    )
+    nn.Module.__init__(model)
+    model.vision_args = args
+    for name, mod in _upstream_modules(args).items():
+        setattr(model, name, mod)
+    checkpoint = _hf_checkpoint(model)
+    for name, mod in list(model.named_children()):
+        setattr(model, name, StageMissingLayer("image", mod))
+    model.language_model = _LanguageModel()
+    checkpoint |= {
+        f"model.language_model.{n}": torch.ones_like(p)
+        for n, p in model.language_model.model.named_parameters()
+    }
+
+    def unpermute(*_):
+        raise AssertionError("un-permuted a placeholder tower's weights")
+
+    monkeypatch.setattr(spyre_pixtral, "unpermute_hf_vision_rope", unpermute)
+    loaded = model.load_weights(checkpoint.items())
+
+    assert loaded == {name for name, _ in model.named_parameters()}
+    _check_all_weights_loaded(model, loaded)
+
+
 def test_pipeline_matches_upstream_on_spyre(tp_group):
     """Same comparison with the encoder on the card, uncompiled (the eager path)."""
     if not spyre_available():

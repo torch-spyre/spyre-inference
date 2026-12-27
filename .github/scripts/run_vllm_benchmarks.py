@@ -592,6 +592,8 @@ def run_benchmark(
 # points at; "cold-warm" gives each config a fresh private cache, starts the server once to
 # fill it (the cold start), stops it, and serves on a second start (the warm start).
 COMPILE_CACHE_MODES = ("default", "cold-warm")
+# BENCH_SERVE_STEP_TRACE=1: a log line per engine iteration; nightly only.
+STEP_TRACE_FLAG = "--enable-logging-iteration-details"
 # The worker's line, one per TP worker (SpyreWorkerV2.compile_or_warm_up_model).
 CACHE_LINE = re.compile(
     r"Compile cache: fxgraph (\d+) hit (\d+) miss, aotautograd (\d+) hit (\d+) miss,"
@@ -773,6 +775,9 @@ def run_serve_benchmark(
     port = int(server_params.get("port", 8000))
     server_cmd = [*VLLM_CLI, "serve", model]
     server_cmd.extend(build_command_args(server_params))
+    # Tens of thousands of lines across a case, so a config's own flag still wins.
+    if os.environ.get("BENCH_SERVE_STEP_TRACE") == "1" and STEP_TRACE_FLAG not in server_cmd:
+        server_cmd.append(STEP_TRACE_FLAG)
     health_url = f"http://{host}:{port}/health"
 
     server_env = {**config_env, **(_private_cache_env(cache_root) if cache_root else {})}

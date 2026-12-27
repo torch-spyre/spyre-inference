@@ -83,6 +83,19 @@ def test_the_leg_timeout_covers_every_repeat(tmp_path, repeats, timeout_min, exp
     assert _legs(out)[0]["timeout"] == expected
 
 
+def test_the_run_step_stops_before_the_job_is_cancelled(tmp_path):
+    # Collect, Verdict and the failure dump are all `!cancelled()`: if the JOB
+    # times out they never run, so the overrun has to fail the step instead.
+    job = yaml.safe_load(_WF.read_text())["jobs"]["bench"]
+    (run,) = [s for s in job["steps"] if s.get("id") == "bench"]
+    assert job["timeout-minutes"] == "${{ matrix.timeout }}"
+    assert run["timeout-minutes"] == "${{ matrix.step_timeout }}"
+    code, out, err = _run(tmp_path, [_case(timeout_min=60, repeats=3)])
+    assert code == 0, err
+    (leg,) = _legs(out)
+    assert leg["step_timeout"] == leg["timeout"] - 10
+
+
 def test_only_runnable_cases_become_legs(tmp_path):
     cases = [_case(name="a", repeats=1), _case(name="b", action="reuse", repeats=1)]
     code, out, err = _run(tmp_path, cases)

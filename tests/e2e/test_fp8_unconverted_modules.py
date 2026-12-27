@@ -24,6 +24,7 @@ import os
 from pathlib import Path
 
 import pytest
+from spyre_testing_plugin.hf_revisions import hf_revision
 from spyre_testing_plugin.pytest_plugin import spyre_device_count
 from spyre_testing_plugin.vfio_reaper import wait_until_card_free
 
@@ -35,7 +36,7 @@ def _hf_format_checkpoint(dst: Path) -> Path:
     from huggingface_hub import snapshot_download
 
     try:
-        src = Path(snapshot_download(MODEL, local_files_only=True))
+        src = Path(snapshot_download(MODEL, revision=hf_revision(MODEL), local_files_only=True))
     except Exception:
         pytest.skip(f"{MODEL} not in the local HF cache")
     for f in src.iterdir():

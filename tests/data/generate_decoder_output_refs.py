@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any
 
 import torch
+from spyre_testing_plugin.hf_revisions import hf_revision
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 # Model ids must match tests/e2e/test_model_quality.py.
@@ -39,15 +40,6 @@ DECODER_MODELS = [
     "google/gemma-4-E2B",
     "meta-llama/Llama-3.1-8B-Instruct",
 ]
-
-MODEL_REVISIONS = {
-    "ibm-granite/granite-3.3-8b-instruct": "51dd4bc2ade4059a6bd87649d68aa11e4fb2529b",
-    "ibm-granite/granite-4.1-8b": "1504002f650e656a0a3789d99574df12e3e94ed0",
-    "google/gemma-4-31B": "5bbc2fb1c1b2c611d06e3d9f23c170ba21659d89",
-    "google/gemma-4-26B-A4B": "24548b62aa021d562695c04aaf7758a1ea47990b",
-    "google/gemma-4-E2B": "d29ff6b45f081a49ee2733a859c9c9c2d95d1a6f",
-    "meta-llama/Llama-3.1-8B-Instruct": "0e9e39f249a16976918f6564b8830bc894c89659",
-}
 
 # Must fit MAX_NUM_BATCHED_TOKENS (test_model_quality.py asserts this before it builds).
 _TEMPLATE = (
@@ -132,7 +124,7 @@ def main() -> None:
     for model_id in args.models:
         print(f"Generating {model_id} ...", flush=True)
         data[model_id] = generate_reference(
-            model_id, MODEL_REVISIONS[model_id], getattr(torch, args.dtype)
+            model_id, hf_revision(model_id), getattr(torch, args.dtype)
         )
         # Per model, so an interrupted run keeps what it generated.
         args.out.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n")

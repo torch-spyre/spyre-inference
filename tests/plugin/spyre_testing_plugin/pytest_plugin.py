@@ -84,6 +84,7 @@ from _pytest.mark.expression import IDENT_PREFIX, Expression
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
 from spyre_testing_plugin import probe_guard, sharding, unit_smoke
+from spyre_testing_plugin.hf_revisions import CACHE_CONFIG, unpinned_models
 from spyre_testing_plugin.models import (
     AllowEntry,
     BlockEntry,
@@ -742,6 +743,7 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
         }
 
         upstream_marker = pytest.mark.upstream
+        unpinned: list[str] = []
 
         for item in items:
             test_path = Path(item.fspath).resolve()
@@ -784,6 +786,8 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
                 item.add_marker(pytest.mark.skip(reason=f"skipped by {_YAML_FILENAME}"))
                 continue
 
+            unpinned += [f"{fc.rel_path}::{item.name}: {m}" for m in unpinned_models(params)]
+
             if allow_entry.mode == "xfail":
                 item.add_marker(pytest.mark.xfail(strict=False))
 
@@ -793,6 +797,12 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
             # Inject fixtures for tests that have fixture_names defined
             for fixture_name in allow_entry.fixture_names:
                 item.fixturenames.append(fixture_name)
+
+        if unpinned:
+            raise pytest.UsageError(
+                f"upstream tests load models with no pin in {CACHE_CONFIG}; the offline "
+                "CI cache cannot resolve them:\n" + "\n".join(unpinned)
+            )
 
     _signal_timeout_for_subprocess_tests(items)
     _reorder_tests_by_name(items)

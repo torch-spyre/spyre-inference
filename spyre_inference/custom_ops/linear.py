@@ -115,6 +115,10 @@ class SpyreTransposedWeightMethod:
     def build_weight_t(self, layer: torch.nn.Module, w: torch.Tensor) -> None:
         """Pad and transpose `w` into `WEIGHT_T_ATTR`. `w` need not be `layer.weight`:
         a tied lm-head builds from a host copy, after the device move."""
+        # A dropped pooling head (StageMissingLayer) leaves `weight` on meta;
+        # transposing it would only produce an equally meta WEIGHT_T_ATTR.
+        if w.is_meta:
+            return
         # SpyreModelLoader streams weights in [in, out] order, so the transpose is free.
         if w.device.type == "spyre" and self.ROW_ALIGN is None:
             layer.spyre_row_padding = 0

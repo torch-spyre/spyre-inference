@@ -26,6 +26,7 @@ import os
 
 import pytest
 from spyre_testing_plugin.greedy_checks import Trace, assert_greedy_runs_agree, logprob_trace
+from spyre_testing_plugin.hf_revisions import hf_revision
 from spyre_testing_plugin.vfio_reaper import wait_until_card_free
 
 # enforce_eager=False spawns an EngineCore subprocess, which cannot claim the Spyre card if
@@ -34,6 +35,7 @@ pytestmark = pytest.mark.uses_subprocess
 
 # Sliding and full attention layers, so the manager overlays the groups' pages.
 _MODEL = "joerunde/gemma-4-moe-nano"
+MODEL_REVISION = hf_revision(_MODEL)
 _MAX_MODEL_LEN = 2048
 _CHUNK = 512
 # Both prompts cross a block boundary while decoding, so blocks are allocated after the
@@ -64,6 +66,8 @@ def _run(disable_hybrid_kv_cache_manager: bool) -> tuple[int, Trace]:
     llm = LLM(
         model=_MODEL,
         language_model_only=True,
+        revision=MODEL_REVISION,
+        tokenizer_revision=MODEL_REVISION,
         enforce_eager=False,
         max_model_len=_MAX_MODEL_LEN,
         max_num_seqs=2,

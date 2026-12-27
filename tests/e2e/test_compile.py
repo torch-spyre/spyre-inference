@@ -23,6 +23,7 @@ from pathlib import Path
 import pytest
 import torch
 import torch.nn.functional as F
+from spyre_testing_plugin.hf_revisions import hf_revision
 
 # enforce_eager=False builds a subprocess EngineCore, so uses_subprocess runs these
 # before any in-process test initializes the Spyre device (a subprocess cannot open
@@ -153,6 +154,8 @@ def test_compiled_pooling_encoder_buckets(monkeypatch: pytest.MonkeyPatch) -> No
 
     engine = LLM(
         model=_POOLING_MODEL,
+        revision=hf_revision(_POOLING_MODEL),
+        tokenizer_revision=hf_revision(_POOLING_MODEL),
         runner="pooling",
         enforce_eager=False,
         max_model_len=64,
@@ -217,6 +220,8 @@ def test_transformers_backend_encoder_compile(monkeypatch: pytest.MonkeyPatch) -
 
     engine = LLM(
         model=_TRANSFORMERS_ENCODER_MODEL,
+        revision=hf_revision(_TRANSFORMERS_ENCODER_MODEL),
+        tokenizer_revision=hf_revision(_TRANSFORMERS_ENCODER_MODEL),
         runner="pooling",
         model_impl="transformers",
         enforce_eager=False,
@@ -247,9 +252,10 @@ def test_transformers_backend_token_classify_compile(monkeypatch: pytest.MonkeyP
     from transformers import AutoModelForTokenClassification, AutoTokenizer
     from vllm import LLM
 
-    tok = AutoTokenizer.from_pretrained(_TRANSFORMERS_NER_MODEL)
+    ner_revision = hf_revision(_TRANSFORMERS_NER_MODEL)
+    tok = AutoTokenizer.from_pretrained(_TRANSFORMERS_NER_MODEL, revision=ner_revision)
     hf = AutoModelForTokenClassification.from_pretrained(
-        _TRANSFORMERS_NER_MODEL, dtype=torch.float32
+        _TRANSFORMERS_NER_MODEL, dtype=torch.float32, revision=ner_revision
     ).eval()
     with torch.inference_mode():
         refs = [
@@ -260,6 +266,8 @@ def test_transformers_backend_token_classify_compile(monkeypatch: pytest.MonkeyP
     monkeypatch.setenv("VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS", "36000")
     engine = LLM(
         model=_TRANSFORMERS_NER_MODEL,
+        revision=ner_revision,
+        tokenizer_revision=ner_revision,
         runner="pooling",
         model_impl="transformers",
         enforce_eager=False,
@@ -293,8 +301,11 @@ def _assert_compiled_output(
 
     monkeypatch.setenv("VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS", "36000")
 
+    revision = hf_revision(model)
     kwargs: dict = dict(
         model=model,
+        revision=revision,
+        tokenizer_revision=revision,
         enforce_eager=False,
         max_model_len=128,
         max_num_seqs=2,

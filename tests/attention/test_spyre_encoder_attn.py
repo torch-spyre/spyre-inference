@@ -43,7 +43,7 @@ from spyre_inference.v1.attention.backends.spyre_encoder_attn import (
     build_encoder_plan,
     encoder_attn_fits_tiled,
     encoder_attn_fits_untiled,
-    encoder_attn_form,
+    encoder_attn_plan,
     encoder_index_dtype,
     encoder_key_pad_mask,
     encoder_row_table,
@@ -1093,9 +1093,9 @@ def test_key_block_is_the_largest_that_fits():
     assert (
         _kv_block(4096 * 16, 4096, 64) is None
     )  # would split query rows: one head at a time instead
-    assert encoder_attn_fits_tiled(1, 2048, 16, 16, 64)
-    assert not encoder_attn_fits_tiled(1, 4096, 16, 16, 64)
-    assert encoder_attn_fits_tiled(1, 4096, 8, 8, 64)  # one head group of the same lane
+    assert encoder_attn_fits_tiled(1, 2048, 16, 64)
+    assert not encoder_attn_fits_tiled(1, 4096, 16, 64)
+    assert encoder_attn_fits_tiled(1, 4096, 8, 64)  # one head group of the same lane
 
 
 def test_head_map_takes_every_lane_one_head_fits():
@@ -1161,7 +1161,7 @@ def test_own_forms_without_sdpa_match_it(
         monkeypatch.setattr(enc, "_lx_score_elements", lambda per_row=0: budget - per_row)
     # SDPA unreachable: only the backend's own name for torch.nn.functional is replaced.
     monkeypatch.setattr(enc, "F", SimpleNamespace(pad=F.pad))
-    assert encoder_attn_form(width, extent, heads, kv_heads, 64) == form
+    assert encoder_attn_plan(width, extent, heads, kv_heads, 64).form == form
     torch.manual_seed(0)
     q = torch.randn(width * extent, heads, 64)
     k, v = (torch.randn(width * extent, kv_heads, 64) for _ in range(2))
@@ -1198,7 +1198,7 @@ def test_a_shape_no_form_fits_raises(monkeypatch):
 
     monkeypatch.setattr(enc, "_lx_score_elements", lambda per_row=0: 1000 - per_row)
     with pytest.raises(ValueError, match="no own encoder attention form"):
-        encoder_attn_form(1, 512, 1, 1, 64)
+        encoder_attn_plan(1, 512, 1, 1, 64)
 
 
 @pytest.mark.parametrize("body", [2048, 4096, 8192])
@@ -1209,7 +1209,7 @@ def test_untiled_rule_matches_the_planner(body):
         for heads in (6, 8, 12, 16):
             width = body // extent
             untiled = sdpa_plan(width, extent, heads, heads, 64) == (1, 1, 1, 1)
-            assert encoder_attn_fits_untiled(width, extent, heads, heads) == untiled, (
+            assert encoder_attn_fits_untiled(width, extent, heads) == untiled, (
                 width,
                 extent,
                 heads,
@@ -1277,7 +1277,29 @@ def test_swept_models_keep_their_forms(
     # CLIP's text attention is not BertAttention, so it gets no head groups.
     tables = _encoder_shape_tables(max_model_len, max_num_batched_tokens, max_num_seqs, None)
     got = {
-        (width, extent): encoder_attn_form(width, extent, heads, heads, 64, head_groups=head_groups)
+        (width, extent): encoder_attn_plan(
+            width, extent, heads, heads, 64, head_groups=head_groups
+        ).form
         for extent, width in tables.rectangles
     }
     assert got == forms
+
+
+# What the kernel runs for the swept head-map shapes, and for the halves head groups leave
+# (8 heads): heads and lanes per pass, and the key block (None: each pass attends whole).
+@pytest.mark.parametrize(
+    ("width", "extent", "heads", "plan"),
+    [
+        (1, 2048, 16, (2, 1, None)),
+        (4, 2048, 16, (1, 4, 1024)),
+        (2, 4096, 16, (1, 2, 1024)),
+        (1, 8192, 16, (1, 1, 1024)),
+        (16, 512, 12, (1, 16, None)),
+        (1, 4096, 8, (1, 1, 2048)),
+        (4, 1024, 8, (1, 4, None)),
+        (2, 2048, 8, (1, 2, None)),
+    ],
+)
+def test_swept_head_maps_keep_their_plans(width, extent, heads, plan):
+    got = encoder_attn_plan(width, extent, heads, heads, 64)
+    assert (got.form, got.heads, got.lanes, got.block) == ("head_map", *plan)

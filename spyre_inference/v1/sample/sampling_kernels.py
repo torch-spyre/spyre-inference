@@ -55,7 +55,14 @@ def sampling_extension_name(machine: str, *, avx512: bool, avx2_fma: bool) -> st
 REBUILD = "rebuild spyre-inference; see the csrc/ prerequisites in the installation guide"
 
 # A CPU the build cannot run raises here as it is: no rebuild fixes that.
-_avx512, _avx2_fma = isa_from_capabilities(torch.cpu.get_capabilities())
+try:
+    _capabilities = torch.cpu.get_capabilities()
+except AttributeError as e:
+    raise ImportError(
+        f"torch {torch.__version__} has no torch.cpu.get_capabilities, which picks the csrc/ "
+        "build to load: the torch API changed; check the torch pin in pyproject.toml."
+    ) from e
+_avx512, _avx2_fma = isa_from_capabilities(_capabilities)
 EXTENSION = sampling_extension_name(platform.machine(), avx512=_avx512, avx2_fma=_avx2_fma)
 try:
     if EXTENSION == "_C_AVX2":

@@ -95,6 +95,23 @@ Spyre ignores `encoder_cudagraph_max_token_budget`: the default budgets run up t
 image with no cap, because a batch past the largest budget would compile mid-request. To bound
 the budgets, list them in `encoder_cudagraph_token_budgets`.
 
+## Gemma-4: partial prefills
+
+The scheduler admits one prefill per batch by default (`SPYRE_MAX_NUM_PARTIAL_PREFILLS=1`), so
+a batch never tops itself up with a short chunk of the next prompt. With prompts that fit in
+one step, it also means each prompt costs a whole model step, and a burst of requests is
+admitted one per step. Serving `google/gemma-4-26B-A4B-it` at the default 512-token budget,
+four partial prefills gave more output throughput with the same or a lower TPOT: about 5% on
+one card at 32-64 concurrent requests, 10-16% with one TP 4 engine and 8-10% with two TP 2
+engines at 128, for prompts from GSM8K questions to 1k tokens. With 1,984-token prompts it made
+no difference. The slowest requests wait less for their first token, while the median wait can
+grow on bursts of short prompts. A larger `--max-num-batched-tokens` does not add to it: 1024
+lowered the throughput.
+
+```bash
+SPYRE_MAX_NUM_PARTIAL_PREFILLS=4 vllm serve google/gemma-4-26B-A4B-it --kv-cache-dtype fp8
+```
+
 ## Ministral-3: image budgets
 
 The vision tower compiles two budgets by default, `[2048, 3040]` at 1540 px, and each image

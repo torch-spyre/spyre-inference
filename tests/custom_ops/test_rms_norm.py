@@ -132,6 +132,7 @@ def test_gemma4_builds_its_norms_in_the_activation_dtype(default_vllm_config, mo
 # Hidden sizes must be a multiple of 64 (Spyre 128-byte stick / 2 bytes fp16).
 @pytest.mark.parametrize("hidden_size", [64, 128, 256, 512])
 @pytest.mark.parametrize("use_residual", [False, True])
+@pytest.mark.unit_smoke(rows=["True-64-1"])
 def test_spyre_gemma_rmsnorm_matches_reference(
     activation_norms, batch_size, hidden_size, use_residual
 ):
@@ -369,6 +370,7 @@ def test_plain_rmsnorm_oot_dispatch(default_vllm_config):
 @pytest.mark.rmsnorm
 @pytest.mark.parametrize("hidden_size", [256, 4096])
 @pytest.mark.parametrize("use_residual", [False, True])
+@pytest.mark.unit_smoke(rows=["False-256"])
 def test_spyre_rmsnorm_compiled_outermost_matches_reference(
     activation_norms, hidden_size, use_residual
 ):
@@ -466,6 +468,7 @@ def test_spyre_rmsnorm_matches_reference_at_gemma4_shapes(activation_norms, shap
 
 
 @pytest.mark.rmsnorm
+@pytest.mark.unit_smoke
 def test_spyre_rmsnorm_squares_past_the_fp16_range(activation_norms):
     """``x * x`` beyond 65504 stays finite on the device, whose DLFloat16 reaches ~8.6e9."""
     from spyre_inference.custom_ops.rms_norm import SpyreRMSNorm

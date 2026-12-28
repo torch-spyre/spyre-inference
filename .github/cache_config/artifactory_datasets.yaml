@@ -49,6 +49,12 @@ artifactory_datasets:
       - name: tls_results_2025.11.03_e2ee1b0_correct_order.jsonl
         env: SPYRE_TLS_DATASET
         sha256: 9b1cc4d35e3626d1a6bbe0f998caa039b70d694241f25835a2083e1854e14028
+  - name: rag
+    path: spyre-inference/datasets/rag
+    files:
+      - name: RAG_16_prompts.jsonl
+        env: SPYRE_RAG_DATASET
+        sha256: ef98b6f7565613d5f5e96b40c7bfeafffc8287453de6925ef3394c32af77eff4
   - name: vision
     path: spyre-inference/datasets/vision
     files:

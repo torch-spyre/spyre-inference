@@ -30,6 +30,7 @@ def reference_gelu_new(x: torch.Tensor) -> torch.Tensor:
 
 @pytest.mark.parametrize("num_tokens", [1, 5, 16])
 @pytest.mark.parametrize("d", [64, 256, 3072])
+@pytest.mark.unit_smoke(rows=["64-1"])
 def test_newgelu_on_spyre_matches_reference(num_tokens, d):
     """NewGELU on a Spyre input matches the float32 reference."""
     from vllm.model_executor.layers.activation import NewGELU

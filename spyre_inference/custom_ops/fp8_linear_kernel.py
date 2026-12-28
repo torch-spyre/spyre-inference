@@ -180,8 +180,8 @@ class SpyreFp8LinearKernel(CompileOutermost, FP8ScaledMMLinearKernel):
         return True, None
 
     @classmethod
-    def can_implement(cls, c: FP8ScaledMMLinearLayerConfig) -> tuple[bool, str | None]:
-        gs = c.weight_quant_key.scale.group_shape
+    def can_implement(cls, config: FP8ScaledMMLinearLayerConfig) -> tuple[bool, str | None]:
+        gs = config.weight_quant_key.scale.group_shape
         if gs.is_per_tensor() or gs.is_per_channel():
             return True, None
         return False, "requires per-tensor or per-channel weight scales"

@@ -30,6 +30,7 @@ from types import ModuleType
 import pytest
 import torch
 import torch.nn.functional as F
+from spyre_testing_plugin.hf_revisions import hf_revision
 from spyre_testing_plugin.tags import record_serving_capability
 from vllm import LLM
 from vllm.config import PoolerConfig
@@ -83,6 +84,7 @@ LONG_RERANK_DOCUMENTS = [
 # Token classification applies its own classifier after a head_dtype cast.
 # Same path as sequence-classify: fp16 x @ Wᵀ and bias on Spyre.
 TOKEN_CLASSIFY_MODEL = "dslim/bert-base-NER"
+TOKEN_CLASSIFY_REVISION = hf_revision(TOKEN_CLASSIFY_MODEL)
 TOKEN_CLASSIFY_PROMPTS = [
     "My name is Wolfgang and I live in Berlin",
     "George Washington went to Washington",
@@ -121,9 +123,10 @@ def _rerank_generator() -> ModuleType:
     return module
 
 
-def _with_e2e_smoke(models: list[str], smoke_model: str) -> list:
-    assert smoke_model in models, f"{smoke_model} is no longer a parametrize row"
-    return [pytest.param(m, marks=pytest.mark.e2e_smoke) if m == smoke_model else m for m in models]
+def _mark_rows(models: list[str], marks: dict[str, pytest.MarkDecorator]) -> list:
+    missing = set(marks) - set(models)
+    assert not missing, f"{missing} no longer parametrize rows"
+    return [pytest.param(m, marks=marks[m]) if m in marks else m for m in models]
 
 
 def _cosine(a: list[float], b: list[float]) -> float:
@@ -158,7 +161,14 @@ def _hf_last_token_embeddings(model: str, revision: str, prompts: list[str]) -> 
 
 @pytest.mark.uses_subprocess
 @pytest.mark.parametrize(
-    "model", _with_e2e_smoke(EMBEDDING_MODELS, "ibm-granite/granite-embedding-30m-english")
+    "model",
+    _mark_rows(
+        EMBEDDING_MODELS,
+        {
+            "ibm-granite/granite-embedding-30m-english": pytest.mark.e2e_smoke,
+            "ibm-granite/granite-embedding-278m-multilingual": pytest.mark.regression_extra,
+        },
+    ),
 )
 def test_encoder_embed_models(model: str, record_property) -> None:
     """Spyre embeddings match cached HF references within cosine tolerance."""
@@ -297,7 +307,9 @@ def test_encoder_embed_last_pooling() -> None:
 
 
 @pytest.mark.uses_subprocess
-@pytest.mark.parametrize("model", _with_e2e_smoke(RERANKER_MODELS, "BAAI/bge-reranker-v2-m3"))
+@pytest.mark.parametrize(
+    "model", _mark_rows(RERANKER_MODELS, {"BAAI/bge-reranker-v2-m3": pytest.mark.e2e_smoke})
+)
 def test_encoder_rerank_models(model: str, record_property) -> None:
     """Spyre reranker scores match the cached HF references within tolerance.
 
@@ -412,8 +424,10 @@ def test_encoder_token_classify() -> None:
     """Per-token scores match softmax(HF fp32 logits) and agree on every label."""
     from transformers import AutoModelForTokenClassification, AutoTokenizer
 
-    tok = AutoTokenizer.from_pretrained(TOKEN_CLASSIFY_MODEL)
-    hf = AutoModelForTokenClassification.from_pretrained(TOKEN_CLASSIFY_MODEL, dtype=torch.float32)
+    tok = AutoTokenizer.from_pretrained(TOKEN_CLASSIFY_MODEL, revision=TOKEN_CLASSIFY_REVISION)
+    hf = AutoModelForTokenClassification.from_pretrained(
+        TOKEN_CLASSIFY_MODEL, revision=TOKEN_CLASSIFY_REVISION, dtype=torch.float32
+    )
     hf.eval()
     with torch.inference_mode():
         refs = [
@@ -423,6 +437,8 @@ def test_encoder_token_classify() -> None:
 
     llm = LLM(
         model=TOKEN_CLASSIFY_MODEL,
+        revision=TOKEN_CLASSIFY_REVISION,
+        tokenizer_revision=TOKEN_CLASSIFY_REVISION,
         runner="pooling",
         max_model_len=MAX_MODEL_LEN,
         max_num_seqs=2,

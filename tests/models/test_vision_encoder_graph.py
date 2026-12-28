@@ -788,6 +788,7 @@ def test_wrapper_stages_an_image_step_at_two_rows_and_keeps_the_mask_on_the_host
 
 
 @pytest.mark.parametrize("num_tokens", [1, 2, 63, 64, 65, 128])
+@pytest.mark.unit_smoke(rows=["2"])
 def test_compiled_merge_through_the_wrapper_on_spyre(monkeypatch, num_tokens):
     """Text rows on the card, image rows placed on the host, merged by the compiled graph and
     staged through the wrapper's buffer: the rows match a host merge exactly."""

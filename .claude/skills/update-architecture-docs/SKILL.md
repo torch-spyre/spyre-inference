@@ -79,7 +79,9 @@ Update these three files in `docs/architecture/`:
    custom op replacement, the attention pipeline detail, and model bookends (embedding + LM head).
 
 3. **`index.md`** — Explanatory page referencing both SVGs. Contains tables for custom op
-   replacements, attention pipeline steps, and key constraints.
+   replacements, attention pipeline steps, and key constraints. It keeps the how; a section
+   that rests on an ADR in `adr/` keeps its "Why: ADR NNNN" link at the top. Never edit an
+   ADR from this skill: if the code now contradicts one, say so to the user.
 
 ## D2 Diagram Style Guide
 

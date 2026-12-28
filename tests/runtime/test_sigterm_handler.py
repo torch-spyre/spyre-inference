@@ -81,6 +81,7 @@ _AUTOLOAD_ON = 'os.environ.pop("TORCH_DEVICE_BACKEND_AUTOLOAD", None)'
     ],
     ids=["register_ops", "worker_autoload"],
 )
+@pytest.mark.unit_smoke(rows=["worker_autoload-autoload_off"])
 def test_sigterm_reaches_vllms_handler_after_loading_senlib(load, env):
     script = _SCRIPT.format(env=env, load=textwrap.dedent(load))
     out = subprocess.run(

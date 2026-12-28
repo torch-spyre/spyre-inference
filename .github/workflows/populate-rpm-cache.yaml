@@ -64,6 +64,9 @@ jobs:
       - spyre_pf_x0
       - linux
       - image_torch_spyre
+    env:
+      # Read by spyre-rpm-install; keep the two paths in sync.
+      NFS_RPMS: /storage-1/spyre-inference/.cache/spyre-rpms/x86_64
 
     steps:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
@@ -89,11 +92,20 @@ jobs:
           key: spyre-rpms-x86_64-${{ hashFiles('spyre-rpms.lock') }}
           lookup-only: true
 
+      - name: Check RPMs on NFS
+        id: rpm-nfs
+        env:
+          KEY: ${{ hashFiles('spyre-rpms.lock') }}
+        run: |
+          if [[ -n "$(python3 -I .github/scripts/nfs_rpm_cache.py lookup --root "$NFS_RPMS" --key "$KEY")" ]]; then
+            echo "hit=true" >> "$GITHUB_OUTPUT"
+          fi
+
       # We only build/cache on x86_64, but validate resolves all arches so a lock
       # that pins a commit missing on ppc64le/s390x fails review, not a later
       # (untested) P/Z install.
       - name: Validate lock resolves on all arches
-        if: steps.rpm-cache.outputs.cache-hit != 'true'
+        if: steps.rpm-cache.outputs.cache-hit != 'true' || steps.rpm-nfs.outputs.hit != 'true'
         env:
           ARTIFACTORY_TOKEN: ${{ secrets.ARTIFACTORY_TOKEN }}
           ARTIFACTORY_BASE_URL: ${{ secrets.ARTIFACTORY_BASE_URL }}
@@ -101,7 +113,7 @@ jobs:
         run: python3 .github/scripts/resolve_rpms.py validate
 
       - name: Download RPMs
-        if: steps.rpm-cache.outputs.cache-hit != 'true'
+        if: steps.rpm-cache.outputs.cache-hit != 'true' || steps.rpm-nfs.outputs.hit != 'true'
         env:
           ARTIFACTORY_TOKEN: ${{ secrets.ARTIFACTORY_TOKEN }}
           ARTIFACTORY_BASE_URL: ${{ secrets.ARTIFACTORY_BASE_URL }}
@@ -129,3 +141,9 @@ jobs:
         with:
           path: /tmp/spyre-rpms
           key: spyre-rpms-x86_64-${{ hashFiles('spyre-rpms.lock') }}
+
+      - name: Publish RPMs to NFS
+        if: steps.rpm-nfs.outputs.hit != 'true'
+        env:
+          KEY: ${{ hashFiles('spyre-rpms.lock') }}
+        run: python3 -I .github/scripts/nfs_rpm_cache.py publish --root "$NFS_RPMS" --key "$KEY" --src /tmp/spyre-rpms

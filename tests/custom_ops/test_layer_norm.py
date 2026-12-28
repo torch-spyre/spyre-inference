@@ -61,6 +61,7 @@ def test_spyre_layer_norm_cpu_matches_reference(default_vllm_config, elementwise
 @pytest.mark.layer_norm
 @pytest.mark.parametrize("hidden_size", [64, 128, 256, 512])
 @pytest.mark.parametrize("elementwise_affine", [True, False])
+@pytest.mark.unit_smoke(rows=["False-64"])
 def test_spyre_layer_norm_matches_reference_on_spyre(
     default_vllm_config, hidden_size, elementwise_affine
 ):
@@ -156,6 +157,7 @@ def test_spyre_layer_norm_fp32_accumulation_avoids_overflow():
 
 
 @pytest.mark.layer_norm
+@pytest.mark.unit_smoke
 def test_spyre_layer_norm_inline_inside_compiled_graph(default_vllm_config):
     """Called from inside an existing torch.compile region (STOCK_TORCH_COMPILE
     compiles one transformer block at a time), forward() must inline

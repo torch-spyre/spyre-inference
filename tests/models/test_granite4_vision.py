@@ -111,6 +111,7 @@ def _down_weights(offset: int | None) -> torch.Tensor:
     return down
 
 
+@pytest.mark.unit_smoke
 def test_every_projector_shares_one_compiled_graph():
     """The eight projectors differ only in weights and downsample, both graph inputs, so one
     compiled ``_project`` serves them all instead of one graph per projector."""

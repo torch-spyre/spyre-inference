@@ -49,6 +49,7 @@ def test_select_rows_cpu_handles_2d_pack_indices():
 
 
 @pytest.mark.parametrize("num_scheduled_tokens", [5, 10, 20])
+@pytest.mark.unit_smoke(rows=["10"])
 def test_select_rows_on_spyre_from_full_prefix_slice(num_scheduled_tokens):
     """hidden_states arrives as a slice of a larger persistent buffer, mirroring
     vLLM's `hidden_states[:num_scheduled_tokens]` trim before pooling."""

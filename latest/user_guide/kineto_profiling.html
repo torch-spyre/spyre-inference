@@ -3966,8 +3966,7 @@ On systems that ship an older <code>libflex.so</code>, load a patched build via
 <code>${SENTIENT_BASE_INSTALL_DIR:-/opt/ibm/spyre}/runtime/lib/</code>; <code>LD_PRELOAD</code> lets you
 select a patched build without replacing that library.</p>
 <h3 id="42-60-second-d2h-stall">4.2 60-second D2H stall<a class="headerlink" href="#42-60-second-d2h-stall" title="Permanent link">&para;</a></h3>
-<p><strong>Symptom:</strong> <code>RuntimeStream::synchronize() still waiting after 60000ms:
-in_flight_=0</code> followed by <code>completed after 60000ms</code>. Recovers on its
+<p><strong>Symptom:</strong> <code>RuntimeStream::synchronize() still waiting after 60000ms: in_flight_=0</code> followed by <code>completed after 60000ms</code>. Recovers on its
 own after exactly 60s.</p>
 <p><strong>Cause:</strong> the same lost-wakeup mechanism, milder variant. Fires on
 D2H copies (typically the LM-head D2H after each decode step). The

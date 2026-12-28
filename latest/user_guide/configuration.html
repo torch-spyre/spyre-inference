@@ -3659,8 +3659,7 @@ then lowered to <code>R / 64</code> if it was higher, since no batch wider than 
   inside the layer. Taken whenever <code>num_seqs &lt;= B</code>.</li>
 <li><strong>Attention, ragged path</strong>: for a batch too wide for any rectangle, Q/K/V stay
   packed and requests are split into <em>groups</em> — the requests sharing one padded
-  length. Each group is one fused gather/attend/scatter keyed on <code>(group width,
-  extent)</code>, so a ragged step makes one kernel call per group rather than per
+  length. Each group is one fused gather/attend/scatter keyed on <code>(group width, extent)</code>, so a ragged step makes one kernel call per group rather than per
   request. Widths are powers of two up to <code>B</code>; a wider group is chunked into
   descending powers of two.</li>
 </ul>
@@ -3741,8 +3740,7 @@ batches the shared-slot kernels below do not run get a kernel per bucket.</p>
 does not take) do not bucket the KV length. Warmup compiles one kernel per query bucket, and that kernel runs any
 sequence length up to <code>--max-model-len</code>.</p>
 <p>Prefill sequences are padded to a multiple of 8 pages, so the prefill kernel can read 8 pages
-per loop step at every sequence length. A query wider than 1024 elements (<code>num_heads *
-head_size</code>, after the tensor-parallel split) reads one page per loop step, so its prefill
+per loop step at every sequence length. A query wider than 1024 elements (<code>num_heads * head_size</code>, after the tensor-parallel split) reads one page per loop step, so its prefill
 sequences keep their own page count, as they do when <code>--max-model-len</code> is too short for 8
 pages. Either way, prefill covers at least two pages. Decode sequences keep their own page
 count.</p>

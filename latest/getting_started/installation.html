@@ -3042,6 +3042,10 @@
 <li>Python &gt;= 3.11</li>
 <li><a href="https://docs.astral.sh/uv/"><code>uv</code></a> package manager</li>
 <li>Access to IBM Spyre hardware with the Spyre Runtime Stack (required for torch-spyre compilation)</li>
+<li>A toolchain for the <code>csrc/</code> host kernels, which the install builds with CMake and which are
+  required (a failed kernel build fails the install): GCC/G++ &gt;= 11.3 with OpenMP, <code>make</code>, and
+  the Python development headers. CMake &gt;= 3.26 comes from the build requirements; a
+  <code>--no-build-isolation</code> build needs it on <code>PATH</code>.</li>
 </ul>
 <p>CI provisions the RPM versions in <code>spyre-rpms.lock</code> before building the Python environment.
 On a development pod whose image-baked runtime does not match that lock, install and
@@ -3066,6 +3070,7 @@ dependencies in <code>pyproject.toml</code>, run <code>uv lock</code> first.</p>
 <li>Build vLLM from source with the empty backend (<code>VLLM_TARGET_DEVICE=empty</code>, no device-specific C kernels)</li>
 <li>Install or reuse the torch-spyre wheel for the pinned source revision (RPMs are provisioned separately)</li>
 <li>Install PyTorch 2.14.1 from the CPU-specific index</li>
+<li>Build the <code>csrc/</code> host kernels (<code>spyre_inference._C</code>, plus <code>_C_AVX2</code> on x86)</li>
 </ol>
 <h2 id="mrv2-kernel-parity-tests-x86-only">MRV2 kernel parity tests (x86 only)<a class="headerlink" href="#mrv2-kernel-parity-tests-x86-only" title="Permanent link">&para;</a></h2>
 <p>The Model Runner V2 host kernels are checked against upstream's Triton kernels on
@@ -3088,6 +3093,7 @@ the group is installed.</p>
 <p>If you encounter build failures:</p>
 <ol>
 <li><strong>torch-spyre compilation</strong>: Ensure the Spyre Runtime Stack is available on your system. See internal development documentation for environment setup.</li>
+<li><strong>Host kernels (<code>csrc/</code>)</strong>: Check the toolchain in <a href="#prerequisites">Prerequisites</a>; the CMake output above the error names what is missing.</li>
 <li><strong>vLLM build</strong>: Check that you have sufficient memory and CPU resources for compilation</li>
 <li><strong>Dependency conflicts</strong>: Review the <code>override-dependencies</code> section in <code>pyproject.toml</code></li>
 </ol>

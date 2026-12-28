@@ -3444,7 +3444,7 @@ are missing.</p>
 <tr>
 <td><code>spyre_apply_top_k_top_p</code> (<code>spyre_inference/v1/worker/spyre/kernels.py</code>)</td>
 <td><code>apply_top_k_top_p</code> (<code>vllm/v1/sample/ops/topk_topp_sampler.py</code>), as MRV2's sampler and sampling states call it (<code>vllm/v1/worker/gpu/sample/</code>)</td>
-<td>Bound over both call sites by <code>kernels.bind()</code>. Runs the <code>csrc/cpu/topk_topp_sampler.cpp</code> filters when the loaded extension has them, otherwise the sort-free top-k/top-p. Logits are already on the host, so it never takes MRV2's full-vocab sort.</td>
+<td>Bound over both call sites by <code>kernels.bind()</code>. Runs the <code>csrc/cpu/topk_topp_sampler.cpp</code> filters. Logits are already on the host, so it never takes MRV2's full-vocab sort.</td>
 </tr>
 <tr>
 <td><code>spyre_inference/v1/spec_decode/xpress_head.py</code>, <code>SpyreQwen3XPressForCausalLM</code> (<code>spyre_inference/models/qwen3_dflash.py</code>)</td>
@@ -3476,16 +3476,14 @@ together: the extension links libtorch, so a mismatch fails at import. The list 
 places, including the ppc64le source build) is in §3b of the <code>upgrade-torch-spyre</code> skill,
 and torch-spyre must support the new torch as well.
 <code>uv sync</code> rebuilds the extension because <code>csrc/</code> and <code>pyproject.toml</code> are in its cache keys.</p>
-<p>Then check the filters and their PyTorch fallback (CPU only, no card needed):</p>
+<p>Then check the filters (CPU only, no card needed):</p>
 <div class="language-bash highlight"><pre><span></span><code><span id="__span-7-1"><a id="__codelineno-7-1" name="__codelineno-7-1" href="#__codelineno-7-1"></a>uv<span class="w"> </span>run<span class="w"> </span>--no-sync<span class="w"> </span>pytest<span class="w"> </span>tests/runtime/test_sampling_kernels.py<span class="w"> </span><span class="se">\</span>
-</span><span id="__span-7-2"><a id="__codelineno-7-2" name="__codelineno-7-2" href="#__codelineno-7-2"></a><span class="w">  </span>tests/runtime/test_top_k_top_p_sort_free.py<span class="w"> </span>tests/runtime/test_sampling_extension.py<span class="w"> </span><span class="se">\</span>
-</span><span id="__span-7-3"><a id="__codelineno-7-3" name="__codelineno-7-3" href="#__codelineno-7-3"></a><span class="w">  </span>tests/mrv2/test_kernels.py<span class="w"> </span>--no-header
+</span><span id="__span-7-2"><a id="__codelineno-7-2" name="__codelineno-7-2" href="#__codelineno-7-2"></a><span class="w">  </span>tests/runtime/test_sampling_extension.py<span class="w"> </span>tests/mrv2/test_kernels.py<span class="w"> </span>--no-header
 </span></code></pre></div>
 <ul>
 <li><code>test_sampling_kernels.py</code> checks the csrc/ filters against upstream's PyTorch filter.</li>
-<li><code>test_top_k_top_p_sort_free.py</code> checks the sort-free fallback against upstream's sort.</li>
 <li><code>test_sampling_extension.py</code> checks which extension build a host loads.</li>
-<li><code>tests/mrv2/test_kernels.py</code> checks <code>spyre_apply_top_k_top_p</code> on both paths.</li>
+<li><code>tests/mrv2/test_kernels.py</code> checks <code>spyre_apply_top_k_top_p</code> against upstream's filter.</li>
 </ul>
 <h2 id="step-3-triage-in-this-order">Step 3: Triage in This Order<a class="headerlink" href="#step-3-triage-in-this-order" title="Permanent link">&para;</a></h2>
 <p>Don't run the full <code>pytest</code> first — vLLM startup is ~30s per test file, and the failures cluster by category. Run the cheapest categories first so you can fix-and-rerun quickly.</p>

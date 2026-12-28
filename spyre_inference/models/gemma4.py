@@ -39,6 +39,7 @@ from vllm.v1.core.kv_cache_planning import (
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import KVCacheGroup, KVCacheLayerConfig
 
+from spyre_inference import envs
 from spyre_inference.custom_ops.lazy_compile import CompileOutermost, maybe_compile
 from spyre_inference.custom_ops.rms_norm import rms_norms_in_activation_dtype
 from spyre_inference.models._prelaunch import disable_modalities
@@ -172,9 +173,11 @@ def configure_gemma4_moe_layers(layers: Iterable[nn.Module]) -> int:
                     _fold_gemma4_expert_scale,
                     scale=cast(Gemma4Router, decoder.router).per_expert_scale,
                 ),
-                # At 1,024 tokens four experts per trip are slower than one (TP 4 shapes).
+                # At 1,024 tokens four experts per trip are slower than one (TP 4 shapes). From 64
+                # with SPYRE_MOE_STICK_DECODE_BUCKETS, whose decode buckets above the gathered
+                # bound are padded to 64.
                 expert_group=4,
-                expert_group_tokens=(128, 512),
+                expert_group_tokens=(64 if envs.SPYRE_MOE_STICK_DECODE_BUCKETS else 128, 512),
             ),
         )
         configured += 1

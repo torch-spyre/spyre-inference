@@ -156,6 +156,9 @@ Three adaptations worth knowing:
   of tokens through one whole expert, each group adds into its own accumulator, and one sum
   over the G accumulators follows the loop. Only fp16 rounding changes. The range is the
   recipe's because the batch sizes where grouping pays depend on the model's expert shapes.
+  With `SPYRE_MOE_STICK_DECODE_BUCKETS=1`, gemma-4 rounds its decode buckets above the gathered
+  bound up to a stick (64) and groups four experts per trip from 64 tokens, so a 13-64-sequence
+  decode step traces the MoE into the block graph.
   G must divide the expert count and the core count, and the cores must divide a stick of
   tokens; a recipe group that does not fit runs one expert per trip, with a warning. The
   accumulators stay in LX only on a torch-spyre that gives the sum after the loop a relayout

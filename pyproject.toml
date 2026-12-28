@@ -34,6 +34,10 @@ dependencies = [
     # 0.29.1 is the release built against torch 2.14.1. Power/Z have no wheels and
     # build it from source (see [tool.uv.sources]).
     "torchvision==0.29.1",
+
+    # Patched drop-in for orjson, which vllm imports (#2012). The `orjson` extra
+    # installs a `.pth` import hook that resolves `import orjson` to meteorjson.
+    "meteorjson[orjson]>=3.13.0",
 ]
 requires-python = ">=3.11,<3.15"
 dynamic = ["version"]
@@ -130,14 +134,11 @@ override-dependencies = [
     # against Cython 3.2+ (its bundled zmq/backend/cython/_zmq.py has Cython-invalid
     # redeclarations); 27.2.0 fixed the generated code. vllm only requires pyzmq>=25.0.0.
     "pyzmq>=27.2.0",
-
-    # orjson dropped its ppc64le/s390x wheels at 3.12.0 and its sdist wants rustc >=1.95
-    # against UBI10's 1.92. Capped unconditionally rather than per-arch: a marker-gated
-    # pair forks the resolution, so the lock carries two orjson versions and every
-    # downstream marker grows an arch term. One version everywhere keeps x86_64 resolving
-    # the same as the Power/Z builds.
-    "orjson>=3.11.6,<3.12",
 ]
+
+# orjson has unpatched CVEs through its latest release (#2012); vllm 0.34.0 requires it.
+# meteorjson[orjson] (above) provides a patched fork that serves `import orjson`.
+exclude-dependencies = ["orjson"]
 
 constraint-dependencies = [
     # ortools caps protobuf <6.34 on x86_64 and uv unifies that onto every platform, landing

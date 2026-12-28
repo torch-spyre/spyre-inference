@@ -36,6 +36,7 @@ from vllm.model_executor.model_loader.utils import (
     initialize_model,
     process_weights_after_loading,
 )
+from vllm.model_executor.models.utils import WeightsMapper
 from vllm.model_executor.parameter import ModelWeightParameter
 from vllm.utils.torch_utils import set_default_torch_dtype
 
@@ -50,6 +51,14 @@ _DEFAULT_LOAD_THREADS = DefaultModelLoader.DEFAULT_NUM_THREADS
 # than that would put two injecting threads on one stream.
 _POOL_STREAMS = 32
 _KNOWN_EXTRA_CONFIG_KEYS = {"enable_multithread_load", "num_threads"}
+# Mistral's HF-format shards use these names; upstream's Pixtral and Mistral classes only rename
+# the consolidated ones.
+_HF_FP8_SCALE_NAMES = WeightsMapper(
+    orig_to_new_suffix={
+        ".activation_scale": ".input_scale",
+        ".weight_scale_inv": ".weight_scale",
+    }
+)
 
 
 @register_model_loader("spyre")
@@ -196,7 +205,9 @@ class SpyreModelLoader(BaseModelLoader):
         # Delegate to model.load_weights() so fused parameters are scattered by each layer's
         # weight_loader; closing stops the pool and the files when one of them fails.
         with closing(self.get_all_weights(model_config, model)) as weights:
-            loaded_weights = model.load_weights(weights)  # ty: ignore[call-non-callable,union-attr]
+            fp8 = getattr(model_config, "quantization", None) == "fp8"
+            named = _HF_FP8_SCALE_NAMES.apply(weights) if fp8 else weights
+            loaded_weights = model.load_weights(named)  # ty: ignore[call-non-callable,union-attr]
         logger.info("SpyreModelLoader: delegated weight loading to model.load_weights()")
         _check_all_weights_loaded(model, loaded_weights)
 

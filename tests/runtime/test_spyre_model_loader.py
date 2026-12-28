@@ -883,6 +883,28 @@ def test_quantized_keys_without_a_parameter_are_read_on_the_host(
     }
 
 
+def test_hf_format_fp8_scales_load_under_vllms_names(tmp_path, monkeypatch, tp_group):
+    """As in Ministral-3's HF shards, whose vLLM class has no rename for them."""
+    weights = {
+        "proj.weight": torch.zeros(1, 4),
+        "proj.activation_scale": torch.tensor(2.0),
+        "proj.weight_scale_inv": torch.tensor(3.0),
+    }
+    _recorded_checkpoint(tmp_path, monkeypatch, weights)
+    monkeypatch.delattr(torch, "spyre", raising=False)  # the fake handles return host tensors
+    got = {}
+
+    class Model(nn.Module):
+        def load_weights(self, weights):
+            got.update(weights)
+
+    model_config = SimpleNamespace(dtype=torch.float16, quantization="fp8")
+    _extra_config_loader({}).load_weights(Model(), model_config)
+
+    assert got.keys() == {"proj.weight", "proj.input_scale", "proj.weight_scale"}
+    assert (got["proj.input_scale"], got["proj.weight_scale"]) == (2.0, 3.0)
+
+
 def test_closing_get_all_weights_early_stops_the_pool(tmp_path, monkeypatch, tp_group, host_only):
     _recorded_checkpoint(tmp_path, monkeypatch, {f"w{i}": torch.zeros(4) for i in range(8)})
     loaded = _extra_config_loader({}).get_all_weights(

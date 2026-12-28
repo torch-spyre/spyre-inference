@@ -47,6 +47,10 @@ inputs:
   artifactory_rpm_path:
     required: false
     default: ''
+  kernels_wheel:
+    description: "'false' when the run has no build_kernels job: setup.py then compiles the csrc/ kernels itself"
+    required: false
+    default: 'true'
   hf_token:
     description: HF token for the public-model cache step (empty on fork PRs, which then download anonymously)
     required: false
@@ -123,7 +127,7 @@ runs:
     # Built once per run by the build_kernels job; setup.py takes the compiled extensions from it
     # instead of compiling. A missing artifact fails here rather than falling back.
     - name: Download kernels wheel
-      if: ${{ inputs.use_prebaked_image != 'true' }}
+      if: ${{ inputs.use_prebaked_image != 'true' && inputs.kernels_wheel == 'true' }}
       uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
       with:
         name: sampling-kernels-wheel
@@ -137,7 +141,7 @@ runs:
       env:
         TORCH_SPYRE_REF: ${{ inputs.torch_spyre_ref }}
         IMAGE_RPMS: ${{ inputs.image_rpms }}
-        SPYRE_KERNELS_WHEEL_DIR: ${{ runner.temp }}/kernels-wheel
+        SPYRE_KERNELS_WHEEL_DIR: ${{ inputs.kernels_wheel == 'true' && format('{0}/kernels-wheel', runner.temp) || '' }}
         EXTRA_GROUPS: ${{ inputs.extra_groups }}
       run: |
         source "$HOME/.bashrc"

@@ -153,6 +153,14 @@ def test_unsupported_kernel_names_the_feature() -> None:
         kernel[(1,)](0)
 
 
+def test_a_stale_build_is_named_on_import() -> None:
+    ops = {op: None for op in (*kernels.HOST_KERNELS.values(), *kernels._TOP_K_TOP_P_OPS)}
+    kernels.check_build(types.SimpleNamespace(**ops))
+    del ops["mrv2_post_update"]
+    with pytest.raises(ImportError, match=r"stale build without \['mrv2_post_update'\].*rebuild"):
+        kernels.check_build(types.SimpleNamespace(**ops))
+
+
 def test_bind_or_raise_names_a_kernel_missing_upstream(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(kernels, "use_triton", lambda: False)
     renamed = "gpu.input_batch._renamed_kernel"

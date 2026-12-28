@@ -104,15 +104,21 @@ HOST_KERNELS: dict[str, str] = {
     "gpu.spec_decode.suffix.speculator._suffix_ingest_kernel": "mrv2_suffix_ingest",
 }
 
-# A build that predates any of these ops is stale; fail on import, not on first use.
 _TOP_K_TOP_P_OPS = ("cpu_topk_sampling", "cpu_topp_sampling", "cpu_topk_topp_sampling")
-if _missing := sorted(
-    op for op in (*HOST_KERNELS.values(), *_TOP_K_TOP_P_OPS) if not hasattr(torch.ops._spyre_C, op)
-):
-    raise ImportError(
-        f"The loaded spyre_inference.{sampling_kernels.EXTENSION} is a stale build without "
-        f"{_missing}. To fix it, {sampling_kernels.REBUILD}."
-    )
+
+
+def check_build(namespace: Any) -> None:
+    """Raise on a stale build (one without an op V2 binds): fail on import, not first use."""
+    if missing := sorted(
+        op for op in (*HOST_KERNELS.values(), *_TOP_K_TOP_P_OPS) if not hasattr(namespace, op)
+    ):
+        raise ImportError(
+            f"The loaded spyre_inference.{sampling_kernels.EXTENSION} is a stale build without "
+            f"{missing}. To fix it, {sampling_kernels.REBUILD}."
+        )
+
+
+check_build(torch.ops._spyre_C)
 
 # Launch sites behind a feature the platform rejects -> that feature.
 UNSUPPORTED_KERNELS: dict[str, str] = {

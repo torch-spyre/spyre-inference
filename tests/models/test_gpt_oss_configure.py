@@ -67,7 +67,7 @@ def _routed_experts():
 
 
 def _mlp_block():
-    """An ``MLPBlock`` without running vLLM's ``__init__``; only ``experts.routed_experts`` is read."""
+    """An ``MLPBlock`` without vLLM's ``__init__``; only ``experts.routed_experts`` is read."""
     mlp = object.__new__(MLPBlock)
     mlp.experts = SimpleNamespace(routed_experts=_routed_experts())
     return mlp

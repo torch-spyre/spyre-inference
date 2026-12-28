@@ -32,11 +32,14 @@ class SpyreLogitsProcessor(CompileOutermost, LogitsProcessor):
     def unsupported_reason(self, reductions: bool) -> str | None:
         """Why the device sampling paths cannot decide on this processor's logits,
         or None when they can: the named form of the two gates below, so a refused
-        arming says why in the warmup log instead of staying silent."""
+        arming says why in the warmup log instead of staying silent.
+
+        A soft-cap is not a refusal: every device path applies ``forward``'s cap on
+        the card (``_cap_on_device``), so the capped logits -- not the raw ones --
+        are what the argmax and the reductions see. The warmup cross-check guards
+        that card cap against the host's."""
         if self.logits_as_input:
             return "the logits are an input"
-        if self.soft_cap is not None:
-            return f"the logits are soft-capped ({self.soft_cap})"
         if not 0 < self.scale <= 1 or math.frexp(self.scale)[0] != 0.5:
             return f"the logit scale is {self.scale}"
         if reductions and self.scale != 1.0:
@@ -44,12 +47,13 @@ class SpyreLogitsProcessor(CompileOutermost, LogitsProcessor):
         return None
 
     def greedy_supported(self) -> bool:
-        """Whether the argmax of the head's raw logits is the argmax of ``forward``'s.
+        """Whether the argmax of the device paths' logits is the argmax of ``forward``'s.
 
         ``forward`` may only rescale them in a way that keeps every order and every tie.
-        A soft-cap does not: tanh saturates in fp16 and ties distinct logits, which the
-        host then breaks at the lowest index. Nor does a scale other than 1 or a power of
-        two below it: the fp16 multiply rounds, and can tie distinct logits too. A power of
+        A soft-cap rescales them, so the device paths apply it on the card first
+        (``_cap_on_device``) and the warmup cross-check guards the card's cap against
+        the host's. A scale other than 1 or a power of two below it cannot be applied
+        that way: the fp16 multiply rounds, and can tie distinct logits too. A power of
         two below 1 is exact down to fp16's normal range, and cannot overflow.
         """
         return self.unsupported_reason(False) is None
@@ -59,8 +63,22 @@ class SpyreLogitsProcessor(CompileOutermost, LogitsProcessor):
 
         ``greedy_supported``'s power-of-two scale keeps every argmax, but it moves
         every logprob -- the rejection test compares them -- so the reduced path
-        needs the raw logits to be the final ones: scale 1 and no soft-cap."""
+        needs the logits it reduces to be the final ones: scale 1. The soft-cap is
+        applied on the card (``_cap_on_device``), so a capped model's reductions
+        see its own capped logits, as ``forward`` returns."""
         return self.unsupported_reason(True) is None
+
+    def _cap_on_device(self, logits: torch.Tensor) -> torch.Tensor:
+        """``forward``'s soft-cap, applied where a device path bypasses ``forward``.
+
+        The three-op form matches ``forward`` exactly (divide, tanh, multiply); the
+        cap must run BEFORE the reductions' pad masking (``tanh(-inf / cap) * cap``
+        is a finite -cap, which would un-mask pad lanes) and never inside
+        ``_apply_head`` itself (``forward`` calls that too, and would cap twice).
+        """
+        if self.soft_cap is None:
+            return logits
+        return torch.tanh(logits / self.soft_cap) * self.soft_cap
 
     def verify_reductions(self, lm_head, hidden_states, embedding_bias=None):
         """``(values, ids, lse, logits)``: unit 1's on-card verify reductions per row
@@ -71,6 +89,7 @@ class SpyreLogitsProcessor(CompileOutermost, LogitsProcessor):
         rows = hidden_states.shape[0]
         if lm_head.tp_size <= 1:
             logits = LogitsProcessor._apply_head(self, lm_head, hidden_states, embedding_bias)
+            logits = self._cap_on_device(logits)
             values, ids, lse = device_reductions.shard_reductions(
                 logits, self._real_columns(logits, self.org_vocab_size)
             )
@@ -94,6 +113,7 @@ class SpyreLogitsProcessor(CompileOutermost, LogitsProcessor):
             # failure lands in the status row instead of skipping the gather the
             # other ranks joined, and combine_reductions fails every rank alike.
             logits = LogitsProcessor._apply_head(self, lm_head, hidden_states, embedding_bias)
+            logits = self._cap_on_device(logits)
             values, ids, lse = device_reductions.shard_reductions(
                 logits, self._real_columns(logits, num_real)
             )
@@ -120,6 +140,7 @@ class SpyreLogitsProcessor(CompileOutermost, LogitsProcessor):
         if lm_head.tp_size > 1:
             return self._tp_greedy_ids(lm_head, hidden_states, embedding_bias)
         logits = LogitsProcessor._apply_head(self, lm_head, hidden_states, embedding_bias)
+        logits = self._cap_on_device(logits)
         real_columns = self._real_columns(logits, self.org_vocab_size)
         return convert(self._argmax(logits, real_columns), device="cpu")
 
@@ -144,6 +165,7 @@ class SpyreLogitsProcessor(CompileOutermost, LogitsProcessor):
                 # All padding: ids past every real one, so -inf ties never pick them.
                 return torch.full((rows,), float("-inf")), torch.zeros(rows, dtype=torch.int64)
             logits = LogitsProcessor._apply_head(self, lm_head, hidden_states, embedding_bias)
+            logits = self._cap_on_device(logits)
             values, ids = self._shard_argmax(logits, self._real_columns(logits, num_real))
             return convert(values, device="cpu"), convert(ids, device="cpu")
 

@@ -19,9 +19,11 @@ to the top-``TOPK`` (value, global-id) pairs per row and the per-row log-sum-exp
 130 KB across TP4 instead of the 67 MB full logits, the input side of a fast rejection
 test. Wiring this into the serving path is a later unit; this module is self-contained.
 
-Everything on the card is formulated on ``torch.topk`` with both outputs, which the
-device probes matched to CPU exactly at the production shard widths; the direct
-``max``/``argmax`` lowering is broken there (see ``_shard_reductions``). With tensor
+Everything on the card is formulated on ``torch.topk`` with both outputs; the direct
+``max``/``argmax`` lowering hits a SymInt divmod bug at production shapes (see
+``_shard_reductions``). The serving composition is proven in real serving and guarded
+at every startup by the host-reference cross-check (``crosscheck``); the early
+synthetic probes of the bare op at fp16 did not transfer to it. With tensor
 parallel each rank packs its reductions (``pack_reductions``), the messages gather on
 the host, and ``combine_reductions`` merges them: the global top-k by an explicit
 (value desc, global id asc) order -- not ``torch.topk``, whose tie order is
@@ -41,10 +43,10 @@ from spyre_inference import envs
 
 logger = init_logger(__name__)
 
-# 64 because torch-spyre's topk crashes at k=128 on the pinned dev963 (fix #7346 is
-# past our pin) and is silently wrong above 128 on every build (torch-spyre#7315).
-# After the torch-spyre pin bumps past #7346: raise to 128 and re-run
-# probes/probe_l6g.py on the pod. Never exceed 128.
+# 64 because torch-spyre's topk crashes at k=128 at the largest production shapes on
+# the pinned build (observed in the production verification; fix #7346 is past our
+# pin). After the torch-spyre pin bumps past #7346: raise to 128 and re-verify in
+# real serving. Never exceed 128.
 TOPK = 64
 
 
@@ -66,7 +68,8 @@ def _shard_reductions(
     real = torch.where(real_columns, logits, float("-inf"))
     values, ids = torch.topk(real, k, dim=-1)
     # The direct max/argmax lowering hits a SymInt divmod bug at production shapes,
-    # probes v7/v8; topk passes everywhere.
+    # probes v7/v8. topk's serving composition is guarded by the warmup cross-check
+    # (``crosscheck``); synthetic fp16 probes of the bare op did not transfer to it.
     m = values[:, :1]
     lse = (real - m).exp().sum(dim=-1).log() + m.squeeze(-1)
     return values, ids, lse
@@ -114,6 +117,79 @@ def shard_reductions(
         )
         _kernels[k] = kernel
     return kernel(logits, real_columns, k)
+
+
+# The LSE cross-check tolerance: fp16 reduction drift measures at ~2e-2 (the
+# production verification's full-width synthetic diff), corruption at whole
+# units. 0.1 sits between with margin on both sides.
+_CROSSCHECK_LSE_ATOL = 0.1
+
+
+def crosscheck(
+    logits: torch.Tensor,
+    values: torch.Tensor,
+    lse: torch.Tensor,
+    num_real: int,
+    k: int = TOPK,
+    *,
+    soft_cap: float | None = None,
+    value_atol: float | None = None,
+) -> tuple[bool, str]:
+    """Whether the card's shard reductions match a host reference computed from
+    the same logits: the warmup's fail-closed guard.
+
+    ``logits`` are the raw head output the card reduced (device-to-host copied
+    by the caller -- before any cap the card applied), ``values``/``lse`` its
+    ``shard_reductions`` output, and ``num_real`` the count of real (unpadded)
+    leading columns this rank reduces. With ``soft_cap`` set, the host reference
+    applies ``forward``'s cap to the raw logits first, so the check covers the
+    card's cap itself, not just the reduction of whatever the card produced.
+
+    The values compare as sorted per-row multisets -- any correct top-k
+    selection from the same tensor yields the same values, so a duplicated or
+    missing entry fails, while tie-reordered ids (deliberately not compared)
+    pass. Uncapped, the comparison is exact. Capped, the card's tanh
+    legitimately drifts from the host's (~2e-2 in fp16), so the values compare
+    within ``value_atol`` (default 0.05 capped, 0 uncapped) -- a wrong
+    selection's values still sit far below the true top-k, so gross corruption
+    fails while near-tie drift passes. The LSE compares within a tolerance
+    that separates fp16 reduction drift from corruption. Returns ``(ok,
+    detail)`` with the offending diffs named in the detail for the log.
+    """
+    rows = logits.shape[0]
+    if rows == 0:
+        return True, "no rows"
+    if value_atol is None:
+        value_atol = 0.05 if soft_cap is not None else 0.0
+    x = logits
+    if soft_cap is not None:
+        x = torch.tanh(x / soft_cap) * soft_cap
+    real = torch.arange(x.shape[-1]) < num_real
+    masked = x.masked_fill(~real, float("-inf"))
+    hv, _ = torch.topk(masked, k, dim=-1)
+    if value_atol > 0.0:
+        ok_values = all(
+            torch.allclose(
+                torch.sort(values[r]).values, torch.sort(hv[r]).values, atol=value_atol
+            )
+            for r in range(rows)
+        )
+    else:
+        ok_values = all(
+            torch.equal(torch.sort(values[r]).values, torch.sort(hv[r]).values)
+            for r in range(rows)
+        )
+    hlse = torch.logsumexp(masked.to(torch.float32), dim=-1)
+    got = lse.to(torch.float32)
+    both_inf = (hlse == float("-inf")) & (got == float("-inf"))
+    diff = torch.where(both_inf, torch.zeros_like(hlse), (got - hlse).abs())
+    max_diff = float(diff.max())
+    ok_lse = bool(diff.max() <= _CROSSCHECK_LSE_ATOL)
+    detail = (
+        f"values {'match' if ok_values else 'DIFFER'} (atol {value_atol}), "
+        f"max LSE diff {max_diff:.4g} (atol {_CROSSCHECK_LSE_ATOL})"
+    )
+    return ok_values and ok_lse, detail
 
 
 def pack_reductions(

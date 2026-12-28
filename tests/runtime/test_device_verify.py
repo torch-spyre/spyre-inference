@@ -239,7 +239,7 @@ def test_model_supported_fails_closed(model: Any) -> None:
 
 def test_unsupported_reason_agrees_with_model_supported() -> None:
     """The named gate and the boolean gate read the same conditions, and the
-    Gemma soft-cap -- the refusal the warmup log must name -- comes through."""
+    Gemma soft-cap arms: the device paths apply the cap on card."""
     supported = _model(processor=_Processor())
     assert dv.unsupported_reason(supported) is None
     assert dv.model_supported(supported)
@@ -248,8 +248,8 @@ def test_unsupported_reason_agrees_with_model_supported() -> None:
     assert not dv.model_supported(scaled)
     capped = _model(processor=_Processor())
     capped.logits_processor.soft_cap = 30.0
-    assert dv.unsupported_reason(capped) == "the logits are soft-capped (30.0)"
-    assert not dv.model_supported(capped)
+    assert dv.unsupported_reason(capped) is None
+    assert dv.model_supported(capped)
 
 
 def test_sample_announces_its_first_served_step(monkeypatch) -> None:
@@ -335,6 +335,62 @@ def test_adaptive_verification_stays_on_the_host() -> None:
     assert not dv.eligible(runner, _gate_batch(), None)
 
 
+# ---------------------------------------------------------- refusal naming (B5)
+
+
+@pytest.mark.parametrize(
+    "runner_kwargs,batch_kwargs,grammar,expected",
+    [
+        (dict(ready=False), dict(), None, "armed"),
+        (dict(), dict(num_reqs=0), None, "armed"),
+        (dict(), dict(drafts=0), None, "verify step"),
+        (dict(rejection_sampler=None), dict(), None, "verify step"),
+        (dict(speculator=None), dict(), None, "verify step"),
+        (dict(rejection_sampler=SimpleNamespace(watermark_key=7)), dict(), None, "watermarked"),
+        (dict(batch_sharder=object()), dict(), None, "batch sharder"),
+        (dict(), dict(), object(), "grammar"),
+        (dict(), dict(structured=True), None, "structured-output"),
+        (dict(tp=4), dict(num_reqs=1), None, "fewer rows"),
+        (dict(sampler=None), dict(), None, "no sampler"),
+        (dict(sampler=_gate_sampler(flags={"trace_replay_state": object()})), dict(), None, "trace replay"),
+        (dict(sampler=_gate_sampler(flags={"return_sampling_mask": True})), dict(), None, "sampling mask"),
+        (dict(sampler=_gate_sampler(flags={"compute_nans": True})), dict(), None, "NaN count"),
+        (dict(sampler=_gate_sampler(needs=(1,))), dict(), None, "logits processing"),
+        (dict(sampler=_gate_sampler(logprobs_dims=(1, 0))), dict(), None, "logprobs"),
+    ],
+)
+def test_refusal_reason_names_the_refusing_condition(
+    runner_kwargs, batch_kwargs, grammar, expected
+) -> None:
+    reason = dv.refusal_reason(_gate_runner(**runner_kwargs), _gate_batch(**batch_kwargs), grammar)
+    assert reason is not None and expected in reason
+
+
+def test_refusal_reason_is_none_exactly_when_eligible() -> None:
+    assert dv.refusal_reason(_gate_runner(), _gate_batch(), None) is None
+    assert dv.refusal_reason(_gate_runner(tp=4), _gate_batch(num_reqs=1), None) is not None
+    runner = _gate_runner()
+    runner.vllm_config.speculative_config.rejection_sample_method = "block"
+    assert "rejection method" in dv.refusal_reason(runner, _gate_batch(), None)
+    runner = _gate_runner()
+    runner.vllm_config.speculative_config.enable_adaptive_verification = True
+    assert "adaptive" in dv.refusal_reason(runner, _gate_batch(), None)
+
+
+def test_note_refusal_logs_on_change_only(monkeypatch) -> None:
+    monkeypatch.setattr(dv, "_last_refusal", None)
+    monkeypatch.setattr(dv, "_refusals", 0)
+    lines: list[str] = []
+    monkeypatch.setattr(dv.logger, "info", lambda msg, *args: lines.append(msg % args))
+    dv.note_refusal("reason A")
+    dv.note_refusal("reason A")
+    dv.note_refusal("reason A")
+    dv.note_refusal("reason B")
+    assert len(lines) == 2  # one line per transition, not per step
+    assert "reason A" in lines[0] and "1 steps" in lines[0]
+    assert "reason B" in lines[1] and "4 steps" in lines[1]
+
+
 def test_the_runner_takes_the_reduced_path_only_when_eligible(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -343,11 +399,11 @@ def test_the_runner_takes_the_reduced_path_only_when_eligible(
     marker = (object(), object(), object())
     monkeypatch.setattr(dv, "sample", lambda *args: marker)
 
-    monkeypatch.setattr(dv, "eligible", lambda *args: True)
+    monkeypatch.setattr(dv, "refusal_reason", lambda *args: None)
     assert runner.sample(torch.zeros(1, 1), object(), None) is marker
 
     host = (object(), object(), object())
-    monkeypatch.setattr(dv, "eligible", lambda *args: False)
+    monkeypatch.setattr(dv, "refusal_reason", lambda *args: "a test refusal")
     monkeypatch.setattr(
         SpyreModelRunnerV2.__mro__[1], "sample", lambda self, *args: host, raising=False
     )
@@ -530,7 +586,7 @@ def _serving_step(
     )
     sampler = SimpleNamespace(
         sampling_states=SimpleNamespace(
-            temperature=SimpleNamespace(gpu=temps),
+            temperature=SimpleNamespace(gpu=temps, np=temps.numpy()),
             seeds=SimpleNamespace(gpu=seeds),
         ),
         req_states=req_states,
@@ -815,3 +871,74 @@ def test_the_fallback_transfers_clone_backed_row_spans(
     assert len(spans) == 2
     exact = (STEPS + 1 + 1) * VOCAB
     assert exact <= sum(spans) < exact + 2 * stick
+
+
+# ------------------------------------------------------ all-greedy skip (B1)
+
+
+@requires_kernels
+def test_an_all_greedy_batch_skips_the_draft_logprob_pass(monkeypatch) -> None:
+    # Argmax-only verification never reads q, so the draft-logprob pass is
+    # skipped outright when every request is greedy (device_greedy's all()
+    # pattern, host-side).
+    step = _serving_step(3, [STEPS] * 4, greedy=[0, 1, 2, 3], draft_cache=True)
+    calls: list[Any] = []
+    monkeypatch.setattr(
+        dv,
+        "_draft_logprobs",
+        lambda *args: calls.append(args) or torch.zeros(4, STEPS),
+    )
+    dv._sample(step.runner, step.hidden, step.batch)
+    assert calls == []
+
+
+@requires_kernels
+def test_a_mixed_batch_computes_the_draft_logprob_pass(monkeypatch) -> None:
+    # One sampled request is enough: the cache-aware q pass runs.
+    step = _serving_step(4, [STEPS] * 4, greedy=[0, 1, 2], draft_cache=True)
+    calls: list[Any] = []
+    monkeypatch.setattr(
+        dv,
+        "_draft_logprobs",
+        lambda *args: calls.append(args) or torch.zeros(4, STEPS),
+    )
+    dv._sample(step.runner, step.hidden, step.batch)
+    assert len(calls) == 1
+
+
+# ------------------------------------------------------ the soft-cap on card (F1)
+
+
+@requires_kernels
+def test_a_capped_model_matches_the_capped_full_path(_host_kernels) -> None:
+    # F1: the device paths apply forward's soft-cap on card, so a capped
+    # model's reduced decisions match the full path's host-capped decisions
+    # on the same step. The reference caps the target rows exactly as forward
+    # would before rejection_sample sees them.
+    #
+    # No razor-edge crafts here, deliberately: _craft lands a decision exactly
+    # at the drawn uniform, where the card's tanh and the host's legitimately
+    # differ (~2e-2) and either answer is a valid draw -- that near-tie flip is
+    # the accepted F1 risk the fixed-prompt probes arbitrate, not a parity
+    # violation. The contract is asserted on naturally-posed decisions (the
+    # harness drafts mostly argmax tokens, which sit far from the threshold).
+    step = _serving_step(6, [3, 3, 2])
+    step.runner.model._model.logits_processor.soft_cap = 30.0
+    step.target = torch.tanh(step.target / 30.0) * 30.0
+    ref = _full_path(step)
+    output, num_sampled, num_rejected = dv.sample(step.runner, step.hidden, step.batch)
+    _assert_parity(output, num_sampled, num_rejected, ref)
+
+
+@requires_kernels
+def test_a_capped_model_all_greedy_matches_the_capped_full_path(_host_kernels) -> None:
+    # The greedy arm under the cap: argmax over the card-capped logits equals
+    # the full path's argmax over the host-capped logits (tanh is monotonic,
+    # so the order survives; saturation ties break at the lowest index on both
+    # sides).
+    step = _serving_step(7, [STEPS] * 3, greedy=[0, 1, 2])
+    step.runner.model._model.logits_processor.soft_cap = 30.0
+    step.target = torch.tanh(step.target / 30.0) * 30.0
+    ref = _full_path(step)
+    output, num_sampled, num_rejected = dv.sample(step.runner, step.hidden, step.batch)
+    _assert_parity(output, num_sampled, num_rejected, ref)

@@ -83,6 +83,60 @@ def model_supported(model: Any) -> bool:
     )
 
 
+def refusal_reason(runner: "SpyreModelRunnerV2", input_batch: Any, grammar_output: Any) -> str | None:
+    """Why ``eligible`` refuses, or None when it does not: the named form of the
+    gate, so a per-step refusal is visible in the serving log instead of silent
+    (the runner's dispatch logs it whenever the reason changes)."""
+    if not runner.device_reductions_ready or input_batch.num_reqs == 0:
+        return "not armed (warmup refused or an empty batch)"
+    if (
+        input_batch.num_draft_tokens == 0
+        or runner.rejection_sampler is None
+        or runner.speculator is None
+    ):
+        # Not a verify step: upstream's plain-sampler branch serves it.
+        return "not a verify step"
+    # The full path's kernels raise on a watermark key; this path would silently
+    # serve unwatermarked tokens, so a watermarked engine keeps the loud failure.
+    if getattr(runner.rejection_sampler, "watermark_key", None) is not None:
+        return "a watermarked engine"
+    parallel = runner.vllm_config.parallel_config
+    if runner.batch_sharder is not None:
+        return "a batch sharder"
+    if grammar_output is not None:
+        return "grammar output"
+    if input_batch.has_structured_output_reqs:
+        return "structured-output requests"
+    # Same count on every rank, so the ranks agree on the path.
+    if parallel.tensor_parallel_size > 1 and input_batch.num_reqs < device_greedy.TP_MIN_ROWS:
+        return f"fewer rows than TP needs ({input_batch.num_reqs} < {device_greedy.TP_MIN_ROWS})"
+    sampler = runner.sampler
+    if sampler is None:
+        return "no sampler"
+    # Trace replay overwrites the sampled ids; a sampling mask and the NaN count
+    # are computed from the full logits: none of them exist on this path.
+    if getattr(sampler, "trace_replay_state", None) is not None:
+        return "trace replay"
+    if getattr(sampler, "return_sampling_mask", True):
+        return "a requested sampling mask"
+    if getattr(sampler, "compute_nans", True):
+        return "a requested NaN count"
+    idx = input_batch.idx_mapping_np
+    needs_processing = getattr(sampler, "needs_logits_processing", None)
+    if needs_processing is None or np.any(needs_processing[idx]):
+        return "requested logits processing (temperature or truncation)"
+    if sampler.get_logprobs_dims(idx) is not None:
+        return "requested logprobs"
+    spec = runner.vllm_config.speculative_config
+    # The reduced kernel has no synthetic-rates arm, and adaptive verification
+    # re-compacts the logits rows behind cu_num_logits' back.
+    if spec is None or spec.rejection_sample_method != "standard":
+        return "a non-standard rejection method"
+    if spec.enable_adaptive_verification:
+        return "adaptive verification"
+    return None
+
+
 def eligible(runner: "SpyreModelRunnerV2", input_batch: Any, grammar_output: Any) -> bool:
     """True when the step is a spec-decode verification the card's reductions can
     decide, with the full-input kernels serving what they cannot.
@@ -91,55 +145,26 @@ def eligible(runner: "SpyreModelRunnerV2", input_batch: Any, grammar_output: Any
     host path, as does anything that reads or edits the full logits (grammar,
     logprobs, penalties, a sampling mask, trace replay) or needs a rejection
     method the reduced kernel has no arm for."""
-    if not runner.device_reductions_ready or input_batch.num_reqs == 0:
-        return False
-    if (
-        input_batch.num_draft_tokens == 0
-        or runner.rejection_sampler is None
-        or runner.speculator is None
-    ):
-        # Not a verify step: upstream's plain-sampler branch serves it.
-        return False
-    # The full path's kernels raise on a watermark key; this path would silently
-    # serve unwatermarked tokens, so a watermarked engine keeps the loud failure.
-    if getattr(runner.rejection_sampler, "watermark_key", None) is not None:
-        return False
-    parallel = runner.vllm_config.parallel_config
-    if (
-        runner.batch_sharder is not None
-        or grammar_output is not None
-        or input_batch.has_structured_output_reqs
-        # Same count on every rank, so the ranks agree on the path.
-        or (parallel.tensor_parallel_size > 1 and input_batch.num_reqs < device_greedy.TP_MIN_ROWS)
-    ):
-        return False
-    sampler = runner.sampler
-    if sampler is None:
-        return False
-    # Trace replay overwrites the sampled ids; a sampling mask and the NaN count
-    # are computed from the full logits: none of them exist on this path.
-    if (
-        getattr(sampler, "trace_replay_state", None) is not None
-        or getattr(sampler, "return_sampling_mask", True)
-        or getattr(sampler, "compute_nans", True)
-    ):
-        return False
-    idx = input_batch.idx_mapping_np
-    needs_processing = getattr(sampler, "needs_logits_processing", None)
-    if (
-        needs_processing is None
-        or np.any(needs_processing[idx])
-        or sampler.get_logprobs_dims(idx) is not None
-    ):
-        return False
-    spec = runner.vllm_config.speculative_config
-    # The reduced kernel has no synthetic-rates arm, and adaptive verification
-    # re-compacts the logits rows behind cu_num_logits' back.
-    return (
-        spec is not None
-        and spec.rejection_sample_method == "standard"
-        and not spec.enable_adaptive_verification
-    )
+    return refusal_reason(runner, input_batch, grammar_output) is None
+
+
+_last_refusal: str | None = None
+_refusals = 0
+
+
+def note_refusal(reason: str) -> None:
+    """Log a per-step refusal when its reason changes: one line per transition,
+    not one per step, so the log stays readable while a silent off-path is
+    still impossible."""
+    global _last_refusal, _refusals
+    _refusals += 1
+    if reason != _last_refusal:
+        logger.info(
+            "Device verify sampling off for this step: %s (%d steps so far).",
+            reason,
+            _refusals,
+        )
+        _last_refusal = reason
 
 
 _first_step_logged = False
@@ -202,10 +227,16 @@ def _sample(runner: "SpyreModelRunnerV2", hidden_states: torch.Tensor, input_bat
     # The wrapper forwards to the bare model's processor; its org_vocab_size is
     # the width _get_logits slices the full path's copy to.
     vocab = model.logits_processor.org_vocab_size
+    # An all-greedy batch never reads its q (the drafts are verified by argmax
+    # alone), so the draft-logprob pass is skipped outright. The check is
+    # host-side, device_greedy's pattern; no device sync.
+    all_greedy = bool(
+        np.all(sampler.sampling_states.temperature.np[input_batch.idx_mapping_np] == 0.0)
+    )
     draft_logprobs = (
-        _draft_logprobs(draft_cache, input_batch.idx_mapping, draft_tokens, temps, vocab)
-        if draft_cache is not None
-        else None
+        None
+        if all_greedy or draft_cache is None
+        else _draft_logprobs(draft_cache, input_batch.idx_mapping, draft_tokens, temps, vocab)
     )
 
     accept = torch.zeros(num_reqs, steps, dtype=torch.bool)

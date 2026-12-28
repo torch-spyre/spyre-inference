@@ -89,7 +89,7 @@ def test_runner_takes_the_device_path_only_when_eligible(
     monkeypatch.setattr(dg, "eligible", lambda *args: False)
     # The verify path's gate would read a bare runner's flags; this test isolates
     # greedy's routing, so it stays off.
-    monkeypatch.setattr(dv, "eligible", lambda *args: False)
+    monkeypatch.setattr(dv, "refusal_reason", lambda *args: "a test refusal")
     monkeypatch.setattr(
         SpyreModelRunnerV2.__mro__[1], "sample", lambda self, *args: host, raising=False
     )

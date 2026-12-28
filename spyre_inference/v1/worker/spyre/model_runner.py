@@ -123,9 +123,13 @@ class SpyreModelRunnerV2(GPUModelRunner):
     ):
         if device_greedy.eligible(self, input_batch, grammar_output):
             return device_greedy.sample(self, hidden_states, input_batch)
-        # The spec-decode counterpart: greedy never serves a verify step.
-        if device_verify.eligible(self, input_batch, grammar_output):
+        # The spec-decode counterpart: greedy never serves a verify step. The
+        # gate is evaluated once, as a named reason, so a per-step refusal is
+        # logged instead of silent.
+        reason = device_verify.refusal_reason(self, input_batch, grammar_output)
+        if reason is None:
             return device_verify.sample(self, hidden_states, input_batch)
+        device_verify.note_refusal(reason)
         return super().sample(hidden_states, input_batch, grammar_output)
 
     def pool(self) -> ModelRunnerOutput | None:

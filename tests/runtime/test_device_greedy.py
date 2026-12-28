@@ -273,7 +273,7 @@ def test_tp_failure_on_one_rank_fails_every_rank() -> None:
         (1.0 / 6, None, False, False),  # the fp16 multiply rounds
         (2.0, None, False, False),  # can overflow
         (0.0, None, False, False),
-        (1.0, 30.0, False, False),  # tanh saturates and ties
+        (1.0, 30.0, False, True),  # the cap is applied on card
         (1.0, None, True, False),
     ],
 )
@@ -295,8 +295,9 @@ def test_the_supported_gates_read_the_named_reason() -> None:
     processor.soft_cap = None
     processor.scale = 1.0
     assert processor.greedy_supported() and processor.reductions_supported()
+    # A soft-cap no longer refuses: the device paths apply the cap on card.
     processor.soft_cap = 30.0
-    assert not processor.greedy_supported() and not processor.reductions_supported()
+    assert processor.greedy_supported() and processor.reductions_supported()
     processor.soft_cap = None
     processor.scale = 0.5
     assert processor.greedy_supported() and not processor.reductions_supported()
@@ -305,15 +306,17 @@ def test_the_supported_gates_read_the_named_reason() -> None:
 class _Processor(SpyreLogitsProcessor):
     """A processor built without the vLLM config context, for ``model_supported``."""
 
-    def __init__(self, *, soft_cap: float | None = None) -> None:
-        self.scale = 1.0
-        self.soft_cap = soft_cap
+    def __init__(self, *, scale: float = 1.0) -> None:
+        self.scale = scale
+        self.soft_cap = None
         self.logits_as_input = False
 
 
 def _model(name: str = "LlamaForCausalLM", supported: bool = True, **attrs) -> object:
     attrs.setdefault("lm_head", object())
-    attrs.setdefault("logits_processor", _Processor() if supported else _Processor(soft_cap=30.0))
+    attrs.setdefault(
+        "logits_processor", _Processor() if supported else _Processor(scale=2.0)
+    )
     return type(name, (), attrs)()
 
 

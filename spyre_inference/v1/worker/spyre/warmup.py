@@ -33,10 +33,12 @@ import torch
 from vllm.config import CompilationMode, VllmConfig
 from vllm.distributed.ec_transfer import get_ec_transfer, has_ec_transfer
 from vllm.logger import init_logger
+from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.models.interfaces_base import VllmModelForPooling
 from vllm.multimodal.encoder_budget import MultiModalBudget
 
 from spyre_inference import envs
+from spyre_inference.custom_ops.utils import convert
 from spyre_inference.models._vision_encoder import SpyreVisionEncoderMixin
 from spyre_inference.v1.attention import attn_layer
 from spyre_inference.v1.attention.backends.spyre_attn import (
@@ -272,15 +274,50 @@ def _record_attention(runner: "SpyreModelRunnerV2") -> None:
 
 
 def _warm_shard_reductions(wrapper: _SpyreModelWrapper, hidden_states: torch.Tensor) -> bool:
-    """Run ``verify_reductions`` once for these rows, compiling it. False, logged, when
-    it fails: the device reductions are an optimization, so the host path serves
+    """Run ``verify_reductions`` once for these rows, compiling it, then cross-check
+    the card's shard reductions against a host reference computed from the same
+    rows: the fast path is armed only when they agree. False, logged, when either
+    fails: the device reductions are an optimization, so the host path serves
     instead of the engine failing to start. Every TP rank fails alike
-    (``combine_reductions``), as ``warm_greedy_ids``."""
+    (``combine_reductions``), as ``warm_greedy_ids``.
+
+    The reference recomputes the whole pipeline -- the soft-cap included, when
+    the processor has one -- from the raw head projection, so a broken card cap
+    is caught, not just a broken reduction of whatever the card produced."""
     try:
         # The padded, relaid-out rows compute_logits serves the head; a plain view of
         # the body output would compile a second head graph.
         padded = wrapper._padded_logits_rows(hidden_states)
-        wrapper.logits_processor.verify_reductions(wrapper.lm_head, padded)
+        processor = wrapper.logits_processor
+        _, _, _, logits = processor.verify_reductions(wrapper.lm_head, padded)
+        # The raw projection this rank reduced (the cap, when the processor has
+        # one, was applied to it on the card after this point).
+        raw = LogitsProcessor._apply_head(processor, wrapper.lm_head, padded, None)
+        # The cross-check: per rank -- the card's reduction re-runs on the
+        # logits it capped (this rank's shard at TP > 1, the full width at
+        # TP1), against the host's cap-then-reduce of the raw projection.
+        shard = wrapper.lm_head.shard_indices
+        num_real = min(shard.org_vocab_end_index, processor.org_vocab_size) - (
+            shard.org_vocab_start_index
+        )
+        # The device-resident mask the serving path uses (a host-built mask
+        # against device logits fails inside the compiled kernel).
+        real_columns = processor._real_columns(logits, num_real)
+        values, _, lse = device_reductions.shard_reductions(logits, real_columns)
+        ok, detail = device_reductions.crosscheck(
+            convert(raw, device="cpu"),
+            convert(values, device="cpu"),
+            convert(lse, device="cpu"),
+            num_real,
+            soft_cap=processor.soft_cap,
+        )
+        if not ok:
+            logger.error(
+                "Device verify reductions disagree with the host reference "
+                "(%s); the host path serves.",
+                detail,
+            )
+            return False
     except Exception:
         logger.warning(
             "Device verify reductions failed during warmup; the host path serves.",

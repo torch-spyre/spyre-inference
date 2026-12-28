@@ -158,6 +158,7 @@ def ple_decoder(monkeypatch):
 @pytest.mark.parametrize("mode", [CompilationMode.NONE, CompilationMode.STOCK_TORCH_COMPILE])
 @pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
 @pytest.mark.parametrize("num_tokens", [1, 31, 32, 33, 63, 64, 65])
+@pytest.mark.unit_smoke(rows=["1-dtype1-1"])
 def test_compiled_lookup_keeps_upstream_mask(ple_decoder, mode, dtype, num_tokens):
     decoder, weight = ple_decoder(mode)
     ids = torch.tensor([-1, 0, 1, 63, 64, 65], dtype=dtype).repeat(num_tokens)[:num_tokens]
@@ -250,6 +251,7 @@ def _projecting_decoder(cls, *, projection_t, norm_weight, num_layers, width):
 
 
 @pytest.mark.parametrize("num_tokens", [1, 7, 64])
+@pytest.mark.unit_smoke(rows=["1"])
 def test_card_projection_is_one_graph_matching_upstream(monkeypatch, num_tokens):
     """The projection, scale, norm and combine run as one compiled graph (eagerly, the
     projection's TP all-gather takes the slow list-form path) and match upstream."""

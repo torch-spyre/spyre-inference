@@ -32,15 +32,12 @@ from vllm.model_executor.models.gemma4 import (
     Gemma4Router,
     Gemma4SelfDecoderLayers,
 )
-from vllm.v1.core.kv_cache_planning import get_kv_cache_groups
-from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
-    KVCacheGroupSpec,
-    KVCacheSpec,
-    SlidingWindowSpec,
-    UniformTypeKVCacheSpecs,
-    replace_as,
+from vllm.v1.core.kv_cache_planning import (
+    _promote_local_kv_cache_specs,
+    get_kv_cache_groups,
 )
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.kv_cache_interface import KVCacheGroup, KVCacheLayerConfig
 
 from spyre_inference.custom_ops.lazy_compile import CompileOutermost, maybe_compile
 from spyre_inference.custom_ops.rms_norm import rms_norms_in_activation_dtype
@@ -289,26 +286,38 @@ def fuse_gemma4_ffn_allreduce(layers: Iterable[nn.Module]) -> int:
 
 
 class SpyreGemma4ForCausalLM(Gemma4ForCausalLM):
-    """Gemma-4 on Spyre with Spyre MoE expert dispatch."""
+    """Gemma-4 on Spyre with Spyre MoE expert dispatch.
+
+    Declares model-owned KV cache grouping (``SupportsKVCacheGrouping``). For a DFlash
+    speculative config every local-attention layer is planned as full attention and the model
+    yields exactly one group: Spyre's DFlash draft store writes every draft layer's context K/V
+    with group 0's slot mapping, so more than one group would overwrite target KV. This mirrors
+    main's deleted override in 0.35 terms — full retention for local layers, and the hybrid
+    manager's savings silently nullified for this config — with a ``ValueError`` backstop when
+    the local specs do not unify. When per-layer group mappings land (the hybrid-KV series), the
+    DFlash path can plan groups honestly again. Non-DFlash configs defer to upstream grouping.
+    """
 
     @classmethod
     def get_kv_cache_groups(
-        cls, vllm_config: VllmConfig, kv_cache_spec: dict[str, KVCacheSpec]
-    ) -> list[KVCacheGroupSpec]:
+        cls,
+        vllm_config: VllmConfig,
+        layer_configs: dict[str, KVCacheLayerConfig],
+    ) -> list[KVCacheGroup]:
         speculative = vllm_config.speculative_config
         if speculative is None or speculative.method != "dflash":
-            return get_kv_cache_groups(vllm_config, kv_cache_spec)
-        # Full allocation shares a block table without merging target/draft windows.
-        specs = {
-            name: replace_as(spec, FullAttentionSpec, drop=("extra_retained_tokens",))
-            if isinstance(spec, SlidingWindowSpec)
-            else spec
-            for name, spec in kv_cache_spec.items()
-        }
-        uniform = UniformTypeKVCacheSpecs.from_specs(specs)
-        if uniform is None:
+            return get_kv_cache_groups(vllm_config, layer_configs)
+        # Main shipped the same semantics: local specs allocated as full attention, one group.
+        # The promotion helper is what upstream uses for the manager-off path; the dflash path
+        # reuses it silently so HMA-on neither breaks the single-group invariant nor logs a
+        # misleading "hybrid manager is disabled" warning for a manager the user enabled.
+        try:
+            promoted = _promote_local_kv_cache_specs(layer_configs)
+        except ValueError:
+            raise ValueError("Gemma 4 DFlash requires one full-allocation KV cache group") from None
+        if not all(issubclass(lc.manager_cls, FullAttentionManager) for lc in promoted.values()):
             raise ValueError("Gemma 4 DFlash requires one full-allocation KV cache group")
-        return [KVCacheGroupSpec(list(specs), uniform)]
+        return [KVCacheGroup.from_layers(promoted)]
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         # Measured as close to an fp32 reference with 2-byte norms, which shorten start-up.

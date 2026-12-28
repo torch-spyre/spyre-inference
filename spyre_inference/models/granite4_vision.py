@@ -111,6 +111,8 @@ class SpyreGranite4VisionForConditionalGeneration(
 
     _down_mean: torch.Tensor
 
+    vision_blocks_per_step = 7
+
     # --- construction ---
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:

@@ -14,10 +14,13 @@
 
 """device_shims: reversible torch.cuda placeholders, and the Spyre fence."""
 
+import importlib
+import re
 import subprocess
 import sys
 import textwrap
 from collections.abc import Iterator
+from pathlib import Path
 
 import pytest
 import torch
@@ -48,6 +51,42 @@ def test_install_is_idempotent_and_uninstall_restores_torch_cuda() -> None:
     device_shims.uninstall()
     assert not device_shims.is_installed()
     assert {name: getattr(torch.cuda, name) for name in _SHIMMED} == originals
+
+
+# vLLM worker modules that build device-generic streams or events, but never on Spyre.
+_GENERIC_STREAMS_UNUSED = {
+    "vllm.v1.worker.ubatching": "DBO microbatching, which Spyre rejects",
+    "vllm.v1.worker.iteration_timing": "the iteration timer, which catches the RuntimeError",
+    "vllm.v1.worker.mm_encoder_model_runner": "the standalone encoder runner",
+}
+
+
+def test_install_gives_the_generic_stream_modules_a_torch_of_placeholders() -> None:
+    modules = [importlib.import_module(m) for m in device_shims._GENERIC_STREAM_MODULES]
+
+    device_shims.install()
+    try:
+        for module in modules:
+            assert module.torch.Event is device_shims._Event
+            assert module.torch.accelerator.current_stream() is device_shims._current
+            assert module.torch.cat is torch.cat
+    finally:
+        device_shims.uninstall()
+    assert all(module.torch is torch for module in modules)
+
+
+def test_every_worker_module_building_generic_streams_is_shimmed_or_unused() -> None:
+    """A new MRV2 module calling torch.Event() would record Spyre events on host streams."""
+    import vllm
+
+    root = Path(vllm.__file__).parent
+    call = re.compile(r"torch\.(Event|Stream)\(|torch\.accelerator\.(current_stream|set_stream)\(")
+    found = {
+        ".".join(path.relative_to(root.parent).with_suffix("").parts)
+        for path in (root / "v1" / "worker").rglob("*.py")
+        if call.search(path.read_text())
+    }
+    assert found == set(device_shims._GENERIC_STREAM_MODULES) | set(_GENERIC_STREAMS_UNUSED)
 
 
 @pytest.mark.usefixtures("shims")

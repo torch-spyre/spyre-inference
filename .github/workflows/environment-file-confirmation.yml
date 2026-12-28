@@ -57,13 +57,38 @@ jobs:
             ]);
             const {owner, repo} = context.repo;
 
+            // GitHub occasionally answers with a 5xx "Unicorn" page; without a
+            // retry the whole run dies and the check goes red on a transient.
+            const isRetryable = (error) => {
+              const status = error?.status ?? error?.response?.status;
+              if (status === undefined) return true; // network/timeout/parse failure
+              if (status >= 500) return true;
+              if (status === 403 && /rate limit/i.test(error?.message ?? '')) return true;
+              return false;
+            };
+            const withRetry = async (fn) => {
+              let lastError;
+              for (let attempt = 0; attempt < 4; attempt += 1) {
+                try {
+                  return await fn();
+                } catch (error) {
+                  lastError = error;
+                  if (!isRetryable(error) || attempt === 3) throw error;
+                  const delayMs = 500 * (2 ** attempt) + Math.floor(Math.random() * 250);
+                  core.warning(`GitHub call failed (attempt ${attempt + 1}/4): ${error?.message}; retrying in ${delayMs}ms`);
+                  await new Promise((resolve) => setTimeout(resolve, delayMs));
+                }
+              }
+              throw lastError;
+            };
+
             const listProtectedChanges = async (pull) => {
-              const files = await github.paginate(github.rest.pulls.listFiles, {
+              const files = await withRetry(() => github.paginate(github.rest.pulls.listFiles, {
                 owner,
                 repo,
                 pull_number: pull.number,
                 per_page: 100,
-              });
+              }));
               // listFiles stops at 3000 files; fail closed if it was truncated.
               if (files.length < pull.changed_files) {
                 return {files: [...protectedFiles], truncated: true};
@@ -76,10 +101,10 @@ jobs:
             };
 
             const findPolicyComment = async (issue_number) => {
-              const comments = await github.paginate(
+              const comments = await withRetry(() => github.paginate(
                 github.rest.issues.listComments,
                 {owner, repo, issue_number, per_page: 100},
-              );
+              ));
               return comments.find(({body, user}) =>
                 user?.login === policyAuthor && policyHeader.test(body ?? ''));
             };
@@ -124,19 +149,19 @@ jobs:
 
               if (existing?.body === body) return;
               if (existing) {
-                await github.rest.issues.updateComment({
+                await withRetry(() => github.rest.issues.updateComment({
                   owner,
                   repo,
                   comment_id: existing.id,
                   body,
-                });
+                }));
               } else {
-                await github.rest.issues.createComment({
+                await withRetry(() => github.rest.issues.createComment({
                   owner,
                   repo,
                   issue_number: pull.number,
                   body,
-                });
+                }));
               }
             };
 
@@ -152,11 +177,11 @@ jobs:
 
               if (!authorized) {
                 try {
-                  const {data} = await github.rest.repos.getCollaboratorPermissionLevel({
+                  const {data} = await withRetry(() => github.rest.repos.getCollaboratorPermissionLevel({
                     owner,
                     repo,
                     username: commenter,
-                  });
+                  }));
                   // data.permission is the coarse classic bucket (admin/write/read/none);
                   // a custom role like "maintain" only shows up in role_name.
                   authorized = ['admin', 'maintain'].includes(data.role_name);
@@ -173,33 +198,33 @@ jobs:
                     : `${commenter} is not allowed to confirm this change`,
                 );
               }
-              await github.rest.reactions.createForIssueComment({
+              await withRetry(() => github.rest.reactions.createForIssueComment({
                 owner,
                 repo,
                 comment_id: context.payload.comment.id,
                 content: accepted ? '+1' : '-1',
-              });
+              }));
               return accepted;
             };
 
             // Also check open PRs sharing this head commit and base branch
             // for unconfirmed environment-file changes.
             const otherBlockers = async (pull) => {
-              const openPulls = await github.paginate(github.rest.pulls.list, {
+              const openPulls = await withRetry(() => github.paginate(github.rest.pulls.list, {
                 owner,
                 repo,
                 state: 'open',
                 base: pull.base.ref,
                 per_page: 100,
-              });
+              }));
               const blockers = [];
               for (const {number, head} of openPulls) {
                 if (number === pull.number || head.sha !== pull.head.sha) continue;
-                const {data: other} = await github.rest.pulls.get({
+                const {data: other} = await withRetry(() => github.rest.pulls.get({
                   owner,
                   repo,
                   pull_number: number,
-                });
+                }));
                 const {files, truncated} = await listProtectedChanges(other);
                 if (files.length === 0) continue;
                 const comment = await findPolicyComment(number);
@@ -218,13 +243,13 @@ jobs:
                     `#${number}: confirmation is required for ${files.join(', ')}`
                     + (truncated ? ' (changed-file list truncated)' : ''),
                   ).join('\n');
-              const {data} = await github.rest.checks.listForRef({
+              const {data} = await withRetry(() => github.rest.checks.listForRef({
                 owner,
                 repo,
                 ref: sha,
                 check_name: checkName,
                 per_page: 100,
-              });
+              }));
               const existing = data.check_runs
                 .filter(({name, app}) =>
                   name === checkName && app?.slug === 'github-actions')
@@ -239,12 +264,12 @@ jobs:
               };
 
               if (existing) {
-                await github.rest.checks.update({
+                await withRetry(() => github.rest.checks.update({
                   ...params,
                   check_run_id: existing.id,
-                });
+                }));
               } else {
-                await github.rest.checks.create({...params, head_sha: sha});
+                await withRetry(() => github.rest.checks.create({...params, head_sha: sha}));
               }
             };
 
@@ -265,11 +290,11 @@ jobs:
             }
 
             // Every run reconciles the current PR state, whatever triggered it.
-            const {data: pull} = await github.rest.pulls.get({
+            const {data: pull} = await withRetry(() => github.rest.pulls.get({
               owner,
               repo,
               pull_number: pullNumber,
-            });
+            }));
             const {files, truncated} = await listProtectedChanges(pull);
             const policyComment = await findPolicyComment(pull.number);
             let confirmed = files.length === 0
@@ -291,11 +316,11 @@ jobs:
 
             if (files.length === 0) {
               if (policyComment) {
-                await github.rest.issues.deleteComment({
+                await withRetry(() => github.rest.issues.deleteComment({
                   owner,
                   repo,
                   comment_id: policyComment.id,
-                });
+                }));
               }
             } else {
               await updatePolicyComment(

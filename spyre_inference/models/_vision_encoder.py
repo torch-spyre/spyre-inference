@@ -215,6 +215,8 @@ class SpyreVisionEncoderMixin:
     vision_modalities: ClassVar[tuple[str, ...]] = ("image",)
     # The mm_kwargs key vision_inputs reads an item's pixels from.
     vision_pixels_key: ClassVar[str] = "pixel_values"
+    # SPYRE_VISION_BLOCKS_PER_STEP when unset; 0 keeps slicing off.
+    vision_blocks_per_step: ClassVar[int] = 0
     # Hidden states passed to vision_project: 0 is vision_embed's output, i is layer i's,
     # negative indices count from the last layer.
     vision_taps: ClassVar[tuple[int, ...]] = ()
@@ -363,10 +365,10 @@ class SpyreVisionEncoderMixin:
         return EncoderCudaGraphReplayBuffers(values=dict(self._checked_inputs(mm_kwargs)))
 
     def encoder_cudagraph_forward(
-        self, inputs: dict[str, torch.Tensor], path: str = "default"
+        self, values: dict[str, torch.Tensor], path: str = "default"
     ) -> torch.Tensor:
         """Run the three graphs on padded device buffers and return the output on the host."""
-        return self.vision_finish(self.vision_start(inputs))
+        return self.vision_finish(self.vision_start(values))
 
     # --- 5. The encoder in resumable pieces, for spreading one item over engine steps ---
 

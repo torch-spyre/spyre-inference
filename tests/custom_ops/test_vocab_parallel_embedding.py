@@ -79,6 +79,7 @@ def test_tp1_forward_matches_reference(tp_group, num_tokens, vocab_size, embeddi
 @pytest.mark.parametrize("num_tokens", [1, 8, 32])
 @pytest.mark.parametrize("vocab_size", [1024, 32000])
 @pytest.mark.parametrize("embedding_dim", [64, 128])
+@pytest.mark.unit_smoke(rows=["64-32000-32"])
 def test_fake_tp2_forward_matches_reference(
     tp_group, monkeypatch, num_tokens, vocab_size, embedding_dim
 ):

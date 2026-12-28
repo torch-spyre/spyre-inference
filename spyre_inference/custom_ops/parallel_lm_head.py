@@ -196,6 +196,10 @@ class SpyreParallelLMHead(ParallelLMHead):
         # checkpoint parameters are runtime-dead, so skip moving them to device. Until
         # then they are still live: don't skip them.
         if not hasattr(self, "padded_weight_t"):
+            # A dropped pooling head (StageMissingLayer) leaves `weight` on meta;
+            # the default `_apply` would crash trying to DMA it to the device.
+            if cast(torch.Tensor, self.weight).is_meta:
+                return self
             return super()._apply(fn, recurse=recurse)
         host_only = {
             name: self._parameters.pop(name)

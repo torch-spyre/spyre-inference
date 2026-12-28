@@ -155,6 +155,7 @@ def test_spyre_mean_pool_accumulates_in_float32(spyre_device):
         pytest.param(3, [5, 1, 64], id="grid-narrower-than-the-bucket"),
     ],
 )
+@pytest.mark.unit_smoke(rows=["pad-lane-past-the-real-count"])
 def test_spyre_mean_pool_grid_matches_cpu_fp32(spyre_device, lanes, lens):
     """On the rectangular path each lane is one sequence, reduced in place.
 

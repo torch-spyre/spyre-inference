@@ -117,6 +117,7 @@ def test_on_card_path_never_uses_mulmat():
 )
 @pytest.mark.parametrize("use_bias", [False, True])
 @pytest.mark.parametrize("batch", [1, 2, 5])
+@pytest.mark.unit_smoke(rows=["1-True-16-272-272", "2-False-14-336-308"])
 def test_patch_conv_matches_cpu_reference(patch, height, width, use_bias, batch):
     """`F.conv2d` through `SpyreConv2d` matches a plain CPU `F.conv2d` at any batch."""
     if not spyre_available():

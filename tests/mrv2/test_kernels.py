@@ -164,6 +164,36 @@ def test_bind_or_raise_names_a_kernel_missing_upstream(monkeypatch: pytest.Monke
         kernels.unbind()
 
 
+def test_bind_or_raise_names_the_kernels_of_a_module_missing_upstream(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(kernels, "use_triton", lambda: False)
+    moved = "gpu.spec_decode._moved_module._some_kernel"
+    monkeypatch.setitem(kernels.HOST_KERNELS, moved, "mrv2_post_update")
+    try:
+        with pytest.raises(RuntimeError, match=re.escape(moved)):
+            kernels.bind_or_raise()
+    finally:
+        kernels.unbind()
+
+
+def test_suffix_speculator_keeps_has_triton_while_a_suffix_kernel_is_unbound(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vllm.v1.worker.gpu.spec_decode.suffix import speculator
+
+    monkeypatch.setattr(kernels, "use_triton", lambda: False)
+    monkeypatch.delattr(speculator, "_suffix_finalize_kernel")
+    suffix_has_triton = speculator.HAS_TRITON
+    try:
+        with pytest.raises(RuntimeError, match="_suffix_finalize_kernel"):
+            kernels.bind_or_raise()
+        assert speculator.HAS_TRITON is suffix_has_triton
+    finally:
+        kernels.unbind()
+    assert speculator.HAS_TRITON is suffix_has_triton
+
+
 def test_bind_then_unbind_restores_upstream() -> None:
     from vllm.v1.worker.gpu import input_batch
 
@@ -192,6 +222,28 @@ def test_bind_also_replaces_a_copy_imported_by_name() -> None:
         kernels.unbind()
     assert mamba_utils.preprocess_mamba_align_fused_kernel is original
     assert mamba_hybrid.preprocess_mamba_align_fused_kernel is original
+
+
+def test_suffix_kernels_bind_as_host_kernels() -> None:
+    import vllm.triton_utils
+    from vllm.v1.worker.gpu.spec_decode.suffix import speculator
+
+    global_has_triton = vllm.triton_utils.HAS_TRITON
+    names = ("_suffix_local_scan_kernel", "_suffix_finalize_kernel", "_suffix_ingest_kernel")
+    originals = {name: getattr(speculator, name) for name in names}
+    suffix_has_triton = speculator.HAS_TRITON
+    try:
+        kernels.bind(force_host=True)
+        for name in names:
+            assert isinstance(getattr(speculator, name), kernels.HostKernel)
+        assert isinstance(speculator._suffix_observe_kernel, kernels.UnsupportedKernel)
+        assert speculator.HAS_TRITON is True
+    finally:
+        kernels.unbind()
+    for name, original in originals.items():
+        assert getattr(speculator, name) is original
+    assert vllm.triton_utils.HAS_TRITON is global_has_triton
+    assert speculator.HAS_TRITON is suffix_has_triton
 
 
 def test_unbind_restores_top_k_top_p_and_triton_placeholder() -> None:

@@ -106,6 +106,8 @@ override-dependencies = [
 
     # Skip packages on s390x and ppc64le that are expected to be pre-installed
     "pyarrow; platform_machine not in 's390x, ppc64le'",
+    # vllm imports it on the serving path; it has no Power/Z wheel and its sdist needs rustc >=1.95.
+    "meteorjson; platform_machine not in 's390x, ppc64le'",
 
     # torch-spyre's [cpsat] solver needs ortools, which has no ppc64le/s390x wheels
     # (nor aarch64 across our Python range); its own extra only drops s390x. Pin x86_64.

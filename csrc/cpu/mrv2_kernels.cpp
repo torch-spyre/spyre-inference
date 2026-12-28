@@ -283,7 +283,6 @@ void mrv2_get_num_sampled_and_rejected(
       prefill_lens(prefill_len_ptr);
   for (int64_t b = 0; b < grid[0]; ++b) {
     const bool chunked = seq_lens[b] < prefill_lens[idx[b]];
-    // IS_SINGLE_TOKEN: num_sampled is output-only, so it is never read.
     const int64_t sampled = chunked ? 0 : IS_SINGLE_TOKEN ? 1 : num_sampled[b];
     num_sampled.set(b, sampled);
     num_rejected.set(b, chunked ? 0 : cu[b + 1] - cu[b] - sampled);

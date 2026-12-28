@@ -413,7 +413,6 @@ def _nan_first_max(values: torch.Tensor) -> int:
 
 
 def _draft_vocab(vocab: int, narrow: bool) -> int:
-    """A draft vocabulary narrower than the target's leaves whole blocks past it."""
     return vocab * 2 // 3 if narrow else vocab
 
 
@@ -506,7 +505,6 @@ def test_resample(vocab: int, narrow: bool, own_draft_temp: bool) -> None:
     draft_sampled = torch.randint(0, dv, (6,), generator=g, dtype=torch.int32)
     temps, seeds, pos = torch.tensor([0.8, 1.2]), torch.tensor([21, 22]), torch.arange(6)
     draft_temps = torch.tensor([0.5, 1.2]) if own_draft_temp else temps
-    # Draft tokens past the draft vocabulary are -inf.
     draft_row = torch.full((vocab,), NEG_INF)
     draft_row[:dv] = draft[0, 1] / draft_temps[0]
     t_lse = torch.stack([target[1].logsumexp(-1), target[5].logsumexp(-1)])

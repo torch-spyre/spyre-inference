@@ -25,9 +25,7 @@ from spyre_inference.v1.worker.spyre import kv_cache
 
 
 def _runner(**attrs) -> SimpleNamespace:
-    return SimpleNamespace(
-        spyre_device=torch.device("cpu"), spyre_kv_caches=None, **attrs
-    )
+    return SimpleNamespace(spyre_device=torch.device("cpu"), spyre_kv_caches=None, **attrs)
 
 
 def _config(tensors=("page.0",)) -> SimpleNamespace:
@@ -99,7 +97,7 @@ def test_init_allocates_binds_the_forward_context_and_returns_empty(
     assert swapped.seen["returned"] == {}
     # Both caches stay on the runner; only the layer in the forward context is bound.
     assert list(runner.spyre_kv_caches) == ["layer.0", "layer.1"]
-    (bound_caches, bound_context), = swapped.bound
+    ((bound_caches, bound_context),) = swapped.bound
     assert list(bound_caches) == ["layer.0"]
     assert bound_context is forward_context
     # Allocation saw the shared layers from vllm_config, not from the forward context.
@@ -206,9 +204,12 @@ def test_init_allows_an_empty_allocation_when_no_tensors_are_declared(swapped) -
 
 def test_init_raises_when_the_pages_vanish_after_binding(swapped) -> None:
     def fake_upstream(runner, kv_cache_config, **kwargs):
-        assert upstream_model_runner.init_kv_cache(
-            {}, kv_cache_config, "device", [16], SimpleNamespace()
-        ) == {}
+        assert (
+            upstream_model_runner.init_kv_cache(
+                {}, kv_cache_config, "device", [16], SimpleNamespace()
+            )
+            == {}
+        )
         runner.spyre_kv_caches = {}
 
     swapped.install(fake_upstream)

@@ -135,6 +135,22 @@ def get_num_sampled_and_rejected(g):
     return lambda s: ib.get_num_sampled_and_rejected(**s), state
 
 
+@case("gpu.input_batch._get_num_sampled_and_rejected_kernel")
+def get_num_sampled_and_rejected_single_token(g):
+    """As Sampler.__call__ calls it: num_sampled is output-only, so never read."""
+    ib = _m("input_batch")
+    max_reqs, num_reqs = 10, 8
+    cu = torch.arange(num_reqs + 1, dtype=torch.int32)
+    state = dict(
+        num_sampled=torch.full((num_reqs,), -7, dtype=torch.int32),
+        seq_lens=torch.randint(1, 40, (num_reqs,), generator=g, dtype=torch.int32),
+        cu_num_logits=cu,
+        idx_mapping=_perm(g, max_reqs, num_reqs),
+        prefill_len=torch.randint(1, 40, (max_reqs,), generator=g, dtype=torch.int32),
+    )
+    return lambda s: ib.get_num_sampled_and_rejected(**s, single_token=True), state
+
+
 @case("gpu.input_batch._post_update_kernel")
 def post_update(g):
     ib = _m("input_batch")

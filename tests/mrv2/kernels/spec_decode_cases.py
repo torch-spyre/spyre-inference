@@ -74,9 +74,18 @@ def _rejection(
     all_greedy=False,
     row_mapping=False,
     skip_masked=False,
+    draft_vocab=9000,
+    own_draft_temp=False,
 ):
     rs = _m("spec_decode.rejection_sampler_utils")
     b = _spec_batch(g, 4, 5, 9000, greedy_mix, invalid)
+    # A drafter only proposes tokens from its own vocabulary.
+    b["draft_sampled"] = b["draft_sampled"].where(
+        b["draft_sampled"] < 0, b["draft_sampled"] % draft_vocab
+    )
+    draft_temps = None
+    if own_draft_temp:
+        draft_temps = torch.rand(b["max_reqs"], generator=g) * 1.5 + 0.2
     if all_greedy:
         b["temps"].zero_()
     if skip_masked:
@@ -84,7 +93,7 @@ def _rejection(
         b["target"][::2, 1024:5120] = float("-inf")
     dl = None
     if draft_logits:
-        values = torch.randn(b["max_reqs"], b["steps"], 9000, generator=g) * 3
+        values = torch.randn(b["max_reqs"], b["steps"], draft_vocab, generator=g) * 3
         mapping = None
         if row_mapping:
             # A sharded cache's rows; a request on another rank (-1) reads row 0.
@@ -107,6 +116,7 @@ def _rejection(
             b["steps"],
             use_fp64=fp64,
             skip_masked_vocab_blocks=skip_masked,
+            draft_temperature=draft_temps,
         )
         # Slots past num_sampled are torch.empty that neither side writes.
         keep = torch.arange(sampled.shape[1]) < num_sampled[:, None]
@@ -163,6 +173,27 @@ def rejection_sample_fp64(g):
 )
 def rejection_sample_row_mapping_skip_masked(g):
     return _rejection(g, draft_logits=True, greedy_mix=True, row_mapping=True, skip_masked=True)
+
+
+@case(
+    f"{_RS}._compute_local_logits_stats_kernel",
+    f"{_RS}._rejection_kernel",
+    f"{_RS}._resample_kernel",
+    f"{_RS}._insert_resampled_kernel",
+)
+def rejection_sample_narrow_draft_vocab(g):
+    """A draft vocabulary narrower than the target's, ending mid-block, past whole blocks."""
+    return _rejection(g, draft_logits=True, greedy_mix=True, draft_vocab=6000 - 5)
+
+
+@case(
+    f"{_RS}._compute_local_logits_stats_kernel",
+    f"{_RS}._rejection_kernel",
+    f"{_RS}._resample_kernel",
+    f"{_RS}._insert_resampled_kernel",
+)
+def rejection_sample_own_draft_temperature(g):
+    return _rejection(g, draft_logits=True, greedy_mix=True, own_draft_temp=True)
 
 
 @case("gpu.spec_decode.rejection_sampler._gather_draft_sampled_kernel")
@@ -266,9 +297,16 @@ def _dflash_batch(g, num_reqs: int, chunked: bool):
     return batch, draft_buffers, state, args
 
 
-def _prepare_dflash(g, num_reqs: int, chunked: bool, stride_blocks: int = 1):
+def _prepare_dflash(
+    g, num_reqs: int, chunked: bool, stride_blocks: int = 1, at_context_limit: bool = False
+):
     ds = _m("spec_decode.dflash.speculator")
     batch, buffers, state, a = _dflash_batch(g, num_reqs, chunked)
+    max_model_len = 120
+    if at_context_limit:
+        # The request furthest along gets its bonus slot, and its drafts run past the limit.
+        valid_end = batch.query_start_loc[1:].long() - a["num_rejected"].long()
+        max_model_len = int(batch.positions[valid_end - 1].max()) + 2
 
     def run(s):
         ds.prepare_dflash_inputs(
@@ -299,7 +337,7 @@ def _prepare_dflash(g, num_reqs: int, chunked: bool, stride_blocks: int = 1):
             a["steps"],
             a["max_reqs"],
             a["max_tokens"],
-            120,
+            max_model_len,
         )
 
     return run, state
@@ -319,6 +357,11 @@ def prepare_dflash_inputs_chunked_prefill(g):
 def prepare_dflash_inputs_kernel_block_stride(g):
     """A packed KV cache strides blocks past their own tokens."""
     return _prepare_dflash(g, 4, chunked=False, stride_blocks=2)
+
+
+@case("gpu.spec_decode.dflash.speculator._prepare_dflash_inputs_kernel")
+def prepare_dflash_inputs_at_max_model_len(g):
+    return _prepare_dflash(g, 4, chunked=False, at_context_limit=True)
 
 
 _SUF = "gpu.spec_decode.suffix.speculator"

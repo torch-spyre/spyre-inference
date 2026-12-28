@@ -88,6 +88,7 @@ _GENERIC_STREAM_MODULES = (
     "vllm.v1.worker.gpu.async_utils",
     "vllm.v1.worker.gpu.spec_decode.utils",
     "vllm.v1.worker.gpu.spec_decode.adaptive_verification",
+    "vllm.v1.worker.gpu.model_states.prompt_embeds",
 )
 
 

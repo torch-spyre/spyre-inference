@@ -523,6 +523,14 @@ class TorchSpyrePlatform(CpuPlatform):
                     sizes |= {
                         min(next_power_of_2(n * verify_len), max_capture_size) for n in seq_ladder
                     }
+                # An MoE gathered bound set between the ladder's powers of two gets its own decode
+                # bucket, or a step at that size pads past the point where gathered pays.
+                gathered = envs.SPYRE_MOE_GATHERED_MAX_TOKENS
+                model_config = getattr(vllm_config, "model_config", None)
+                if 1 < gathered < num_seqs and _hf_config_has_moe(
+                    getattr(model_config, "hf_text_config", None)
+                ):
+                    sizes.add(gathered)
                 compile_sizes = sorted(sizes)
                 vllm_config.compilation_config.compile_sizes = compile_sizes
 

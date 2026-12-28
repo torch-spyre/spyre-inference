@@ -1,0 +1,184 @@
+name: Set up the test environment
+description: >-
+  The only place a test or benchmark job gets its Spyre stack: the locked RPMs plus
+  a synced workspace venv; with image_rpms the image's RPMs plus a synced venv; or
+  with use_prebaked_image the image's RPMs and venv as they are (a venv synced here
+  would carry wheels built against other RPMs).
+
+inputs:
+  use_prebaked_image:
+    description: "'true' to use the runner image's RPMs and venv as they are"
+    required: true
+  image_rpms:
+    description: "'true' to skip the baseline RPM install and use the image's RPMs; spyre-inference and torch-spyre are still built from source"
+    required: false
+    default: 'false'
+  uv_cache_root:
+    description: Repo-scoped uv-cache root on the shared mount, forwarded to the uv-nfs-cache action (e.g. $STORAGE_1_DIR/.cache/uv)
+    required: true
+  runner_labels:
+    description: JSON array string of the runs-on labels the caller resolved to, forwarded to gather-runner-info
+    required: true
+  extra_groups:
+    description: Space-separated dependency groups to sync on top of dev (empty = dev only)
+    required: false
+    default: ''
+  torch_spyre_ref:
+    description: Branch, tag, or SHA of torch-spyre to build from source (empty = the pinned rev)
+    required: false
+    default: ''
+  rpm_names:
+    description: Space-separated override RPM names to layer on top (empty = none)
+    required: false
+    default: ''
+  rpm_location:
+    description: Artifactory location to download override RPMs from
+    required: false
+    default: ''
+  artifactory_user:
+    required: false
+    default: ''
+  artifactory_api_key:
+    required: false
+    default: ''
+  artifactory_base_url:
+    required: false
+    default: ''
+  artifactory_rpm_path:
+    required: false
+    default: ''
+  hf_token:
+    description: HF token for the public-model cache step (empty on fork PRs, which then download anonymously)
+    required: false
+    default: ''
+
+outputs:
+  src_dir:
+    description: The spyre-inference tree installed in the active venv (a git checkout).
+    value: ${{ steps.src.outputs.dir }}
+
+runs:
+  using: composite
+  steps:
+    - name: Reject image_rpms with override RPMs
+      if: ${{ inputs.image_rpms == 'true' && inputs.rpm_names != '' }}
+      shell: bash
+      run: |
+        echo "::error::image_rpms cannot be combined with rpm_names: override RPMs layer onto the baseline install, which image_rpms skips."
+        exit 1
+
+    # On a prebaked image the checkout is unbuilt, so running from it would shadow the
+    # baked tree's spyre_inference._C kernels.
+    - name: Locate the tree under test
+      id: src
+      shell: bash
+      env:
+        PREBAKED: ${{ inputs.use_prebaked_image }}
+      run: |
+        if [[ "${PREBAKED}" == "true" ]]; then
+          echo "dir=/home/senuser/spyre-inference" >> "$GITHUB_OUTPUT"
+        else
+          echo "dir=${GITHUB_WORKSPACE}" >> "$GITHUB_OUTPUT"
+        fi
+
+    # See issue #543 for the prebaked path.
+    - name: Install Spyre RPMs
+      if: ${{ inputs.use_prebaked_image != 'true' && inputs.image_rpms != 'true' }}
+      uses: ./.github/actions/spyre-rpm-install
+
+    # setup-uv's own cache prunes the PyPI wheels; the shared-mount cache below keeps them.
+    - name: Set up uv
+      uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      with:
+        enable-cache: false
+
+    # The post step ships the cache back at job end (main scope on push-to-main, pr-<N> on PRs).
+    - name: uv cache (NFS)
+      if: ${{ inputs.use_prebaked_image != 'true' && inputs.image_rpms != 'true' }}
+      uses: ./.github/actions/uv-nfs-cache
+      with:
+        storage-root: ${{ inputs.uv_cache_root }}
+
+    - name: Install override Spyre RPMs
+      if: ${{ inputs.rpm_names != '' }}
+      uses: ./.github/actions/override-spyre-rpms
+      with:
+        rpm_names: ${{ inputs.rpm_names }}
+        rpm_location: ${{ inputs.rpm_location }}
+        artifactory_user: ${{ inputs.artifactory_user }}
+        artifactory_api_key: ${{ inputs.artifactory_api_key }}
+        artifactory_base_url: ${{ inputs.artifactory_base_url }}
+        artifactory_rpm_path: ${{ inputs.artifactory_rpm_path }}
+
+    - name: Gather runner info
+      uses: ./.github/actions/gather-runner-info
+      with:
+        runner_labels: ${{ inputs.runner_labels }}
+
+    - name: Dump UV cache info
+      shell: bash
+      run: |
+        find "$(uv cache dir)" -name '*.whl' -printf '%f\n' | sort -u
+
+    # Built once per run by the build_kernels job; setup.py takes the compiled extensions from it
+    # instead of compiling. A missing artifact fails here rather than falling back.
+    - name: Download kernels wheel
+      if: ${{ inputs.use_prebaked_image != 'true' }}
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        name: sampling-kernels-wheel
+        path: ${{ runner.temp }}/kernels-wheel
+        digest-mismatch: warn
+
+    # On ppc64le/s390x a uv sync can't even complete the pinned stack (Makefile:153-155).
+    - name: Build spyre-inference
+      if: ${{ inputs.use_prebaked_image != 'true' }}
+      shell: bash
+      env:
+        TORCH_SPYRE_REF: ${{ inputs.torch_spyre_ref }}
+        IMAGE_RPMS: ${{ inputs.image_rpms }}
+        SPYRE_KERNELS_WHEEL_DIR: ${{ runner.temp }}/kernels-wheel
+        EXTRA_GROUPS: ${{ inputs.extra_groups }}
+      run: |
+        source "$HOME/.bashrc"
+        source /etc/profile.d/ibm-aiu-setup.sh
+        # uv keys a git-built wheel on the rev alone, so a wheel built against other RPMs would be reused; force a rebuild against the image's.
+        if [[ "$IMAGE_RPMS" == "true" ]]; then
+          uv cache clean torch-spyre
+        fi
+        groups=(--group dev)
+        for group in $EXTRA_GROUPS; do groups+=(--group "$group"); done
+        if [[ -n "$TORCH_SPYRE_REF" ]]; then
+          # The image bakes UV_NO_SYNC=1, which uv rejects alongside --frozen on `uv add`.
+          UV_NO_SYNC=0 uv add --frozen \
+            "torch-spyre @ git+https://github.com/torch-spyre/torch-spyre@${TORCH_SPYRE_REF}"
+          uv sync --verbose "${groups[@]}"
+        else
+          uv sync --frozen --verbose "${groups[@]}"
+        fi
+        uv pip show torch
+        uv pip freeze
+
+    # A failed kernel build already fails the build step; this fails a load problem (a wrong ISA, a stale build) before any test runs.
+    - name: Check the csrc/ kernels load
+      if: ${{ inputs.use_prebaked_image != 'true' }}
+      shell: bash
+      run: |
+        .venv/bin/python -c "import spyre_inference.v1.worker.spyre.kernels"
+
+    # ibm-aiu-setup.sh re-activates the image's baked venv in every `make` recipe shell, and the
+    # Makefile repoints those (AIU_SETUP_CMD); this covers the non-recipe uv steps.
+    - name: Activate the freshly-built venv
+      if: ${{ inputs.use_prebaked_image != 'true' }}
+      shell: bash
+      run: |
+        echo "VIRTUAL_ENV=${GITHUB_WORKSPACE}/.venv" >> "$GITHUB_ENV"
+        echo "${GITHUB_WORKSPACE}/.venv/bin" >> "$GITHUB_PATH"
+
+    - name: Ensure public HF models cached
+      shell: bash
+      env:
+        HF_HUB_OFFLINE: '0'
+        # Scoped to this step: test steps stay offline and token-free.
+        HF_TOKEN: ${{ inputs.hf_token }}
+      run: uv run .github/cache_config/manage_cache.py --public

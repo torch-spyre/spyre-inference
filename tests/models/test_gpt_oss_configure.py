@@ -108,9 +108,7 @@ def _fake_vllm_init(layers):
 def test_class_init_raises_when_no_decoder_layer_has_an_mlp_block(monkeypatch):
     """The load-time guard: vLLM moved the experts, so fail loudly instead of serving eager."""
     layers = [SimpleNamespace(mlp=nn.Module()), SimpleNamespace()]
-    monkeypatch.setattr(
-        vllm_gpt_oss.GptOssForCausalLM, "__init__", _fake_vllm_init(layers)
-    )
+    monkeypatch.setattr(vllm_gpt_oss.GptOssForCausalLM, "__init__", _fake_vllm_init(layers))
 
     with pytest.raises(RuntimeError, match="no decoder layer has an MLPBlock"):
         SpyreGptOssForCausalLM(vllm_config=object())
@@ -118,9 +116,7 @@ def test_class_init_raises_when_no_decoder_layer_has_an_mlp_block(monkeypatch):
 
 def test_class_init_configures_the_mlp_blocks(monkeypatch):
     layers = [SimpleNamespace(mlp=_mlp_block()), SimpleNamespace()]
-    monkeypatch.setattr(
-        vllm_gpt_oss.GptOssForCausalLM, "__init__", _fake_vllm_init(layers)
-    )
+    monkeypatch.setattr(vllm_gpt_oss.GptOssForCausalLM, "__init__", _fake_vllm_init(layers))
 
     model = SpyreGptOssForCausalLM(vllm_config=object())
 

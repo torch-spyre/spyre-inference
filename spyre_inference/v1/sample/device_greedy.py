@@ -66,6 +66,7 @@ PLAIN_COMPUTE_LOGITS = frozenset(
         "Qwen3ForCausalLM",
         "SpyreGemma4ForCausalLM",
         "SpyreGptOssForCausalLM",
+        "SpyreGraniteMoeSharedForCausalLM",
         "SpyreMistralForCausalLM",
     }
 )

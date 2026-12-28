@@ -21,6 +21,7 @@ import os
 
 import pytest
 from spyre_testing_plugin.greedy_checks import Trace, assert_greedy_runs_agree, logprob_trace
+from spyre_testing_plugin.hf_revisions import hf_revision
 from spyre_testing_plugin.pytest_plugin import spyre_device_count
 from spyre_testing_plugin.tags import record_serving_capability
 from spyre_testing_plugin.vfio_reaper import wait_until_card_free
@@ -46,6 +47,8 @@ def _generate(
 
     llm = LLM(
         model=model,
+        revision=hf_revision(model),
+        tokenizer_revision=hf_revision(model),
         tensor_parallel_size=tp,
         dtype="float16",
         enforce_eager=enforce_eager,
@@ -100,7 +103,6 @@ def _assert_logprobs_match_tp1(model: str, tp1: Trace, tp2: Trace) -> None:
     assert_greedy_runs_agree(tp1, tp2, LOGPROB_TOLERANCE, names=("tp1", "tp2"))
 
 
-@pytest.mark.e2e_smoke
 @pytest.mark.uses_subprocess
 @pytest.mark.distributed
 @pytest.mark.skipif(
@@ -134,22 +136,27 @@ def test_tp2_llm_generate_matches_tp1(record_property) -> None:
     reason="needs >=2 Spyre cards; skipping TP=2 distributed test",
 )
 @pytest.mark.parametrize(
-    "model,hf_overrides,prefill",
+    "model,hf_overrides,prefill,fp8_kv",
     [
         pytest.param(
-            "ibm-ai-platform/micro-g3.3-8b-instruct-1b", None, 64, marks=pytest.mark.e2e_smoke
+            "ibm-ai-platform/micro-g3.3-8b-instruct-1b",
+            None,
+            64,
+            True,
+            # A third engine run, the fp8 KV cache, takes it past the 1800 s default cold.
+            marks=[pytest.mark.e2e_smoke, pytest.mark.timeout(3600)],
         ),
         # gemma-4 vision checkpoints resolve the multimodal architecture, so this row
         # pins the text-only backbone -- the decoder is what TP splits anyway, and the
         # tower's weights and warmup would be paid for nothing. The nano model keeps
         # the 26B-A4B layout (MoE, sliding + full attention) at 6 layers. It prefills on
         # the 128-token bucket, where its MoE loop runs grouped by default.
-        ("joerunde/gemma-4-moe-nano", GEMMA4_TEXT_BACKBONE_OVERRIDE, 128),
+        ("joerunde/gemma-4-moe-nano", GEMMA4_TEXT_BACKBONE_OVERRIDE, 128, False),
     ],
     ids=["micro-g3.3", "gemma-4-moe-nano-text"],
 )
 def test_tp2_compiled_llm_generate_matches_tp1(
-    model: str, hf_overrides, prefill: int, record_property
+    model: str, hf_overrides, prefill: int, fp8_kv: bool, record_property
 ) -> None:
     """TP=1 vs TP=2 greedy-decode prefix and logprob match, compiled: the in-graph reduction.
 
@@ -159,6 +166,10 @@ def test_tp2_compiled_llm_generate_matches_tp1(
     the MoE is traced into the block graph with its all-reduce. The gemma-4 row
     uses 128, where its MoE loop runs grouped by default.
     Its served TP=2 verdict also requires TP=1 to run and match.
+
+    With ``fp8_kv``, a TP=2 run with a float8 KV cache must then track the fp16 one: each
+    rank holds half the KV heads, which changes the head-major page shape and the per-head
+    store index list the single-card fp8 test covers.
     """
     _cc = {"compile_sizes": [1, 2, prefill]}
     record_serving_capability(
@@ -172,15 +183,23 @@ def test_tp2_compiled_llm_generate_matches_tp1(
         enforce_eager=False,
         text_only=hf_overrides is not None,
     )
-    _assert_logprobs_match_tp1(
-        model,
-        _generate(
-            model, tp=1, enforce_eager=False, compilation_config=_cc, hf_overrides=hf_overrides
-        ),
-        _generate(
-            model, tp=2, enforce_eager=False, compilation_config=_cc, hf_overrides=hf_overrides
-        ),
+    tp1 = _generate(
+        model, tp=1, enforce_eager=False, compilation_config=_cc, hf_overrides=hf_overrides
     )
+    tp2 = _generate(
+        model, tp=2, enforce_eager=False, compilation_config=_cc, hf_overrides=hf_overrides
+    )
+    _assert_logprobs_match_tp1(model, tp1, tp2)
+    if fp8_kv:
+        fp8 = _generate(
+            model,
+            tp=2,
+            enforce_eager=False,
+            compilation_config=_cc,
+            hf_overrides=hf_overrides,
+            kv_cache_dtype="fp8",
+        )
+        assert_greedy_runs_agree(tp2, fp8, LOGPROB_TOLERANCE, names=("fp16 cache", "fp8 cache"))
 
 
 MULTIMODAL_MODEL = "mistralai/Ministral-3-14B-Instruct-2512-BF16"
@@ -227,6 +246,8 @@ def _generate_ministral(tp: int, model: str = MULTIMODAL_MODEL, images: int = 1)
     llm = LLM(
         model=model,
         config_format="mistral",
+        revision=hf_revision(model),
+        tokenizer_revision=hf_revision(model),
         tensor_parallel_size=tp,
         dtype="float16",
         max_model_len=MULTIMODAL_MAX_MODEL_LEN,
@@ -275,23 +296,3 @@ def test_tp2_compiled_image_prompt_matches_tp1(monkeypatch) -> None:
     _assert_matches_tp1(tp1, bf16)
     fp8 = _generate_ministral(tp=2, model=MULTIMODAL_FP8_MODEL, images=0)
     _assert_matches_tp1(bf16[:1], fp8, names=("bf16", "fp8"))
-
-
-@pytest.mark.e2e_smoke
-@pytest.mark.uses_subprocess
-@pytest.mark.distributed
-@pytest.mark.skipif(
-    spyre_device_count() < 2,
-    reason="needs >=2 Spyre cards; skipping TP=2 distributed test",
-)
-def test_tp2_fp8_kv_cache_matches_fp16_cache() -> None:
-    """TP=2 with a float8 KV cache against the fp16 cache, compiled.
-
-    Each rank holds half the KV heads, which changes the head-major page shape and the
-    per-head store index list the single-card fp8 test covers.
-    """
-    model = "ibm-ai-platform/micro-g3.3-8b-instruct-1b"
-    _cc = {"compile_sizes": [1, 2, 16]}
-    fp16 = _generate(model, tp=2, enforce_eager=False, compilation_config=_cc)
-    fp8 = _generate(model, tp=2, enforce_eager=False, compilation_config=_cc, kv_cache_dtype="fp8")
-    assert_greedy_runs_agree(fp16, fp8, LOGPROB_TOLERANCE, names=("fp16 cache", "fp8 cache"))

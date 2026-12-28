@@ -12,7 +12,6 @@ Run `vllm bench latency` for a model the user names against **this** `spyre-infe
 ## Hard constraints (do not violate)
 
 - **Single accelerator, sequential only.** Spyre serves one process at a time — never run two Spyre-backed commands concurrently (no backgrounding, no `pytest -n`). In `--compare-main` mode the two runs are strictly sequential.
-- **Profiler-free `torch-spyre` only.** A wheel built with `USE_SPYRE_PROFILER=1` carries the instrumentation into every run and inflates latency substantially. Those numbers are not comparable to a normal build and must not be reported as latency — verify in preflight and stop if the profiler is linked.
 - **`uv run --no-sync`** is mandatory — a plain `uv run` / `uv sync` re-resolves the lockfile and clobbers the editable install.
 - **`SPYRE_NUM_CPUS=8` on every leg.** Unpinned threading oversubscribes the box and the numbers wander run to run, so legs are no longer comparable. Use `SPYRE_NUM_CPUS`, not `OMP_NUM_THREADS`: the platform's `configure_threading` overwrites all five threading vars (`OMP_`/`OPENBLAS_`/`MKL_`/`NUMEXPR_NUM_THREADS`, `VECLIB_MAXIMUM_THREADS`) from the detected core count at startup, and `SPYRE_NUM_CPUS` is the input to that detection — so it is the one knob that lands, and it pins all five. Export it for *both* legs of a comparison, never one.
 - **No unexpected compile inside the measured window.** Graph recording is expensive per shape, and far more so at runtime than at warmup, so a single leaked recompile swamps any real delta. Pre-cover the shapes (step 0b) and verify with the compile-leak gate (step 3) before reporting any mean.
@@ -36,10 +35,8 @@ BRANCH=$(git rev-parse --abbrev-ref HEAD); SHA=$(git rev-parse --short HEAD)
 echo "spyre-inference: $BRANCH ($SHA)"
 
 SO=$(find .venv/lib/python*/site-packages/torch_spyre -maxdepth 1 -name '_C*.so' | head -1)
-test -f "$SO" || { echo "no torch_spyre/_C.so — cannot rule out a profiler build"; exit 1; }
-if ldd "$SO" | grep -q libaiupti; then
-  echo "torch-spyre built with USE_SPYRE_PROFILER=1 — latency inflated, do not benchmark"; exit 1
-fi
+test -f "$SO" || { echo "no torch_spyre/_C.so — run 'uv sync' first"; exit 1; }
+ldd "$SO" | grep -q libaiupti && echo "torch-spyre: profiler build (default)" || echo "torch-spyre: profiler-free build"
 
 export SPYRE_NUM_CPUS=8   # required on every leg — see Hard constraints
 ```
@@ -137,7 +134,7 @@ EOF
 
 For a `bench serve` leg the equivalent test is `Mean ITL / Median ITL > ~1.1` (a mean several times its median is a stall, not a slow model). If the gate trips: report **median only**, say explicitly that mean latency / TTFT / TPOT / E2EL are compile-contaminated and therefore invalid, and do not compute a % delta from them. The absolute compile cost is also asymmetric between legs (one leg warms shapes the other reuses), so a mean-based delta can invert the true sign.
 
-Then report the model + exact params, and numbers from the JSON:
+Then report the model + exact params, whether torch-spyre is a profiler build (preflight line), and numbers from the JSON:
 
 - **Single run**: avg latency + p50/p90/p99 (s). Optionally decode throughput = `output-len × batch-size / avg_latency` tok/s (decode only — ignores prefill).
 - **Compare mode**: a small table (branch vs main) of avg latency + key percentiles, the absolute and % change (`(branch − main) / main × 100`), and which is faster. Label each column with its branch/sha.
@@ -153,7 +150,7 @@ p90 (s)                 <a>            <b>                <b−a>
 ## Notes & pitfalls
 
 - **First run is slow.** A cold cache forces a recompile even with a shared cache PVC, so the cold compile can take many minutes — *most of it during the first warmup iteration*. The `Fast Path Debug] SUCCESS` spam is per-decode-shape compilation and keeps going well after `Warming up...` prints, so reaching warmup is **not** "almost done"; don't promise an ETA while those lines still emit. In `--compare-main` mode the `main` leg often compiles cheaper (reuses the shapes the first leg warmed) — so compile cost doesn't explain latency deltas; those live in the timed iters.
-- **The profiler is on by default.** torch-spyre's `setup.py` reads `USE_SPYRE_PROFILER` with a default of `"1"`; with it on, `setup.py` compiles the profiler sources and appends `aiupti` to `LIBRARIES`. This repo pins it off via `[tool.uv.extra-build-variables.torch-spyre]` in `pyproject.toml`, so a wheel built through this checkout is clean — but a hand-built wheel, or one from a tree missing that block, has the instrumentation in. That block was dropped in #500 and restored in #525, so wheels from that window are also suspect.
+- **The profiler is on by default.** torch-spyre's `setup.py` reads `USE_SPYRE_PROFILER` with a default of `"1"`; with it on, `setup.py` compiles the profiler sources and appends `aiupti` to `LIBRARIES`. This repo no longer overrides it, so a wheel built through this checkout links `libaiupti`. Both legs of a comparison share one build anyway (the `main` leg reuses this venv's torch-spyre); to opt out, see `docs/user_guide/kineto_profiling.md` §1.3.
 - **Judging a profiler build.** Because a profiler build must link `aiupti`, `ldd` on `torch_spyre/_C.so` is conclusive: no `libaiupti` means profiler-free (`nm -CD "$SO" | grep -i aiupti` should also be empty). Two things that look like signals but are not — wheel size, since `_C.so` has grown enough that a profiler-free build now matches the size a profiler build used to have; and `torch.spyre.is_available()`, which only reports whether a device is present (`torch_spyre.profiler` has no availability flag). `docs/user_guide/kineto_profiling.md` §1.4 has the checks that do work.
 - **No compile env vars.** `--enforce-eager` is the only compile *switch*, and `-cc.compile_sizes` (step 0b) the only compile *tuning* — it is required, not optional. `SPYRE_FORCE_COMPILE_ATTN`, `-cc.mode` and a bumped `VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS` show up in older logs and notes here — those are stale; do not copy them forward. A raised `VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS` in particular papers over a leaked recompile instead of fixing it; fix the shape coverage.
 - **`find_bucket` pads up; its `None` path is normally unreachable.** The platform pins `max_num_batched_tokens = max(compile_sizes)`, so the scheduler cannot emit more tokens than the largest bucket and a bucket is always found. Should something raise the budget after that hook, the failure mode is: a total-token count with no bucket ≥ it runs the forward pass unpadded, which Dynamo-recompiles mid-request and usually ends in `TimeoutError: RPC call to execute_model timed out` (preceded by `No available shared memory broadcast block found in 60 seconds`) and `EngineDeadError`. So `[1,2,4,512]` covers every decode step at batch ≤ 4 (3 pads to 4), but a *mixed* prefill+decode step like `{reqA: 128, reqB: 1}` = 129 tokens is only safe because 512 is in the list.

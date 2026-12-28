@@ -1,6 +1,6 @@
 ---
 name: rebalance-test-shards
-description: Recompute the CI shard count per test suite from recorded durations and apply it to the Makefile and the CI matrix. Use when a test suite has grown or shrunk and a shard job now runs too long (or wastefully short), when someone asks to rebalance/resize the test shards, or after a large batch of tests is added or removed. Keeps the Makefile *_SHARDS counts and the _test_matrix.yaml job entries in lockstep (guarded by tests/test_sharding.py).
+description: Recompute the CI shard count per test suite from recorded durations and apply it to the Makefile, which the CI planner reads. Use when a test suite has grown or shrunk and a shard job now runs too long (or wastefully short), when someone asks to rebalance/resize the test shards, or after a large batch of tests is added or removed. The Makefile *_SHARDS counts are the only copy (guarded by tests/test_sharding.py).
 ---
 
 # Rebalance test shards
@@ -10,9 +10,10 @@ runtime; this skill resizes the shard **count** so the busiest shard's test time
 under the wall-clock budget (default 10 min) without over-sharding. It touches CI config
 only — no production code.
 
-The count lives in **two** places that a cross-check test forces to agree: the Makefile
-`*_SHARDS` default and the per-shard job blocks in `.github/workflows/_test_matrix.yaml`.
-Change both together or the suite silently loses (or duplicates) shards.
+The count lives in **one** place, the Makefile `*_SHARDS` default. CI's planner
+(`.github/scripts/plan_test_matrix.py`) reads it through `make print-shards` and creates one
+leg per shard from the suite's single entry in `.github/test-matrix.yaml`, so the CI matrix
+needs no edit.
 
 ## 1. Get the recommendation
 
@@ -34,11 +35,9 @@ The `new` column is collected tests with no recorded duration yet (excluded from
 estimate); a large `new` count means the recommendation is provisional until they run
 once.
 
-## 2. Apply each changed suite to BOTH files
+## 2. Apply each changed suite to the Makefile
 
-For every suite whose `REC` differs from its current count, set N = REC and edit both:
-
-**Makefile** — bump the one default:
+For every suite whose `REC` differs from its current count, set its default to REC:
 
 | suite | Makefile var |
 |-------|--------------|
@@ -46,51 +45,31 @@ For every suite whose `REC` differs from its current count, set N = REC and edit
 | smoke-unit | `SMOKE_UNIT_SHARDS` |
 | e2e-smoke | `E2E_SMOKE_SHARDS` |
 | e2e-smoke-dist | `E2E_SMOKE_DIST_SHARDS` |
+| regression-extra | `REGRESSION_EXTRA_SHARDS` |
 | attn | `ATTN_SHARDS` |
 | upstream | `UPSTREAM_SHARDS` |
 | dist | `DIST_SHARDS` |
 | probe | `PROBE_SHARDS` |
+| quality | `QUALITY_SHARDS` |
 
-**`.github/workflows/_test_matrix.yaml`** — under the `test:` job's `matrix.include:`, each
-suite has N consecutive `- cfg:` blocks keyed by `test_target: test-<name>-shard-<i>`
-(`<name>` = smoke / smoke-unit / e2e-smoke / e2e-smoke-dist / attention / upstream /
-distributed / probes / quality):
+Do **not** touch `.github/test-matrix.yaml` or `_test_leg.yaml`: the planner numbers the
+shard legs and their `(shard k/N)` labels, and every leg carries its own pod-level retry. A
+new sharded suite also needs its `*_SHARDS` variable in the Makefile's `print-shards` target.
 
-- **Growing** (N larger): copy the block **directly above the insertion point** — already
-  a block of this same suite — and change only two things in the copy: its `test_target`
-  id (the next 0-based `...-shard-<i>`) and its `(shard k/N)` label. Do **not** hand-type
-  the block or borrow one from a neighbouring suite. `test_types`, `runs_on`, and
-  `image_label` differ between suites and must be identical within one; in particular
-  `test_types` decides which meta-suites a shard joins — smoke-unit, e2e-smoke and
-  e2e-smoke-dist are `integration` **only**, while smoke, dist, attention, probes and
-  upstream are deliberately **not** `integration` — so a block cloned
-  from the wrong suite silently files the new shard under the wrong coverage set (and the
-  id cross-check in step 3 won't catch it; the uniformity guard will).
-- **Shrinking** (N smaller): delete the surplus highest-id blocks.
-- **Always** renumber the `(shard k/N)` text in every block of that suite to the new N
-  (e.g. `Spyre attention tests (shard 3/9)`). The label is cosmetic; the `test_target` id
-  is what runs.
+The e2e-smoke and regression-extra suites are sized by their admission budgets
+(`docs/contributing/integration-tier.md`), not just the per-shard ceiling: if a total has
+grown past its budget (~90 min / ~60 min), flag it to the maintainer instead of only adding
+shards.
 
-Do **not** touch `_test_leg.yaml` — every leg carries its own pod-level retry, so new
-shards get one automatically.
-
-The e2e-smoke suites are sized by the `e2e_smoke` admission budget
-(`docs/contributing/integration-tier.md`), not just the per-shard ceiling: if their total
-has grown past ~90 min, flag it to the maintainer instead of only adding shards.
-
-## 3. Verify the two files agree
+## 3. Verify the plan
 
 ```bash
 uv run pytest tests/test_sharding.py -m "not upstream" -q
 ```
 
-Two guards in that file must pass before you open the PR:
-
-- `test_matrix_shard_entries_match_makefile_counts` — the matrix shard ids are exactly
-  `0..N-1` for the Makefile's N. A mismatch means a shard's tests never run in CI.
-- `test_matrix_shard_blocks_within_a_suite_are_uniform` — every block of a suite shares
-  the same `test_types`, `runs_on`, and `image_label`. This catches a shard cloned from
-  the wrong suite (e.g. an attention shard that accidentally carries `integration`).
+`test_matrix_shard_entries_match_makefile_counts` must pass before you open the PR: the
+planned shard ids are exactly `0..N-1` for the Makefile's N. A mismatch means a shard's tests
+never run in CI. `pytest .github/scripts/test_plan_test_matrix.py` checks the planner itself.
 
 ## 4. Open the PR
 

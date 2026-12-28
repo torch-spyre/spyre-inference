@@ -110,7 +110,9 @@ def page_attn_prefill_kernel(
             k_page = k_page.to(q.dtype)
             v_page = v_page.to(q.dtype)
 
-        scores = torch.matmul(q, k_page.transpose(-2, -1)) * scale
+        # spyre.batched_matmul broadcasts K's size-1 query-group axis in the lowering, where
+        # torch.matmul copies the expanded K every page. Not for V (torch-spyre#7179).
+        scores = torch.ops.spyre.batched_matmul(q, k_page.transpose(-2, -1)) * scale
         if logits_soft_cap > 0.0:
             # Before the mask add: tanh(-inf/cap)*cap is -cap, not -inf, so capping after it
             # would un-mask the padded lanes.

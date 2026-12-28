@@ -539,11 +539,16 @@ def _defaults_config(enforce_eager: bool, mode) -> VllmConfig:
     if mode is not None:
         compilation_config.mode = getattr(CompilationMode, mode)
 
-    return VllmConfig(
+    vllm_config = VllmConfig(
         model_config=model_config,
         cache_config=CacheConfig(),
         compilation_config=compilation_config,
     )
+    # On POWER, construction resolves `auto` to `spyre`. These tests then mutate the config
+    # (quantization, speculative_config, ...) into one the spyre loader rejects, and none of
+    # them is about the loader, so keep the stock `auto`.
+    vllm_config.load_config.load_format = "auto"
+    return vllm_config
 
 
 def test_compile_default_is_stock_when_not_eager():
@@ -761,6 +766,76 @@ def test_raise_dynamo_recompile_limits_survives_a_clobber():
         ) = saved
 
 
+_opaque_region: list = []
+
+
+@torch.library.custom_op("spyre_platform_test::opaque", mutates_args=())
+def _opaque(x: torch.Tensor) -> torch.Tensor:
+    return _opaque_region[0](x)
+
+
+@_opaque.register_fake
+def _(x):
+    return torch.empty_like(x)
+
+
+def test_a_region_compiled_inside_an_opaque_op_compiles_once_with_the_check_off():
+    """A region an opaque op compiles on first use, as moe_forward's are.
+
+    Its first compile runs inside a graph's first call, which AOTAutograd's custom-op aliasing
+    check wraps in a dispatch mode; the region's guards then fail on a plain tensor's dispatch
+    keys at the next call, and it compiles again. The worker turns the check off.
+    """
+    import torch._functorch.config
+    from torch._dynamo.testing import CompileCounter
+
+    counter = CompileCounter()
+    # A plain tensor, as the MoE expert aliases are (built at load, outside the
+    # inference_mode every test runs in); the calls' inputs are inference tensors.
+    with torch.inference_mode(False):
+        weight = torch.randn(8, 8)
+    _opaque_region[:] = [torch.compile(lambda x: x @ weight, backend=counter, fullgraph=True)]
+    block = torch.compile(lambda x: _opaque(x.sin()).cos(), backend="aot_eager", fullgraph=True)
+    with torch._functorch.config.patch(check_custom_op_aliasing=False):
+        for _ in range(3):
+            block(torch.randn(4, 8))
+
+    assert counter.frame_count == 1
+
+
+def test_the_check_off_only_for_warmup_compiles_the_region_at_the_first_request():
+    """Why the worker keeps the check off instead of patching it around warmup: a graph's
+    first call counts only while the check is on, so the first request after warmup runs
+    under the dispatch mode and compiles the region again there."""
+    import torch._functorch.config
+    from torch._dynamo.testing import CompileCounter
+
+    counter = CompileCounter()
+    with torch.inference_mode(False):
+        weight = torch.randn(8, 8)
+    _opaque_region[:] = [torch.compile(lambda x: weight @ x.t(), backend=counter, fullgraph=True)]
+    block = torch.compile(lambda x: _opaque(x.cos()).sin(), backend="aot_eager", fullgraph=True)
+    with torch._functorch.config.patch(check_custom_op_aliasing=False):
+        block(torch.randn(8, 8))  # warmup
+    warmed = counter.frame_count
+    with torch._functorch.config.patch(check_custom_op_aliasing=True):
+        block(torch.randn(8, 8))  # the first request
+
+    assert (warmed, counter.frame_count) == (1, 2)
+
+
+def test_the_worker_turns_the_custom_op_aliasing_check_off():
+    """Set in the worker, where the graphs are compiled and run, not at platform import:
+    the API server, tests and tools keep the check."""
+    import inspect
+
+    import spyre_inference.platform
+    from spyre_inference.v1.worker.spyre.worker import SpyreWorkerV2
+
+    assert "check_custom_op_aliasing = False" in inspect.getsource(SpyreWorkerV2.init_device)
+    assert "check_custom_op_aliasing" not in inspect.getsource(spyre_inference.platform)
+
+
 def test_worker_reasserts_recompile_limits_after_autoload():
     """The re-assert must come *after* torch_spyre._autoload(), or it is undone."""
     import inspect
@@ -954,6 +1029,113 @@ def test_engine_args_budget_reaches_the_scheduler(monkeypatch, flag, budget, siz
     assert vllm_config.compilation_config.compile_sizes[-len(sizes) :] == sizes
 
 
+@pytest.mark.parametrize(
+    ("usage_context", "performance_mode", "max_num_seqs", "want"),
+    [
+        ("LLM_CLASS", "balanced", None, 32),
+        ("OPENAI_API_SERVER", "balanced", None, 32),
+        # Upstream would double the default.
+        ("LLM_CLASS", "throughput", None, 32),
+        # Not in upstream's table, whose SchedulerConfig fallback would give 128.
+        ("ENGINE_CONTEXT", "balanced", None, 32),
+        ("LLM_CLASS", "balanced", 64, 64),
+    ],
+)
+def test_engine_args_caps_an_unset_max_num_seqs(
+    usage_context, performance_mode, max_num_seqs, want
+):
+    """An unset --max-num-seqs stays at 32 in every context and mode; a user's value is kept."""
+    from vllm.engine.arg_utils import EngineArgs
+    from vllm.usage.usage_lib import UsageContext
+
+    vllm_config = EngineArgs(
+        model="Qwen/Qwen3-0.6B",
+        max_model_len=2048,
+        max_num_seqs=max_num_seqs,
+        performance_mode=performance_mode,
+    ).create_engine_config(usage_context=UsageContext[usage_context])
+
+    assert vllm_config.scheduler_config.max_num_seqs == want
+
+
+def _speculative_defaults_config(num_speculative_tokens: int, max_num_seqs: int) -> VllmConfig:
+    from vllm.config import SpeculativeConfig
+
+    vllm_config = _defaults_config(enforce_eager=False, mode=None)
+    vllm_config.compilation_config.compile_sizes = None
+    vllm_config.scheduler_config.max_num_seqs = max_num_seqs
+    vllm_config.speculative_config = SpeculativeConfig(
+        method="suffix",
+        num_speculative_tokens=num_speculative_tokens,
+    )
+    return vllm_config
+
+
+def test_compile_sizes_default_adds_verification_ladder_for_speculative_decoding():
+    """A decode step packs up to 1+k tokens per sequence; it must not pad to the prefill bucket."""
+    from spyre_inference.platform import TorchSpyrePlatform
+
+    vllm_config = _speculative_defaults_config(num_speculative_tokens=3, max_num_seqs=5)
+    TorchSpyrePlatform.apply_config_platform_defaults(vllm_config)
+
+    assert vllm_config.compilation_config.compile_sizes == [1, 2, 4, 5, 8, 16, 32, 512]
+
+
+@pytest.mark.parametrize("k", [5, 8])
+def test_compile_sizes_verification_ladder_rounds_up_to_powers_of_two(k):
+    """An exact n x (1+k) ladder would add six sizes here instead of three."""
+    from spyre_inference.platform import TorchSpyrePlatform
+
+    vllm_config = _speculative_defaults_config(num_speculative_tokens=k, max_num_seqs=32)
+    TorchSpyrePlatform.apply_config_platform_defaults(vllm_config)
+
+    sizes = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512]
+    assert vllm_config.compilation_config.compile_sizes == sizes
+
+
+def test_compile_sizes_are_not_rounded_without_speculative_decoding():
+    from spyre_inference.platform import TorchSpyrePlatform
+
+    vllm_config = _defaults_config(enforce_eager=False, mode=None)
+    vllm_config.compilation_config.compile_sizes = None
+    vllm_config.scheduler_config.max_num_seqs = 5
+    TorchSpyrePlatform.apply_config_platform_defaults(vllm_config)
+
+    assert vllm_config.compilation_config.compile_sizes == [1, 2, 4, 5, 512]
+
+
+def test_compile_sizes_verification_ladder_adapts_to_num_speculative_tokens():
+    from spyre_inference.platform import TorchSpyrePlatform
+
+    vllm_config = _speculative_defaults_config(num_speculative_tokens=1, max_num_seqs=4)
+    TorchSpyrePlatform.apply_config_platform_defaults(vllm_config)
+
+    # rungs {1,2,4} x (1+k=2) = {2,4,8}
+    assert vllm_config.compilation_config.compile_sizes == [1, 2, 4, 8, 512]
+
+
+def test_compile_sizes_verification_ladder_is_clamped_to_the_prefill_bucket():
+    from spyre_inference.platform import TorchSpyrePlatform
+
+    vllm_config = _speculative_defaults_config(num_speculative_tokens=3, max_num_seqs=256)
+    vllm_config.scheduler_config.max_num_batched_tokens = 512
+    TorchSpyrePlatform.apply_config_platform_defaults(vllm_config)
+
+    # 128 x 4 and 256 x 4 both land on the 512 cap and add nothing.
+    sizes = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512]
+    assert vllm_config.compilation_config.compile_sizes == sizes
+
+
+def test_compile_sizes_user_provided_wins_over_the_verification_ladder():
+    from spyre_inference.platform import TorchSpyrePlatform
+
+    vllm_config = _speculative_defaults_config(num_speculative_tokens=3, max_num_seqs=5)
+    vllm_config.compilation_config.compile_sizes = [8, 512]
+    TorchSpyrePlatform.apply_config_platform_defaults(vllm_config)
+
+    assert vllm_config.compilation_config.compile_sizes == [8, 512]
+
+
 def test_engine_args_honors_a_user_max_model_len_above_the_derived_cap():
     """``check_max_model_len`` caps only a derived length; a user's 128k passes through."""
     from vllm.engine.arg_utils import EngineArgs
@@ -1091,62 +1273,6 @@ def test_banner_logs_once_per_model(monkeypatch, caplog):
             )
     banners = [r.getMessage() for r in caplog.records if "serving model" in r.getMessage()]
     assert [m.rsplit(" ", 1)[-1] for m in banners] == ["org/a", "org/b"]
-
-
-# ---------------------------------------------------------------------------
-# Registry check — end-to-end through check_and_update_config + platform boot
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize(
-    ("model", "tp_size", "max_model_len", "expect_warn"),
-    [
-        # Exact registry hit (gemma-3-1b-it, tp=1, len=32768) — no warning.
-        ("google/gemma-3-1b-it", 1, 32768, False),
-        # Same model, wrong max_model_len — not a registered config, warns.
-        ("google/gemma-3-1b-it", 1, 4096, True),
-        # Same model, wrong tp_size — not a registered config, warns.
-        ("google/gemma-3-1b-it", 2, 32768, True),
-    ],
-)
-def test_registry_check_via_platform(model, tp_size, max_model_len, expect_warn, caplog):
-    """Full platform boot: check_and_update_config fires _warn_if_not_in_registry.
-    Uses a real VllmConfig (gemma-3-1b-it, cached on CI) so the plugin activates
-    and the log line is emitted for miss cases, and is absent for hit cases."""
-    import logging
-
-    from vllm.config import ParallelConfig
-    from vllm.logger import _print_warning_once
-
-    from spyre_inference.platform import TorchSpyrePlatform
-
-    vllm_config = VllmConfig(
-        model_config=ModelConfig(
-            model=model,
-            max_model_len=max_model_len,
-            dtype="auto",
-            trust_remote_code=True,
-            enforce_eager=True,
-        ),
-        cache_config=CacheConfig(block_size=128),
-        compilation_config=CompilationConfig(custom_ops=["all"]),
-        parallel_config=ParallelConfig(tensor_parallel_size=tp_size),
-    )
-
-    # The VllmConfig above already logged it once, and the warning is a warning_once.
-    _print_warning_once.cache_clear()
-    with caplog.at_level(logging.WARNING, logger="spyre_inference.platform"):
-        caplog.clear()
-        TorchSpyrePlatform.check_and_update_config(vllm_config)
-
-    registry_warnings = [
-        r for r in caplog.records if "not in the Spyre model registry" in r.message
-    ]
-    if expect_warn:
-        assert len(registry_warnings) >= 1
-        assert model in registry_warnings[0].message
-    else:
-        assert len(registry_warnings) == 0
 
 
 def _vision_config(

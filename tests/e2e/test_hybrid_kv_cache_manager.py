@@ -26,6 +26,7 @@ import os
 
 import pytest
 from spyre_testing_plugin.greedy_checks import Trace, assert_greedy_runs_agree, logprob_trace
+from spyre_testing_plugin.hf_revisions import hf_revision
 from spyre_testing_plugin.vfio_reaper import wait_until_card_free
 
 from spyre_inference.models.gemma4 import GEMMA4_TEXT_BACKBONE_OVERRIDE
@@ -36,6 +37,7 @@ pytestmark = pytest.mark.uses_subprocess
 
 # Sliding and full attention layers, so the manager overlays the groups' pages.
 _MODEL = "joerunde/gemma-4-moe-nano"
+MODEL_REVISION = hf_revision(_MODEL)
 _MAX_MODEL_LEN = 2048
 _CHUNK = 512
 # Both prompts cross a block boundary while decoding, so blocks are allocated after the
@@ -65,6 +67,8 @@ def _run(disable_hybrid_kv_cache_manager: bool) -> tuple[int, Trace]:
 
     llm = LLM(
         model=_MODEL,
+        revision=MODEL_REVISION,
+        tokenizer_revision=MODEL_REVISION,
         hf_overrides=GEMMA4_TEXT_BACKBONE_OVERRIDE,
         enforce_eager=False,
         max_model_len=_MAX_MODEL_LEN,
@@ -97,6 +101,9 @@ def _run(disable_hybrid_kv_cache_manager: bool) -> tuple[int, Trace]:
     return num_groups, trace
 
 
+# Two compiled engine inits (warmup + attention recording, ~860s each on x86_64 CI pods in
+# run 45572834994) exceed the 1800s default on their own before generate runs at all.
+@pytest.mark.timeout(3600)
 def test_hybrid_kv_cache_manager_matches_it_off(monkeypatch: pytest.MonkeyPatch) -> None:
     """Covers the pages each group views, the kernel block split and the sliding groups'
     block freeing and reuse, which a vLLM bump changing placement or kernel block selection

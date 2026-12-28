@@ -107,7 +107,6 @@ def test_pool_sync_after_a_failed_step_returns_none() -> None:
     assert output.pool_sync(runner) is None  # ty: ignore[invalid-argument-type]
 
 
-@pytest.mark.spyre_device
 def test_pooled_spyre_tensor_matches_the_cpu_result() -> None:
     """Light hardware test: gather rows of a [4, 64] Spyre tensor and bring them back."""
     if not spyre_available():

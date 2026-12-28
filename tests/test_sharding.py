@@ -55,7 +55,11 @@ class _FakeItem:
 
 
 class _FakeConfig:
-    """Stands in for pytest.Config: _apply_shard only calls hook.pytest_deselected."""
+    """Stands in for pytest.Config: _apply_shard calls hook.pytest_deselected and writes
+    its partition to the stash."""
+
+    def __init__(self):
+        self.stash = pytest.Stash()
 
     class _Hook:
         def pytest_deselected(self, items):
@@ -458,6 +462,7 @@ class _ShardConfig(_FakeConfig):
     _load_durations) a durations file that _apply_suite makes sure is absent."""
 
     def __init__(self, options: dict, rootpath: Path):
+        super().__init__()
         self._options = options
         self._rootpath = rootpath
 
@@ -569,6 +574,7 @@ def _makefile_shard_counts() -> dict[str, int]:
         ("smoke-unit", "SMOKE_UNIT_SHARDS"),
         ("e2e-smoke", "E2E_SMOKE_SHARDS"),
         ("e2e-smoke-dist", "E2E_SMOKE_DIST_SHARDS"),
+        ("regression-extra", "REGRESSION_EXTRA_SHARDS"),
         ("attention", "ATTN_SHARDS"),
         ("upstream", "UPSTREAM_SHARDS"),
         ("distributed", "DIST_SHARDS"),
@@ -582,14 +588,24 @@ def _makefile_shard_counts() -> dict[str, int]:
 
 
 def _matrix_shard_ids() -> dict[str, list[int]]:
-    text = (_REPO_ROOT / ".github/workflows/_test_matrix.yaml").read_text()
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "plan_test_matrix", _REPO_ROOT / ".github/scripts/plan_test_matrix.py"
+    )
+    planner = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(planner)
+    targets = [leg["test_target"] for leg in planner.load_legs()]
     return {
-        suite: sorted({int(n) for n in re.findall(rf"test-{suite}-shard-(\d+)\b", text)})
+        suite: sorted(
+            int(m.group(1)) for t in targets if (m := re.fullmatch(rf"test-{suite}-shard-(\d+)", t))
+        )
         for suite in (
             "smoke",
             "smoke-unit",
             "e2e-smoke",
             "e2e-smoke-dist",
+            "regression-extra",
             "attention",
             "upstream",
             "distributed",
@@ -600,12 +616,12 @@ def _matrix_shard_ids() -> dict[str, list[int]]:
 
 
 def test_matrix_shard_entries_match_makefile_counts():
-    """Every declared shard 0..N-1 has exactly one matrix job.
+    """Every declared shard 0..N-1 has exactly one planned CI leg.
 
-    The Makefile ``*_SHARDS`` count and the matrix entries are two copies of the
-    same number; if they drift, tests assigned to a shard id no job runs vanish
-    from CI green, since _apply_shard checks each test landed in *a* valid shard,
-    not that every shard is executed.
+    The planner takes each count from ``make print-shards``; a ``*_SHARDS`` variable
+    missing there would leave its suite's shards unplanned, and their tests would
+    vanish from CI green, since _apply_shard checks each test landed in *a* valid
+    shard, not that every shard is executed.
     """
     counts = _makefile_shard_counts()
     ids = _matrix_shard_ids()
@@ -615,35 +631,3 @@ def test_matrix_shard_entries_match_makefile_counts():
             f"{n} shards; every shard 0..{n - 1} needs exactly one matrix job or its "
             "tests never run in CI."
         )
-
-
-def _matrix_include() -> list[dict]:
-    import yaml
-
-    doc = yaml.safe_load((_REPO_ROOT / ".github/workflows/_test_matrix.yaml").read_text())
-    return doc["jobs"]["test"]["strategy"]["matrix"]["include"]
-
-
-def test_matrix_shard_blocks_within_a_suite_are_uniform():
-    """Every block of a suite must share test_types / runs_on / image_label.
-
-    Only the ``test_target`` id and the cosmetic ``(shard k/N)`` cfg label may
-    differ between a suite's shards. ``test_types`` decides which meta-suites a
-    job joins (``integration``/``unit``/...), so a block cloned from the wrong
-    suite silently files the shard under the wrong coverage set -- and the id
-    cross-check above still passes because the ids are contiguous. This is the
-    guard for that: a shard added by the rebalance skill must be a copy of its
-    own suite, not a neighbour.
-    """
-    groups: dict[str, list[dict]] = {}
-    for entry in _matrix_include():
-        suite = re.sub(r"-shard-\d+$", "", entry["test_target"])
-        groups.setdefault(suite, []).append(entry)
-
-    for suite, entries in groups.items():
-        for field in ("test_types", "runs_on", "image_label"):
-            values = {repr(e.get(field)) for e in entries}
-            assert len(values) == 1, (
-                f"{suite}: shards disagree on {field}: {sorted(values)}. Every block of a "
-                f"suite must be cloned from that same suite so {field} stays identical."
-            )

@@ -38,6 +38,7 @@ def reference_silu_and_mul(x: torch.Tensor) -> torch.Tensor:
 @pytest.mark.siluandmul
 @pytest.mark.parametrize("num_tokens", [16, 17, 64, 128, 1024])
 @pytest.mark.parametrize("d", [64, 256, 1024, 8128, 12800])
+@pytest.mark.unit_smoke(rows=["64-16"])
 def test_siluandmul_on_spyre_matches_reference(num_tokens, d):
     """SiluAndMul.forward_oot on a Spyre input matches the CPU reference."""
     from vllm.model_executor.layers.activation import SiluAndMul

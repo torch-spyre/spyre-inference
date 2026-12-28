@@ -27,7 +27,7 @@ The main arm runs spyre-inference at --main-ref (default: <the torch-spyre/spyre
 remote>/main), exported from the checkout with `git archive`.
 
 Usage: python -I check_env.py --out env.json --arms hf,main,branch --model PATH
-           [--main-ref REF] [--allow-profiler]
+           [--main-ref REF]
 Exit status: 0 = no ERROR, 1 = at least one ERROR.
 """
 
@@ -192,7 +192,7 @@ def _requirements(env: dict, owner: str, dist: str, arm: str) -> None:
             flag("WARN", arm, f"{owner} requires `{r}`, the env has {dist} {installed}")
 
 
-def _check_torch_spyre(env: dict, allow_profiler: bool) -> None:
+def _check_torch_spyre(env: dict) -> None:
     ts = env["torch-spyre"]
     so = ts["c_so"]
     # libc10/libtorch live in torch/lib, which `import torch` loads; ldd needs it on the path.
@@ -205,9 +205,9 @@ def _check_torch_spyre(env: dict, allow_profiler: bool) -> None:
         flag("ERROR", "both", f"{so} has unresolved libraries: {', '.join(missing)}")
     if "libaiupti" in ldd:
         flag(
-            "WARN" if allow_profiler else "ERROR",
+            "INFO",
             "both",
-            "torch_spyre/_C.so links libaiupti (a USE_SPYRE_PROFILER=1 build): latency is inflated",
+            "torch_spyre/_C.so links libaiupti (the default USE_SPYRE_PROFILER=1 build)",
         )
     roots = set()
     for line in ldd.splitlines():
@@ -372,7 +372,6 @@ def main() -> int:
     p.add_argument("--arms", default="hf,main,branch")
     p.add_argument("--main-ref", default="auto")
     p.add_argument("--model", required=True)
-    p.add_argument("--allow-profiler", action="store_true")
     args = p.parse_args()
     arms = args.arms.split(",")
 
@@ -390,7 +389,7 @@ def main() -> int:
         for dist, module in PACKAGES.items():
             env[dist] = _package(dist, module)
         env["torch-spyre"]["c_so"] = os.path.join(os.path.dirname(torch_spyre.__file__), "_C.so")
-        _check_torch_spyre(env, args.allow_profiler)
+        _check_torch_spyre(env)
         _requirements(env, "torch-spyre", "torch", "both")
         if "hf" in arms:
             _check_hf(env)

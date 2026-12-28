@@ -95,6 +95,7 @@ def test_gate_linear_matches_reference(tp_group, num_tokens, use_bias):
         pytest.param(7, 2816, True, id="gemma4-compiled"),
     ],
 )
+@pytest.mark.unit_smoke(rows=["8"])
 def test_gate_linear_matches_reference_on_spyre(tp_group, num_tokens, hidden, compiled):
     """The router-gate GEMM lowers on the card and the logits stay fp16 there:
     an out_dtype cast to fp32 would need a restickify the device cannot do."""

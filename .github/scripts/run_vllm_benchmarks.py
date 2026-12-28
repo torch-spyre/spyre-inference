@@ -120,6 +120,15 @@ def parse_args():
         help="comma-separated subset of latency,throughput,serve to run (empty = all)",
     )
     parser.add_argument(
+        "--tests",
+        type=str,
+        default="",
+        help="comma-separated test_names to run (empty = all), matched "
+        "case-insensitively like --models; a name with no entry in the selected "
+        "configs is an error, so a caller that names one case per invocation "
+        "cannot silently measure nothing",
+    )
+    parser.add_argument(
         "--suite",
         type=str,
         default="",
@@ -197,8 +206,10 @@ def _missing_dataset(config: dict) -> str | None:
     return None
 
 
-def _select_configs(configs: list, models: set[str], tps: set[int]) -> list:
-    """Keep configs whose model and TP are selected (empty selects all).
+def _select_configs(
+    configs: list, models: set[str], tps: set[int], tests: set[str] | None = None
+) -> list:
+    """Keep configs whose test name, model and TP are selected (empty selects all).
 
     A selected config whose dataset is absent is fatal, not skipped: skipping
     would let a serve-only model job report success while measuring nothing.
@@ -206,6 +217,8 @@ def _select_configs(configs: list, models: set[str], tps: set[int]) -> list:
     selected = []
     missing_datasets = []
     for config in configs:
+        if tests and str(config.get("test_name", "")).lower() not in tests:
+            continue
         model = _config_model(config)
         if models and not (model and model.lower() in models):
             log.info("Skipping %s (model %s not selected)", config.get("test_name"), model)
@@ -311,7 +324,8 @@ def _derive_config(config: dict) -> None:
     falls back to for its card count in subprocesses that re-import before
     torch_spyre is loaded.
     """
-    env_config = config.setdefault("environment_variables", {})
+    # `or {}`: a config may carry the key with nothing under it, so None.
+    env_config = config["environment_variables"] = config.get("environment_variables") or {}
 
     tp = _config_tp(config)
     if tp is not None:
@@ -472,6 +486,117 @@ def _make_sampler() -> ContainerSampler:
         return _Noop()  # type: ignore[return-value]
 
 
+# The two shapes torch-spyre logs; its parse_model_ops_logs.py owns these patterns.
+FALLBACK_OP = re.compile(r"FallbackWarning:\s+(aten\.[\w.]+)\s+is falling back")
+FALLBACK_CAST = re.compile(
+    r"FallbackWarning:\s+conversion from\s+(torch\.\w+)\s+to\s+(torch\.\w+)\s+is falling back"
+)
+
+
+def scan_fallbacks(log_text: str) -> dict:
+    """Ops torch-spyre ran on the CPU instead of the device, which moves both the
+    numbers a benchmark reports and the time it took to get them."""
+    casts = {f"{src}->{dst}" for src, dst in FALLBACK_CAST.findall(log_text)}
+    return {
+        "count": log_text.count("FallbackWarning"),
+        "ops": sorted(set(FALLBACK_OP.findall(log_text)) | casts),
+    }
+
+
+def add_fallbacks(test_name: str, results_dir: Path, log_path: Path) -> str | None:
+    """Record a run's CPU fallbacks beside its result. Returns the failure text
+    when BENCH_FAIL_ON_FALLBACK=1 asks for a contaminated run to fail."""
+    if not log_path.exists():
+        return None
+    found = scan_fallbacks(log_path.read_text(errors="replace"))
+    result_file = results_dir / f"{test_name}.json"
+    try:
+        data = json.loads(result_file.read_text())
+        data["spyre_fallbacks"] = found
+        result_file.write_text(json.dumps(data, indent=2))
+    except (OSError, ValueError) as e:
+        log.warning("Could not add spyre_fallbacks to %s: %s", result_file.name, e)
+    if not found["count"]:
+        return None
+    summary = (
+        f"{test_name}: {found['count']} CPU fallback warning(s) in {log_path.name}: "
+        f"{', '.join(found['ops']) or 'see the log'}"
+    )
+    if os.environ.get("BENCH_FAIL_ON_FALLBACK") == "1":
+        return summary
+    log.warning("%s", summary)
+    return None
+
+
+# Named as spyre_clickhouse_ingest.vllm names them, so one measurement keeps one
+# name whether the leg lands by the vLLM route or as a sealed bench bundle.
+_LATENCY_METRICS = ("avg_latency",)
+_THROUGHPUT_METRICS = ("elapsed_time", "requests_per_second", "tokens_per_second")
+_SERVE_METRICS = (
+    "request_throughput",
+    "output_throughput",
+    "total_token_throughput",
+    "mean_ttft_ms",
+    "median_ttft_ms",
+    "p99_ttft_ms",
+    "mean_tpot_ms",
+    "median_tpot_ms",
+    "p99_tpot_ms",
+    "mean_itl_ms",
+    "median_itl_ms",
+    "p99_itl_ms",
+    "mean_e2el_ms",
+    "median_e2el_ms",
+    "p99_e2el_ms",
+)
+
+
+def metric_samples(record: dict) -> dict[str, list[float]]:
+    """The record's scalar metrics, dispatched on the vLLM schema its fields name."""
+    samples: dict[str, list[float]] = {}
+
+    def add(name: str, value: object) -> None:
+        if not isinstance(value, bool) and isinstance(value, (int, float)):
+            samples[name] = [float(value)]
+
+    if "avg_latency" in record:
+        for key in _LATENCY_METRICS:
+            add(key, record.get(key))
+        percentiles = record.get("percentiles")
+        for pct, value in percentiles.items() if isinstance(percentiles, dict) else ():
+            add(f"p{pct}_latency", value)
+    elif "requests_per_second" in record or "tokens_per_second" in record:
+        for key in _THROUGHPUT_METRICS:
+            add(key, record.get(key))
+    elif "request_throughput" in record or "output_throughput" in record:
+        for key in _SERVE_METRICS:
+            add(key, record.get(key))
+    return samples
+
+
+def write_metrics_sidecar(test_name: str, results_dir: Path) -> None:
+    """Write the repeat's metrics.json, the only source of a sealed Result's samples."""
+    repeat_dir = os.environ.get("BENCH_REPEAT_DIR")
+    if not repeat_dir:
+        return
+    result_file = results_dir / f"{test_name}.json"
+    try:
+        samples = metric_samples(json.loads(result_file.read_text()))
+    except (OSError, ValueError) as e:
+        log.warning("Could not read %s for the metrics sidecar: %s", result_file.name, e)
+        return
+    if not samples:
+        # Else the sealed Result is an ok repeat that measured nothing.
+        log.warning("%s: no vLLM metrics recognised, so no sidecar is written", test_name)
+        return
+    try:
+        sidecar = Path(repeat_dir) / "metrics.json"
+        sidecar.parent.mkdir(parents=True, exist_ok=True)
+        sidecar.write_text(json.dumps({"samples": samples}, indent=2, sort_keys=True))
+    except OSError as e:
+        log.warning("Could not write the metrics sidecar for %s: %s", test_name, e)
+
+
 def run_benchmark(
     bench_type: str,
     test_name: str,
@@ -514,6 +639,10 @@ def run_benchmark(
 
     if result.returncode != 0:
         return _bench_failure(test_name, result)
+    failure = add_fallbacks(test_name, results_dir, log_file)
+    if failure:
+        return failure
+    write_metrics_sidecar(test_name, results_dir)
     log.info("Test %s passed", test_name)
     return None
 
@@ -522,6 +651,8 @@ def run_benchmark(
 # points at; "cold-warm" gives each config a fresh private cache, starts the server once to
 # fill it (the cold start), stops it, and serves on a second start (the warm start).
 COMPILE_CACHE_MODES = ("default", "cold-warm")
+# BENCH_SERVE_STEP_TRACE=1: a log line per engine iteration; nightly only.
+STEP_TRACE_FLAG = "--enable-logging-iteration-details"
 # The worker's line, one per TP worker (SpyreWorkerV2.compile_or_warm_up_model).
 CACHE_LINE = re.compile(
     r"Compile cache: fxgraph (\d+) hit (\d+) miss, aotautograd (\d+) hit (\d+) miss,"
@@ -636,11 +767,17 @@ def _wait_healthy(
 
 
 def _start_record(
-    seconds: float, log_path: Path, cache_root: Path | None, before: dict[str, int] | None
+    seconds: float,
+    log_path: Path,
+    cache_root: Path | None,
+    before: dict[str, int] | None,
+    cold: bool = False,
 ) -> dict:
     """One start: its seconds, cache state, hits and misses, and new files on a private cache."""
     counts = parse_cache_counts(log_path.read_text(errors="replace"))
-    rec: dict = {"seconds": seconds, "state": cache_state(counts), **(counts or {})}
+    # The cold start's hits come from its own writes (another TP rank, same graph twice).
+    state = "cold" if cold else cache_state(counts)
+    rec: dict = {"seconds": seconds, "state": state, **(counts or {})}
     if cache_root is not None and before is not None:
         for layer, n in cache_census(cache_root).items():
             rec[f"{layer}_new_files"] = n - before.get(layer, 0)
@@ -697,6 +834,9 @@ def run_serve_benchmark(
     port = int(server_params.get("port", 8000))
     server_cmd = [*VLLM_CLI, "serve", model]
     server_cmd.extend(build_command_args(server_params))
+    # Tens of thousands of lines across a case, so a config's own flag still wins.
+    if os.environ.get("BENCH_SERVE_STEP_TRACE") == "1" and STEP_TRACE_FLAG not in server_cmd:
+        server_cmd.append(STEP_TRACE_FLAG)
     health_url = f"http://{host}:{port}/health"
 
     server_env = {**config_env, **(_private_cache_env(cache_root) if cache_root else {})}
@@ -736,7 +876,9 @@ def run_serve_benchmark(
             if error or cold_sec is None:
                 return _server_failure(f"Cold start: {error}", cold_log)
             log.info("Cold start healthy after %.1fs", cold_sec)
-            startup["starts"]["cold"] = _start_record(cold_sec, cold_log, cache_root, census)
+            startup["starts"]["cold"] = _start_record(
+                cold_sec, cold_log, cache_root, census, cold=True
+            )
             census = cache_census(cache_root)
             _write_startup()
 
@@ -831,6 +973,10 @@ def run_serve_benchmark(
         # The benchmark itself succeeded.
         log.warning("Could not add server_startup_sec to %s: %s", result_file.name, e)
 
+    failure = add_fallbacks(test_name, results_dir, server_log)
+    if failure:
+        return failure
+    write_metrics_sidecar(test_name, results_dir)
     log.info("Serve test %s passed (server startup %.1fs)", test_name, server_startup_sec)
     return None
 
@@ -843,6 +989,7 @@ def run_benchmarks_from_file(
     aiu_world_size: str,
     models: set[str],
     tps: set[int],
+    tests: set[str] | None = None,
 ) -> list[BenchResult]:
     """Run every selected benchmark in a config file."""
     if not config_file.exists():
@@ -862,7 +1009,7 @@ def run_benchmarks_from_file(
         log.error("%s", error)
         return [BenchResult(bench_type, config_file.name, "", 0.0, error)]
     results = []
-    for config in _select_configs(configs, models, tps):
+    for config in _select_configs(configs, models, tps, tests):
         test_name = config.get("test_name", "unknown")
         _pin_revision(config, pins)
         env_config = config.get("environment_variables", {})
@@ -981,6 +1128,36 @@ def _suite_config_files(configs_dir: Path, suite: str, bench_types: set[str]) ->
     }
 
 
+def config_tree(configs_dir: Path, bench_types: set[str]) -> list[tuple[str, Path]]:
+    """Every config under configs_dir, typed by its name or a parent dir.
+    The universe a caller naming its tests reaches into, and what claims catalog cases."""
+    out = []
+    for path in sorted(configs_dir.rglob("*.yaml")):
+        parts = [path.name, *(p.name for p in path.relative_to(configs_dir).parents)]
+        for b in VALID_BENCH_TYPES:
+            if b in bench_types and any(b in part for part in parts):
+                out.append((b, path))
+                break
+    return out
+
+
+def _named_test_files(
+    configs_dir: Path, bench_types: set[str], wanted: set[str]
+) -> tuple[list[tuple[str, Path]], set[str]]:
+    """The configs holding the wanted test names, and the names they hold.
+    First file per name: serve-tests-dev.yaml repeats entries, so all of them would run twice."""
+    wanted, out, found = set(wanted), [], set()
+    for bench_type, path in config_tree(configs_dir, bench_types):
+        if not wanted:
+            break
+        names = {str(c.get("test_name", "")).lower() for c in (_load_configs(path) or [])}
+        if hit := wanted & names:
+            out.append((bench_type, path))
+            found |= hit
+            wanted -= hit
+    return out, found
+
+
 def main():
     # Turn SIGTERM into SystemExit so the running server's process group, started in its
     # own session, is still killed.
@@ -1030,6 +1207,37 @@ def main():
         print(json.dumps(list_legs(files, models, tps)))
         return
 
+    # Lowercased both sides: a stored benchmark name is hashed case-insensitively, so a caller
+    # naming a case may legitimately spell it differently from the config's `test_name`.
+    tests = {t.strip().lower() for t in args.tests.split(",") if t.strip()}
+    if tests:
+        known = {
+            str(c.get("test_name", "")).lower()
+            for _, f in files
+            if f.exists()
+            for c in (_load_configs(f) or [])
+        }
+        # Only a named case reaches past the suite files, so a scheduled run is unchanged.
+        missing = tests - known
+        extra, found = _named_test_files(configs_dir, bench_types, missing)
+        files += extra
+        unknown_tests = sorted(missing - found)
+        if unknown_tests:
+            # The whole tree was searched, so list every name it holds.
+            everywhere = {
+                str(c.get("test_name", ""))
+                for _, f in config_tree(configs_dir, bench_types) + files
+                if f.exists()
+                for c in (_load_configs(f) or [])
+            }
+            log.error(
+                "No config for test(s) %s under %s; known: %s",
+                unknown_tests,
+                configs_dir,
+                sorted(n for n in everywhere if n),
+            )
+            sys.exit(2)
+
     results_dir = Path(args.results_dir)
     results_dir.mkdir(parents=True, exist_ok=True)
     results = []
@@ -1042,6 +1250,7 @@ def main():
             aiu_world_size=args.aiu_world_size,
             models=models,
             tps=tps,
+            tests=tests,
         )
     failed = sum(r.error is not None for r in results)
 

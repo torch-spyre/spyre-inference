@@ -71,6 +71,7 @@ def _vllm_config(runner_type: str = "generate", max_logprobs: int = 20) -> Simpl
             runner_type=runner_type,
             dtype=torch.float16,
             max_logprobs=max_logprobs,
+            model_class_overrides={},
         ),
     )
 
@@ -137,6 +138,58 @@ def test_the_loader_runs_the_shared_steps_and_returns_the_wrapper(steps) -> None
     assert isinstance(wrapper, _SpyreModelWrapper) and wrapper._model is model
     assert runner.pooling_on_spyre is False
     assert wrapper._keep_outputs_on_device is False
+
+
+@pytest.mark.parametrize(
+    ("architecture", "overrides", "check_ran"),
+    [
+        pytest.param("LlamaForCausalLM", {}, True, id="no-override-runs-the-check"),
+        pytest.param(
+            "LlamaForCausalLM",
+            {"LlamaForCausalLM": "vllm.model_executor.models.llama:LlamaForCausalLM"},
+            False,
+            id="native-llama-a-b-leg-skips-the-check",
+        ),
+        pytest.param(
+            "Qwen3ForCausalLM",
+            {"LlamaForCausalLM": "vllm.model_executor.models.llama:LlamaForCausalLM"},
+            True,
+            id="override-for-another-architecture-still-checks",
+        ),
+        pytest.param(
+            "LlamaForCausalLM",
+            {"LlamaForCausalLM": "spyre_inference.models.gemma4:SpyreGemma4ForCausalLM"},
+            True,
+            id="non-vllm-override-runs-the-check",
+        ),
+        pytest.param(
+            "LlamaForCausalLM",
+            {"LlamaForCausalLM": "my_local_models:LlamaForCausalLM"},
+            True,
+            id="off-tree-override-runs-the-check",
+        ),
+        # The documented limitation: an in-tree target that is not the architecture's own
+        # class still skips the check — there is no in-tree marker to tell it apart.
+        pytest.param(
+            "LlamaForCausalLM",
+            {"LlamaForCausalLM": "vllm.model_executor.models.qwen3:Qwen3ForCausalLM"},
+            False,
+            id="in-tree-override-skips-even-when-the-class-is-wrong",
+        ),
+    ],
+)
+def test_override_decides_whether_the_spyre_check_runs(
+    steps, monkeypatch, architecture, overrides, check_ran
+) -> None:
+    config = _vllm_config()
+    config.model_config.model_class_overrides = overrides
+    monkeypatch.setattr(load, "get_model_architecture", lambda config: (None, architecture))
+
+    _wrap(_Loader(FakeModel()), _runner()).load_model(
+        vllm_config=config, model_config=config.model_config
+    )
+
+    assert ("check_spyre_model" in steps) is check_ran
 
 
 def test_a_pooling_model_keeps_its_outputs_on_spyre(steps) -> None:
@@ -407,7 +460,6 @@ def test_generation_tasks_are_read_off_the_bare_model() -> None:
     assert state.model is wrapper
 
 
-@pytest.mark.subprocess_isolated
 def test_load_model_through_upstreams_body() -> None:
     """A real SpyreModelRunnerV2 and upstream's load_model, on a dummy-weight decoder
     kept on the host, in a fresh process for its distributed groups and device shims."""

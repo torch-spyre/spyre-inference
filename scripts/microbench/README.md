@@ -32,6 +32,8 @@ profiler-only columns (`device_time_memory_us`, `memory_share_pct`,
 `--threads` defaults to 1 under profiler (device time is thread-insensitive, so
 fewer threads means less host jitter) and 8 under wall, where host work is inside
 the measured interval; the applied value is recorded in the `threads` column.
+`SPYRE_NUM_CPUS` stays inherited, so the CP-SAT layout solver plans with the same
+CPU budget as serving; its worker count is recorded in `compile_cpus`.
 
 `granite33_8b_e2e_ref.json` reproduces the shapes of one specific end-to-end run,
 as a reference point for checking the harness against it. It declares the shapes
@@ -105,8 +107,10 @@ kernel. Treat it as a bound, not as production's KV-write cost.
 
 A config declares `(query_lens, seq_lens)` and the kernel runs those lengths. The
 bucket lattice is not a second knob: `derive_lattice` builds it from the shape list
-so that every declared query length and batch size is its own bucket and the real
-`SpyreAttentionMetadataBuilder`'s round-up is the identity. Page counts have no
+so that every declared query length is its own bucket and the real
+`SpyreAttentionMetadataBuilder`'s query round-up is the identity. A batch size rounds
+up onto production's num_seqs ladder, powers of two up to the largest declared one,
+which pads only batches the shared-slot kernels do not run. Page counts have no
 buckets: each sequence walks its own, rounded only onto the page range (up to two
 pages, and for a prefill to a multiple of 8). `max_model_len` and
 `max_num_seqs` are the tops of those ladders, so they are derived too.
@@ -254,16 +258,35 @@ so it accumulates across a sweep; affected rows get
 - A failed allocation strands memory for the rest of the process and degrades
   later rows' timings, so re-run affected shapes in a fresh process.
 
+## KV pool size
+
+`num_blocks` changes the compiled plan, not just the memory footprint. The page loop
+indexes the whole cache tensor, and the cost model charges such a gather for the whole
+pool (torch-spyre#5221, reported on the decode kernel), the likely reason one kernel
+can get a different core split at a different pool size. In one prefill A/B, a PV `batched_matmul` ran on
+32 cores at 2941 blocks but on 1 core at the 14232 blocks a granite TP4 server
+allocates, which turned a 25% gain into a 4.6x slowdown.
+
+Measure at the pool the server allocates per card: the `KV cache size: N tokens` line in
+its log divided by the block size, set with `--num-blocks` or in the config. Recent
+servers allocated these (they shift with the runtime and the model's footprint):
+
+| model | TP | blocks per card (block size 128) |
+|---|---|---|
+| granite-3.3-8b-instruct | 1 | 2941 |
+| granite-3.3-8b-instruct | 4 | 14232 |
+| gemma-4-26B-A4B | 4 | 10142 |
+
 ## Attribution
 
-Two Kineto limitations, both confirmed on hardware, force interval-overlap
-attribution:
+Kineto does not propagate device time to `record_function` parents — every span
+reports `self_device_time_total == 0.0` — so device time is attributed by interval
+overlap. The CPU ops that launch a kernel or copy (`launch::Compute`, `launch::H2D`,
+`aiuIssueCallback`) do carry its device time, so only device events are counted.
+Keying each kernel on its launch op, whose CPU start lies inside the span, would
+remove the closing-edge race below; that change is left to a follow-up.
 
-1. Device time is not propagated to `record_function` parents — every span reports
-   `self_device_time_total == 0.0`.
-2. AIUPTI populates no correlation ids, so there is no CPU↔device linkage.
-
-Each kernel is therefore attributed to the innermost span containing the kernel's
+Each kernel is for now attributed to the innermost span containing the kernel's
 **start** timestamp. Start-based rather than containment-based because dispatch is
 async: a kernel can start inside a span and end after it closes.
 

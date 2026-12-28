@@ -419,8 +419,6 @@ def findings(runs: list[dict], h: str) -> list[str]:
     ]
     for (level, message), f in sorted(seen.items(), key=lambda kv: order.index(kv[0][0])):
         out.append(f"- **{level}** [{f['arm']}] {message}")
-    if any("libaiupti" in m for _, m in seen):
-        out.append("\n**A profiler build was timed (--allow-profiler): latencies are inflated.**")
     out.append("")
     return out
 

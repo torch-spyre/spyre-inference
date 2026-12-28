@@ -65,6 +65,24 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
+def _override_names_upstream_class(architecture: str, overrides: dict[str, str]) -> bool:
+    """True when the override for ``architecture`` names a class inside vLLM's own
+    package — the NATIVE_LLAMA A/B leg, where the user deliberately loads vLLM's
+    unadapted class instead of Spyre's. vLLM 0.35 resolves LlamaForCausalLM to the
+    Transformers backend, so the A/B leg names vllm.model_executor.models.llama
+    explicitly; scoping to what the registry would resolve without the Spyre
+    adaptation would not recognize it. Any override outside vllm's package still
+    runs check_spyre_model: one that builds a class without the Spyre adaptation
+    fails loudly at load. (An in-tree override that exists but is wrong still
+    skips the check; the A/B leg is the only in-tree use, and there is no
+    in-tree marker to distinguish it.)"""
+    target = overrides.get(architecture)
+    if target is None:
+        return False
+    module = target.partition(":")[0]
+    return module == "vllm" or module.startswith("vllm.")
+
+
 class _SpyreEagle3ModelWrapper(_SpyreModelWrapper):
     """SupportsEagle3 is a runtime Protocol, so __getattr__ forwarding can't satisfy it."""
 
@@ -103,7 +121,9 @@ class _SpyreModelLoaderWrapper:
         install_pad_loaders(self._loader, model_config)
         with prepare_moe_layers_on_threads():
             model = self._loader.load_model(vllm_config=vllm_config, model_config=model_config)
-        check_spyre_model(model, get_model_architecture(model_config)[1])
+        architecture = get_model_architecture(model_config)[1]
+        if not _override_names_upstream_class(architecture, model_config.model_class_overrides):
+            check_spyre_model(model, architecture)
         fix_padded_model(model, model_config)
         # Before any trace: resolved lazily inside the block graph, the scales become a
         # guard on their unset value and the first real prefill recompiles the block.

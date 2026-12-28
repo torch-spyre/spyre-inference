@@ -12,12 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import math
+
 import torch
 import torch.distributed as dist
 from vllm.distributed import get_tp_group, tensor_model_parallel_all_gather
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 
 from spyre_inference import envs
+from spyre_inference.v1.sample import device_greedy
 
 from .lazy_compile import CompileOutermost, maybe_compile
 from .utils import convert
@@ -26,6 +29,91 @@ from .vocab_parallel_embedding import promote_tied_lm_head
 
 @LogitsProcessor.register_oot(name="LogitsProcessor")
 class SpyreLogitsProcessor(CompileOutermost, LogitsProcessor):
+    def greedy_supported(self) -> bool:
+        """Whether the argmax of the head's raw logits is the argmax of ``forward``'s.
+
+        ``forward`` may only rescale them in a way that keeps every order and every tie.
+        A soft-cap does not: tanh saturates in fp16 and ties distinct logits, which the
+        host then breaks at the lowest index. Nor does a scale other than 1 or a power of
+        two below it: the fp16 multiply rounds, and can tie distinct logits too. A power of
+        two below 1 is exact down to fp16's normal range, and cannot overflow.
+        """
+        return (
+            not self.logits_as_input
+            and self.soft_cap is None
+            and 0 < self.scale <= 1
+            and math.frexp(self.scale)[0] == 0.5
+        )
+
+    def greedy_token_ids(self, lm_head, hidden_states, embedding_bias=None) -> torch.Tensor:
+        """``[B]`` token ids on the host: the argmax of ``forward``'s logits, taken on the
+        card, so only the ids are copied back. Only for a processor where
+        ``greedy_supported`` holds."""
+        promote_tied_lm_head(lm_head)
+        if lm_head.tp_size > 1:
+            return self._tp_greedy_ids(lm_head, hidden_states, embedding_bias)
+        logits = LogitsProcessor._apply_head(self, lm_head, hidden_states, embedding_bias)
+        real_columns = self._real_columns(logits, self.org_vocab_size)
+        return convert(self._argmax(logits, real_columns), device="cpu")
+
+    @maybe_compile
+    def _argmax(self, logits: torch.Tensor, real_columns: torch.Tensor) -> torch.Tensor:
+        """Each row's argmax over the real vocab columns. The pad columns are logit 0 and
+        could win; they are masked to -inf rather than sliced off, as in ``_shard_argmax``:
+        the padded width is 64-aligned, the real vocab (49155 for Granite) need not be."""
+        return torch.argmax(torch.where(real_columns, logits, float("-inf")), dim=-1)
+
+    def _tp_greedy_ids(self, lm_head, hidden_states, embedding_bias) -> torch.Tensor:
+        """Each rank takes the argmax over its own vocab shard on the card; only ``[B]``
+        values and ids cross ranks, gathered on the host, instead of the full logits."""
+        shard = lm_head.shard_indices
+        start = shard.org_vocab_start_index
+        # The same real-column bound as the single-card path and upstream's gathered logits.
+        num_real = min(shard.org_vocab_end_index, self.org_vocab_size) - start
+        rows = hidden_states.shape[0]
+
+        def local() -> tuple[torch.Tensor, torch.Tensor]:
+            if num_real <= 0:
+                # All padding: ids past every real one, so -inf ties never pick them.
+                return torch.full((rows,), float("-inf")), torch.zeros(rows, dtype=torch.int64)
+            logits = LogitsProcessor._apply_head(self, lm_head, hidden_states, embedding_bias)
+            values, ids = self._shard_argmax(logits, self._real_columns(logits, num_real))
+            return convert(values, device="cpu"), convert(ids, device="cpu")
+
+        packed = device_greedy.pack_shard(local, start, rows)
+        tp = get_tp_group()
+        gathered = [torch.empty_like(packed) for _ in range(tp.world_size)]
+        dist.all_gather(gathered, packed, group=tp.cpu_group)  # ty: ignore[possibly-missing-attribute]
+        return device_greedy.combine_shards(gathered, rows)
+
+    def _real_columns(self, logits: torch.Tensor, num_real: int) -> torch.Tensor:
+        """``[1, width]`` bool, True on this shard's real vocab columns, on the logits'
+        device. Built once per shape: a host upload, not an op in the argmax graph."""
+        key = (logits.shape[-1], num_real, logits.device)
+        cache = self.__dict__.setdefault("_greedy_real_columns", {})
+        if key not in cache:
+            real = torch.arange(logits.shape[-1]) < num_real
+            cache[key] = real.reshape(1, -1).to(logits.device)
+        return cache[key]
+
+    @maybe_compile
+    def _shard_argmax(
+        self, logits: torch.Tensor, real_columns: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Each row's argmax over this shard's real columns, and its value: NaN when the
+        row has one, as ``combine_shards`` needs. The index is #5901's argmax; NaN is
+        flagged here rather than left to the card's ``amax``, which does not promise it.
+
+        The pad columns are masked to -inf rather than sliced off: the card's reductions
+        over a slice that ends off its 64-column alignment are not exact (``amax`` returns
+        a finite floor, not -inf, for a row whose real logits are all -inf)."""
+        real = torch.where(real_columns, logits, float("-inf"))
+        ids = torch.argmax(real, dim=-1)
+        number = real.abs() <= float("inf")  # False only for NaN
+        has_nan = torch.amax((~number).to(real.dtype), dim=-1) > 0
+        top = torch.amax(torch.where(number, real, float("-inf")), dim=-1)
+        return torch.where(has_nan, float("nan"), top), ids
+
     def _apply_head(self, lm_head, hidden_states, embedding_bias=None):
         """Project through the lm_head, then D2H the logits on the single-card path.
 

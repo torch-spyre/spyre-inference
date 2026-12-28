@@ -22,6 +22,7 @@ import importlib.util
 import inspect
 import re
 import sys
+import textwrap
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -97,6 +98,9 @@ HOST_KERNELS: dict[str, str] = {
     "gpu.spec_decode.dflash.speculator._prepare_dflash_inputs_kernel": (
         "mrv2_prepare_dflash_inputs"
     ),
+    "gpu.spec_decode.suffix.speculator._suffix_local_scan_kernel": "mrv2_suffix_local_scan",
+    "gpu.spec_decode.suffix.speculator._suffix_finalize_kernel": "mrv2_suffix_finalize",
+    "gpu.spec_decode.suffix.speculator._suffix_ingest_kernel": "mrv2_suffix_ingest",
 }
 
 # Launch sites behind a feature the platform rejects -> that feature.
@@ -128,6 +132,8 @@ UNSUPPORTED_KERNELS: dict[str, str] = {
     # A sharded draft logits cache (row_mapping set) only exists with batch sharding.
     "gpu.spec_decode.draft_logits._assign_rows_kernel": "batch-sharded sampling",
     "gpu.spec_decode.draft_logits._stale_drafts_kernel": "batch-sharded sampling",
+    # Launched only on CUDA; update_requests refuses CoW block copies anyway.
+    "utils._copy_runs_kernel": "prefix-cache copy-on-write block copies (#1240)",
     "gpu.sample.watermark._repeated_context_mask_kernel": (
         "watermarking on a device tensor (upstream runs host tensors in torch)"
     ),
@@ -146,6 +152,14 @@ UNSUPPORTED_KERNELS: dict[str, str] = {
     "gpu.spec_decode.adaptive_verification._assign_draft_token_budget_kernel": (
         "adaptive draft verification"
     ),
+    # Spyre's DFlash path does not launch upstream's grouped-convolution cache or
+    # selector walk (kept in scan only because the DSpine speculator imports it).
+    "gpu.spec_decode.dflash2.speculator._cache_draft_logits_kernel": (
+        "upstream's DFlash2/DSpine speculator"
+    ),
+    "gpu.spec_decode.dflash2.speculator._selector_walk_kernel": (
+        "upstream's DFlash2/DSpine speculator"
+    ),
     # XPress's Triton Jacobi loop: the Spyre XPress model refines with its own head.
     "gpu.spec_decode.xpress.kernels._xpress_latent_kernel": "upstream's XPress Jacobi loop",
     "gpu.spec_decode.xpress.kernels._xpress_add_argmax_partial_kernel": (
@@ -157,6 +171,7 @@ UNSUPPORTED_KERNELS: dict[str, str] = {
     "gpu.spec_decode.xpress.kernels._xpress_topc_argmax_to_blk_kernel": (
         "upstream's XPress Jacobi loop"
     ),
+    "gpu.spec_decode.suffix.speculator._suffix_observe_kernel": "adaptive draft verification",
 }
 
 
@@ -167,7 +182,12 @@ class HostKernel:
     them, so an upstream signature change can't shift an argument into the wrong slot."""
 
     def __init__(
-        self, name: str, op: Callable[..., Any], kernel_params: list[str], op_params: list[str]
+        self,
+        name: str,
+        op: Callable[..., Any],
+        kernel_params: list[str],
+        op_params: list[str],
+        heuristics: dict[str, Callable[[dict[str, Any]], Any]] | None = None,
     ) -> None:
         if sorted(kernel_params) != sorted(op_params):
             raise RuntimeError(
@@ -178,9 +198,12 @@ class HostKernel:
         self._op = op
         self._kernel_params = kernel_params
         self._op_params = op_params
+        self._heuristics = heuristics or {}
         self._adapt = _ARG_ADAPTERS.get(name)
 
-    def __getitem__(self, grid: tuple[int, ...]) -> Callable[..., None]:
+    def __getitem__(
+        self, grid: tuple[int, ...] | Callable[[dict[str, Any]], tuple[int, ...]]
+    ) -> Callable[..., None]:
         def launch(*args: Any, **kwargs: Any) -> None:
             for option in _LAUNCH_OPTIONS:
                 kwargs.pop(option, None)
@@ -191,9 +214,16 @@ class HostKernel:
             if unknown:
                 raise TypeError(f"{self.name} got unknown arguments {sorted(unknown)}.")
             values.update(kwargs)
+            # As in Triton, a heuristic overrides an explicit keyword.
+            for key, heuristic in self._heuristics.items():
+                values[key] = heuristic(values)
+            missing = [p for p in self._op_params if p not in values]
+            if missing:
+                raise TypeError(f"{self.name} is missing arguments {missing}.")
             if self._adapt is not None:
                 self._adapt(values)
-            self._op(list(grid), *(values[p] for p in self._op_params))
+            launch_grid = grid(values) if callable(grid) else grid
+            self._op(list(launch_grid), *(values[p] for p in self._op_params))
 
         return launch
 
@@ -316,11 +346,58 @@ def _module(name: str) -> Any:
     return importlib.import_module(f"{_WORKER}.{name.rpartition('.')[0]}")
 
 
+def _module_or_none(name: str) -> Any:
+    """The module holding ``name``, or None if vLLM no longer has it (bind_or_raise names
+    its kernels). A missing import inside the module still raises."""
+    path = f"{_WORKER}.{name.rpartition('.')[0]}"
+    try:
+        return importlib.import_module(path)
+    except ModuleNotFoundError as e:
+        if e.name is None or not (path == e.name or path.startswith(f"{e.name}.")):
+            raise
+        return None
+
+
 def kernel_params(kernel: object) -> list[str]:
     """The kernel's argument names, as the Triton launcher binds them."""
     fn = getattr(kernel, "fn", kernel)  # a JITFunction wraps the Python function
     fn = getattr(fn, "fn", fn)  # through @triton.heuristics/@triton.autotune
     return list(inspect.signature(fn).parameters)  # ty: ignore[invalid-argument-type]
+
+
+def kernel_heuristics(kernel: object) -> dict[str, Callable[[dict[str, Any]], Any]]:
+    """``@triton.heuristics`` values; vLLM's placeholder decorator drops them, so they come
+    from the source."""
+    heuristics: dict[str, Callable[[dict[str, Any]], Any]] = {}
+    found = False
+    fn = kernel
+    while hasattr(fn, "fn"):
+        values = getattr(fn, "values", None)
+        if isinstance(values, dict):
+            found = True
+            heuristics.update(values)
+        fn = fn.fn  # ty: ignore[possibly-missing-attribute]
+    if found or not inspect.isfunction(fn):
+        return heuristics
+    tree = ast.parse(textwrap.dedent(inspect.getsource(fn)))
+    # A lambda's source is its assignment, which has no decorators.
+    for decorator in getattr(tree.body[0], "decorator_list", []):
+        target = decorator.func if isinstance(decorator, ast.Call) else decorator
+        name = target.attr if isinstance(target, ast.Attribute) else getattr(target, "id", None)
+        if name != "heuristics":
+            continue
+        values = None
+        if isinstance(decorator, ast.Call):
+            keyword = next((k.value for k in decorator.keywords if k.arg == "values"), None)
+            values = decorator.args[0] if decorator.args else keyword
+        if not isinstance(values, ast.Dict):
+            raise RuntimeError(
+                f"{fn.__qualname__}: can't read its @heuristics values from the source; "
+                "teach kernels.kernel_heuristics the new decorator form."
+            )
+        code = compile(ast.Expression(values), inspect.getfile(fn), "eval")
+        heuristics.update(eval(code, fn.__globals__))
+    return heuristics
 
 
 def op_params(op_name: str) -> list[str]:
@@ -346,11 +423,23 @@ def use_triton() -> bool:
     return envs.SPYRE_MRV2_KERNELS == "triton"
 
 
-# Speculators the platform refuses (only DFlash/XPress run on Spyre): their kernels are
-# never reached, so the sweep leaves them out. The verifier's modules stay in.
-_REFUSED_SPECULATORS = re.compile(
-    r"gpu\.spec_decode\.(?!(rejection_sampler|rejection_sampler_utils|acceptance_estimator"
-    r"|adaptive_verification|draft_logits|dflash\.speculator|xpress\.kernels)$)"
+# Packages of the speculators the platform refuses: the sweep skips their modules, except
+# those swept code imports (DFlash uses eagle.eagle3_utils).
+_REFUSED_SPECULATORS = frozenset(
+    {
+        "autoregressive",
+        "dflash2",
+        "dspark",
+        "eagle",
+        "extract_hidden_states",
+        "gemma4",
+        "lilicorr",
+        "mtp",
+        "multi_module_mtp",
+        "ngram",
+        "standalone_ar",
+        "target_dependent_ar",
+    }
 )
 
 
@@ -359,43 +448,127 @@ def _is_jit(decorator: ast.expr) -> bool:
     return isinstance(target, ast.Attribute) and target.attr == "jit"
 
 
+def _from_base(module: str, node: ast.ImportFrom) -> str | None:
+    """The worker module a ``from … import`` reads from, relative ones resolved."""
+    if node.level:
+        package = module.split(".")[: -node.level]  # a package's own key ends in __init__
+        return ".".join([*package, *([node.module] if node.module else [])])
+    prefix = f"{_WORKER}."
+    if node.module and node.module.startswith(prefix):
+        return node.module.removeprefix(prefix)
+    return None
+
+
+def _imported(module: str, tree: ast.Module, modules: set[str]) -> set[str]:
+    prefix = f"{_WORKER}."
+    out = set()
+    for node in ast.walk(tree):
+        names = []
+        if isinstance(node, ast.ImportFrom) and (base := _from_base(module, node)) is not None:
+            names = [base, *(f"{base}.{a.name}" for a in node.names)]
+        elif isinstance(node, ast.Import):
+            names = [a.name.removeprefix(prefix) for a in node.names if a.name.startswith(prefix)]
+        out |= modules.intersection([*names, *(f"{n}.__init__" for n in names)])
+    return out
+
+
+def _aliases(module: str, tree: ast.Module) -> dict[str, str]:
+    """Local name (or dotted path) -> the worker module it is bound to."""
+    prefix = f"{_WORKER}."
+    out = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and (base := _from_base(module, node)) is not None:
+            out |= {a.asname or a.name: f"{base}.{a.name}" for a in node.names}
+        elif isinstance(node, ast.Import):
+            out |= {
+                a.asname or a.name: a.name.removeprefix(prefix)
+                for a in node.names
+                if a.name.startswith(prefix)
+            }
+    return out
+
+
+def _site(
+    module: str, tree: ast.Module, target: ast.expr, jitted: dict[str, set[str]], skipped: set[str]
+) -> str | None:
+    """``kernel[grid]`` names the launching module, which holds the kernel; ``mod.kernel[grid]``
+    names the module defining it, the one bind() can resolve. A skipped definer is never the
+    target (importing it would have un-skipped it), so only a tie among swept ones needs ``mod``
+    resolved through the imports."""
+    if isinstance(target, ast.Name) and target.id in jitted:
+        return f"{module}.{target.id}"
+    if isinstance(target, ast.Attribute) and target.attr in jitted:
+        definers = jitted[target.attr] - skipped
+        if len(definers) > 1:
+            definers &= {_aliases(module, tree).get(ast.unparse(target.value))}
+        if len(definers) != 1:
+            raise RuntimeError(
+                f"{module}: can't tell which of {sorted(jitted[target.attr])} "
+                f"defines {ast.unparse(target)}"
+            )
+        return f"{next(iter(definers))}.{target.attr}"
+    return None
+
+
 @functools.cache
-def launch_sites() -> frozenset[str]:
-    """Every ``<module>.<kernel>`` launched with ``kernel[grid]`` under vllm/v1/worker."""
+def _sweep() -> tuple[frozenset[str], frozenset[str]]:
+    """(skipped modules, launch sites); the regexes only spare parsing modules that cannot match."""
     root = Path(importlib.util.find_spec(_WORKER).origin).parent  # ty: ignore
     sources = {
         ".".join(p.relative_to(root).with_suffix("").parts): p.read_text()
         for p in root.rglob("*.py")
     }
-    sources = {
-        m: src for m, src in sources.items() if "jit" in src and not _REFUSED_SPECULATORS.match(m)
+    tree = functools.cache(lambda module: ast.parse(sources[module]))
+    jitted: dict[str, set[str]] = {}
+    for module, source in sources.items():
+        if "jit" not in source:
+            continue
+        for node in tree(module).body:
+            if isinstance(node, ast.FunctionDef) and any(_is_jit(d) for d in node.decorator_list):
+                jitted.setdefault(node.name, set()).add(module)
+    skipped = {
+        m
+        for m in sources
+        if m.startswith("gpu.spec_decode.") and m.split(".")[2] in _REFUSED_SPECULATORS
     }
-    trees = {module: ast.parse(source) for module, source in sources.items()}
-    jitted = {
-        node.name
-        for tree in trees.values()
-        for node in tree.body
-        if isinstance(node, ast.FunctionDef) and any(_is_jit(d) for d in node.decorator_list)
-    }
-    # Kernels can be launched from a module that imports them by name.
-    launch = re.compile(rf"\b(?:{'|'.join(map(re.escape, jitted))})\[")
-    return frozenset(
-        {
-            f"{module}.{node.func.value.id}"
-            for module, tree in trees.items()
-            if launch.search(sources[module])
-            for node in ast.walk(tree)
-            if isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Subscript)
-            and isinstance(node.func.value, ast.Name)
-            and node.func.value.id in jitted
-        }
+    # A refused package by name (``spec_decode.eagle``, ``spec_decode import eagle``), or any
+    # relative import, which can reach one without naming it.
+    names = re.compile(
+        rf"\b(?:{'|'.join(sorted(_REFUSED_SPECULATORS))})\b|^\s*from\s+\.", re.MULTILINE
     )
+    pending = list(set(sources) - skipped)
+    while pending:
+        module = pending.pop()
+        source = sources[module]
+        reached = _imported(module, tree(module), skipped) if names.search(source) else set()
+        skipped -= reached
+        pending += reached
+    launch = re.compile(rf"\b(?:{'|'.join(map(re.escape, jitted))})\s*\[")
+    sites = {
+        site
+        for module, source in sources.items()
+        if module not in skipped and launch.search(source)
+        for node in ast.walk(tree(module))
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Subscript)
+        and (site := _site(module, tree(module), node.func.value, jitted, skipped))
+    }
+    return frozenset(skipped), frozenset(sites)
+
+
+def launch_sites() -> frozenset[str]:
+    """Every ``<module>.<kernel>`` launched with ``kernel[grid]`` under vllm/v1/worker."""
+    return _sweep()[1]
 
 
 # name -> (the module holding it, the upstream kernel, the stand-in registered over it).
 _bound: dict[str, tuple[Any, Any, Any]] = {}
 _top_k_top_p_originals: dict[str, Callable[..., Any]] = {}
+_SUFFIX_KERNELS = tuple(
+    name for name in HOST_KERNELS if name.startswith("gpu.spec_decode.suffix.speculator.")
+)
+# The suffix speculator's own HAS_TRITON before bind() set it, for unbind().
+_suffix_has_triton: bool | None = None
 
 
 def original(name: str) -> Any:
@@ -406,6 +579,7 @@ def original(name: str) -> Any:
 
 def bind(force_host: bool = False) -> set[str]:
     """Returns the names bound; ``force_host`` binds host ops under =triton too (parity)."""
+    global _suffix_has_triton
     bound = set()
     for site in _TOP_K_TOP_P_SITES:
         module = _module(f"{site}.x")
@@ -417,18 +591,20 @@ def bind(force_host: bool = False) -> set[str]:
 
     stand_ins: dict[str, Any] = {}
     for name, op_name in HOST_KERNELS.items():
-        module, attr = _module(name), name.rpartition(".")[2]
-        if name in _bound or not hasattr(module, attr):  # gone upstream: bind_or_raise names it
-            continue
+        module, attr = _module_or_none(name), name.rpartition(".")[2]
+        if name in _bound or module is None or not hasattr(module, attr):
+            continue  # gone upstream: bind_or_raise names it
+        kernel = getattr(module, attr)
         stand_ins[name] = HostKernel(
             name,
             getattr(_host_namespace(), op_name),
-            kernel_params(getattr(module, attr)),
+            kernel_params(kernel),
             op_params(op_name),
+            kernel_heuristics(kernel),
         )
     for name, feature in UNSUPPORTED_KERNELS.items():
-        module, attr = _module(name), name.rpartition(".")[2]
-        if name in _bound or not hasattr(module, attr):
+        module, attr = _module_or_none(name), name.rpartition(".")[2]
+        if name in _bound or module is None or not hasattr(module, attr):
             continue
         stand_ins[name] = UnsupportedKernel(name, feature)
     if stand_ins:
@@ -443,6 +619,13 @@ def bind(force_host: bool = False) -> set[str]:
 
     if not hasattr(triton, "next_power_of_2"):
         triton.next_power_of_2 = _next_power_of_2
+    # The suffix speculator refuses to build without Triton: let it build once all of its
+    # kernels are bound, and only then (bind_or_raise names any that are not).
+    if all(name in _bound for name in _SUFFIX_KERNELS):
+        suffix_speculator = _module(_SUFFIX_KERNELS[0])
+        if _suffix_has_triton is None:
+            _suffix_has_triton = suffix_speculator.HAS_TRITON
+        suffix_speculator.HAS_TRITON = True
     return bound
 
 
@@ -466,6 +649,7 @@ def _next_power_of_2(n: int) -> int:
 
 def unbind() -> None:
     """Restore upstream's kernels (tests only)."""
+    global _suffix_has_triton
     for site, kernel in _top_k_top_p_originals.items():
         _module(f"{site}.x").apply_top_k_top_p = kernel
     _top_k_top_p_originals.clear()
@@ -475,6 +659,9 @@ def unbind() -> None:
 
     if getattr(triton, "next_power_of_2", None) is _next_power_of_2:
         del triton.next_power_of_2
+    if _suffix_has_triton is not None:
+        _module(_SUFFIX_KERNELS[0]).HAS_TRITON = _suffix_has_triton
+        _suffix_has_triton = None
 
 
 def check_launch_sites() -> None:

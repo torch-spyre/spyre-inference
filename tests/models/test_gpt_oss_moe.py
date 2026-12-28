@@ -201,6 +201,7 @@ def _inputs(tokens, seed):
 
 
 @pytest.mark.parametrize("inter", _INTERS)
+@pytest.mark.unit_smoke(rows=["tp4"])
 def test_gathered_matches_the_gpt_oss_reference(inter, monkeypatch):
     """One decode token through the gathered region the dispatcher picks for it."""
     from contextlib import nullcontext

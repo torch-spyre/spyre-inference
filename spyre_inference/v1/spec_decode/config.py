@@ -15,6 +15,9 @@
 import torch
 
 MAX_DFLASH_BATCH_SIZE = 4
+# method="dflash" runs the speculator the draft declares (DFlash2 and LiLiCorr subclass
+# DFlash's config), so this list, not the method check, is what refuses them.
+SUPPORTED_DRAFTS = frozenset({"DFlashDraftModel", "Qwen3XPressModel", "DFlashQwen3XPressModel"})
 
 
 def normalize_speculative_config(engine_args) -> None:
@@ -36,15 +39,14 @@ def normalize_speculative_config(engine_args) -> None:
 
 def validate_dflash_config(config) -> None:
     spec = config.speculative_config
-    if spec is None or not spec.use_dflash():
+    if spec is None or spec.method != "dflash":
         return
     draft = spec.draft_model_config.hf_config
     architecture = spec.draft_model_config.architecture
-    supported_drafts = {"DFlashDraftModel", "Qwen3XPressModel", "DFlashQwen3XPressModel"}
-    if architecture not in supported_drafts:
+    if architecture not in SUPPORTED_DRAFTS:
         raise ValueError(
             f"Unsupported Spyre DFlash/XPress draft architecture: {architecture}. "
-            f"Supported architectures: {', '.join(sorted(supported_drafts))}"
+            f"Supported architectures: {', '.join(sorted(SUPPORTED_DRAFTS))}"
         )
     target = config.model_config.hf_text_config
     if spec.max_model_len is None and spec.speculator_config.max_model_len is None:

@@ -140,7 +140,7 @@ runs:
         uv pip install clickhouse-connect
         # Shared v2 identity, schema model and write path live in torch-spyre.
         uv pip install \
-          "git+https://github.com/torch-spyre/torch-spyre@main#subdirectory=extensions/clickhouse-ingest"
+          "git+https://github.com/torch-spyre/torch-spyre@fc6feafb6b655d9e9e2f1fa97b2a00f0e924fe46#subdirectory=extensions/clickhouse-ingest"
 
     - name: Ingest benchmark results into ClickHouse
       if: steps.gate.outputs.configured == 'true'

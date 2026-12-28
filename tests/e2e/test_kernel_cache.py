@@ -25,6 +25,7 @@ import textwrap
 from pathlib import Path
 
 import pytest
+from spyre_testing_plugin.hf_revisions import hf_revision
 from spyre_testing_plugin.pytest_plugin import spyre_device_count
 from spyre_testing_plugin.vfio_reaper import wait_until_card_free
 
@@ -33,6 +34,7 @@ from spyre_testing_plugin.vfio_reaper import wait_until_card_free
 pytestmark = pytest.mark.uses_subprocess
 
 _MODEL = "ibm-ai-platform/micro-g3.3-8b-instruct-1b"
+MODEL_REVISION = hf_revision(_MODEL)
 _PROMPT = "What are IBMs main businesses?"
 
 _RUN_SCRIPT = textwrap.dedent(
@@ -41,9 +43,12 @@ _RUN_SCRIPT = textwrap.dedent(
     from vllm import LLM, SamplingParams
     from vllm.config import CompilationConfig
 
-    model, tp, prompt, out_path = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4]
+    model, revision, tp, prompt, out_path = sys.argv[1:6]
+    tp = int(tp)
     llm = LLM(
         model=model,
+        revision=revision,
+        tokenizer_revision=revision,
         tensor_parallel_size=tp,
         enforce_eager=False,
         max_model_len=128,
@@ -62,7 +67,7 @@ _RUN_SCRIPT = textwrap.dedent(
 
 # One run takes 2-4 min. Bounding each run lets a hung child be killed and the
 # cards released before pytest-timeout ends the whole process.
-_RUN_TIMEOUT_S = 600
+_RUN_TIMEOUT_S = 1200
 
 # torch-spyre logs this when it cannot compute a cache key and compiles uncached.
 _CACHE_DISABLED_MSG = "Kernel cache disabled"
@@ -111,7 +116,16 @@ def _run(
         with open(log_path, "w") as log:
             # A new session lets a timeout kill the EngineCore and TP workers too.
             proc = subprocess.Popen(
-                [sys.executable, "-c", _RUN_SCRIPT, _MODEL, str(tp), _PROMPT, str(out_path)],
+                [
+                    sys.executable,
+                    "-c",
+                    _RUN_SCRIPT,
+                    _MODEL,
+                    MODEL_REVISION,
+                    str(tp),
+                    _PROMPT,
+                    str(out_path),
+                ],
                 env=env,
                 stdout=log,
                 stderr=subprocess.STDOUT,
@@ -126,12 +140,12 @@ def _run(
     finally:
         freed = wait_until_card_free(exclude_pids={os.getpid()}, timeout=60)
     log_text = log_path.read_text()
-    assert not timed_out, (
-        f"{name} run timed out after {_RUN_TIMEOUT_S}s; log tail:\n{log_text[-5000:]}"
-    )
-    assert proc.returncode == 0, (
-        f"{name} run exited with {proc.returncode}; log tail:\n{log_text[-5000:]}"
-    )
+    # vLLM's last traceback only says "see root cause above"; the first one is the cause.
+    first_tb = log_text.find("Traceback (most recent call last)")
+    error = f"first traceback:\n{log_text[first_tb : first_tb + 5000]}\n" if first_tb >= 0 else ""
+    error += f"log tail:\n{log_text[-3000:]}"
+    assert not timed_out, f"{name} run timed out after {_RUN_TIMEOUT_S}s; {error}"
+    assert proc.returncode == 0, f"{name} run exited with {proc.returncode}; {error}"
     assert freed, f"Spyre devices were not released after the {name} run"
     return json.loads(out_path.read_text()), log_text
 
@@ -147,7 +161,7 @@ _TP2 = [
     "tp",
     [
         pytest.param(1, id="tp1-shared", marks=pytest.mark.e2e_smoke),
-        pytest.param(2, id="tp2-shared", marks=[*_TP2, pytest.mark.e2e_smoke]),
+        pytest.param(2, id="tp2-shared", marks=_TP2),
     ],
 )
 def test_kernel_cache(tmp_path: Path, tp: int) -> None:

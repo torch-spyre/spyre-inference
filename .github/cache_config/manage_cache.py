@@ -25,6 +25,7 @@ import os
 import shutil
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -92,6 +93,45 @@ def _has_pytorch_weights(snapshot: str) -> bool:
     return False
 
 
+def _point_main_at_pin(snapshot, revision):
+    """Point the cached repo's `refs/main` at the pin.
+
+    A pinned download writes only `snapshots/<sha>`, and an offline load that names no
+    revision (upstream tests, `vllm serve`) resolves `refs/main`: without this it finds
+    nothing on a cold cache, or a stale commit left by an older unpinned download.
+    """
+    if revision is None:
+        return
+    ref = Path(snapshot).parents[1] / "refs" / "main"
+    if ref.is_file() and ref.read_text() == revision:
+        return
+    ref.parent.mkdir(parents=True, exist_ok=True)
+    tmp = ref.with_name(f"main.{os.getpid()}.tmp")
+    tmp.write_text(revision)
+    os.replace(tmp, ref)
+
+
+def _point_gated_refs(config):
+    """`_point_main_at_pin` for the gated pins already on disk; needs no token."""
+    from huggingface_hub import snapshot_download
+
+    for entry in config.get("gated_models") or []:
+        repo_id, revision = _parse_entry(entry)
+        try:
+            snapshot = snapshot_download(
+                repo_id,
+                revision=revision,
+                local_files_only=True,
+                ignore_patterns=_DUPLICATE_WEIGHTS,
+            )
+        except Exception:  # noqa: BLE001
+            print(
+                f"⚠️ {repo_id}@{revision} is not cached: dispatch add_or_remove_artifacts_from_cache"
+            )
+            continue
+        _point_main_at_pin(snapshot, revision)
+
+
 def _run_public(config, config_file):
     """Cache public_models entries."""
     models = config.get("public_models", [])
@@ -119,6 +159,7 @@ def _run_public(config, config_file):
         except LocalEntryNotFoundError:
             cached = None
         if cached is not None and _has_pytorch_weights(cached):
+            _point_main_at_pin(cached, revision)
             print(f"✅ {repo_id}: already cached")
             continue
         try:
@@ -139,10 +180,12 @@ def _run_public(config, config_file):
                 )
             if not _has_pytorch_weights(snapshot):
                 raise OSError(f"{repo_id} snapshot has no pytorch weights")
+            _point_main_at_pin(snapshot, revision)
             print(f"✅ {repo_id}: downloaded and cached")
         except Exception as e:
             print(f"⚠️ Warning: failed to cache {repo_id}: {e}")
             failed_models.append(repo_id)
+    _point_gated_refs(config)
     if failed_models:
         print(f"\n⚠️ Completed with warnings. Failed to cache: {failed_models}")
     else:
@@ -170,13 +213,14 @@ def _run_gated(config, config_file):
         print(f"\n🚀 Processing: {repo_id}...")
         try:
             # snapshot_download automatically reads and uses the HF_HOME env var
-            snapshot_download(
+            snapshot = snapshot_download(
                 repo_id=repo_id,
                 revision=revision,
                 token=token,
                 force_download=force,
-                ignore_patterns=["*.pt", "*.pth", "*.bin"],
+                ignore_patterns=_DUPLICATE_WEIGHTS,
             )
+            _point_main_at_pin(snapshot, revision)
             print(f"✅ Success: {repo_id} cache verified!")
         except Exception as e:
             print(f"❌ Failed to download {repo_id}: {e}")
@@ -215,6 +259,43 @@ def _require_env(name):
     return value
 
 
+def _host(url):
+    return urllib.parse.urlsplit(url).netloc.lower()
+
+
+class _StripAuthOnCrossHostRedirect(urllib.request.HTTPRedirectHandler):
+    """Drop the Artifactory bearer token when a redirect leaves the origin host.
+
+    The stdlib default replays every request header, including Authorization,
+    onto the redirect target. A redirect to another host, or a same-host
+    downgrade to a non-https scheme (a downgrading proxy, or one injected by a
+    network attacker), would then hand the ARTIFACTORY_TOKEN to it. urllib
+    whitelists http/https/ftp for redirects, so the scheme is checked too.
+    Mirrors resolve_rpms.artifactory_open().
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is not None and (
+            urllib.parse.urlsplit(newurl).scheme != "https" or _host(req.full_url) != _host(newurl)
+        ):
+            new.remove_header("Authorization")
+        return new
+
+
+def artifactory_open(url, token, timeout):
+    """Open a credentialed Artifactory request over HTTPS only.
+
+    Rejects a non-https URL so the bearer token is never sent in the clear,
+    and uses an opener that strips the token on a cross-host redirect.
+    """
+    if urllib.parse.urlsplit(url).scheme != "https":
+        raise ValueError("Artifactory URL must use https, refusing to send token")
+    request = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"})
+    opener = urllib.request.build_opener(_StripAuthOnCrossHostRedirect)
+    return opener.open(request, timeout=timeout)
+
+
 def _run_artifactory_datasets():
     """Cache artifactory_datasets entries into the shared runner volume.
 
@@ -245,6 +326,12 @@ def _run_artifactory_datasets():
         dest_dir = os.path.join(storage, ".cache", "artifacts")
 
     base_url = _require_env("ARTIFACTORY_BASE_URL").rstrip("/")
+    # Refuse a cleartext base before the token is ever attached: the bearer
+    # credential must never travel over http. Fails the dispatch with a clear
+    # operator message rather than per-file download errors.
+    if urllib.parse.urlsplit(base_url).scheme != "https":
+        print("❌ Error: ARTIFACTORY_BASE_URL must use https (refusing cleartext token).")
+        sys.exit(1)
     token = _require_env("ARTIFACTORY_TOKEN")
     # Datasets root with fallback to the artifacts root; see fetch_bench_datasets.py.
     root = (os.getenv("ARTIFACTORY_DATASETS_PATH") or _require_env("ARTIFACTORY_DATA_PATH")).strip(
@@ -281,12 +368,13 @@ def _run_artifactory_datasets():
         # digest matches. The pid keeps two concurrent writers off one temp file.
         partial = target.with_name(f"{name}.{os.getpid()}.part")
         try:
-            request = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"})
             # Per socket operation, not for the whole transfer, so the 98MB
             # largest file is fine; without it a stalled connection would hang
-            # until the job timeout hours later.
+            # until the job timeout hours later. artifactory_open refuses a
+            # non-https URL and strips the token on a cross-host redirect so the
+            # bearer credential never leaves TLS or the origin host.
             with (
-                urllib.request.urlopen(request, timeout=DOWNLOAD_TIMEOUT_S) as response,
+                artifactory_open(url, token, DOWNLOAD_TIMEOUT_S) as response,
                 open(partial, "wb") as handle,
             ):
                 shutil.copyfileobj(response, handle)

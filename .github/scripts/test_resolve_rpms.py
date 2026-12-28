@@ -102,3 +102,18 @@ def test_same_host_redirect_keeps_authorization():
     )
     assert new is not None
     assert new.has_header("Authorization")
+
+
+def test_same_host_downgrade_strips_authorization():
+    handler = rr._StripAuthOnCrossHostRedirect()
+    req = rr.urllib.request.Request(
+        "https://artifactory.example/artifactory/api/search/aql",
+        headers={"Authorization": "Bearer secret-token"},
+    )
+    # urllib whitelists http/https/ftp for redirects; a same-host https->http
+    # downgrade must not keep the bearer token.
+    new = handler.redirect_request(
+        req, None, 302, "Found", {}, "http://artifactory.example/elsewhere"
+    )
+    assert new is not None
+    assert not new.has_header("Authorization")

@@ -365,6 +365,7 @@ class TestSpyreFp8LinearKernel:
         torch.testing.assert_close(out3d.reshape_as(out2d), out2d, atol=0.0, rtol=0.0)
 
     @pytest.mark.parametrize("num_tokens", [1, 4, 5, 128, 130])
+    @pytest.mark.unit_smoke(rows=["1"])
     def test_scaled_mm_apply_per_channel(self, num_tokens):
         """apply_weights with Granite per-channel weight scales + per-token acts."""
         if not spyre_available():
@@ -515,6 +516,7 @@ class TestSpyreFp8LinearKernel:
         torch.testing.assert_close(out_view, out_contig, atol=0.0, rtol=0.0)
 
     @pytest.mark.parametrize("num_tokens", [1, 4, 128])
+    @pytest.mark.unit_smoke(rows=["1"])
     def test_installed_qfp8wt_matches_in_graph_qfp8wt(self, num_tokens):
         """Load-time QFP8WT matches compiling qfp8wt in the GEMM graph.
 
@@ -605,6 +607,7 @@ class TestSpyreFp8LinearKernel:
 
     @pytest.mark.parametrize("act_static", [False, True], ids=["dynamic", "static"])
     @pytest.mark.parametrize("shared", [True, False], ids=["equal", "differ"])
+    @pytest.mark.unit_smoke(rows=["equal-static"])
     def test_qkv_shard_scales_match_cpu_dequant(self, shared, act_static, tp_group):
         """Shard scales, collapsed to ``[1]`` or expanded per channel, run on the card."""
         if not spyre_available():
@@ -890,3 +893,23 @@ def test_per_tensor_qkv_loads_without_requant(scales, fused, tp_group, monkeypat
         expected = torch.tensor(scales, dtype=torch.float16).repeat_interleave(widths)
         assert torch.equal(weight_scale.flatten(), expected)
     assert cast(torch.Tensor, layer.input_scale).tolist() == [2.0]
+
+
+@pytest.mark.fp8
+def test_activation_scales_are_floored_at_fp16_tiny():
+    """A zero checkpoint input_scale or an all-zero activation keeps 1 / scale finite."""
+    from spyre_inference.custom_ops.fp8_linear_kernel import (
+        FP8_MIN_ACTIVATION_SCALE,
+        _per_tensor_activation_scale,
+        _static_activation_scale,
+    )
+
+    tiny = torch.tensor([FP8_MIN_ACTIVATION_SCALE], dtype=torch.float16)
+    for scale in (
+        _static_activation_scale(torch.zeros(3)),
+        _per_tensor_activation_scale(torch.zeros(4, 64, dtype=torch.float16)),
+    ):
+        assert scale.dtype == torch.float16 and scale.shape == (1,)
+        assert torch.equal(scale, tiny)
+        assert torch.isfinite(torch.reciprocal(scale)).all()
+    assert _static_activation_scale(torch.tensor([0.5, 2.0])).tolist() == [2.0]

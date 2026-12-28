@@ -32,28 +32,19 @@ _WF = pathlib.Path(__file__).resolve().parents[1] / "workflows"
 _ACTION = pathlib.Path(__file__).resolve().parents[1] / "actions/ingest-vllm-benchmarks/action.yml"
 
 
-def _expr(text: str, secrets: dict, inputs: dict | None = None) -> str:
+def _expr(text: str, secrets: dict) -> str:
     m = re.fullmatch(r"\s*\$\{\{(.*)\}\}\s*", text, re.DOTALL)
     assert m, text
     py = m.group(1).replace("&&", " and ").replace("||", " or ")
     py = re.sub(r"!(?!=)", " not ", py).replace("!=", "!=")
-    py = re.sub(r"\b(secrets|inputs)\.(\w+)", r"\1['\2']", py)
-    ns = {"secrets": _Ctx(secrets), "inputs": _Ctx(inputs or {})}
+    py = re.sub(r"\bsecrets\.(\w+)", r"secrets['\1']", py)
+    ns = {"secrets": _Ctx(secrets)}
     return eval(py, {}, ns)  # noqa: S307 - our own workflow text
 
 
 class _Ctx(dict):
     def __missing__(self, key):
         return ""
-
-
-def _dispatch_env() -> dict:
-    jobs = yaml.safe_load((_WF / "vllm-benchmark.yml").read_text())["jobs"]
-    for job in jobs.values():
-        for step in job["steps"]:
-            if step.get("name") == "Ingest benchmark results into ClickHouse":
-                return step["env"]
-    raise AssertionError("ingest step not found")
 
 
 def _job_env(name: str, job: str) -> dict:
@@ -87,38 +78,6 @@ _SECRET_CASES = [
 def test_host_and_port_follow_the_v2_host(workflow, job, secrets, want):
     env = _job_env(workflow, job)
     assert (_expr(env["CH_HOST"], secrets), _expr(env["CH_PORT"], secrets)) == want
-
-
-@pytest.mark.parametrize(("secrets", "want"), _SECRET_CASES)
-def test_dispatch_prod_host_and_port_follow_the_v2_host(secrets, want):
-    env = _dispatch_env()
-    prod = {"clickhouse_env": "prod"}
-    assert (
-        _expr(env["CLICKHOUSE_HOST"], secrets, prod),
-        _expr(env["CLICKHOUSE_PORT"], secrets, prod),
-    ) == want
-
-
-def test_dispatch_dev_never_falls_through_to_prod():
-    env = _dispatch_env()
-    dev = {"clickhouse_env": "dev"}
-    prod_only = {
-        "CLICKHOUSE_HOST": "p",
-        "CLICKHOUSE_PORT": "1",
-        "CLICKHOUSE_V2_USER": "u",
-        "CLICKHOUSE_V2_PASSWORD": "pw",
-    }
-    for key in (
-        "CLICKHOUSE_HOST",
-        "CLICKHOUSE_PORT",
-        "CLICKHOUSE_USER",
-        "CLICKHOUSE_PASS",
-        "CLICKHOUSE_DB_V2",
-    ):
-        assert _expr(env[key], prod_only, dev) == "", key
-    assert _expr(env["CLICKHOUSE_DB_V2"], {"CLICKHOUSE_DB_V2_DEV": "d"}, dev) == "d"
-    assert _expr(env["CLICKHOUSE_DB_V2"], {}, {"clickhouse_env": "prod"}) == "spyre_v2"
-    assert _expr(env["CLICKHOUSE_USER"], {"CLICKHOUSE_USER_DEV": "du"}, dev) == "du"
 
 
 def _gate_script() -> str:

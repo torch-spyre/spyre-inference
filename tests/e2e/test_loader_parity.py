@@ -17,12 +17,14 @@
 from types import SimpleNamespace
 
 import pytest
+from spyre_testing_plugin.hf_revisions import hf_revision
 from spyre_testing_plugin.pytest_plugin import spyre_device_count
 from vllm import LLM, SamplingParams
 from vllm.config import AttentionConfig
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
 _MODEL = "ibm-ai-platform/micro-g3.3-8b-instruct-1b"
+MODEL_REVISION = hf_revision(_MODEL)
 _PROMPTS = [
     "The capital of France is",
     "Write one sentence about the sea:",
@@ -88,6 +90,8 @@ def _generate(load_format: str, tp_size: int):
     """Greedy outputs with logprobs, plus the load format the engine actually resolved."""
     llm = LLM(
         model=_MODEL,
+        revision=MODEL_REVISION,
+        tokenizer_revision=MODEL_REVISION,
         dtype="float16",
         max_model_len=256,
         max_num_seqs=4,

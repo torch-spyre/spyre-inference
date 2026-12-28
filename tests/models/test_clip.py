@@ -27,7 +27,7 @@ from spyre_testing_plugin.pytest_plugin import spyre_available
 from vllm.config import get_current_vllm_config
 from vllm.model_executor.models.clip import CLIPEmbeddingModel
 from vllm.v1.attention.backend import CommonAttentionMetadata
-from vllm.v1.kv_cache_interface import EncoderOnlyAttentionSpec
+from vllm.v1.kv_cache_interface import AttentionSpec
 
 from spyre_inference.models.clip import (
     CausalEncoderOnlyAttention,
@@ -119,9 +119,7 @@ def test_text_attention_mask_is_causal_whatever_the_runner_passes(
     monkeypatch.setattr(cfg.model_config, "get_num_attention_heads", lambda *a: 4)
     monkeypatch.setattr(cfg.model_config, "get_num_kv_heads", lambda *a: 4)
     monkeypatch.setattr(cfg.cache_config, "block_size", 64)
-    spec = EncoderOnlyAttentionSpec(
-        block_size=64, num_kv_heads=4, head_size=64, dtype=torch.float16
-    )
+    spec = AttentionSpec(block_size=64, num_kv_heads=4, head_size=64, dtype=torch.float16)
     builder_cls = layer.get_attn_backend().get_builder_cls()
     builder = builder_cls(spec, [layer.layer_name], cfg, torch.device("cpu"))
     cu = torch.tensor([0, 9, 39], dtype=torch.int32)

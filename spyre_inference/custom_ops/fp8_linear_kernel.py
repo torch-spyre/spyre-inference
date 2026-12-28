@@ -39,11 +39,8 @@ import torch
 from torch.nn.parameter import Parameter
 from vllm.logger import init_logger
 from vllm.model_executor.kernels.linear import register_linear_kernel
-from vllm.model_executor.kernels.linear.scaled_mm.ScaledMMLinearKernel import (
-    FP8ScaledMMLinearKernel,
-    FP8ScaledMMLinearLayerConfig,
-    ScaledMMLinearKernel,
-)
+from vllm.model_executor.kernels.linear.base import LinearKernel
+from vllm.model_executor.kernels.linear.fp8 import Fp8LinearKernel, Fp8LinearLayerConfig
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.platforms import PlatformEnum
 
@@ -174,23 +171,24 @@ def _dma_checkpoint_qfp8wt(weight: torch.Tensor) -> torch.Tensor:
     return qweight
 
 
-class SpyreFp8LinearKernel(CompileOutermost, FP8ScaledMMLinearKernel):
+class SpyreFp8LinearKernel(CompileOutermost, Fp8LinearKernel):
     @classmethod
     def is_supported(cls, compute_capability: int | None = None) -> tuple[bool, str | None]:
         return True, None
 
     @classmethod
-    def can_implement(cls, config: FP8ScaledMMLinearLayerConfig) -> tuple[bool, str | None]:
+    def can_implement(cls, config: Fp8LinearLayerConfig) -> tuple[bool, str | None]:
         gs = config.weight_quant_key.scale.group_shape
         if gs.is_per_tensor() or gs.is_per_channel():
             return True, None
         return False, "requires per-tensor or per-channel weight scales"
 
-    def __init__(self, c: FP8ScaledMMLinearLayerConfig, layer_param_names: Sequence[str]) -> None:
-        # Skip CUDA QuantFP8 in FP8ScaledMMLinearKernel.__init__, and with it
+    def __init__(self, c: Fp8LinearLayerConfig, layer_param_names: Sequence[str]) -> None:
+        # Skip CUDA QuantFP8 in Fp8LinearKernel.__init__, and with it
         # CompileOutermost.__init__.
         self._per_token_act = c.activation_quant_key.scale.group_shape.is_per_token()
-        ScaledMMLinearKernel.__init__(self, c, layer_param_names)
+        LinearKernel.__init__(self, c)
+        self.layer_param_names = layer_param_names
         self.arm_outer_compile()
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
@@ -264,7 +262,7 @@ class SpyreFp8LinearKernel(CompileOutermost, FP8ScaledMMLinearKernel):
         bias: torch.Tensor | None,
         output_shape: list,
     ) -> torch.Tensor:
-        # Required: FP8ScaledMMLinearKernel marks this abstract. Unused on Spyre.
+        # Required: Fp8LinearKernel marks this abstract. Unused on Spyre.
         # Upstream Torch only overrides this hook because parent apply_weights
         # quantizes then calls it with already-FP8 A/B. We replace apply_weights
         # (DMA'd qfp8wt + in-graph qfp8ch), so this is never entered.

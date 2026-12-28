@@ -22,6 +22,7 @@ import sys
 import tempfile
 
 import pytest
+from spyre_testing_plugin.hf_revisions import hf_revision
 
 pytestmark = [pytest.mark.model_quality, pytest.mark.uses_subprocess]
 
@@ -44,9 +45,7 @@ CASES = {
     # Different lengths, so the active draft batch shrinks through 4, 2 and 1 as they finish.
     "qwen3": dict(
         target="Qwen/Qwen3-8B",
-        target_revision="b968826d9c46dd6066d109eabc6255188de91218",
         draft="UIUC-SSAIL/Qwen3-8B-XPress-b16",
-        draft_revision="f098ab5bbe4fce37c4a1093266bcd8ad15df5cb5",
         engine=dict(
             max_model_len=512,
             max_num_seqs=4,
@@ -60,9 +59,7 @@ CASES = {
     # last prompt passes the window.
     "gemma4": dict(
         target="google/gemma-4-26B-A4B-it",
-        target_revision="4d7ae4984b7db7de8f8457170b3f1a419ee76d52",
         draft="UIUC-SSAIL/gemma4-26b-a4b-XPress-b16",
-        draft_revision="e69e3580df7a7cd76b77e82ef739803fd88ee445",
         engine=dict(
             max_model_len=2304,
             max_num_seqs=1,
@@ -94,14 +91,14 @@ def _engine_outputs(case_name: str, speculative: bool) -> dict:
     spec = dict(
         method="dflash",
         model=case["draft"],
-        revision=case["draft_revision"],
+        revision=hf_revision(case["draft"]),
         num_speculative_tokens=15,
         xpress_topc=128,
     )
     llm = LLM(
         model=case["target"],
-        revision=case["target_revision"],
-        tokenizer_revision=case["target_revision"],
+        revision=hf_revision(case["target"]),
+        tokenizer_revision=hf_revision(case["target"]),
         dtype="float16",
         enable_prefix_caching=False,
         disable_log_stats=False,

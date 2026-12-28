@@ -23,6 +23,7 @@ import json
 from pathlib import Path
 
 from sentence_transformers import SentenceTransformer
+from spyre_testing_plugin.hf_revisions import hf_revision
 
 # Model ids must match tests/e2e/test_encoder_models.py.
 EMBEDDING_MODELS = [
@@ -35,17 +36,6 @@ EMBEDDING_MODELS = [
     "ibm-granite/granite-embedding-30m-english",
     "sentence-transformers/all-MiniLM-L6-v2",
 ]
-
-# Written into the JSON and read back by the test, so an upstream re-upload cannot redefine
-# what the gate compares against.
-MODEL_REVISIONS = {
-    "ibm-granite/granite-embedding-125m-english": "4ab61ffd423be45cd932b21a7c696063d82bf45f",
-    "ibm-granite/granite-embedding-278m-multilingual": "a9cb5338491faf32b73dd17b714a31821c021bbf",
-    "intfloat/multilingual-e5-large": "3d7cfbdacd47fdda877c5cd8a79fbcc4f2a574f3",
-    "sentence-transformers/all-roberta-large-v1": "cf74d8acd4f198de950bf004b262e6accfed5d2c",
-    "ibm-granite/granite-embedding-30m-english": "9b5b096411652ec1189c68fcfb90d0a82c5b45af",
-    "sentence-transformers/all-MiniLM-L6-v2": "1110a243fdf4706b3f48f1d95db1a4f5529b4d41",
-}
 
 EMBEDDING_PROMPTS = [
     "Hello world.",
@@ -60,7 +50,7 @@ def main() -> None:
     data: dict[str, dict] = {}
 
     for model in EMBEDDING_MODELS:
-        revision = MODEL_REVISIONS[model]
+        revision = hf_revision(model)
         print(f"Encoding {model} @ {revision} ...")
         st = SentenceTransformer(model, revision=revision, device="cpu")
         embeddings = st.encode(prompts, normalize_embeddings=True)

@@ -19,6 +19,8 @@ from __future__ import annotations
 import gc
 import os
 
+from spyre_testing_plugin.hf_revisions import hf_revision
+
 
 def generate(
     model: str,
@@ -38,6 +40,8 @@ def generate(
 
     llm = LLM(
         model=model,
+        revision=hf_revision(model),
+        tokenizer_revision=hf_revision(model),
         tensor_parallel_size=tp,
         dtype="float16",
         enforce_eager=enforce_eager,

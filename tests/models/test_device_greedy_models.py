@@ -37,6 +37,10 @@ def _class_targets() -> dict[str, str]:
         cls: f"vllm.model_executor.models.{module}:{cls}" for module, cls in _VLLM_MODELS.values()
     }
     targets.update({target.rpartition(":")[2]: target for target in spyre_models().values()})
+    # vLLM 0.35 resolves LlamaForCausalLM to the Transformers backend, so the registry no
+    # longer yields the native class the NATIVE_LLAMA A/B leg loads via model_class_overrides;
+    # it still exists and its compute_logits is plain.
+    targets.setdefault("LlamaForCausalLM", "vllm.model_executor.models.llama:LlamaForCausalLM")
     return targets
 
 

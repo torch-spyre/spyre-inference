@@ -16,10 +16,14 @@ import gc
 import os
 
 import pytest
+from spyre_testing_plugin.hf_revisions import hf_revision
 from spyre_testing_plugin.vfio_reaper import wait_until_card_free
 from vllm import LLM, RequestOutput, SamplingParams
 from vllm.config import AttentionConfig
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+MICRO_REVISION = hf_revision("ibm-ai-platform/micro-g3.3-8b-instruct-1b")
+SWEDISH_REVISION = hf_revision("qwrt/Swedish0.1M")
 
 
 @pytest.mark.uses_subprocess
@@ -28,6 +32,8 @@ def test_long_context_model_load():
     that long contexts don't crash."""
     model = LLM(
         "ibm-ai-platform/micro-g3.3-8b-instruct-1b",
+        revision=MICRO_REVISION,
+        tokenizer_revision=MICRO_REVISION,
         max_model_len=131072,
         max_num_seqs=8,
         enforce_eager=True,
@@ -62,6 +68,8 @@ def test_padded_head_dim_and_intermediate_size_generate() -> None:
     graph traces it in."""
     llm = LLM(
         model="qwrt/Swedish0.1M",
+        revision=SWEDISH_REVISION,
+        tokenizer_revision=SWEDISH_REVISION,
         dtype="float16",
         enforce_eager=False,
         max_model_len=128,
@@ -84,6 +92,8 @@ def test_padded_head_dim_and_intermediate_size_generate() -> None:
 def _seeded_generations(max_num_batched_tokens: int) -> list[list[int]]:
     llm = LLM(
         model="ibm-ai-platform/micro-g3.3-8b-instruct-1b",
+        revision=MICRO_REVISION,
+        tokenizer_revision=MICRO_REVISION,
         max_model_len=512,
         max_num_seqs=2,
         max_num_batched_tokens=max_num_batched_tokens,

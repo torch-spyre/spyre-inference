@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from spyre_testing_plugin.hf_revisions import hf_revision
 from spyre_testing_plugin.tags import record_serving_capability
 from vllm import LLM, RequestOutput, SamplingParams
 
@@ -70,10 +71,6 @@ _REGRESSION_EXTRA_MISSING = (
     set(REGRESSION_EXTRA_MODELS) - set(DECODER_MODELS) - set(FP8_DECODER_MODELS)
 )
 assert not _REGRESSION_EXTRA_MISSING, f"{_REGRESSION_EXTRA_MISSING} no longer parametrize rows"
-FP8_REVISIONS = {
-    "ibm-granite/granite-3.3-8b-instruct-FP8": "4b5990b8d402a75febe0086abbf1e490af494e3d",
-    "ibm-granite/granite-4.1-8b-fp8": "070021b3608433b6107a00733d561c9779b9937e",
-}
 FP8_MAX_TOKENS = 8
 
 # fp16 on device reorders accumulation against the fp32 reference, so probabilities need a
@@ -215,7 +212,7 @@ def test_fp8_decoder_model_smoke(
     monkeypatch.setenv("VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS", "36000")
 
     prompts = [result["prompt"] for result in base_ref["results"]]
-    revision = FP8_REVISIONS[model]
+    revision = hf_revision(model)
 
     _assert_prompts_fit_prefill_bucket(model, revision, prompts)
 

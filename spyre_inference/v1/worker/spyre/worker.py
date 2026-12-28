@@ -185,6 +185,11 @@ class SpyreWorkerV2(Worker):
         # Spyre weights live on-device, not in a host-side cumem allocator.
         return nullcontext()
 
+    def _reserve_dbo_workspaces(self) -> None:
+        # init_device builds the runner without upstream's WorkspaceManager: Spyre has no
+        # DBO microbatching and no Spyre path takes a workspace, so there is nothing to reserve.
+        pass
+
     def init_device(self) -> None:
         apply_in_process_threading(self.parallel_config)
 

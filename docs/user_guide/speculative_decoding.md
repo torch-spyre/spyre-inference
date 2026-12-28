@@ -10,11 +10,11 @@ checks described in [Model runner](configuration.md#model-runner).
 
 XPress runs a DFlash backbone once, refines a block of draft tokens, and lets
 the target model verify the proposals. The experimental Spyre integration loads
-published XPress checkpoints directly for Qwen3-8B and Gemma 4 26B A4B;
-checkpoint conversion is not required.
+published XPress checkpoints directly for Qwen3-8B and Gemma 4 26B A4B, and a
+plain DFlash checkpoint for Llama 3.1 8B; checkpoint conversion is not required.
 
 Supported configuration: compiled FP16, unquantized weights, TP=1, PP=1, up to four
-active requests, and prefix caching disabled. The checkpoint fixes the block at one anchor plus 15 proposals.
+active requests, and prefix caching disabled. The checkpoint fixes the block: one anchor plus 15 proposals for the XPress checkpoints, one anchor plus 9 for the Llama DFlash checkpoint.
 The four-request cap reflects the batches validated on Spyre so far. Larger
 batches require additional device validation before raising this limit.
 
@@ -83,6 +83,21 @@ uv run --no-sync vllm serve google/gemma-4-26B-A4B-it \
 The explicit `xpress_topc=128` overrides this checkpoint's 512-candidate default.
 The draft shares the target's raw embedding and output-head weights, matching
 upstream; Gemma's embedding scaling and logit softcap remain in the target.
+
+### Run Llama 3.1 8B
+
+The Llama-trained checkpoint is plain DFlash: a Qwen3 draft body with no XPress
+refiner, drafting one block of nine proposals per round.
+
+```bash
+uv run --no-sync vllm serve meta-llama/Llama-3.1-8B-Instruct \
+  --revision 0e9e39f249a16976918f6564b8830bc894c89659 \
+  --tokenizer-revision 0e9e39f249a16976918f6564b8830bc894c89659 \
+  --dtype float16 --tensor-parallel-size 1 \
+  --max-num-seqs 4 --max-model-len 512 --max-num-batched-tokens 128 \
+  --no-enable-prefix-caching \
+  --speculative-config '{"method": "dflash", "model": "z-lab/LLaMA3.1-8B-Instruct-DFlash-UltraChat", "revision": "d3af30def9601abdd10810aba220d692f0e803f0", "num_speculative_tokens": 9}'
+```
 
 ### Refinement and compatibility
 

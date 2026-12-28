@@ -94,7 +94,8 @@ class _SpyreTransformersEncoderMixin(_SpyreTransformersMixin):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__(vllm_config=vllm_config, prefix=prefix)
         # Keep LegacyMixin's RoBERTa offset only where the runner doesn't add it on the host.
-        self.is_roberta = self.is_roberta and roberta_position_delta(self.config) == 0
+        if roberta_position_delta(self.config):
+            self.position_offset = 0
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         # super() applies (or skips) the RoPE patch; this adds the gather fix on top.

@@ -255,6 +255,8 @@ tests:
           tags: [multimodal, upstream]
 
     - rel_path: tests/multimodal/test_parse.py
+      block_list:
+        - test: "test_parse_audio_normalizes_negative_strides" # needs torchaudio, never installed
       allow_list:
         - test: "*"
           mode: mandatory_pass

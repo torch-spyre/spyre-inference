@@ -293,6 +293,14 @@ class _Branch(torch.nn.Module):
         return out * self.world if self.reduce else out
 
 
+class _Norm(_Branch):
+    def forward(self, x, residual=None):
+        if residual is None:
+            return super().forward(x)
+        x = x + residual
+        return super().forward(x), x
+
+
 class _UnitRows(torch.nn.Module):
     """Scales rows to at most 1, where the tanh and exact GELU still differ."""
 
@@ -304,7 +312,7 @@ def _decoder_layer(*, fused, world=4, ple=False):
     from vllm.model_executor.models.gemma4 import Gemma4DecoderLayer
 
     norms = {
-        name: _Branch(i, reduce=False, world=world)
+        name: _Norm(i, reduce=False, world=world)
         for i, name in enumerate(
             (
                 "input_layernorm",

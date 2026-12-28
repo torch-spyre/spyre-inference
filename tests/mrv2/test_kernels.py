@@ -153,6 +153,14 @@ def test_unsupported_kernel_names_the_feature() -> None:
         kernel[(1,)](0)
 
 
+def test_a_stale_build_is_named_on_import() -> None:
+    ops = {op: None for op in (*kernels.HOST_KERNELS.values(), *kernels._TOP_K_TOP_P_OPS)}
+    kernels.check_build(types.SimpleNamespace(**ops))
+    del ops["mrv2_post_update"]
+    with pytest.raises(ImportError, match=r"stale build without \['mrv2_post_update'\].*rebuild"):
+        kernels.check_build(types.SimpleNamespace(**ops))
+
+
 def test_bind_or_raise_names_a_kernel_missing_upstream(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(kernels, "use_triton", lambda: False)
     renamed = "gpu.input_batch._renamed_kernel"
@@ -302,19 +310,10 @@ def test_placeholder_next_power_of_2() -> None:
     assert powers == [1, 1, 2, 4, 1024, 1024]
 
 
-@pytest.mark.parametrize("csrc_filters", [True, False], ids=["csrc", "sort_free"])
 @pytest.mark.parametrize("use_k", [True, False])
 @pytest.mark.parametrize("use_p", [True, False])
-def test_sort_free_top_k_top_p_keeps_the_same_tokens(
-    use_k: bool, use_p: bool, csrc_filters: bool, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_top_k_top_p_keeps_the_same_tokens(use_k: bool, use_p: bool) -> None:
     from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p_pytorch
-
-    from spyre_inference.v1.sample import sampling_kernels
-
-    if csrc_filters and not sampling_kernels.has_topk_topp_kernels():
-        pytest.skip("the csrc/ top-k/top-p filters are not built")
-    monkeypatch.setattr(sampling_kernels, "has_topk_topp_kernels", lambda: csrc_filters)
 
     # Not torch.manual_seed: seeding every device's generator initializes Spyre.
     logits = torch.randn(4, 1000, generator=torch.Generator().manual_seed(0))

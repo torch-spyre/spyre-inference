@@ -304,19 +304,23 @@ def _encoder_rect_kernel(
     q = query.view(width, extent, num_heads, head_size).transpose(1, 2)
     k = key.view(width, extent, num_kv_heads, head_size).transpose(1, 2)
     v = value.view(width, extent, num_kv_heads, head_size).transpose(1, 2)
-    if envs.SPYRE_ENCODER_OWN_ATTN:
-        attn = _own_attention(q, k, v, mask, scale)
-    else:
-        attn = F.scaled_dot_product_attention(
-            q,
-            k,
-            v,
-            attn_mask=mask,
-            scale=scale,
-            is_causal=False,
-            enable_gqa=(num_heads != num_kv_heads),
-        )
+    attn = _attend(q, k, v, mask, scale)
     return attn.transpose(1, 2).reshape(width * extent, num_heads, head_size)
+
+
+def _attend(q, k, v, mask, scale):
+    """``[W, H, E, D]`` attention: our own forms under ``SPYRE_ENCODER_OWN_ATTN``, else SDPA."""
+    if envs.SPYRE_ENCODER_OWN_ATTN:
+        return _own_attention(q, k, v, mask, scale)
+    return F.scaled_dot_product_attention(
+        q,
+        k,
+        v,
+        attn_mask=mask,
+        scale=scale,
+        is_causal=False,
+        enable_gqa=(q.shape[1] != k.shape[1]),
+    )
 
 
 def _lx_score_elements(per_row: int = 0) -> int:
@@ -328,39 +332,30 @@ def _lx_score_elements(per_row: int = 0) -> int:
     return config.sencores * _lx_planning_size() // 2 - per_row
 
 
-# Head groups split a layer's projections in two (models/bert.py).
-ENCODER_HEAD_GROUPS = 2
+def encoder_attn_fits_untiled(width: int, extent: int, num_heads: int) -> bool:
+    """The scores fit on chip: the planner leaves exactly these rectangles untiled
+    (test_untiled_rule_matches_the_planner)."""
+    return 2 * width * num_heads * extent * extent <= _lx_score_elements()
 
-EncoderAttnForm = Literal["untiled", "head_groups", "head_map"]
+
+# Smallest key block of the own loop: 128 measured slower than SDPA.
+_MIN_KV_BLOCK = 256
 
 
-def encoder_attn_form(
-    width: int,
-    extent: int,
-    num_heads: int,
-    num_kv_heads: int,
-    head_size: int,
-    *,
-    head_groups: bool = False,
-) -> EncoderAttnForm:
-    """Untiled when the whole rectangle fits, else head groups (only if the layer can split its
-    projections, and not for one lane whose single head fits), else a map over heads.
-    GQA counts its KV heads expanded."""
-    if encoder_attn_fits_untiled(width, extent, num_heads, num_heads):
-        return "untiled"
-    # One lane: a head map beats splitting the projections.
-    if width == 1 and encoder_attn_fits_untiled(1, extent, 1, 1):
-        return "head_map"
-    g = ENCODER_HEAD_GROUPS
-    if head_groups and num_heads % g == 0 and num_kv_heads % g == 0:
-        h = num_heads // g
-        if encoder_attn_fits_untiled(width, extent, h, h) or encoder_attn_fits_tiled(
-            width, extent, h, h, head_size
-        ):
-            return "head_groups"
-    if _head_map_lanes(width, extent, head_size) is None:
-        raise ValueError(f"no own encoder attention form fits {width} x {extent} rows")
-    return "head_map"
+def _kv_block(rows: int, extent: int, head_size: int) -> int | None:
+    """Largest key block whose scores fit for ``rows`` query rows. Query rows are never split:
+    that re-reads every key per chunk and measured slower than SDPA."""
+    block = next_power_of_2(extent)
+    while block >= _MIN_KV_BLOCK:
+        if extent % block == 0 and 2 * rows * block <= _lx_score_elements(3 * rows * head_size):
+            return block
+        block //= 2
+    return None
+
+
+def encoder_attn_fits_tiled(width: int, extent: int, num_heads: int, head_size: int) -> bool:
+    """A key block fits for ``width`` lanes at once."""
+    return _kv_block(width * extent * num_heads, extent, head_size) is not None
 
 
 def _head_map_lanes(width: int, extent: int, head_size: int) -> int | None:
@@ -371,7 +366,7 @@ def _head_map_lanes(width: int, extent: int, head_size: int) -> int | None:
             for d in range(width, 0, -1)
             if width % d == 0
             and (
-                encoder_attn_fits_untiled(d, extent, 1, 1)
+                encoder_attn_fits_untiled(d, extent, 1)
                 or _kv_block(d * extent, extent, head_size) is not None
             )
         ),
@@ -379,69 +374,58 @@ def _head_map_lanes(width: int, extent: int, head_size: int) -> int | None:
     )
 
 
-def _own_attention(q, k, v, mask, scale):
-    """``[W, H, E, D]`` attention without SDPA: untiled, or one head at a time (two on one lane).
+# Head groups split a layer's projections in two (models/bert.py).
+ENCODER_HEAD_GROUPS = 2
 
-    The head map is a ``for_each_tile`` map, as torch-spyre's SDPA nests its tiles: its body
-    compiles once, where an unrolled pass per head compiles once per head.
-    """
-    width, num_heads, extent, head_size = q.shape
-    num_kv_heads = k.shape[1]
-    if num_kv_heads != num_heads:
-        g = num_heads // num_kv_heads
-        k, v = (
-            torch.cat([x[:, j : j + 1].expand(-1, g, -1, -1) for j in range(num_kv_heads)], dim=1)
-            for x in (k, v)
-        )
-    if encoder_attn_fits_untiled(width, extent, num_heads, num_heads):
-        return _untiled_attention(q, k, v, mask, scale)
-    from torch_spyre._inductor.wsr import for_each_tile
+EncoderAttnForm = Literal["untiled", "head_groups", "head_map"]
 
+
+@dataclass(frozen=True)
+class EncoderAttnPlan:
+    """How our own attention runs a rectangle. ``head_groups``: bert.py splits the projections
+    and each group is planned again. ``head_map``: ``heads`` heads of ``lanes`` lanes per pass,
+    each pass whole, or a loop over ``block`` keys."""
+
+    form: EncoderAttnForm
+    heads: int = 0
+    lanes: int = 0
+    block: int | None = None
+
+
+def encoder_attn_plan(
+    width: int,
+    extent: int,
+    num_heads: int,
+    num_kv_heads: int,
+    head_size: int,
+    *,
+    head_groups: bool = False,
+) -> EncoderAttnPlan:
+    """Untiled when the whole rectangle fits, else head groups (only if the layer can split its
+    projections, and not for one lane whose single head fits), else a map over heads.
+    GQA counts its KV heads expanded."""
+    if encoder_attn_fits_untiled(width, extent, num_heads):
+        return EncoderAttnPlan("untiled")
+    g = ENCODER_HEAD_GROUPS
+    # One lane: a head map beats splitting the projections.
+    one_lane_map = width == 1 and encoder_attn_fits_untiled(1, extent, 1)
+    if not one_lane_map and head_groups and num_heads % g == 0 and num_kv_heads % g == 0:
+        h = num_heads // g
+        if encoder_attn_fits_untiled(width, extent, h) or encoder_attn_fits_tiled(
+            width, extent, h, head_size
+        ):
+            return EncoderAttnPlan("head_groups")
     lanes = _head_map_lanes(width, extent, head_size)
     if lanes is None:
         raise ValueError(f"no own encoder attention form fits {width} x {extent} rows")
-    # One lane: two heads per tile where they fit plain.
-    hp = (
-        2 if width == 1 and num_heads % 2 == 0 and encoder_attn_fits_untiled(1, extent, 2, 2) else 1
+    # One lane: two heads per pass where they fit whole.
+    heads = (
+        2 if width == 1 and num_heads % 2 == 0 and encoder_attn_fits_untiled(1, extent, 2) else 1
     )
-    block = _kv_block(lanes * extent * hp, extent, head_size)
-    plain = encoder_attn_fits_untiled(lanes, extent, hp, hp)
-
-    def attend(_, tiles):
-        qt, kt, vt, mt = tiles
-        if plain:
-            return None, _untiled_attention(qt, kt, vt, mt, scale)
-        return None, _kv_loop(qt, kt, vt, mt, scale, cast(int, block))
-
-    def head(_, tiles):
-        if lanes == width:
-            return attend(None, tiles)
-        return None, for_each_tile(attend, tiles, dims=0, tile_size=lanes, out_dim=0)[1]
-
-    q, k, v = (x.contiguous() for x in (q, k, v))
-    if torch.compiler.is_compiling():
-        out = for_each_tile(head, (q, k, v, mask), dims=(1, 1, 1, None), tile_size=hp, out_dim=1)[1]
-    else:
-        # Eager for_each_tile re-enters compile and may trace a symbolic head count, which
-        # out_dim=1 refuses; compile cost does not matter here.
-        out = torch.cat(
-            [
-                head(None, (q[:, i : i + hp], k[:, i : i + hp], v[:, i : i + hp], mask))[1]
-                for i in range(0, num_heads, hp)
-            ],
-            dim=1,
-        )
-    # Materialize [B, L, H, D] as SDPA does: the out-proj cannot read the map's head-major
-    # result through a [B*L, H*D] view.
-    return out.transpose(1, 2).contiguous().transpose(1, 2)
-
-
-def encoder_attn_fits_untiled(width: int, extent: int, num_heads: int, num_kv_heads: int) -> bool:
-    """The step's scores fit on chip: the planner leaves exactly these rectangles untiled
-    (test_untiled_rule_matches_the_planner)."""
-    return (
-        num_heads == num_kv_heads
-        and 2 * width * num_heads * extent * extent <= _lx_score_elements()
+    if encoder_attn_fits_untiled(lanes, extent, heads):
+        return EncoderAttnPlan("head_map", heads, lanes)
+    return EncoderAttnPlan(
+        "head_map", heads, lanes, _kv_block(lanes * extent * heads, extent, head_size)
     )
 
 
@@ -452,30 +436,6 @@ def _untiled_attention(q, k, v, mask, scale):
     # Sum before the PV matmul, in SDPA's order: the other order fuses into a slower block.
     den = probs.sum(dim=-1)
     return torch.matmul(probs, v) / den.unsqueeze(-1)
-
-
-# Smallest key block of the own loop: 128 measured slower than SDPA.
-_MIN_KV_BLOCK = 256
-
-
-def _kv_block(rows: int, extent: int, head_size: int) -> int | None:
-    block = next_power_of_2(extent)
-    while block >= _MIN_KV_BLOCK:
-        if extent % block == 0 and 2 * rows * block <= _lx_score_elements(3 * rows * head_size):
-            return block
-        block //= 2
-    return None
-
-
-def encoder_attn_fits_tiled(
-    width: int, extent: int, num_heads: int, num_kv_heads: int, head_size: int
-) -> bool:
-    """A key block fits for ``width`` lanes at once. Query rows are never split: that re-reads
-    every key per chunk and measured slower than SDPA."""
-    return (
-        num_heads == num_kv_heads
-        and _kv_block(width * extent * num_heads, extent, head_size) is not None
-    )
 
 
 def _kv_loop(q, k, v, mask, scale, block):
@@ -510,6 +470,55 @@ def _kv_loop(q, k, v, mask, scale, block):
         init=init,
     )
     return out / den.unsqueeze(-1)
+
+
+def _own_attention(q, k, v, mask, scale):
+    """``[W, H, E, D]`` attention without SDPA, as ``encoder_attn_plan`` lays it out.
+
+    The head map is a ``for_each_tile`` map, as torch-spyre's SDPA nests its tiles: its body
+    compiles once, where an unrolled pass per head compiles once per head.
+    """
+    width, num_heads, extent, head_size = q.shape
+    num_kv_heads = k.shape[1]
+    if num_kv_heads != num_heads:
+        g = num_heads // num_kv_heads
+        k, v = (
+            torch.cat([x[:, j : j + 1].expand(-1, g, -1, -1) for j in range(num_kv_heads)], dim=1)
+            for x in (k, v)
+        )
+    plan = encoder_attn_plan(width, extent, num_heads, num_heads, head_size)
+    if plan.form == "untiled":
+        return _untiled_attention(q, k, v, mask, scale)
+    from torch_spyre._inductor.wsr import for_each_tile
+
+    def attend(_, tiles):
+        qt, kt, vt, mt = tiles
+        if plan.block is None:
+            return None, _untiled_attention(qt, kt, vt, mt, scale)
+        return None, _kv_loop(qt, kt, vt, mt, scale, plan.block)
+
+    def head(_, tiles):
+        if plan.lanes == width:
+            return attend(None, tiles)
+        return None, for_each_tile(attend, tiles, dims=0, tile_size=plan.lanes, out_dim=0)[1]
+
+    hp = plan.heads
+    q, k, v = (x.contiguous() for x in (q, k, v))
+    if torch.compiler.is_compiling():
+        out = for_each_tile(head, (q, k, v, mask), dims=(1, 1, 1, None), tile_size=hp, out_dim=1)[1]
+    else:
+        # Eager for_each_tile re-enters compile and may trace a symbolic head count, which
+        # out_dim=1 refuses; compile cost does not matter here.
+        out = torch.cat(
+            [
+                head(None, (q[:, i : i + hp], k[:, i : i + hp], v[:, i : i + hp], mask))[1]
+                for i in range(0, num_heads, hp)
+            ],
+            dim=1,
+        )
+    # Materialize [B, L, H, D] as SDPA does: the out-proj cannot read the map's head-major
+    # result through a [B*L, H*D] view.
+    return out.transpose(1, 2).contiguous().transpose(1, 2)
 
 
 def _encoder_rect_kernel_out(
@@ -566,18 +575,7 @@ def _encoder_sdpa_kernel(
     q = q_rows.reshape(group, extent, num_heads, head_size).transpose(1, 2)
     k = k_rows.reshape(group, extent, num_kv_heads, head_size).transpose(1, 2)
     v = v_rows.reshape(group, extent, num_kv_heads, head_size).transpose(1, 2)
-    if envs.SPYRE_ENCODER_OWN_ATTN:
-        attn = _own_attention(q, k, v, mask, scale)
-    else:
-        attn = F.scaled_dot_product_attention(
-            q,
-            k,
-            v,
-            attn_mask=mask,
-            scale=scale,
-            is_causal=False,
-            enable_gqa=(num_heads != num_kv_heads),
-        )
+    attn = _attend(q, k, v, mask, scale)
     return attn.transpose(1, 2).reshape(group * extent, num_heads, head_size)
 
 

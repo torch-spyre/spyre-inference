@@ -50,7 +50,7 @@ from spyre_inference.models._token_type import (
 from spyre_inference.v1.attention.backends.spyre_encoder_attn import (
     ENCODER_HEAD_GROUPS,
     _encoder_rect_kernel,
-    encoder_attn_form,
+    encoder_attn_plan,
     encoder_grid,
     encoder_inline_active,
 )
@@ -171,7 +171,7 @@ def grouped_rectangles(
         return frozenset(
             (width, extent)
             for extent, width in rectangles
-            if encoder_attn_form(width, extent, heads, kv_heads, head_dim, head_groups=True)
+            if encoder_attn_plan(width, extent, heads, kv_heads, head_dim, head_groups=True).form
             == "head_groups"
         )
     return frozenset(

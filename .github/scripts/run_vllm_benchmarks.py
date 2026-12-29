@@ -574,27 +574,35 @@ def metric_samples(record: dict) -> dict[str, list[float]]:
     return samples
 
 
-def write_metrics_sidecar(test_name: str, results_dir: Path) -> None:
-    """Write the repeat's metrics.json, the only source of a sealed Result's samples."""
-    repeat_dir = os.environ.get("BENCH_REPEAT_DIR")
-    if not repeat_dir:
-        return
+def write_metrics_sidecar(test_name: str, results_dir: Path) -> str | None:
+    """Write the repeat's metrics.json; returns failure text if nothing was measured."""
     result_file = results_dir / f"{test_name}.json"
     try:
-        samples = metric_samples(json.loads(result_file.read_text()))
+        record = json.loads(result_file.read_text())
     except (OSError, ValueError) as e:
         log.warning("Could not read %s for the metrics sidecar: %s", result_file.name, e)
-        return
+        return None
+    samples = metric_samples(record)
+    # vLLM warns but exits 0 with 0.0 for every metric when no request completes.
+    if ("completed" in record and not record["completed"]) or (
+        samples and not any(v for values in samples.values() for v in values)
+    ):
+        log.error("Test %s measured nothing, so its metrics are all zero", test_name)
+        return f"Test {test_name} measured nothing"
+    repeat_dir = os.environ.get("BENCH_REPEAT_DIR")
+    if not repeat_dir:
+        return None
     if not samples:
         # Else the sealed Result is an ok repeat that measured nothing.
         log.warning("%s: no vLLM metrics recognised, so no sidecar is written", test_name)
-        return
+        return None
     try:
         sidecar = Path(repeat_dir) / "metrics.json"
         sidecar.parent.mkdir(parents=True, exist_ok=True)
         sidecar.write_text(json.dumps({"samples": samples}, indent=2, sort_keys=True))
     except OSError as e:
         log.warning("Could not write the metrics sidecar for %s: %s", test_name, e)
+    return None
 
 
 def run_benchmark(
@@ -642,7 +650,9 @@ def run_benchmark(
     failure = add_fallbacks(test_name, results_dir, log_file)
     if failure:
         return failure
-    write_metrics_sidecar(test_name, results_dir)
+    failure = write_metrics_sidecar(test_name, results_dir)
+    if failure:
+        return failure
     log.info("Test %s passed", test_name)
     return None
 
@@ -976,7 +986,9 @@ def run_serve_benchmark(
     failure = add_fallbacks(test_name, results_dir, server_log)
     if failure:
         return failure
-    write_metrics_sidecar(test_name, results_dir)
+    failure = write_metrics_sidecar(test_name, results_dir)
+    if failure:
+        return failure
     log.info("Serve test %s passed (server startup %.1fs)", test_name, server_startup_sec)
     return None
 

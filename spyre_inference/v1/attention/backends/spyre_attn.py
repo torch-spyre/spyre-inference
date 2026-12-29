@@ -44,6 +44,7 @@ from vllm.v1.attention.backend import (
     AttentionType,
     CommonAttentionMetadata,
     MultipleOf,
+    max_decode_query_len,
 )
 from vllm.v1.attention.backends.utils import split_decodes_and_prefills
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec
@@ -682,6 +683,11 @@ class SpyreAttentionMetadata(AttentionMetadata):
     slot_onehot_dev: torch.Tensor | None = None
     decode_groups: list[BatchedDecodeGroup] | None = None
 
+    # Pure-verification batch: every sequence has the same q > 1 query rows, flattened
+    # into q pseudo-decode rows per sequence and served by the shared-slot decode kernel.
+    verify_batch: bool = False
+    verify_query_len: int = 0
+
     # Which one it is *is* the path selection: one rectangle for the dense path, a list
     # of groups for the ragged one. Imported under TYPE_CHECKING only -- the encoder
     # backend imports from this module, not the other way round.
@@ -806,6 +812,7 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
             kv_pages=vllm_config.cache_config.num_gpu_blocks,
         )
 
+        self._spec_verify_width = max_decode_query_len(vllm_config)
         self._init_reorder_batch_threshold(reorder_batch_threshold=1)
 
     @property
@@ -1300,6 +1307,7 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
             # A one-token extend is a decode to attention: its causal mask is the kv cutoff.
             decode_threshold=1,
         )
+        blocks_per_seq = real_num_blocks if active_block_indices is None else num_active
         padded_num_seqs = None
         padded_batch_blocks = None
         blocks_per_chunk = None
@@ -1311,10 +1319,47 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
         slot_onehot_cpu = None
         decode_groups = None
         decode_uniformity = 0.0
+        verify_batch = False
+        verify_query_len = 0
+        if (
+            not per_seq_only
+            and num_decode_seqs == 0
+            and self._spec_verify_width > 1
+        ):
+            q = self._spec_verify_width
+            qlens = query_lens.tolist()
+            if (
+                num_seqs > 1
+                and all(ql == q for ql in qlens)
+                and all(al == q for al in aligned_query_lens)
+                and query_start_loc[: num_seqs + 1].tolist()
+                == [s * q for s in range(num_seqs + 1)]
+                and all(stack.shape[1] == q for stack in attention_mask_stacks)
+            ):
+                verify_tensors = self._batched_verify_tensors(
+                    q,
+                    blocks_per_seq,
+                    block_table,
+                    query_start_loc,
+                    active_block_indices,
+                    attention_mask_stacks,
+                )
+                if verify_tensors is not None:
+                    plan, fields, slot_onehot_cpu = verify_tensors
+                    (
+                        padded_num_seqs,
+                        blocks_per_chunk,
+                        padded_batch_blocks,
+                        rep_row_ids_cpu,
+                        chunk_page_ids_cpu,
+                        mask_by_chunk_cpu,
+                    ) = fields
+                    chunk_range = plan.chunk_range
+                    shared_slot_seqs = self._attn_bucketer.shared_slot_seqs
+                    verify_batch = True
+                    verify_query_len = q
         if not per_seq_only and num_decode_seqs > 0:
             # Real counts for the decode prefix only — same reasoning as before.
-            blocks_per_seq = real_num_blocks if active_block_indices is None else num_active
-
             decode_blocks = blocks_per_seq[:num_decode_seqs]
             plan = self._batched_decode_call_plan(decode_blocks)
             rest = (
@@ -1394,7 +1439,59 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
             shared_slot_seqs=shared_slot_seqs,
             slot_onehot_cpu=slot_onehot_cpu,
             decode_groups=decode_groups,
+            verify_batch=verify_batch,
+            verify_query_len=verify_query_len,
         )
+
+    def _batched_verify_tensors(
+        self,
+        query_len: int,
+        blocks_per_seq: list[int],
+        block_table: torch.Tensor,
+        query_start_loc: torch.Tensor,
+        active_block_indices: list | None,
+        attention_mask_stacks: list[torch.Tensor],
+    ) -> tuple[SharedSlotPlan, tuple, torch.Tensor] | None:
+        """Shared-slot metadata treating each of a sequence's ``query_len`` rows as a
+        pseudo decode sequence, so verification runs on the batched kernel."""
+        num_seqs = len(blocks_per_seq)
+        rows = self._attn_bucketer.shared_slot_seqs
+        if rows is None or num_seqs * query_len > rows:
+            return None
+        members = [s for s in range(num_seqs) for _ in range(query_len)]
+        pseudo_blocks = [blocks_per_seq[s] for s in members]
+        plan = self._attn_bucketer.shared_slot_plan(pseudo_blocks)
+        if plan is None:
+            return None
+        pseudo_bt = block_table.repeat_interleave(query_len, dim=0)
+        pseudo_rows = torch.tensor(
+            [
+                int(query_start_loc[s]) + t
+                for s in range(num_seqs)
+                for t in range(query_len)
+            ],
+            dtype=torch.int32,
+        )
+        pseudo_active = (
+            None
+            if active_block_indices is None
+            else [active_block_indices[s] for s in members]
+        )
+        pseudo_masks = [
+            attention_mask_stacks[s][:, t : t + 1, :]
+            for s in range(num_seqs)
+            for t in range(query_len)
+        ]
+        fields, slot_onehot = self._shared_slot_tensors(
+            list(range(len(members))),
+            plan,
+            pseudo_blocks,
+            pseudo_bt,
+            pseudo_rows,
+            pseudo_active,
+            pseudo_masks,
+        )
+        return plan, fields, slot_onehot
 
     def _batched_decode_call_plan(
         self, blocks: list[int]
@@ -1717,7 +1814,21 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
             )
 
         chunk_page_ids_cpu = None
-        if metadata.padded_num_seqs is not None:
+        if metadata.verify_batch:
+            q = metadata.verify_query_len
+            members = [s for s in range(metadata.num_seqs) for _ in range(q)]
+            pseudo_blocks = [blocks_per_seq[s] for s in members]
+            plan = bucketer.shared_slot_plan(pseudo_blocks)
+            assert plan is not None
+            chunk_page_ids_cpu = _shared_slot_page_ids(
+                list(range(len(members))),
+                plan,
+                bucketer.shared_slots,
+                pseudo_blocks,
+                blk_table.repeat_interleave(q, dim=0),
+                None if active is None else [active[s] for s in members],
+            )
+        elif metadata.padded_num_seqs is not None:
             chunk_page_ids_cpu = chunk_page_ids(metadata, list(range(metadata.num_decode_seqs)))
         decode_groups = None
         if metadata.decode_groups is not None:
@@ -2845,7 +2956,7 @@ class SpyreAttentionImpl(AttentionImpl[SpyreAttentionMetadata]):
                 q_staging, k_pages, v_pages, attn_metadata, out_staging
             )
             batched_done = True
-        if batched_done and num_decode_seqs == num_seqs:
+        if batched_done and (num_decode_seqs == num_seqs or attn_metadata.verify_batch):
             if not pre_staged:
                 output.copy_(out_staging[:batch_rows])
             return output

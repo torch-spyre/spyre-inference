@@ -12,8 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Granite MoE SWA on the Spyre MoE backend.
+"""Granite MoE (granite-3.x MoE, shared-expert and SWA) on the Spyre MoE backend.
 
+All three upstream classes build the same ``GraniteMoeMoE`` under ``block_sparse_moe``.
 Granite routes with a softmax over its top-k router logits (``renormalize=True``), the
 ``topk_softmax`` recipe, and its experts are plain ``silu`` with ``w13`` stored as
 ``[gate | up]`` halves and no biases. The sliding window, attention sinks and per-layer
@@ -26,7 +27,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from vllm.logger import init_logger
-from vllm.model_executor.models.granitemoe import GraniteMoeMoE
+from vllm.model_executor.models.granitemoe import GraniteMoeForCausalLM, GraniteMoeMoE
 from vllm.model_executor.models.granitemoeshared import GraniteMoeSharedForCausalLM
 
 from spyre_inference.moe import SpyreMoERecipe, configure_spyre_moe_layer
@@ -57,13 +58,25 @@ def configure_granite_moe_layers(layers: Iterable[nn.Module]) -> int:
     return configured
 
 
-class SpyreGraniteMoeSharedForCausalLM(GraniteMoeSharedForCausalLM):
-    """Granite MoE (shared / SWA) on Spyre with Spyre MoE expert dispatch."""
+def _require_granite_moe_layers(layers: Iterable[nn.Module]) -> None:
+    if not configure_granite_moe_layers(layers):
+        raise RuntimeError(
+            "Granite MoE, but no decoder layer has a GraniteMoeMoE: vLLM has moved the "
+            "experts; update configure_granite_moe_layers."
+        )
+
+
+class SpyreGraniteMoeForCausalLM(GraniteMoeForCausalLM):
+    """Granite MoE (granite-3.x) on Spyre with Spyre MoE expert dispatch."""
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__(vllm_config=vllm_config, prefix=prefix)
-        if not configure_granite_moe_layers(self.model.layers):
-            raise RuntimeError(
-                "Granite MoE, but no decoder layer has a GraniteMoeMoE: vLLM has moved the "
-                "experts; update configure_granite_moe_layers."
-            )
+        _require_granite_moe_layers(self.model.layers)
+
+
+class SpyreGraniteMoeSharedForCausalLM(GraniteMoeSharedForCausalLM):
+    """Granite MoE with shared experts, and its SWA variant, on Spyre."""
+
+    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+        super().__init__(vllm_config=vllm_config, prefix=prefix)
+        _require_granite_moe_layers(self.model.layers)

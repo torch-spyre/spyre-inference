@@ -12,48 +12,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""The Granite MoE recipe over the generic Spyre MoE backend.
+"""The Granite MoE recipe's wiring into the generic Spyre MoE backend, on the host.
 
-Granite's experts are ``silu`` over ``[gate | up]`` halves of ``w13`` with no biases, routed
-by a softmax over the top-k router logits. The reference below is the transformers
-``GraniteMoeParallelExperts`` math on vLLM's parameter layout, so a wrong half or a wrong
-routing normalisation shows up as a value error. Shapes keep granite-5.1's hidden width,
-2048 (32 sticks), its top-4 routing and its per-rank expert width at TP1, TP2, TP4 and TP8;
-the expert count is cut.
+The expert math for Granite's bias-free ``silu`` / ``topk_softmax`` experts runs on the card
+in ``test_moe_bias.py``'s bias-free row; this file covers what is Granite's own: that the
+recipe is accepted for a layer as vLLM builds it, and that every ``block_sparse_moe`` opts in.
 """
 
 from types import SimpleNamespace
 
-import pytest
 import torch
-import torch.nn.functional as F
 
-EXPERTS, HIDDEN, TOP_K = 8, 2048, 4
-
-
-def _reference(x, logits, w13, w2, top_k):
-    """Granite MoE in float32: ``w13`` [E, 2M, H] as ``[gate | up]``, ``w2`` [E, H, M]."""
-    weights, indices = torch.topk(logits.float(), top_k, dim=-1)
-    weights = torch.softmax(weights, dim=-1)
-    inter = w2.shape[-1]
-    out = torch.zeros(x.shape, dtype=torch.float32)
-    for token in range(x.shape[0]):
-        row = x[token].float()
-        for slot in range(top_k):
-            e = int(indices[token, slot])
-            gate_up = w13[e].float() @ row
-            hidden = w2[e].float() @ (F.silu(gate_up[:inter]) * gate_up[inter:])
-            out[token] += hidden * float(weights[token, slot])
-    return out
-
-
-def _checkpoint_like(inter, seed=0):
-    gen = torch.Generator().manual_seed(seed)
-
-    def randn(*shape):
-        return (torch.randn(*shape, generator=gen) * 0.02).to(torch.float16)
-
-    return {"w13": randn(EXPERTS, 2 * inter, HIDDEN), "w2": randn(EXPERTS, HIDDEN, inter)}
+EXPERTS = 8
 
 
 def _granite_layer(**moe_overrides):
@@ -117,121 +87,3 @@ def test_configure_granite_moe_layers_opts_in_every_moe_block():
         routed = layer.block_sparse_moe.experts.routed_experts
         assert routed.spyre_moe_recipe is GRANITE_MOE_RECIPE
     assert configure_granite_moe_layers([SimpleNamespace()]) == 0
-
-
-class _RoutedExperts(torch.nn.Module):
-    """Stands in for vLLM's, which needs a whole FusedMoEConfig to build."""
-
-    def __init__(self, params):
-        super().__init__()
-        for key, value in params.items():
-            param = torch.nn.Parameter(value.clone(), requires_grad=False)
-            self.register_parameter(f"{key}_weight", param)
-        self.top_k = TOP_K
-
-
-def _prepared(inter, monkeypatch):
-    from spyre_inference.models.granitemoe import GRANITE_MOE_RECIPE
-    from spyre_inference.moe import _prepare_layer
-
-    monkeypatch.delenv("SPYRE_MOE_CHUNKS", raising=False)
-    params = _checkpoint_like(inter)
-    layer = _RoutedExperts(params)
-    layer.spyre_moe_recipe = GRANITE_MOE_RECIPE
-    _prepare_layer(layer)
-    return layer, params
-
-
-# intermediate_size 1536 per rank at TP1, then 768, 384 and 192: all whole sticks.
-_INTERS = [
-    pytest.param(1536, id="tp1"),
-    pytest.param(768, id="tp2"),
-    pytest.param(384, id="tp4"),
-    pytest.param(192, id="tp8"),
-]
-
-
-@pytest.mark.parametrize("inter", _INTERS)
-def test_relayout_splits_gate_and_up_halves(inter, monkeypatch):
-    """Gate takes the first half of ``w13``, up the second; no de-interleaving."""
-    layer, p = _prepared(inter, monkeypatch)
-
-    close = {"atol": 1e-4, "rtol": 1e-2}
-    gate, up = layer.spyre_moe_gate.cpu(), layer.spyre_moe_up.cpu()
-    torch.testing.assert_close(gate[..., :inter], p["w13"][:, :inter].transpose(1, 2), **close)
-    torch.testing.assert_close(up[..., :inter], p["w13"][:, inter:].transpose(1, 2), **close)
-    assert layer.spyre_moe_biases is None
-
-
-def _inputs(tokens, seed):
-    gen = torch.Generator().manual_seed(seed)
-    x = (torch.randn(tokens, HIDDEN, generator=gen) * 0.5).to(torch.float16)
-    logits = torch.randn(tokens, EXPERTS, generator=gen)
-    # Keep the top-k boundary clear of fp16 near-ties, which the card may break either way.
-    order = torch.sort(logits, dim=-1, descending=True).indices
-    lift = torch.zeros_like(logits).scatter_(-1, order[:, :TOP_K], 0.25)
-    return x, (logits + lift).to(torch.float16)
-
-
-@pytest.mark.parametrize("inter", _INTERS)
-def test_gathered_matches_the_granite_reference(inter, monkeypatch):
-    """One decode token through the gathered region the dispatcher picks for it."""
-    from contextlib import nullcontext
-
-    from spyre_inference import moe as moe_module
-
-    layer, p = _prepared(inter, monkeypatch)
-    layer.spyre_moe_regions = {}
-    monkeypatch.setattr(moe_module, "_compiler_scopes", lambda: (nullcontext(), nullcontext()))
-    x, logits = _inputs(1, seed=inter)
-    method = object.__new__(moe_module.SpyreUnquantizedFusedMoEMethod)
-    actual = method.apply_monolithic(layer, x.to("spyre"), logits.to("spyre"))
-    assert set(layer.spyre_moe_regions) == {"gathered"}
-    expected = _reference(x, logits, p["w13"], p["w2"], TOP_K)
-    torch.testing.assert_close(actual.cpu().float(), expected, atol=3e-2, rtol=3e-2)
-
-
-@pytest.mark.parametrize("inter", _INTERS)
-@pytest.mark.parametrize("tokens", [16, 64])
-def test_persistent_matches_the_granite_reference(inter, tokens, monkeypatch):
-    """A prefill-sized batch through the all-expert regions, as ``apply_monolithic`` runs them."""
-    from spyre_inference import moe as moe_module
-
-    layer, p = _prepared(inter, monkeypatch)
-    layer.spyre_moe_regions = {}
-    x, logits = _inputs(tokens, seed=tokens)
-    method = object.__new__(moe_module.SpyreUnquantizedFusedMoEMethod)
-    actual = method.apply_monolithic(layer, x.to("spyre"), logits.to("spyre"))
-    assert "experts" in layer.spyre_moe_regions
-    expected = _reference(x, logits, p["w13"], p["w2"], TOP_K)
-    torch.testing.assert_close(actual.cpu().float(), expected, atol=3e-2, rtol=3e-2)
-
-
-@pytest.mark.parametrize("inter", [pytest.param(384, id="tp4")])
-def test_traced_dispatch_matches_the_granite_reference(inter, monkeypatch):
-    """Traced into one graph with in-graph producers, as a compiled block runs one stick of
-    tokens: the in-graph persistent form."""
-    import warnings
-
-    from torch_spyre._C import get_elem_in_stick
-    from torch_spyre.ops.fallbacks import FallbackWarning
-
-    from spyre_inference import moe as moe_module
-
-    layer, p = _prepared(inter, monkeypatch)
-    tokens = get_elem_in_stick(torch.float16)
-    x, logits = _inputs(tokens, seed=1)
-
-    def block(x, logits):
-        return moe_module.SpyreUnquantizedFusedMoEMethod.apply_monolithic(
-            None, layer, x * 1.0, logits * 1.0
-        )
-
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always", FallbackWarning)
-        compiled = torch.compile(block, backend="inductor", fullgraph=True, dynamic=False)
-        actual = compiled(x.to("spyre"), logits.to("spyre"))
-    fallbacks = [str(w.message) for w in caught if issubclass(w.category, FallbackWarning)]
-    assert not fallbacks, f"the traced dispatch fell back to CPU: {fallbacks}"
-    expected = _reference(x, logits, p["w13"], p["w2"], TOP_K)
-    torch.testing.assert_close(actual.cpu().float(), expected, atol=3e-2, rtol=3e-2)

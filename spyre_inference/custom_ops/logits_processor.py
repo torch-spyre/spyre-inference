@@ -20,7 +20,7 @@ from vllm.distributed import get_tp_group, tensor_model_parallel_all_gather
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 
 from spyre_inference import envs
-from spyre_inference.v1.sample import device_greedy
+from spyre_inference.v1.sample import device_greedy, device_reductions
 
 from .lazy_compile import CompileOutermost, maybe_compile
 from .utils import convert
@@ -29,21 +29,109 @@ from .vocab_parallel_embedding import promote_tied_lm_head
 
 @LogitsProcessor.register_oot(name="LogitsProcessor")
 class SpyreLogitsProcessor(CompileOutermost, LogitsProcessor):
+    def unsupported_reason(self, reductions: bool) -> str | None:
+        """Why the device sampling paths cannot decide on this processor's logits,
+        or None when they can: the named form of the two gates below, so a refused
+        arming says why in the warmup log instead of staying silent.
+
+        A soft-cap is not a refusal: every device path applies ``forward``'s cap on
+        the card (``_cap_on_device``), so the capped logits -- not the raw ones --
+        are what the argmax and the reductions see. The warmup cross-check guards
+        that card cap against the host's."""
+        if self.logits_as_input:
+            return "the logits are an input"
+        if not 0 < self.scale <= 1 or math.frexp(self.scale)[0] != 0.5:
+            return f"the logit scale is {self.scale}"
+        if reductions and self.scale != 1.0:
+            return f"the logit scale is {self.scale}"
+        return None
+
     def greedy_supported(self) -> bool:
-        """Whether the argmax of the head's raw logits is the argmax of ``forward``'s.
+        """Whether the argmax of the device paths' logits is the argmax of ``forward``'s.
 
         ``forward`` may only rescale them in a way that keeps every order and every tie.
-        A soft-cap does not: tanh saturates in fp16 and ties distinct logits, which the
-        host then breaks at the lowest index. Nor does a scale other than 1 or a power of
-        two below it: the fp16 multiply rounds, and can tie distinct logits too. A power of
+        A soft-cap rescales them, so the device paths apply it on the card first
+        (``_cap_on_device``) and the warmup cross-check guards the card's cap against
+        the host's. A scale other than 1 or a power of two below it cannot be applied
+        that way: the fp16 multiply rounds, and can tie distinct logits too. A power of
         two below 1 is exact down to fp16's normal range, and cannot overflow.
         """
-        return (
-            not self.logits_as_input
-            and self.soft_cap is None
-            and 0 < self.scale <= 1
-            and math.frexp(self.scale)[0] == 0.5
-        )
+        return self.unsupported_reason(False) is None
+
+    def reductions_supported(self) -> bool:
+        """Whether the verify reductions see exactly the logits ``forward`` returns.
+
+        ``greedy_supported``'s power-of-two scale keeps every argmax, but it moves
+        every logprob -- the rejection test compares them -- so the reduced path
+        needs the logits it reduces to be the final ones: scale 1. The soft-cap is
+        applied on the card (``_cap_on_device``), so a capped model's reductions
+        see its own capped logits, as ``forward`` returns."""
+        return self.unsupported_reason(True) is None
+
+    def _cap_on_device(self, logits: torch.Tensor) -> torch.Tensor:
+        """``forward``'s soft-cap, applied where a device path bypasses ``forward``.
+
+        The three-op form matches ``forward`` exactly (divide, tanh, multiply); the
+        cap must run BEFORE the reductions' pad masking (``tanh(-inf / cap) * cap``
+        is a finite -cap, which would un-mask pad lanes) and never inside
+        ``_apply_head`` itself (``forward`` calls that too, and would cap twice).
+        """
+        if self.soft_cap is None:
+            return logits
+        return torch.tanh(logits / self.soft_cap) * self.soft_cap
+
+    def verify_reductions(self, lm_head, hidden_states, embedding_bias=None):
+        """``(values, ids, lse, logits)``: unit 1's on-card verify reductions per row
+        of the head's logits, and those device logits (this rank's shard at TP > 1)
+        for the full-row fallback's row transfer. The logits never reach the host
+        here. Only for a processor where ``reductions_supported`` holds."""
+        rows = hidden_states.shape[0]
+        if lm_head.tp_size <= 1:
+            promote_tied_lm_head(lm_head)
+            logits = LogitsProcessor._apply_head(self, lm_head, hidden_states, embedding_bias)
+            logits = self._cap_on_device(logits)
+            values, ids, lse = device_reductions.shard_reductions(
+                logits, self._real_columns(logits, self.org_vocab_size)
+            )
+            # Same-dtype D2H, then the cast on the host: a cast riding a device
+            # copy is silently wrong (probes/probe_row_d2h.py P7/P8). The card's
+            # topk returns its indices as floats, so the host restores the
+            # integer ids, as combine_reductions does for the TP path.
+            return (
+                convert(values, device="cpu").to(torch.float32),
+                convert(ids, device="cpu").to(torch.int64),
+                convert(lse, device="cpu").to(torch.float32),
+                logits,
+            )
+        shard = lm_head.shard_indices
+        start = shard.org_vocab_start_index
+        num_real = min(shard.org_vocab_end_index, self.org_vocab_size) - start
+        stashed: list[torch.Tensor] = []
+
+        def local():
+            # The head and a tied table's promotion run inside the pack: a rank-local
+            # failure lands in the status row instead of skipping the gather the other
+            # ranks joined, and combine_reductions fails every rank alike.
+            promote_tied_lm_head(lm_head)
+            logits = LogitsProcessor._apply_head(self, lm_head, hidden_states, embedding_bias)
+            logits = self._cap_on_device(logits)
+            values, ids, lse = device_reductions.shard_reductions(
+                logits, self._real_columns(logits, num_real)
+            )
+            # The pack converts to float64 on the host; the D2H stays same-dtype.
+            stashed.append(logits)
+            return (
+                convert(values, device="cpu"),
+                convert(ids, device="cpu"),
+                convert(lse, device="cpu"),
+            )
+
+        packed = device_reductions.pack_reductions(local, start, rows)
+        tp = get_tp_group()
+        gathered = [torch.empty_like(packed) for _ in range(tp.world_size)]
+        dist.all_gather(gathered, packed, group=tp.cpu_group)  # ty: ignore[possibly-missing-attribute]
+        values, ids, lse = device_reductions.combine_reductions(gathered, rows)
+        return values.to(torch.float32), ids, lse.to(torch.float32), stashed[0]
 
     def greedy_token_ids(self, lm_head, hidden_states, embedding_bias=None) -> torch.Tensor:
         """``[B]`` token ids on the host: the argmax of ``forward``'s logits, taken on the
@@ -53,6 +141,7 @@ class SpyreLogitsProcessor(CompileOutermost, LogitsProcessor):
         if lm_head.tp_size > 1:
             return self._tp_greedy_ids(lm_head, hidden_states, embedding_bias)
         logits = LogitsProcessor._apply_head(self, lm_head, hidden_states, embedding_bias)
+        logits = self._cap_on_device(logits)
         real_columns = self._real_columns(logits, self.org_vocab_size)
         return convert(self._argmax(logits, real_columns), device="cpu")
 
@@ -77,6 +166,7 @@ class SpyreLogitsProcessor(CompileOutermost, LogitsProcessor):
                 # All padding: ids past every real one, so -inf ties never pick them.
                 return torch.full((rows,), float("-inf")), torch.zeros(rows, dtype=torch.int64)
             logits = LogitsProcessor._apply_head(self, lm_head, hidden_states, embedding_bias)
+            logits = self._cap_on_device(logits)
             values, ids = self._shard_argmax(logits, self._real_columns(logits, num_real))
             return convert(values, device="cpu"), convert(ids, device="cpu")
 

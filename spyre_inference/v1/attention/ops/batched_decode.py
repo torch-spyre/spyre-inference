@@ -121,7 +121,7 @@ def _merge_shared_slots(*, tile_max, tile_sum, tile_output, slot_onehot, sinks=N
 def batched_decode_kernel(
     *,
     query,
-    rep_row_ids,
+    rep_row_ids=None,
     k_pages,
     v_pages,
     chunk_page_ids,
@@ -168,9 +168,15 @@ def batched_decode_kernel(
     assert not shared or (num_seqs == 1 and entry_local)
     num_heads = num_kv_heads * num_queries_per_kv
     entries = num_seqs * blocks_per_chunk
-    q = query.index_select(0, rep_row_ids).reshape(
-        entries, num_kv_heads, num_queries_per_kv, head_size
-    )
+    if rep_row_ids is None:
+        # Pre-packed multi-query input: one row per entry, already
+        # [entries, num_kv_heads, num_queries_per_kv, head_size]. Saves the identity
+        # gather a packed caller would otherwise pay per layer.
+        q = query.reshape(entries, num_kv_heads, num_queries_per_kv, head_size)
+    else:
+        q = query.index_select(0, rep_row_ids).reshape(
+            entries, num_kv_heads, num_queries_per_kv, head_size
+        )
 
     def reduce_chunk(probs, v_page):
         """Sum the chunk's blocks; its slots share one max, so this needs no rescale."""
@@ -294,3 +300,66 @@ def batched_decode_kernel(
         out[:out_rows].copy_(attn)
         return out
     return attn
+
+
+def pack_multi_query(
+    query: torch.Tensor,
+    gather_rows: torch.Tensor,
+    *,
+    entries: int,
+    query_len: int,
+    num_heads: int,
+    num_kv_heads: int,
+    head_size: int,
+    chunks: int = 1,
+) -> torch.Tensor:
+    """Gather each sequence's query rows into the kernel's packed layout.
+
+    The step's query is token-major [rows, num_heads, head_size]; the kernel takes one
+    row per entry in [num_kv_heads, gqa * query_len, head_size] order, gqa-major over
+    tokens (Q-row = group * query_len + t). Rows past a sequence's real query length
+    repeat its last real row, so the duplicate scatters in unpack_multi_query stay
+    value-identical. ``gather_rows`` holds one chunk's rows ((entries // chunks) *
+    query_len of them): the packed entries are chunk-major, every chunk repeating the
+    same sequences' rows, and the gather's length stays below the query buffer's row
+    count -- a gather selecting its whole source faults the device (torch-spyre#4033).
+    """
+    gqa = num_heads // num_kv_heads
+    assert chunks >= 1 and entries % chunks == 0, (
+        f"pack_multi_query: entries={entries} must split into chunks={chunks}"
+    )
+    seqs = entries // chunks
+    q = query.index_select(0, gather_rows).reshape(seqs, query_len, num_heads, head_size)
+    if chunks > 1:
+        q = torch.cat([q] * chunks, dim=0)
+    return (
+        q.reshape(entries, query_len, num_kv_heads, gqa, head_size)
+        .permute(0, 2, 3, 1, 4)
+        .reshape(entries, num_kv_heads, gqa * query_len, head_size)
+    )
+
+
+def unpack_multi_query(
+    attn: torch.Tensor,
+    unpack_rows: torch.Tensor,
+    scatter_rows: torch.Tensor,
+    dst: torch.Tensor,
+    *,
+    head_size: int,
+) -> torch.Tensor:
+    """Reorder the kernel's [seqs, kv*Q, head] output into token-major rows in ``dst``.
+
+    A row reorder, not an axis permutation: the card rejects every split or permute of
+    the merged query axis. ``unpack_rows`` maps destination row (sequence, token, head)
+    to source row (sequence, kv head, group, token) and depends only on shapes, so a
+    caller can cache it per bucket; ``scatter_rows`` is bucket-length, placing each real
+    sequence's rows in ``dst`` (read as [rows * num_heads, head_size]) and pointing the
+    padded slots' rows past the batch, where nothing reads. Padded tokens repeat their
+    sequence's last real row. A spare leaf row keeps the gather a strict subset of its
+    source: selecting a whole source faults the device (torch-spyre#4033).
+    """
+    flat = attn.reshape(-1, head_size)
+    source = torch.cat([flat, flat[:1]], dim=0)
+    gathered = source.index_select(0, unpack_rows)
+    dst.reshape(-1, head_size).index_copy_(0, scatter_rows, gathered[: scatter_rows.shape[0]])
+    return dst

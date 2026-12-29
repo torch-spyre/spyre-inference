@@ -57,7 +57,7 @@ def test_feedback_warmup_compiles_and_watches_every_helper(monkeypatch, block, t
 @pytest.mark.parametrize(
     "kind", ["random", "all_equal", "negative", "edge_ties", "nonfinite", "precision_ties"]
 )
-@pytest.mark.parametrize("batch", [1, 2, 4])
+@pytest.mark.parametrize("batch", [1, 2, 4, 8])
 @pytest.mark.parametrize(
     "block,topc", [(8, 1), (8, 7), (8, 64), (16, 65), (16, 128), (16, 256), (16, 512), (32, 1024)]
 )
@@ -102,7 +102,7 @@ def test_feedback_keeps_first_ties_and_request_anchors(kind, batch, block, topc)
 
 
 @pytest.mark.parametrize("passes", [0, 1, 6])
-@pytest.mark.parametrize("batch", [1, 2, 4])
+@pytest.mark.parametrize("batch", [1, 2, 4, 8])
 @pytest.mark.parametrize("block,topc", [(8, 7), (8, 65), (16, 128), (16, 512), (32, 256)])
 def test_feedback_serving_loop_matches_upstream_without_per_pass_logit_copies(
     passes, batch, block, topc
@@ -111,7 +111,7 @@ def test_feedback_serving_loop_matches_upstream_without_per_pass_logit_copies(
     head = XPressRefinerHead(1031, 128, block, rank=64, mlp_hidden=128, topc=topc).eval()
     head.fold_from_raw_(torch.randn_like(head.mix_L) * 0.01)
     hidden, base = torch.randn(batch * block, 128), torch.randn(batch * block, 1031)
-    anchor = torch.arange(batch) + 1025
+    anchor = torch.arange(batch) + 1023
     model = SimpleNamespace(
         config=SimpleNamespace(vocab_size=1031),
         xpress_head=head,
@@ -138,3 +138,44 @@ def test_feedback_serving_loop_matches_upstream_without_per_pass_logit_copies(
     assert model._argmax_on_cpu.call_count == 1
     assert model._prepare_feedback.call_count == bool(passes)
     assert model._refine_feedback.call_count == model._select_feedback.call_count == passes
+
+
+def test_probabilistic_dflash_samples_real_rows_and_keeps_greedy_padding():
+    torch.manual_seed(53)
+    vocab, block, batch, num_reqs = 11, 4, 3, 2
+    hidden = torch.randn(batch * block, 128)
+    logits = torch.randn(batch * block, vocab)
+    model = SimpleNamespace(
+        config=SimpleNamespace(vocab_size=vocab),
+        xpress_head=None,
+        xpress_num_passes=0,
+        compute_device_logits=lambda _: logits,
+    )
+    for name in ("_copy_logits_to_cpu", "_argmax_on_cpu"):
+        setattr(model, name, MethodType(getattr(SpyreDFlashQwen3ForCausalLM, name), model))
+    host_base = logits.view(batch, block, vocab)[:, 1:]
+    greedy = host_base.argmax(-1).tolist()
+    seen = []
+
+    def sampler(row, step, num_reqs):
+        seen.append((row, step, num_reqs))
+        return torch.tensor([vocab - 1 - step, step])
+
+    anchors = torch.tensor([5, 6, 7])
+    with torch.inference_mode():
+        sampled = SpyreDFlashQwen3ForCausalLM.propose_block(
+            model, hidden, anchors, num_reqs=num_reqs, sampler=sampler
+        )
+        baseline = SpyreDFlashQwen3ForCausalLM.propose_block(model, hidden, anchors)
+    assert baseline == greedy
+    assert len(seen) == block - 1
+    for step, (row, recorded_step, recorded_reqs) in enumerate(seen):
+        assert recorded_step == step and recorded_reqs == num_reqs
+        assert row.dtype == torch.float32
+        assert torch.equal(row, host_base[:num_reqs, step])
+    expected = [row.copy() for row in greedy]
+    for req in range(num_reqs):
+        for step in range(block - 1):
+            expected[req][step] = (vocab - 1 - step) if req == 0 else step
+    assert sampled == expected
+    assert sampled[batch - 1] == greedy[batch - 1]

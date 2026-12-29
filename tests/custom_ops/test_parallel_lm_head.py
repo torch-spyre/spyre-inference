@@ -691,11 +691,12 @@ def _tp_greedy_worker(rank: int, world_size: int, port: int, logits: torch.Tenso
         ),
         quant_method=SimpleNamespace(apply=lambda layer, x, bias=None: shard),
     )
-    processor = SimpleNamespace(head_dtype=None, org_vocab_size=vocab)
+    processor = SimpleNamespace(head_dtype=None, org_vocab_size=vocab, soft_cap=None)
     processor._shard_argmax = functools.partial(
         SpyreLogitsProcessor._shard_argmax.__wrapped__, processor
     )
     processor._real_columns = functools.partial(SpyreLogitsProcessor._real_columns, processor)
+    processor._cap_on_device = functools.partial(SpyreLogitsProcessor._cap_on_device, processor)
     hidden = torch.zeros(logits.shape[0], 8, dtype=torch.float16)
 
     ids = SpyreLogitsProcessor._tp_greedy_ids(processor, lm_head, hidden, None)

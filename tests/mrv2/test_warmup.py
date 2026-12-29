@@ -340,7 +340,9 @@ def test_run_arms_device_greedy_for_a_supported_model_and_warms_its_widths(
             torch.zeros(min(num_tokens, 2), 4),
         ),
     )
-    monkeypatch.setattr(warmup.device_greedy, "model_supported", lambda model: supported)
+    monkeypatch.setattr(
+        warmup.device_greedy, "unsupported_reason", lambda model: None if supported else "off"
+    )
     greedy = []
     runner = _runner(buckets=(1, 2), max_reqs=2, max_tokens=2)
     runner.compilation_config = SimpleNamespace(static_forward_context={})
@@ -360,6 +362,66 @@ def test_run_arms_device_greedy_for_a_supported_model_and_warms_its_widths(
 
     assert greedy == ([2, 1] if armed else [])
     assert runner.device_greedy_ready is armed
+
+
+@pytest.mark.parametrize(
+    ("env", "draft", "supported", "armed"),
+    [
+        (True, True, True, True),
+        (False, True, True, False),
+        (True, False, True, False),
+        (True, True, False, False),
+    ],
+)
+def test_run_warms_device_reductions_only_for_a_supported_spec_decode_model(
+    monkeypatch, env: bool, draft: bool, supported: bool, armed: bool
+) -> None:
+    class _Speculator:
+        def warm_draft_batches(self) -> None:
+            pass
+
+    monkeypatch.setattr(warmup, "SpyreDFlashSpeculator", _Speculator)
+    monkeypatch.setattr(warmup.envs, "SPYRE_DEVICE_REDUCTIONS", env, raising=False)
+    monkeypatch.setattr(warmup.envs, "SPYRE_DEVICE_GREEDY", False, raising=False)
+    monkeypatch.setattr(
+        warmup.device_verify, "unsupported_reason", lambda model: None if supported else "off"
+    )
+    monkeypatch.setattr(warmup, "allocate_staging_buffers", lambda *args: None)
+    monkeypatch.setattr(
+        warmup, "_set_spyre_compilation_settings", lambda config: contextlib.nullcontext()
+    )
+    monkeypatch.setattr(
+        warmup,
+        "_dummy_run",
+        lambda runner, num_tokens, skip_attn: (
+            torch.zeros(num_tokens, 4),
+            torch.zeros(min(num_tokens, 2), 4),
+        ),
+    )
+    warmed = []
+    monkeypatch.setattr(
+        warmup,
+        "_warm_shard_reductions",
+        lambda wrapper, hidden_states: warmed.append(hidden_states.shape[0]) or True,
+    )
+    runner = _runner(buckets=(1, 2), max_reqs=2, max_tokens=2)
+    runner.compilation_config = SimpleNamespace(static_forward_context={})
+    runner.pooling_runner = None
+    runner.supports_mm_inputs = False
+    runner.get_model = lambda: None
+    runner.spyre_kv_caches = {}
+    runner.spyre_device = torch.device("cpu")
+    runner.model = SimpleNamespace(
+        _logits_row_buckets=[1, 2],
+        compute_logits=lambda h: None,
+    )
+    runner._dummy_sampler_run = lambda hidden: None
+    runner.speculator = _Speculator() if draft else None
+
+    warmup.run(runner)
+
+    assert warmed == ([2, 1] if armed else [])
+    assert runner.device_reductions_ready is armed
 
 
 def test_warm_logits_widths_compiles_device_greedy_only_when_asked() -> None:
@@ -400,8 +462,100 @@ def test_warm_logits_widths_keeps_the_host_sampler_when_device_greedy_fails() ->
         _dummy_sampler_run=lambda hidden: None,
     )
 
-    assert warmup._warm_logits_widths(runner, torch.zeros(2, 4), greedy=True) is False
+    assert warmup._warm_logits_widths(runner, torch.zeros(2, 4), greedy=True) == (False, False)
     assert calls == [2]  # no further widths once it failed
+
+
+def test_warm_logits_widths_warms_reductions_at_verify_widths_above_widest(
+    monkeypatch,
+) -> None:
+    """A verify step pads up to max_num_reqs * (num_speculative_steps + 1) rows,
+    above the dummy run's max_num_reqs rows: those buckets warm verify_reductions
+    too, while a bucket past that cap (the prompt-logprobs chunk) only warms
+    compute_logits."""
+    sampled, greedy_rows, reduced, projected = [], [], [], []
+    runner = SimpleNamespace(
+        model=SimpleNamespace(
+            _logits_row_buckets=[1, 16, 64, 128, 1024],
+            compute_logits=lambda h: projected.append(h.shape[0]),
+            compute_greedy_ids=lambda h: greedy_rows.append(h.shape[0]),
+        ),
+        _dummy_sampler_run=lambda hidden: sampled.append(hidden.shape[0]),
+        max_num_reqs=8,
+        num_speculative_steps=15,
+    )
+    monkeypatch.setattr(
+        warmup,
+        "_warm_shard_reductions",
+        lambda wrapper, hidden: reduced.append(hidden.shape[0]) or True,
+    )
+    widest = torch.zeros(8, 4)
+
+    assert warmup._warm_logits_widths(runner, widest, greedy=True, reductions=True) == (True, True)
+    assert sampled == [1] and greedy_rows == [1]
+    assert reduced == [128, 64, 16, 1]
+    assert projected == [1024, 128, 64, 16]
+
+
+def test_warm_logits_widths_refuses_to_arm_reductions_with_no_warmed_widths() -> None:
+    """An empty row-bucket list (compile_sizes opt-out, or --enforce-eager) warms
+    no width: the verify reductions may not arm untested; device greedy is left
+    as the caller passed it."""
+    runner = SimpleNamespace(
+        model=SimpleNamespace(
+            _logits_row_buckets=[],
+            compute_logits=lambda h: None,
+            compute_greedy_ids=lambda h: None,
+        ),
+        _dummy_sampler_run=lambda hidden: None,
+    )
+    assert warmup._warm_logits_widths(runner, torch.zeros(2, 4), greedy=True, reductions=True) == (
+        True,
+        False,
+    )
+
+
+def test_run_does_not_arm_reductions_without_warmed_logits_widths(monkeypatch) -> None:
+    class _Speculator:
+        def warm_draft_batches(self) -> None:
+            pass
+
+    monkeypatch.setattr(warmup, "SpyreDFlashSpeculator", _Speculator)
+    monkeypatch.setattr(warmup.envs, "SPYRE_DEVICE_REDUCTIONS", True, raising=False)
+    monkeypatch.setattr(warmup.envs, "SPYRE_DEVICE_GREEDY", True, raising=False)
+    monkeypatch.setattr(warmup.device_verify, "unsupported_reason", lambda model: None)
+    monkeypatch.setattr(warmup.device_greedy, "unsupported_reason", lambda model: None)
+    monkeypatch.setattr(warmup, "allocate_staging_buffers", lambda *args: None)
+    monkeypatch.setattr(
+        warmup, "_set_spyre_compilation_settings", lambda config: contextlib.nullcontext()
+    )
+    monkeypatch.setattr(
+        warmup,
+        "_dummy_run",
+        lambda runner, num_tokens, skip_attn: (
+            torch.zeros(num_tokens, 4),
+            torch.zeros(min(num_tokens, 2), 4),
+        ),
+    )
+
+    runner = _runner(buckets=(1, 2), max_reqs=2, max_tokens=2)
+    runner.compilation_config = SimpleNamespace(static_forward_context={})
+    runner.pooling_runner = None
+    runner.supports_mm_inputs = False
+    runner.get_model = lambda: None
+    runner.spyre_kv_caches = {}
+    runner.spyre_device = torch.device("cpu")
+    runner.model = SimpleNamespace(
+        _logits_row_buckets=[],
+        compute_logits=lambda h: None,
+        compute_greedy_ids=lambda h: None,
+    )
+    runner._dummy_sampler_run = lambda hidden: None
+    runner.speculator = _Speculator()
+
+    warmup.run(runner)
+
+    assert runner.device_reductions_ready is False
 
 
 def test_run_does_not_arm_device_greedy_after_a_warmup_failure(monkeypatch) -> None:
@@ -418,7 +572,7 @@ def test_run_does_not_arm_device_greedy_after_a_warmup_failure(monkeypatch) -> N
             torch.zeros(min(num_tokens, 2), 4),
         ),
     )
-    monkeypatch.setattr(warmup.device_greedy, "model_supported", lambda model: True)
+    monkeypatch.setattr(warmup.device_greedy, "unsupported_reason", lambda model: None)
 
     def compute_greedy_ids(hidden):
         raise RuntimeError("DL16_TO_FP32")
@@ -440,6 +594,144 @@ def test_run_does_not_arm_device_greedy_after_a_warmup_failure(monkeypatch) -> N
     warmup.run(runner)
 
     assert runner.device_greedy_ready is False
+
+
+def test_run_does_not_arm_device_reductions_after_a_warmup_failure(monkeypatch) -> None:
+    """The last fail-closed layer before serving: an exception in the shard
+    reductions at any warmed width leaves the flag off -- the host sampler serves,
+    not the engine failing to start."""
+
+    class _Speculator:
+        def warm_draft_batches(self) -> None:
+            pass
+
+    monkeypatch.setattr(warmup, "SpyreDFlashSpeculator", _Speculator)
+    monkeypatch.setattr(warmup.envs, "SPYRE_DEVICE_REDUCTIONS", True, raising=False)
+    monkeypatch.setattr(warmup.device_verify, "unsupported_reason", lambda model: None)
+    monkeypatch.setattr(warmup, "allocate_staging_buffers", lambda *args: None)
+    monkeypatch.setattr(
+        warmup, "_set_spyre_compilation_settings", lambda config: contextlib.nullcontext()
+    )
+    monkeypatch.setattr(
+        warmup,
+        "_dummy_run",
+        lambda runner, num_tokens, skip_attn: (
+            torch.zeros(num_tokens, 4),
+            torch.zeros(min(num_tokens, 2), 4),
+        ),
+    )
+
+    # _warm_shard_reductions is its own exception boundary: a caught failure is
+    # what reaches _warm_logits_widths as False.
+    monkeypatch.setattr(warmup, "_warm_shard_reductions", lambda wrapper, hidden: False)
+    runner = _runner(buckets=(1, 2), max_reqs=2, max_tokens=2)
+    runner.compilation_config = SimpleNamespace(static_forward_context={})
+    runner.pooling_runner = None
+    runner.supports_mm_inputs = False
+    runner.get_model = lambda: None
+    runner.spyre_kv_caches = {}
+    runner.spyre_device = torch.device("cpu")
+    runner.model = SimpleNamespace(
+        _logits_row_buckets=[1, 2],
+        compute_logits=lambda h: None,
+    )
+    runner._dummy_sampler_run = lambda hidden: None
+    runner.speculator = _Speculator()
+
+    warmup.run(runner)
+
+    assert runner.device_reductions_ready is False
+
+
+def _reductions_call(monkeypatch, *, tp_size: int):
+    """The pieces ``_warm_shard_reductions`` reads: a fake processor whose
+    ``verify_reductions`` returns CPU logits, the head projection, and the
+    cross-check verdict (monkeypatched per test)."""
+    logits = torch.randn(2, 128, dtype=torch.float16)
+    shard = SimpleNamespace(org_vocab_start_index=0, org_vocab_end_index=128)
+    lm_head = SimpleNamespace(tp_size=tp_size, shard_indices=shard)
+    processor = SimpleNamespace(
+        org_vocab_size=128,
+        soft_cap=None,
+        verify_reductions=lambda head, padded: (None, None, None, logits),
+        _real_columns=lambda t, num_real: (torch.arange(t.shape[-1]) < num_real).reshape(1, -1),
+    )
+    monkeypatch.setattr(
+        warmup.LogitsProcessor,
+        "_apply_head",
+        staticmethod(lambda processor, head, hidden, bias=None: logits),
+    )
+    monkeypatch.setattr(
+        warmup.device_reductions, "crosscheck", lambda *args, **kwargs: (True, "test")
+    )
+    wrapper = SimpleNamespace(
+        lm_head=lm_head,
+        logits_processor=processor,
+        _padded_logits_rows=lambda hidden: hidden,
+    )
+    return wrapper, torch.zeros(2, 4)
+
+
+def _fake_tp_reduce(monkeypatch, *, peer_ok: bool):
+    """Agree over a fake TP group: MIN of this rank's vote and ``peer_ok``'s."""
+    calls = []
+
+    def all_reduce(tensor, op=None, group=None):
+        calls.append((float(tensor), op, group))
+        peer = 1.0 if peer_ok else 0.0
+        tensor.fill_(min(float(tensor), peer))
+
+    monkeypatch.setattr(warmup, "get_tp_group", lambda: SimpleNamespace(cpu_group="tp-cpu"))
+    monkeypatch.setattr(
+        warmup, "dist", SimpleNamespace(all_reduce=all_reduce, ReduceOp=SimpleNamespace(MIN="min"))
+    )
+    return calls
+
+
+def test_tp_reductions_verdict_is_agreed_over_the_tp_group(monkeypatch) -> None:
+    """A rank-local mismatch on one rank disarms every rank: the cross-check
+    verdict is MIN-reduced over the TP group before it is returned."""
+    wrapper, hidden = _reductions_call(monkeypatch, tp_size=4)
+    calls = _fake_tp_reduce(monkeypatch, peer_ok=False)
+    warnings = []
+    monkeypatch.setattr(warmup.logger, "warning", lambda msg, *args: warnings.append(msg % args))
+
+    assert warmup._warm_shard_reductions(wrapper, hidden) is False
+    assert calls == [(1.0, "min", "tp-cpu")]
+    assert any("another tensor-parallel rank" in line for line in warnings)
+
+
+def test_tp_reductions_verdict_agrees_when_every_rank_passes(monkeypatch) -> None:
+    wrapper, hidden = _reductions_call(monkeypatch, tp_size=4)
+    calls = _fake_tp_reduce(monkeypatch, peer_ok=True)
+
+    assert warmup._warm_shard_reductions(wrapper, hidden) is True
+    assert calls == [(1.0, "min", "tp-cpu")]
+
+
+def test_tp_reductions_local_failure_still_votes_in_the_agreement(monkeypatch) -> None:
+    """An exception on this rank must not skip the collective: it votes 0 and
+    every rank gets the agreed False instead of hanging at the next width."""
+
+    def verify_raises(head, padded):
+        raise RuntimeError("card reduction failed")
+
+    wrapper, hidden = _reductions_call(monkeypatch, tp_size=4)
+    wrapper.logits_processor.verify_reductions = verify_raises
+    calls = _fake_tp_reduce(monkeypatch, peer_ok=True)
+
+    assert warmup._warm_shard_reductions(wrapper, hidden) is False
+    assert calls == [(0.0, "min", "tp-cpu")]
+
+
+def test_single_card_reductions_verdict_skips_the_collective(monkeypatch) -> None:
+    wrapper, hidden = _reductions_call(monkeypatch, tp_size=1)
+
+    def no_tp_group():
+        raise AssertionError("no collective on a single card")
+
+    monkeypatch.setattr(warmup, "get_tp_group", no_tp_group)
+    assert warmup._warm_shard_reductions(wrapper, hidden) is True
 
 
 def test_run_logs_the_warmup_line_the_bench_tooling_parses(monkeypatch) -> None:
@@ -468,6 +760,42 @@ def test_run_logs_the_warmup_line_the_bench_tooling_parses(monkeypatch) -> None:
 
     pattern = re.compile(r"Warmup complete in ([\d.]+)s for (\d+) buckets")
     assert [m.group(2) for line in lines if (m := pattern.search(line))] == ["2"]
+
+
+def test_run_names_why_a_device_sampling_path_stayed_off(monkeypatch) -> None:
+    """The arming line states both paths and names the refusal: a gate that
+    refuses is otherwise silent, and this line is the only diagnosis."""
+    monkeypatch.setattr(warmup.envs, "SPYRE_DEVICE_GREEDY", True, raising=False)
+    monkeypatch.setattr(warmup, "allocate_staging_buffers", lambda *args: None)
+    monkeypatch.setattr(
+        warmup, "_set_spyre_compilation_settings", lambda config: contextlib.nullcontext()
+    )
+    monkeypatch.setattr(
+        warmup,
+        "_dummy_run",
+        lambda runner, n, skip: (torch.zeros(n, 4), torch.zeros(1, 4)),
+    )
+    monkeypatch.setattr(warmup.device_greedy, "unsupported_reason", lambda model: None)
+    # A passthrough: this test warms no real device graphs.
+    monkeypatch.setattr(warmup, "warm_sample_row_gathers", lambda wrapper, h, w, greedy: greedy)
+    lines: list[str] = []
+    monkeypatch.setattr(warmup.logger, "info", lambda msg, *args: lines.append(msg % args))
+    runner = _runner(buckets=(1, 8), max_reqs=2, max_tokens=8)
+    runner.compilation_config = SimpleNamespace(static_forward_context={})
+    runner.pooling_runner = None
+    runner.supports_mm_inputs = False
+    runner.get_model = lambda: None
+    runner.spyre_kv_caches = {}
+    runner.spyre_device = torch.device("cpu")
+    runner.model = SimpleNamespace(_logits_row_buckets=[], compute_logits=lambda hidden: None)
+
+    warmup.run(runner)
+
+    # The runner carries no speculator, so the verify path names that refusal.
+    assert (
+        "Device sampling paths: greedy armed, verify reductions off -- no DFlash speculator."
+        in lines
+    )
 
 
 def test_run_warms_the_sampled_row_gathers_at_every_draft_width(monkeypatch) -> None:
@@ -685,7 +1013,7 @@ def test_run_warms_the_logits_widths_after_the_second_pass_check(monkeypatch) ->
     monkeypatch.setattr(
         warmup,
         "_warm_logits_widths",
-        lambda *args: seen.append(checks[0].finished if checks else "pool"),
+        lambda *args: seen.append(checks[0].finished if checks else "pool") or (False, False),
     )
 
     warmup.run(runner)

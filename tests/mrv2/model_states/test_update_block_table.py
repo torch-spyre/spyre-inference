@@ -136,6 +136,34 @@ def test_update_block_table_matches_build(
         _eq(getattr(upd, f.name), getattr(ref, f.name), f.name)
 
 
+def test_update_block_table_refreshes_the_verify_page_table(
+    default_vllm_config, speculative_decoding, monkeypatch
+):
+    """A spec-decode verify group's page table follows the group's own block table,
+    as build() derives it: the shared metadata's decode pages and verify pages both
+    come from the reused table."""
+    speculative_decoding(3)
+    b0 = _builder(None, 2048)
+    b1 = _builder(None, 2048)
+    g = torch.Generator().manual_seed(0)
+    query_lens = [1, 4, 4]
+    seq_lens = [900, 900, 1500]
+    width = 2048 // BS
+    bt_a = torch.randint(1, 5000, (3, width), dtype=torch.int32, generator=g)
+    bt_b = torch.randint(1, 5000, (3, width), dtype=torch.int32, generator=g)
+    md_a = b0.build(0, _common(query_lens, seq_lens, bt_a))
+    assert md_a.verify_chunk_page_ids_cpu is not None
+    cb = _common(query_lens, seq_lens, bt_b, first_slot=sum(query_lens))
+    monkeypatch.setattr(b1, "publish_slot_mapping", lambda slot: None)
+    upd = b1.update_block_table(md_a, bt_b, cb.slot_mapping)
+    ref = b1.build(0, cb)
+    assert ref.verify_chunk_page_ids_cpu is not None
+    assert torch.equal(upd.verify_chunk_page_ids_cpu, ref.verify_chunk_page_ids_cpu)
+    assert not torch.equal(md_a.verify_chunk_page_ids_cpu, ref.verify_chunk_page_ids_cpu)
+    for f in dataclasses.fields(ref):
+        _eq(getattr(upd, f.name), getattr(ref, f.name), f.name)
+
+
 def test_shared_build_needs_scope_and_spec(default_vllm_config):
     full, full2, swa, draft = _builder(None), _builder(None), _builder(512), _builder(None)
     draft.causal_override = True

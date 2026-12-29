@@ -286,6 +286,18 @@ class _SpyreModelWrapper:
         model = self._model
         return model.logits_processor.greedy_token_ids(model.lm_head, padded)[:num_rows]
 
+    def compute_verify_reductions(self, hidden_states: torch.Tensor):
+        """Unit 1's on-card verify reductions for the rows ``compute_logits`` would
+        project: ``(values, ids, lse, logits)``, the real rows sliced off the padded
+        bucket. The logits stay on the card (this rank's shard at TP > 1) for the
+        full-row fallback's row transfer. Only for a model where
+        ``device_verify.model_supported`` holds."""
+        num_rows = hidden_states.shape[0]
+        padded = self._padded_logits_rows(hidden_states)
+        model = self._model
+        values, ids, lse, logits = model.logits_processor.verify_reductions(model.lm_head, padded)
+        return values[:num_rows], ids[:num_rows], lse[:num_rows], logits
+
     def _padded_logits_rows(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """The sampled rows on Spyre, padded to a warmed row bucket."""
         num_rows = hidden_states.shape[0]

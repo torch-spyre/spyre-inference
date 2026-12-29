@@ -30,13 +30,17 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast
 
 import torch
+import torch.distributed as dist
 from vllm.config import CompilationMode, VllmConfig
+from vllm.distributed import get_tp_group
 from vllm.distributed.ec_transfer import get_ec_transfer, has_ec_transfer
 from vllm.logger import init_logger
+from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.models.interfaces_base import VllmModelForPooling
 from vllm.multimodal.encoder_budget import MultiModalBudget
 
 from spyre_inference import envs
+from spyre_inference.custom_ops.utils import convert
 from spyre_inference.models._vision_encoder import SpyreVisionEncoderMixin
 from spyre_inference.v1.attention import attn_layer
 from spyre_inference.v1.attention.backends.spyre_attn import (
@@ -48,7 +52,7 @@ from spyre_inference.v1.attention.warmup import record_attention_graphs
 from spyre_inference.v1.core.vision_slices import SpyreVisionSliceConnector
 from spyre_inference.v1.pool import select_rows
 from spyre_inference.v1.pool.warmup import warm_pooler_row_widths
-from spyre_inference.v1.sample import device_greedy
+from spyre_inference.v1.sample import device_greedy, device_reductions, device_verify
 from spyre_inference.v1.worker.compile_granularity import compile_granularity
 from spyre_inference.v1.worker.parallel_precompile import precompile_in_workers
 from spyre_inference.v1.worker.spyre.model_wrapper import (
@@ -271,26 +275,113 @@ def _record_attention(runner: "SpyreModelRunnerV2") -> None:
     )
 
 
+def _warm_shard_reductions(wrapper: _SpyreModelWrapper, hidden_states: torch.Tensor) -> bool:
+    """Run ``verify_reductions`` once for these rows, compiling it, then cross-check
+    the card's shard reductions against a host reference computed from the same
+    rows: the fast path is armed only when they agree. False, logged, when either
+    fails: the device reductions are an optimization, so the host path serves
+    instead of the engine failing to start. At TP > 1 the verdict is agreed over
+    the TP group (MIN all-reduce), so a rank-local mismatch or exception disarms
+    every rank together and all of them enter or skip the later widths' collectives
+    alike; inside ``verify_reductions``, ``combine_reductions`` fails every rank
+    alike, as ``warm_greedy_ids``.
+
+    The reference recomputes the whole pipeline -- the soft-cap included, when
+    the processor has one -- from the raw head projection, so a broken card cap
+    is caught, not just a broken reduction of whatever the card produced."""
+    ok = False
+    try:
+        # The padded, relaid-out rows compute_logits serves the head; a plain view of
+        # the body output would compile a second head graph.
+        padded = wrapper._padded_logits_rows(hidden_states)
+        processor = wrapper.logits_processor
+        _, _, _, logits = processor.verify_reductions(wrapper.lm_head, padded)
+        # The raw projection this rank reduced (the cap, when the processor has
+        # one, was applied to it on the card after this point).
+        raw = LogitsProcessor._apply_head(processor, wrapper.lm_head, padded, None)
+        # The cross-check: per rank -- the card's reduction re-runs on the
+        # logits it capped (this rank's shard at TP > 1, the full width at
+        # TP1), against the host's cap-then-reduce of the raw projection.
+        shard = wrapper.lm_head.shard_indices
+        num_real = min(shard.org_vocab_end_index, processor.org_vocab_size) - (
+            shard.org_vocab_start_index
+        )
+        # The device-resident mask the serving path uses (a host-built mask
+        # against device logits fails inside the compiled kernel).
+        real_columns = processor._real_columns(logits, num_real)
+        values, _, lse = device_reductions.shard_reductions(logits, real_columns)
+        ok, detail = device_reductions.crosscheck(
+            convert(raw, device="cpu"),
+            convert(values, device="cpu"),
+            convert(lse, device="cpu"),
+            num_real,
+            soft_cap=processor.soft_cap,
+        )
+        if not ok:
+            logger.error(
+                "Device verify reductions disagree with the host reference "
+                "(%s); the host path serves.",
+                detail,
+            )
+    except Exception:
+        logger.warning(
+            "Device verify reductions failed during warmup; the host path serves.",
+            exc_info=True,
+        )
+        ok = False
+    if wrapper.lm_head.tp_size > 1:
+        tp = get_tp_group()
+        agreed = torch.tensor([1.0 if ok else 0.0])
+        dist.all_reduce(agreed, op=dist.ReduceOp.MIN, group=tp.cpu_group)  # ty: ignore[possibly-missing-attribute]
+        if ok and float(agreed) < 1.0:
+            logger.warning(
+                "Device verify reductions failed on another tensor-parallel rank; "
+                "the host path serves on every rank."
+            )
+        ok = bool(float(agreed) >= 1.0)
+    return ok
+
+
 def _warm_logits_widths(
-    runner: "SpyreModelRunnerV2", widest: torch.Tensor, greedy: bool = False
-) -> bool:
+    runner: "SpyreModelRunnerV2",
+    widest: torch.Tensor,
+    greedy: bool = False,
+    reductions: bool = False,
+) -> tuple[bool, bool]:
     """The wrapper pads compute_logits onto these widths, so the lm_head and the sampler
     compile one graph per width here instead of on first use.
 
     With ``greedy``, the device argmax compiles per width too. Only the main process passes
     it: at TP > 1 the device path runs a host all_gather, which the precompile pool replaces
-    with stand-ins. Returns whether device greedy is still usable."""
+    with stand-ins. With ``reductions``, the verify step's ``verify_reductions`` compiles per
+    width too: every row bucket a sampled batch reaches, including the verify widths above
+    the dummy run's request rows (``num_reqs * (num_speculative_steps + 1)``, the cap
+    ``logits_row_buckets`` applies), so the serving path never compiles mid-step. Returns
+    whether device greedy and the verify reductions are still usable."""
     wrapper = cast(_SpyreModelWrapper, runner.model)
+    # The verify reductions arm only if at least one width actually ran through
+    # them: with no buckets to warm (an empty compile_sizes opt-out, or
+    # --enforce-eager) they stay off instead of arming untested, uncompiled.
+    reductions_ok = False
     for rows in sorted(wrapper._logits_row_buckets, reverse=True):
         if rows <= widest.shape[0]:
             runner._dummy_sampler_run(widest[:rows])
             if greedy:
                 greedy = warm_greedy_ids(wrapper, widest[:rows])
+            if reductions:
+                reductions = _warm_shard_reductions(wrapper, widest[:rows])
+                reductions_ok = reductions_ok or reductions
         else:
-            # Wider than any sampled batch: the prompt-logprobs chunk, which only goes
-            # through compute_logits, never the sampler.
-            wrapper.compute_logits(widest.new_zeros(rows, widest.shape[1]))
-    return greedy
+            # Wider than the dummy run's request rows. A verify step samples up to
+            # max_num_reqs * (num_speculative_steps + 1) rows, so a bucket within that
+            # cap is a verify width; wider is the prompt-logprobs chunk, which only
+            # goes through compute_logits, never the sampler.
+            hidden = widest.new_zeros(rows, widest.shape[1])
+            wrapper.compute_logits(hidden)
+            if reductions and rows <= runner.max_num_reqs * (runner.num_speculative_steps + 1):
+                reductions = _warm_shard_reductions(wrapper, hidden)
+                reductions_ok = reductions_ok or reductions
+    return greedy, bool(reductions and reductions_ok)
 
 
 def _precompile_in_workers(runner: "SpyreModelRunnerV2", calls: list[DummyCall], row_widths):
@@ -351,11 +442,29 @@ def run(runner: "SpyreModelRunnerV2") -> None:
     """Execute plan(runner), then record attention and the sampler dummy."""
     allocate_staging_buffers(runner.compilation_config.static_forward_context, runner.spyre_device)
     runner.device_greedy_ready = False
-    greedy = (
-        envs.SPYRE_DEVICE_GREEDY
-        and runner.pooling_runner is None
-        and device_greedy.model_supported(unwrap_model(runner.model))
-    )
+    runner.device_reductions_ready = False
+    # The refusals are named, not just boolean: an arming that refuses is silent
+    # otherwise, and this is the only place the serving log says why a device
+    # sampling path stayed off.
+    model = unwrap_model(runner.model)
+    greedy_refusal: str | None
+    if not envs.SPYRE_DEVICE_GREEDY:
+        greedy_refusal = "SPYRE_DEVICE_GREEDY=0"
+    elif runner.pooling_runner is not None:
+        greedy_refusal = "a pooling model"
+    else:
+        greedy_refusal = device_greedy.unsupported_reason(model)
+    reductions_refusal: str | None
+    if not device_reductions.enabled():
+        reductions_refusal = "SPYRE_DEVICE_REDUCTIONS=0"
+    elif runner.pooling_runner is not None:
+        reductions_refusal = "a pooling model"
+    elif not isinstance(runner.speculator, SpyreDFlashSpeculator):
+        reductions_refusal = "no DFlash speculator"
+    else:
+        reductions_refusal = device_verify.unsupported_reason(model)
+    greedy = greedy_refusal is None
+    reductions = reductions_refusal is None
     calls = plan(runner)
     logger.info("MRV2 warmup: %d dummy runs %s", len(calls), [c.num_tokens for c in calls])
     t0 = time.time()
@@ -397,7 +506,7 @@ def run(runner: "SpyreModelRunnerV2") -> None:
             # them.
             check.finish()
         if widest is not None:
-            greedy = _warm_logits_widths(runner, widest, greedy)
+            greedy, reductions = _warm_logits_widths(runner, widest, greedy, reductions)
         if isinstance(runner.speculator, SpyreDFlashSpeculator):
             runner.speculator.warm_draft_batches()
         if runner.pooling_runner is not None and not runner.model_config.enforce_eager:
@@ -412,4 +521,18 @@ def run(runner: "SpyreModelRunnerV2") -> None:
         if not runner.model_config.enforce_eager:
             _record_vision_graphs(runner, [c.num_tokens for c in calls])
     runner.device_greedy_ready = bool(greedy) and widest is not None
+    runner.device_reductions_ready = bool(reductions) and widest is not None
+
+    def _state(ready: bool, refusal: str | None) -> str:
+        if ready:
+            return "armed"
+        # A None refusal means the arming passed but no width warmed successfully,
+        # which warns above (warm_greedy_ids / _warm_shard_reductions).
+        return f"off -- {refusal or 'no width warmed successfully'}"
+
+    logger.info(
+        "Device sampling paths: greedy %s, verify reductions %s.",
+        _state(runner.device_greedy_ready, greedy_refusal),
+        _state(runner.device_reductions_ready, reductions_refusal),
+    )
     logger.info("MRV2 warmup done in %.3fs.", time.time() - t0)

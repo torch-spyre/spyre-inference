@@ -157,9 +157,14 @@ class SpyreDFlashQwen3ForCausalLM(DFlashQwen3ForCausalLM):
         return self._combine(hidden_states)
 
     def compute_device_logits(self, hidden_states):
-        # TP=1 and the shared full vocabulary are checked before model loading.
+        # The shared full vocabulary is checked before model loading; at TP>1 the
+        # head holds one vocabulary shard, so gather every shard before the host
+        # argmax/top-k.
         method = cast(SpyreUnquantizedLMHeadMethod, self.lm_head.quant_method)
-        return method.apply(self.lm_head, hidden_states)
+        logits = method.apply(self.lm_head, hidden_states)
+        if self.lm_head.tp_size > 1:
+            logits = self.logits_processor._gather_logits(logits)
+        return logits
 
     def _copy_logits_to_cpu(self, logits):
         # Cast during D2H: device widening produces a nonstandard lane arrangement.
@@ -168,13 +173,19 @@ class SpyreDFlashQwen3ForCausalLM(DFlashQwen3ForCausalLM):
     def _argmax_on_cpu(self, host_logits):
         return host_logits.argmax(-1)
 
-    def propose_block(self, hidden_states, anchor_ids):
+    def propose_block(self, hidden_states, anchor_ids, num_reqs=None, sampler=None):
         batch = anchor_ids.numel()
+        num_reqs = batch if num_reqs is None else num_reqs
         hidden_blocks = hidden_states.view(batch, -1, hidden_states.shape[-1])
         base = self.compute_device_logits(hidden_states).view(batch, hidden_blocks.shape[1], -1)
         host_base = self._copy_logits_to_cpu(base)[:, 1:, : self.config.vocab_size]
         draft = self._argmax_on_cpu(host_base)
         if self.xpress_head is None or not self.xpress_num_passes:
+            if sampler is not None:
+                for step in range(draft.shape[1]):
+                    draft[:num_reqs, step] = torch.as_tensor(
+                        sampler(host_base[:num_reqs, step], step, num_reqs), dtype=draft.dtype
+                    )
             return draft.tolist()
         cache = self._hidden_cache(hidden_blocks)
         base_c, candidates = host_base.topk(self.xpress_topc, dim=-1)
@@ -195,7 +206,21 @@ class SpyreDFlashQwen3ForCausalLM(DFlashQwen3ForCausalLM):
             indices, feedback = self._select_feedback(
                 logits, embeddings, self._feedback_order, feedback
             )
-        return candidates.gather(-1, indices.cpu().long().unsqueeze(-1)).squeeze(-1).tolist()
+        proposals = candidates.gather(-1, indices.cpu().long().unsqueeze(-1)).squeeze(-1)
+        if sampler is None:
+            return proposals.tolist()
+        # Jacobi feedback stays greedy, so each slot's proposal is the final pass's
+        # shortlist scores at the candidate token ids, with zero mass elsewhere.
+        scores = self._copy_logits_to_cpu(logits)[..., : self.xpress_topc]
+        for step in range(proposals.shape[1]):
+            full = torch.full((num_reqs, self.config.vocab_size), -torch.inf, dtype=torch.float32)
+            full.scatter_reduce_(
+                1, candidates[:num_reqs, step], scores[:num_reqs, step], reduce="amax"
+            )
+            proposals[:num_reqs, step] = torch.as_tensor(
+                sampler(full, step, num_reqs), dtype=proposals.dtype
+            )
+        return proposals.tolist()
 
 
 class SpyreQwen3XPressModel(SpyreDFlashQwen3Model, Qwen3XPressModel):

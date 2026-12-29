@@ -44,13 +44,14 @@ def make_config(
     max_num_seqs=8,
     runner_type="generate",
     num_speculative_tokens=None,
+    max_num_new_slots_for_drafting=0,
 ):
     config = MagicMock()
     if num_speculative_tokens is None:
         config.speculative_config = None
     else:
         config.speculative_config.num_speculative_tokens = num_speculative_tokens
-        config.speculative_config.max_num_new_slots_for_drafting = 0
+        config.speculative_config.max_num_new_slots_for_drafting = max_num_new_slots_for_drafting
     config.cache_config.block_size = block_size
     config.model_config.max_model_len = max_model_len
     config.model_config.runner_type = runner_type
@@ -91,6 +92,41 @@ class TestBuckets:
     def test_speculative_width_equal_to_the_step_adds_no_bucket(self):
         b = SpyreAttnBucketer(make_config(num_speculative_tokens=511))
         assert b.query_buckets == [1, 512]
+
+    def test_verify_query_len_is_clamped_to_the_token_budget(self):
+        b = SpyreAttnBucketer(
+            make_config(max_num_batched_tokens=4, num_speculative_tokens=7),
+            verify_query_len=8,
+        )
+        assert b.query_buckets == [1, 4]
+        assert b.verify_query_bucket == 4
+
+    def test_verify_query_len_joins_the_query_buckets(self):
+        b = SpyreAttnBucketer(make_config(num_speculative_tokens=3), verify_query_len=4)
+        assert b.query_buckets == [1, 4, 512]
+        assert b.verify_query_bucket == 4
+
+    def test_verify_query_len_is_not_appended_to_an_explicit_bucket_list(self, monkeypatch):
+        monkeypatch.setenv("SPYRE_ATTN_QUERY_BUCKETS", "1,512")
+        envs.clear_env_cache()
+        b = SpyreAttnBucketer(make_config(num_speculative_tokens=3), verify_query_len=1 + 3)
+        assert b.query_buckets == [1, 512]
+        assert b.verify_query_bucket is None
+
+    def test_an_explicit_bucket_list_covering_the_verify_width_keeps_it(self, monkeypatch):
+        monkeypatch.setenv("SPYRE_ATTN_QUERY_BUCKETS", "1,4,512")
+        envs.clear_env_cache()
+        b = SpyreAttnBucketer(make_config(num_speculative_tokens=3), verify_query_len=4)
+        assert b.query_buckets == [1, 4, 512]
+        assert b.verify_query_bucket == 4
+
+    def test_verify_width_includes_a_speculators_extra_slots(self):
+        b = SpyreAttnBucketer(
+            make_config(num_speculative_tokens=3, max_num_new_slots_for_drafting=2),
+            verify_query_len=6,
+        )
+        assert b.query_buckets == [1, 6, 512]
+        assert b.verify_query_bucket == 6
 
     def test_env_override_wins_over_the_speculative_default(self, monkeypatch):
         monkeypatch.setenv("SPYRE_ATTN_QUERY_BUCKETS", "1,512")

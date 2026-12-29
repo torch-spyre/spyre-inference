@@ -661,6 +661,70 @@ jobs:
             --artifact-id "${ARTIFACT_RECORD}" \
             --run-url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
 
+      # The vLLM route's own ingest records no env.id, so the probe above reaches nothing.
+      # Additive: fingerprints and placements share no row with what that ingest wrote.
+      - name: Record the environment beside the vLLM rows
+        if: ${{ !cancelled() && inputs.route != 'native' && needs.artifact-identity.outputs.record != '' && (inputs.ingest == true || inputs.ingest == 'true') }}
+        continue-on-error: true
+        env:
+          ARTIFACT_RECORD: ${{ needs.artifact-identity.outputs.record }}
+          TRIGGER_TYPE: ${{ inputs.test_type || 'perf' }}
+          BRANCH_IN: ${{ inputs.ref || github.ref_name }}
+          SHA_IN: ${{ inputs.ref || github.sha }}
+        run: |
+          set -eu
+          RESULTS="${GITHUB_WORKSPACE}/bench-results"
+          PY="${GITHUB_WORKSPACE}/.bench-venv/bin/python"
+          if [ -z "$(find "${RESULTS}" -name result.json -print -quit 2>/dev/null)" ]; then
+            echo "::notice::no Result to read an environment from: the case wrote none"
+            exit 0
+          fi
+          # The flag rides with a newer ingest pin than this step does.
+          case "$("${PY}" -m spyre_clickhouse_ingest results --help 2>/dev/null || true)" in
+            *--bench-env-only*) ;;
+            *)
+              echo "::notice::the pinned ingest takes no --bench-env-only; no environment recorded"
+              exit 0
+              ;;
+          esac
+          # The id the measured rows landed under, as the fold and verdict steps read it.
+          MEASURED="$("${PY}" - "${RESULTS}/run.json" <<'PY' || true
+          import json, os, sys, uuid
+
+          try:
+              manifest = json.load(open(sys.argv[1]))
+          except (OSError, ValueError):
+              manifest = {}
+          stored = [s for s in (manifest.get("stored_run_ids") or []) if s]
+          # Several stored ids are several runs; one environment names one.
+          pick = stored[0] if len(stored) == 1 else os.environ.get("BENCH_RUN_ID", "")
+          # A non-uuid is no link: the ingest would derive an id these rows do not carry.
+          try:
+              print(uuid.UUID(pick.strip()))
+          except ValueError:
+              print("")
+          PY
+          )"
+          if [ -z "${MEASURED}" ]; then
+            echo "::warning::this leg stored no single run id; its environment names no run"
+            exit 0
+          fi
+          # `ci` keeps the engine's own clean claims, as the bundle route above.
+          "${PY}" -m spyre_clickhouse_ingest results \
+            --bench-dir "${RESULTS}" \
+            --bench-env-only \
+            --run-id "${MEASURED}" \
+            --channel-trust ci \
+            --arch x86_64 \
+            --component spyre-inference \
+            --trigger-type "${TRIGGER_TYPE}" \
+            --workflow bench-on-demand \
+            --branch "${BRANCH_IN}" \
+            --sha "${SHA_IN}" \
+            --gha-run-id "${GITHUB_RUN_ID}" \
+            --artifact-id "${ARTIFACT_RECORD}" \
+            --run-url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+
       # Not gated on ingest: a verdict reads the store, never writes.
       - name: Verdict
         if: ${{ !cancelled() }}

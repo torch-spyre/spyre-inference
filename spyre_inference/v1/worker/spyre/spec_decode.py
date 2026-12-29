@@ -77,11 +77,30 @@ class SpyreDFlashSpeculator(DFlashSpeculator):
         model.prepare_for_spyre()
         return model
 
-    def set_attn(self, model_state, kv_cache_config, block_tables, *args, **kwargs) -> None:
-        super().set_attn(model_state, kv_cache_config, block_tables, *args, **kwargs)
+    def set_attn(
+        self,
+        model_state,
+        kv_cache_config,
+        block_tables,
+        target_input_buffers,
+        target_attn_groups,
+        kernel_block_sizes,
+    ) -> None:
+        super().set_attn(
+            model_state,
+            kv_cache_config,
+            block_tables,
+            target_input_buffers,
+            target_attn_groups,
+            kernel_block_sizes,
+        )
         # Splits within each KV cache group, so upstream's group ids hold.
         split_by_window(
-            self.attn_groups, self.attn_vllm_config, self.device, block_tables.block_sizes
+            self.attn_groups,
+            kv_cache_config,
+            self.attn_vllm_config,
+            self.device,
+            kernel_block_sizes,
         )
         causal_by_layer = dict(
             zip(

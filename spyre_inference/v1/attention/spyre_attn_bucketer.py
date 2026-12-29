@@ -62,9 +62,10 @@ from typing import NamedTuple, TypedDict
 
 from vllm.config import VllmConfig
 from vllm.logger import init_logger
+from vllm.v1.attention.backend import max_decode_query_len
 
 from spyre_inference import envs
-from spyre_inference.v1.worker.spyre_shape_bucketer import _align_up_pow2
+from spyre_inference.v1.worker.spyre_shape_bucketer import _align_up_pow2, powers_of_two_up_to
 
 logger = init_logger(__name__)
 
@@ -238,21 +239,6 @@ def _parse_buckets(raw: str | None) -> list[int] | None:
     if not values or values[0] < 1:
         raise ValueError(f"bucket entries must be >= 1, got {raw!r}")
     return values
-
-
-def _powers_of_two_up_to(n: int, start: int = 1) -> tuple[int, ...]:
-    """Powers of 2 in [start, n] (start rounded up to a power of 2), plus n itself."""
-    if n < 1:
-        return ()
-    v = 1
-    while v < start:
-        v *= 2
-    result = []
-    while v < n:
-        result.append(v)
-        v *= 2
-    result.append(n)
-    return tuple(result)
 
 
 def _window_pages(sliding_window: int, query_len: int, block_size: int) -> int:
@@ -450,7 +436,7 @@ class SpyreAttnBucketer:
         # Powers of two up to max_num_seqs, the batch sizes the batched decode kernel can
         # be asked for.
         max_num_seqs = vllm_config.scheduler_config.max_num_seqs
-        self._num_seqs_buckets: list[int] = list(_powers_of_two_up_to(max_num_seqs))
+        self._num_seqs_buckets: list[int] = list(powers_of_two_up_to(max_num_seqs))
         if os.environ.get("SPYRE_ATTN_NUM_SEQS_BUCKETS"):
             logger.warning_once(
                 "SPYRE_ATTN_NUM_SEQS_BUCKETS is no longer read (#1896); the num_seqs buckets "
@@ -459,14 +445,15 @@ class SpyreAttnBucketer:
             )
 
         # Default: [1] (the decode-only batch, exempt from query padding by
-        # build()) then multiples of a step up to max_num_batched_tokens, the
-        # query lengths a prefill pads up to.
+        # build()), the speculative verification width 1 + k, then multiples of a step
+        # up to max_num_batched_tokens, the query lengths a prefill pads up to.
+        verify_len = min(max_decode_query_len(vllm_config), max_batched)
         step = min(_DEFAULT_QUERY_BUCKET_STEP, max_batched)
         self._query_buckets: list[int] = _resolve_buckets(
             envs.SPYRE_ATTN_QUERY_BUCKETS,
             max_batched,
             "SPYRE_ATTN_QUERY_BUCKETS",
-            lambda: sorted({1, *range(step, max_batched + 1, step), max_batched}),
+            lambda: sorted({1, verify_len, *range(step, max_batched + 1, step), max_batched}),
         )
 
         # num_blocks is what the kernel specializes on: the most pages a sequence walks,

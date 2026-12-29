@@ -688,7 +688,8 @@ void mrv2_prepare_dflash_inputs(
     const torch::Tensor& num_sampled_ptr, const torch::Tensor& num_rejected_ptr,
     const torch::Tensor& temperature_ptr, const torch::Tensor& seeds_ptr,
     const torch::Tensor& block_table_ptr, int64_t block_table_stride,
-    int64_t parallel_drafting_token_id, int64_t block_size, int64_t num_query_per_req,
+    int64_t parallel_drafting_token_id, int64_t block_size, int64_t block_stride,
+    int64_t num_query_per_req,
     int64_t num_speculative_steps, int64_t max_num_reqs, int64_t max_num_tokens,
     int64_t max_model_len, int64_t cp_rank, int64_t num_reqs, bool SAMPLE_FROM_ANCHOR,
     int64_t PAD_SLOT_ID, int64_t CP_SIZE, int64_t CP_INTERLEAVE, int64_t BLOCK_SIZE,
@@ -712,7 +713,7 @@ void mrv2_prepare_dflash_inputs(
     if (!mask) return PAD_SLOT_ID;
     const int64_t block_num = std::min(p / block_size, block_table_stride - 1);
     const int64_t block_id = table[r * block_table_stride + block_num];
-    return block_id != 0 ? block_id * block_size + p % block_size : PAD_SLOT_ID;
+    return block_id != 0 ? block_id * block_stride + p % block_size : PAD_SLOT_ID;
   };
   for (int64_t r = 0; r < num_reqs; ++r) {
     const int64_t req = idx[r];
@@ -1069,7 +1070,7 @@ TORCH_LIBRARY_FRAGMENT(_spyre_C, ops) {
   ops.impl("mrv2_resample", torch::kCPU, &mrv2_resample);
   ops.def("mrv2_insert_resampled(int[] grid, Tensor sampled_ptr, int sampled_stride, Tensor num_sampled_ptr, Tensor resampled_local_argmax_ptr, int resampled_local_argmax_stride, Tensor resampled_local_max_ptr, int resampled_local_max_stride, int resample_num_blocks, Tensor cu_num_logits_ptr, Tensor expanded_idx_mapping_ptr, Tensor temp_ptr, int PADDED_RESAMPLE_NUM_BLOCKS) -> ()");
   ops.impl("mrv2_insert_resampled", torch::kCPU, &mrv2_insert_resampled);
-  ops.def("mrv2_prepare_dflash_inputs(int[] grid, Tensor out_input_ids_ptr, Tensor out_query_positions_ptr, Tensor out_is_padding_ptr, Tensor out_query_start_loc_ptr, Tensor out_seq_lens_ptr, Tensor out_query_slot_mapping_ptr, Tensor out_context_positions_ptr, Tensor out_context_slot_mapping_ptr, Tensor out_sample_indices_ptr, Tensor out_sample_pos_ptr, Tensor out_sample_idx_mapping_ptr, Tensor out_temperature_ptr, Tensor out_seeds_ptr, Tensor target_positions_ptr, Tensor target_query_start_loc_ptr, Tensor idx_mapping_ptr, Tensor last_sampled_ptr, Tensor next_prefill_tokens_ptr, Tensor num_sampled_ptr, Tensor num_rejected_ptr, Tensor temperature_ptr, Tensor seeds_ptr, Tensor block_table_ptr, int block_table_stride, int parallel_drafting_token_id, int block_size, int num_query_per_req, int num_speculative_steps, int max_num_reqs, int max_num_tokens, int max_model_len, int cp_rank, int num_reqs, bool SAMPLE_FROM_ANCHOR, int PAD_SLOT_ID, int CP_SIZE, int CP_INTERLEAVE, int BLOCK_SIZE, int NUM_PAD_PROGRAMS) -> ()");
+  ops.def("mrv2_prepare_dflash_inputs(int[] grid, Tensor out_input_ids_ptr, Tensor out_query_positions_ptr, Tensor out_is_padding_ptr, Tensor out_query_start_loc_ptr, Tensor out_seq_lens_ptr, Tensor out_query_slot_mapping_ptr, Tensor out_context_positions_ptr, Tensor out_context_slot_mapping_ptr, Tensor out_sample_indices_ptr, Tensor out_sample_pos_ptr, Tensor out_sample_idx_mapping_ptr, Tensor out_temperature_ptr, Tensor out_seeds_ptr, Tensor target_positions_ptr, Tensor target_query_start_loc_ptr, Tensor idx_mapping_ptr, Tensor last_sampled_ptr, Tensor next_prefill_tokens_ptr, Tensor num_sampled_ptr, Tensor num_rejected_ptr, Tensor temperature_ptr, Tensor seeds_ptr, Tensor block_table_ptr, int block_table_stride, int parallel_drafting_token_id, int block_size, int block_stride, int num_query_per_req, int num_speculative_steps, int max_num_reqs, int max_num_tokens, int max_model_len, int cp_rank, int num_reqs, bool SAMPLE_FROM_ANCHOR, int PAD_SLOT_ID, int CP_SIZE, int CP_INTERLEAVE, int BLOCK_SIZE, int NUM_PAD_PROGRAMS) -> ()");
   ops.impl("mrv2_prepare_dflash_inputs", torch::kCPU, &mrv2_prepare_dflash_inputs);
   ops.def("mrv2_suffix_local_scan(int[] grid, Tensor token_ids_ptr, int token_ids_stride, Tensor idx_mapping_ptr, Tensor total_len_ptr, Tensor num_sampled_ptr, Tensor scratch_ptr, int scratch_stride, int Lp1, int MAX_DEPTH, int BLOCK) -> ()");
   ops.impl("mrv2_suffix_local_scan", torch::kCPU, &mrv2_suffix_local_scan);

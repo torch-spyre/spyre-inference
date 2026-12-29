@@ -1621,18 +1621,18 @@ void mrv2_prepare_rope_positions(
     const torch::Tensor& prefill_positions_ptr, int64_t prefill_positions_stride0,
     int64_t prefill_positions_stride1, const torch::Tensor& prefill_delta_ptr,
     const torch::Tensor& idx_mapping_ptr, const torch::Tensor& query_start_loc_ptr,
-    const torch::Tensor& prefill_lens_ptr, const torch::Tensor& num_computed_tokens_ptr,
+    const torch::Tensor& prefill_lens_ptr, const torch::Tensor& input_positions_ptr,
     int64_t BLOCK_SIZE, int64_t NUM_DIMS) {
   const Ints positions(positions_ptr), prefill_positions(prefill_positions_ptr),
       deltas(prefill_delta_ptr), idx(idx_mapping_ptr), qsl(query_start_loc_ptr),
-      prefill_lens(prefill_lens_ptr), computed(num_computed_tokens_ptr);
+      prefill_lens(prefill_lens_ptr), input_positions(input_positions_ptr);
   for (int64_t b = 0; b < grid[0]; ++b) {
     const int64_t req = idx[b];
-    const int64_t num_computed = computed[req];
-    const bool is_prefill = num_computed < prefill_lens[req];
     const int64_t start = qsl[b], query_len = qsl[b + 1] - start;
+    const int64_t first = query_len > 0 ? input_positions[start] : 0;
+    const bool is_prefill = first < prefill_lens[req];
     for (int64_t i = 0; i < query_len; ++i) {
-      const int64_t orig = num_computed + i;
+      const int64_t orig = input_positions[start + i];
       for (int64_t j = 0; j < NUM_DIMS; ++j)
         positions.set(j * positions_stride + start + i,
                       is_prefill ? prefill_positions[req * prefill_positions_stride0 +
@@ -2105,7 +2105,7 @@ TORCH_LIBRARY_FRAGMENT(_spyre_C, ops) {
   ops.impl("mrv2_update_committed_marker_cache", torch::kCPU, &mrv2_update_committed_marker_cache);
   ops.def("mrv2_thinking_budget(int[] grid, Tensor logits_ptr, int logits_stride, Tensor expanded_idx_mapping_ptr, Tensor thinking_token_budget_ptr, Tensor all_token_ids_ptr, int all_token_ids_stride, Tensor total_len_ptr, Tensor input_ids_ptr, Tensor expanded_local_pos_ptr, Tensor cached_last_start_ptr, Tensor cached_last_end_ptr, Tensor reasoning_start_token_ids_ptr, Tensor natural_reasoning_end_token_ids_ptr, Tensor reasoning_end_token_ids_ptr, int START_LEN, int NATURAL_END_LEN, int END_LEN) -> ()");
   ops.impl("mrv2_thinking_budget", torch::kCPU, &mrv2_thinking_budget);
-  ops.def("mrv2_prepare_rope_positions(int[] grid, Tensor positions_ptr, int positions_stride, Tensor prefill_positions_ptr, int prefill_positions_stride0, int prefill_positions_stride1, Tensor prefill_delta_ptr, Tensor idx_mapping_ptr, Tensor query_start_loc_ptr, Tensor prefill_lens_ptr, Tensor num_computed_tokens_ptr, int BLOCK_SIZE, int NUM_DIMS) -> ()");
+  ops.def("mrv2_prepare_rope_positions(int[] grid, Tensor positions_ptr, int positions_stride, Tensor prefill_positions_ptr, int prefill_positions_stride0, int prefill_positions_stride1, Tensor prefill_delta_ptr, Tensor idx_mapping_ptr, Tensor query_start_loc_ptr, Tensor prefill_lens_ptr, Tensor input_positions_ptr, int BLOCK_SIZE, int NUM_DIMS) -> ()");
   ops.impl("mrv2_prepare_rope_positions", torch::kCPU, &mrv2_prepare_rope_positions);
   ops.def("mrv2_apply_prompt_embeds(int[] grid, Tensor inputs_embeds_ptr, int inputs_embeds_stride, Tensor embeds_ptrs_ptr, Tensor mask_ptrs_ptr, Tensor embeds_lens_ptr, Tensor idx_mapping_ptr, Tensor query_start_loc_ptr, Tensor num_computed_tokens_ptr, int hidden_size, int TOKEN_BLOCK, int BLOCK_SIZE) -> ()");
   ops.impl("mrv2_apply_prompt_embeds", torch::kCPU, &mrv2_apply_prompt_embeds);

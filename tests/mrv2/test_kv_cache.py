@@ -25,7 +25,7 @@ import pytest
 import torch
 from spyre_testing_plugin.pytest_plugin import spyre_available
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
-from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheConfig
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
 from vllm.v1.worker.gpu import model_runner as upstream_model_runner
 
 from spyre_inference.v1.attention.backends.spyre_attn import (
@@ -76,7 +76,7 @@ def _run_init_kv_cache(monkeypatch, runner, impls, device) -> tuple[dict, dict[s
 @pytest.fixture
 def fake_pages(monkeypatch: pytest.MonkeyPatch):
     """allocate_pages needs a card, so on CPU record its calls and hand back tagged pages."""
-    calls: list[tuple[type, int, FullAttentionSpec]] = []
+    calls: list[tuple[type, int, AttentionSpec]] = []
 
     def allocate(cls, num_blocks, spec, device):
         calls.append((cls, num_blocks, spec))

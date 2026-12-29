@@ -24,17 +24,9 @@ import pytest
 pytestmark = pytest.mark.probe
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "Upstream Gemma4ForConditionalGeneration keeps its PLE cache as a plain attribute "
-        "that stays on the device it was built on, so spyre_inference.models.gemma4_mm "
-        "re-registers it as a buffer. vllm-project/vllm#62659 reallocates it on the inputs' "
-        "device. When this XPASS-es, merge torch-spyre/spyre-inference#1669."
-    ),
-)
 def test_gemma4_ple_cache_follows_inputs_device():
+    """vllm#62659 (in 0.35): the PLE cache follows the inputs' device, which lets
+    torch-spyre/spyre-inference#1669 drop gemma4_mm's buffer re-registration."""
     from types import SimpleNamespace
 
     import torch

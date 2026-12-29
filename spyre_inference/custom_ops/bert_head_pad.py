@@ -55,6 +55,7 @@ def install_bert_head_pad(model_config) -> None:
         cache_config=None,
         quant_config=None,
         prefix="",
+        attn_backend=None,
     ):
         nn.Module.__init__(self)
         self.hidden_size = hidden_size
@@ -92,6 +93,7 @@ def install_bert_head_pad(model_config) -> None:
             cache_config=cache_config,
             quant_config=quant_config,
             prefix=f"{prefix}.attn",
+            attn_backend=attn_backend,
         )
 
     def patched_attn_init(
@@ -102,6 +104,7 @@ def install_bert_head_pad(model_config) -> None:
         cache_config=None,
         quant_config=None,
         prefix="",
+        attn_backend=None,
     ):
         original_attn_init(
             self,
@@ -111,6 +114,7 @@ def install_bert_head_pad(model_config) -> None:
             cache_config=cache_config,
             quant_config=quant_config,
             prefix=prefix,
+            attn_backend=attn_backend,
         )
         # self.self.head_dim is already the padded (or unchanged) width.
         padded_width = self.self.total_num_heads * self.self.head_dim

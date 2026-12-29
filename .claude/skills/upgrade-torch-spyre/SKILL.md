@@ -213,12 +213,8 @@ After the lock refresh and `uv sync` in §4 (which rebuilds the extension, since
 PyTorch baselines:
 
 ```bash
-uv run --no-sync pytest tests/runtime/test_sampling_kernels.py \
-  tests/runtime/test_top_k_top_p_sort_free.py --no-header
+uv run --no-sync pytest tests/runtime/test_sampling_kernels.py --no-header
 ```
-
-`test_sampling_kernels.py` skips when the extension didn't load, so check it ran rather
-than skipped.
 
 ### 4. Refresh the full lockfile
 

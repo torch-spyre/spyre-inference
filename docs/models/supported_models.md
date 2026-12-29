@@ -62,6 +62,11 @@ Block-propose draft models for a target decoder; see the
 | DSpark | Qwen3 | ⚠️ | 🚧 | Not yet adapted in spyre-inference. |
 | DSpark | Gemma 4 | ⚠️ | 🚧 | Not yet adapted in spyre-inference. |
 
+Suffix decoding (`"method": "suffix"`) is also supported on the V2 runner for any
+generative model above: it drafts from the request's own history and a cross-request
+corpus instead of a trained drafter, so it has no row in this table. See the
+[speculative decoding guide](../user_guide/speculative_decoding.md#suffix-decoding).
+
 ## Multimodal language models
 
 ### Generative models (image → text)
@@ -69,7 +74,7 @@ Block-propose draft models for a target decoder; see the
 | Architecture | Models | Example HF Models | Spyre Support | LoRA | Notes |
 | --- | --- | --- | --- | --- | --- |
 | Granite Vision 4.1 | — | `ibm-granite/granite-vision-4.1-4b` | ✅ | 🚧 | |
-| Mistral3 Vision / Pixtral | — | `mistralai/Ministral-3-14B-Instruct-2512-BF16` | ⚠️ | 🚧 | |
+| Mistral3 Vision / Pixtral | — | `mistralai/Ministral-3-14B-Instruct-2512-BF16` | ✅ | 🚧 | Vision weight loading under `--load-format spyre` validated against the stock loader (GSM8K parity). |
 | Gemma 4 (encoder-free + full-vision + MoE) | — | `google/gemma-4-26B-A4B-it` | ✅ | 🚧 | |
 | Muse Glimmer (multimodal) | — | — | ✅ | 🚧 | |
 
@@ -86,6 +91,7 @@ classification models. See
 | `bert` / `roberta` | BERT, RoBERTa | `sentence-transformers/all-MiniLM-L6-v2`, `sentence-transformers/all-MiniLM-L12-v2`, `ibm-granite/granite-embedding-125m-english`, `ibm-granite/granite-embedding-30m-english`, `sentence-transformers/all-roberta-large-v1` | ✅ | 🚧 |  |
 | `xlm-roberta` | XLM-RoBERTa | `intfloat/multilingual-e5-large`, `ibm-granite/granite-embedding-278m-multilingual` | ✅ | 🚧 | |
 | `modernbert` | ModernBERT | `nomic-ai/modernbert-embed-base` | ✅ | 🚧 | Confirmed on real Spyre hardware. Needs no adapter — bidirectional, no token-type unpack issue. Applies to checkpoints whose config declares the bare `ModernBertModel` architecture; a `ModernBertForMaskedLM` checkpoint (e.g. `answerdotai/ModernBERT-base` itself) instead falls through to vLLM's generic Transformers-backend path, which fails independently of Spyre. |
+| `eurobert` | EuroBERT | `EuroBERT/EuroBERT-210m` | ✅ | 🚧 | No native registry entry; reached via vLLM's generic Transformers-backend fallback. Confirmed on real Spyre hardware with `--runner pooling --convert embed`. |
 
 ### Multimodal embedding
 

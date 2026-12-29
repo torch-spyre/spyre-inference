@@ -125,7 +125,7 @@ endif
 # one shot (ingest_xml.py globs `${RESULTS_DIR}/*.xml` non-recursively).
 RESULTS_DIR ?= .
 
-.PHONY: help test tests run-one aiu-setup perf-tests perf-legs coverage print-test-type \
+.PHONY: help test tests run-one aiu-setup perf-tests perf-legs coverage print-test-type print-shards \
         test-smoke test-smoke-shard test-smoke-unit-shard test-quality test-quality-shard \
         test-e2e-smoke test-e2e-smoke-shard test-e2e-smoke-dist-shard tests-integration \
         test-regression-extra test-regression-extra-shard tests-regression \
@@ -418,6 +418,13 @@ for t in $(1); do \
 done; \
 exit $$rc
 endef
+
+print-shards: ## Internal: print `<shard target> <count>` per sharded suite, which GHA's plan_test_matrix.py reads.
+	@printf '%s %s\n' test-smoke-shard $(SMOKE_SHARDS) test-smoke-unit-shard $(SMOKE_UNIT_SHARDS) \
+	  test-e2e-smoke-shard $(E2E_SMOKE_SHARDS) test-e2e-smoke-dist-shard $(E2E_SMOKE_DIST_SHARDS) \
+	  test-regression-extra-shard $(REGRESSION_EXTRA_SHARDS) test-quality-shard $(QUALITY_SHARDS) \
+	  test-attention-shard $(ATTN_SHARDS) test-distributed-shard $(DIST_SHARDS) \
+	  test-probes-shard $(PROBE_SHARDS) test-upstream-shard $(UPSTREAM_SHARDS)
 
 print-test-targets: ## Internal: print SINGLE_CARD_TARGETS then MULTI_CARD_TARGETS, one per line.
 	@printf '%s\n' $(SINGLE_CARD_TARGETS) $(MULTI_CARD_TARGETS)

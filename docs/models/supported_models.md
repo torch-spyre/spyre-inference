@@ -82,7 +82,7 @@ corpus instead of a trained drafter, so it has no row in this table. See the
 
 | Architecture | Models | Example HF Models | Spyre Support | LoRA | Notes |
 | --- | --- | --- | --- | --- | --- |
-| Granite Speech 5.0 | — | `ibm-granite/granite-speech-5.0-2b` | ✅ | 🚧 | Audio features are computed on the host without torchaudio. On s390x/ppc64le, decoding HTTP audio (`input_audio`, `audio_url`) needs `soundfile` pre-installed. |
+| Granite Speech 5.0 | — | `ibm-granite/granite-speech-5.0-2b` | ✅ | 🚧 | Audio features are computed on the host without torchaudio. Needs the system libsndfile on s390x/ppc64le (see the installation guide). |
 
 ## Pooling models
 

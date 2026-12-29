@@ -40,6 +40,17 @@ This command will:
 3. Install or reuse the torch-spyre wheel for the pinned source revision (RPMs are provisioned separately)
 4. Install PyTorch 2.14.1 from the CPU-specific index
 
+### libsndfile on Power and Z
+
+`uv sync` installs `soundfile`, which decodes audio requests. On x86 its wheel bundles
+libsndfile, but PyPI has no Power/Z wheel that does. Install the system library on Power/Z
+before `uv sync`. Without it, `import soundfile` raises an `OSError` that stops vLLM from
+starting for every model, not only audio ones:
+
+```bash
+sudo dnf install -y libsndfile
+```
+
 ## MRV2 kernel parity tests (x86 only)
 
 The Model Runner V2 host kernels are checked against upstream's Triton kernels on

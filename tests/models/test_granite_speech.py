@@ -18,7 +18,6 @@ size: items pad to 24 frames with a 2-frame halo, as the real model pads to 600 
 import copy
 import io
 import math
-import platform
 from types import SimpleNamespace
 
 import numpy as np
@@ -327,9 +326,6 @@ def test_features_give_the_frames_the_placeholders_count(samples, tmp_path):
     assert tokens == out["audio_embed_sizes"][0]
 
 
-@pytest.mark.skipif(
-    platform.machine() in ("s390x", "ppc64le"), reason="soundfile is pre-installed on Power/Z"
-)
 def test_http_audio_decodes():
     """``input_audio`` and ``audio_url`` need a decoder in the runtime dependencies."""
     from scipy.io import wavfile
@@ -341,3 +337,24 @@ def test_http_audio_decodes():
     audio, rate = AudioMediaIO().load_bytes(wav.getvalue())
     assert rate == 16000
     np.testing.assert_allclose(audio, want, atol=1e-6)
+
+
+def test_transcription_resamples_without_pyav():
+    """``/v1/audio/*`` resamples a 44.1 kHz upload with the model's method, not PyAV."""
+    from scipy.io import wavfile
+    from vllm.entrypoints.speech_to_text.base.serving import SpeechToTextBaseServing
+
+    from spyre_inference.models.granite_speech import (
+        SpyreGraniteSpeechForConditionalGeneration as Spyre,
+    )
+
+    wav = io.BytesIO()
+    wavfile.write(wav, 44100, 0.5 * np.sin(np.linspace(0, 300, 44100)).astype(np.float32))
+    serving = SimpleNamespace(
+        asr_config=Spyre.get_speech_to_text_config(None, "transcribe"),  # ty: ignore[invalid-argument-type]
+        max_audio_decode_duration_s=None,
+        max_audio_decode_bytes=None,
+    )
+    chunks, duration = SpeechToTextBaseServing._decode_and_chunk_speech(serving, wav.getvalue())  # ty: ignore[invalid-argument-type]
+    assert duration == pytest.approx(1.0)
+    assert sum(len(c) for c in chunks) == 16000

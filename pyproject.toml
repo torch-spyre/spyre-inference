@@ -19,7 +19,8 @@ dependencies = [
     # Only reaches wheel consumers: the `[tool.uv.sources]` pin below drops this
     # specifier from uv's own resolution. `>=0.5.0` would reject the 0.5.0rc1 release.
     "torch-spyre[cpsat]>=0.5.0rc1",
-    # `audio` is trimmed in override-dependencies: soxr and av are excluded, soundfile skipped on Power/Z.
+    # `audio` is trimmed in override-dependencies: soxr and av are excluded. Its soundfile needs the
+    # system libsndfile on Power/Z, where no wheel bundles it (see the installation guide).
     "vllm[grpc,audio]>=0.35.0,<0.36",
 
     # Direct dep so it's picked up from the pytorch-cpu index. Pinned to the
@@ -112,8 +113,6 @@ override-dependencies = [
 
     # Skip packages on s390x and ppc64le that are expected to be pre-installed
     "pyarrow; platform_machine not in 's390x, ppc64le'",
-    # Power/Z wheels lack libsndfile, and a missing one raises OSError past vLLM's ImportError guard.
-    "soundfile; platform_machine not in 's390x, ppc64le'",
 
     # torch-spyre's [cpsat] solver needs ortools, which has no ppc64le/s390x wheels
     # (nor aarch64 across our Python range); its own extra only drops s390x. Pin x86_64.

@@ -36,6 +36,7 @@ from transformers.models.granite_speech.feature_extraction_granite_speech import
     GraniteSpeechFeatureExtractor,
 )
 from transformers.models.granite_speech.processing_granite_speech import GraniteSpeechProcessor
+from vllm.config import SpeechToTextConfig
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     ReplicatedLinear,
@@ -58,7 +59,7 @@ from spyre_inference.models.blip2 import use_spyre_qformer_attention
 from spyre_inference.multimodal.utils import STICK, align_up, linear_weight
 
 if TYPE_CHECKING:
-    from vllm.config import ModelConfig, SpeechToTextConfig, VllmConfig
+    from vllm.config import ModelConfig, VllmConfig
 
 
 class MelSpectrogram(nn.Module):
@@ -410,6 +411,13 @@ class SpyreGraniteSpeechForConditionalGeneration(
             cast(SpyreConformerConvModule, block.conv).finish_loading()
         encoder.out, encoder.out_mid = pad_ctc(encoder.out, encoder.out_mid)
         blocks[encoder.num_layers // 2 - 1]._spyre_ctc = (encoder.out, encoder.out_mid)
+
+    @classmethod
+    def get_speech_to_text_config(
+        cls, model_config: ModelConfig, task_type: str
+    ) -> SpeechToTextConfig:
+        """Without a method the decoder resamples with PyAV, which we don't ship."""
+        return SpeechToTextConfig(audio_resample_method="scipy")
 
     @classmethod
     def get_num_audio_tokens(

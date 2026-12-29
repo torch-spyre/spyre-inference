@@ -76,7 +76,6 @@ overrides = [
     { name = "pyzmq", specifier = ">=27.2.0" },
     { name = "requests", specifier = ">=2.32.4" },
     { name = "setuptools", specifier = ">=82" },
-    { name = "soundfile", marker = "platform_machine not in 's390x, ppc64le'" },
     { name = "soxr", marker = "sys_platform == 'never'" },
     { name = "torch", marker = "platform_machine != 'ppc64le'", specifier = "==2.14.1", index = "https://download.pytorch.org/whl/cpu" },
     { name = "torch", marker = "platform_machine == 'ppc64le'", git = "https://github.com/pytorch/pytorch?tag=v2.14.1" },
@@ -2198,7 +2197,7 @@ wheels = [
 
 [package.optional-dependencies]
 audio = [
-    { name = "soundfile", marker = "platform_machine not in 's390x, ppc64le'" },
+    { name = "soundfile" },
 ]
 image = [
     { name = "opencv-python-headless" },
@@ -5810,7 +5809,7 @@ audio = [
     { name = "mistral-common", extra = ["audio"] },
     { name = "scipy", version = "1.17.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
     { name = "scipy", version = "1.18.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
-    { name = "soundfile", marker = "platform_machine not in 's390x, ppc64le'" },
+    { name = "soundfile" },
 ]
 grpc = [
     { name = "smg-grpc-servicer", extra = ["vllm"] },

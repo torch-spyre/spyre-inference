@@ -31,6 +31,7 @@ from spyre_inference.custom_ops.utils import convert, convert_tensor_tree
 from spyre_inference.models._vision_encoder import SpyreVisionEncoderMixin
 from spyre_inference.models.mistral import reset_llama4_scale_cache
 from spyre_inference.v1.pool import select_rows
+from spyre_inference.v1.sample import device_greedy
 from spyre_inference.v1.worker.spyre_shape_bucketer import SpyreShapeBucketer
 
 logger = init_logger(__name__)
@@ -283,8 +284,10 @@ class _SpyreModelWrapper:
         directly."""
         num_rows = hidden_states.shape[0]
         padded = self._padded_logits_rows(hidden_states)
-        model = self._model
-        return model.logits_processor.greedy_token_ids(model.lm_head, padded)[:num_rows]
+        owner, suppressed = device_greedy.logits_owner(self._model)
+        processor = owner.logits_processor
+        ids = processor.greedy_token_ids(owner.lm_head, padded, suppressed=suppressed)
+        return ids[:num_rows]
 
     def _padded_logits_rows(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """The sampled rows on Spyre, padded to a warmed row bucket."""

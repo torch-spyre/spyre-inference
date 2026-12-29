@@ -682,7 +682,13 @@ def test_cpu_all_gather_logits_concatenates_the_vocab_shards_in_rank_order():
 
 
 def _tp_greedy_worker(
-    rank: int, world_size: int, port: int, logits: torch.Tensor, vocab: int, aligned: bool
+    rank: int,
+    world_size: int,
+    port: int,
+    logits: torch.Tensor,
+    vocab: int,
+    aligned: bool,
+    soft_cap=None,
 ):
     import functools
     from types import SimpleNamespace
@@ -733,7 +739,7 @@ def _tp_greedy_worker(
         else SimpleNamespace(apply=lambda layer, x, bias=None: shard),
         spyre_row_padding=row_padding if aligned else 0,
     )
-    processor = SimpleNamespace(head_dtype=None, org_vocab_size=vocab)
+    processor = SimpleNamespace(head_dtype=None, org_vocab_size=vocab, soft_cap=soft_cap)
     processor._shard_argmax = functools.partial(
         SpyreLogitsProcessor._shard_argmax.__wrapped__, processor
     )
@@ -741,11 +747,17 @@ def _tp_greedy_worker(
     processor._aligned_head_logits = functools.partial(
         SpyreLogitsProcessor._aligned_head_logits, processor
     )
+    processor._keeps_order = functools.partial(SpyreLogitsProcessor._keeps_order, processor)
     hidden = torch.zeros(logits.shape[0], 8, dtype=torch.float16)
 
     ids = SpyreLogitsProcessor._tp_greedy_ids(processor, lm_head, hidden, None)
 
-    assert ids.tolist() == logits[:, :vocab].float().argmax(dim=-1).tolist()
+    real = logits[:, :vocab]
+    if soft_cap is not None:
+        from spyre_inference.custom_ops.logits_processor import fp32_soft_cap
+
+        real = fp32_soft_cap(real, soft_cap)
+    assert ids.tolist() == real.float().argmax(dim=-1).tolist()
     assert aligned_calls == ([rank] if aligned else [])
     dist.destroy_process_group()
 
@@ -773,12 +785,39 @@ def test_tp_greedy_ids_match_the_argmax_over_the_gathered_vocab(world_size: int,
     mp.spawn(_tp_greedy_worker, args=(world_size, port, logits, vocab, aligned), nprocs=world_size)
 
 
-def _greedy_processor(vocab: int, scale: float = 1.0):
+@pytest.mark.parallel_lm_head
+@pytest.mark.parametrize("aligned", [False, True])
+@pytest.mark.parametrize("world_size", [2, 4])
+def test_tp_greedy_ids_with_a_soft_cap_match_the_capped_argmax(world_size: int, aligned: bool):
+    """With gemma's 30.0 soft-cap inside its order window, the shards' raw maxima pick the
+    argmax of the fp32-capped full vocab, ties included."""
+    import socket
+
+    import torch.multiprocessing as mp
+
+    vocab, padded = 1000, 1024
+    torch.manual_seed(1)
+    logits = (torch.randn(6, padded) * 8).half()
+    logits[:, vocab:] = 0
+    logits[0, 3] = logits[0, padded // 2 + 1] = 40  # tie across ranks: the lower id
+    logits[1, 10], logits[1, padded // 2 + 7] = 44.0, 44.03125  # adjacent fp16 values
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+
+    mp.spawn(
+        _tp_greedy_worker, args=(world_size, port, logits, vocab, aligned, 30.0), nprocs=world_size
+    )
+
+
+def _greedy_processor(vocab: int, scale: float = 1.0, soft_cap: float | None = None):
     from vllm.model_executor.layers.logits_processor import LogitsProcessor
 
     from spyre_inference.custom_ops.logits_processor import SpyreLogitsProcessor
 
-    processor = LogitsProcessor(vocab_size=vocab, org_vocab_size=vocab, scale=scale)
+    processor = LogitsProcessor(
+        vocab_size=vocab, org_vocab_size=vocab, scale=scale, soft_cap=soft_cap
+    )
     assert isinstance(processor, SpyreLogitsProcessor)
     return processor
 
@@ -900,11 +939,14 @@ def test_greedy_token_ids_match_the_argmax_of_the_logits(tp_group, spyre_or_cpu_
 
 
 @pytest.mark.parallel_lm_head
+@pytest.mark.parametrize("soft_cap", [None, 30.0])
 @pytest.mark.parametrize("vocab", [63, 2048], ids=["padded", "unpadded"])
-def test_greedy_token_ids_through_a_parallel_lm_head(tp_group, spyre_or_cpu_device, vocab):
+def test_greedy_token_ids_through_a_parallel_lm_head(
+    tp_group, spyre_or_cpu_device, monkeypatch, vocab, soft_cap
+):
     """Through a real ``ParallelLMHead``, ``greedy_token_ids`` is the argmax of ``forward``'s
     logits, taken over the head's aligned width when it has pad columns and over the
-    vocab otherwise."""
+    vocab otherwise; with a soft-cap too, under SPYRE_SOFTCAP_DEVICE_GREEDY."""
     from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
 
     embedding_dim = 64
@@ -916,7 +958,9 @@ def test_greedy_token_ids_through_a_parallel_lm_head(tp_group, spyre_or_cpu_devi
     layer.quant_method.process_weights_after_loading(layer)
     layer.to(spyre_or_cpu_device)
     hidden = (torch.randn(6, embedding_dim) * 0.5).half().to(spyre_or_cpu_device)
-    processor = _greedy_processor(vocab)
+    if soft_cap is not None:
+        monkeypatch.setenv("SPYRE_SOFTCAP_DEVICE_GREEDY", "1")
+    processor = _greedy_processor(vocab, soft_cap=soft_cap)
     assert processor.greedy_supported()
 
     width = processor._aligned_head_logits(layer, hidden, None).shape[-1]
@@ -925,6 +969,47 @@ def test_greedy_token_ids_through_a_parallel_lm_head(tp_group, spyre_or_cpu_devi
 
     assert width == (layer.padded_weight_t.shape[1] if vocab % 2048 else vocab)
     assert ids.tolist() == logits.cpu().float()[:, :vocab].argmax(dim=-1).tolist()
+
+
+@pytest.mark.parallel_lm_head
+@pytest.mark.parametrize("head_scale", [0.05, 40.0])  # logits inside, then far past, the window
+def test_soft_capped_greedy_token_ids_match_the_argmax_of_the_logits(
+    tp_group, spyre_or_cpu_device, monkeypatch, head_scale
+):
+    """Under SPYRE_SOFTCAP_DEVICE_GREEDY a soft-capped processor is supported, and the ids
+    ``greedy_token_ids`` returns are the argmax of ``forward``'s fp32-capped logits: from
+    the card inside the order window, from the host past it. Suppressed ids never win."""
+    from types import SimpleNamespace
+
+    monkeypatch.setenv("SPYRE_SOFTCAP_DEVICE_GREEDY", "1")
+    vocab, embedding_dim = 1000, 256
+
+    class FakeLMHead:
+        def __init__(self, weight):
+            self.weight = weight
+            self.tp_size = 1
+            self.shard_indices = SimpleNamespace(num_org_vocab_padding=0, org_vocab_start_index=0)
+            self.quant_method = SimpleNamespace(
+                apply=lambda layer, x, bias=None: F.linear(x, layer.weight, bias)
+            )
+
+    torch.manual_seed(11)
+    weight = (torch.randn(vocab, embedding_dim) * head_scale).half()
+    head = FakeLMHead(weight.to(spyre_or_cpu_device))
+    hidden = (torch.randn(6, embedding_dim) * 0.05).half().to(spyre_or_cpu_device)
+    processor = _greedy_processor(vocab, soft_cap=30.0)
+    assert processor.greedy_supported()
+
+    logits = processor(head, hidden, embedding_bias=None)
+    assert logits.dtype == torch.float32
+    expected = logits.cpu().argmax(dim=-1)
+    assert processor.greedy_token_ids(head, hidden).tolist() == expected.tolist()
+
+    suppressed = tuple(int(i) for i in expected[:2])
+    masked = logits.cpu().clone()
+    masked[:, list(suppressed)] = float("-inf")
+    ids = processor.greedy_token_ids(head, hidden, suppressed=suppressed)
+    assert ids.tolist() == masked.argmax(dim=-1).tolist()
 
 
 @pytest.fixture

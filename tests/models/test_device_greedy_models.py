@@ -28,7 +28,7 @@ import pytest
 from vllm.model_executor.models.registry import _VLLM_MODELS
 
 from spyre_inference.models import spyre_models
-from spyre_inference.v1.sample.device_greedy import PLAIN_COMPUTE_LOGITS
+from spyre_inference.v1.sample.device_greedy import DELEGATING_COMPUTE_LOGITS, PLAIN_COMPUTE_LOGITS
 
 
 def _class_targets() -> dict[str, str]:
@@ -142,3 +142,114 @@ class _ExtraArgument:
 )
 def test_the_check_accepts_only_the_plain_call(cls: type, plain: bool) -> None:
     assert is_plain_compute_logits(cls.compute_logits) is plain
+
+
+def _assigned_name(target) -> str | None:
+    """The variable an assignment target writes to: ``x`` for ``x``, ``x[i]``, ``x.a[i]``."""
+    while isinstance(target, (ast.Subscript, ast.Attribute, ast.Starred)):
+        target = target.value
+    return target.id if isinstance(target, ast.Name) else None
+
+
+def is_suppressing_delegate(fn) -> bool:
+    """Whether ``fn`` is ``logits = self.language_model.compute_logits(h)``, one ``if`` whose
+    only change to ``logits`` is an ``index_fill_`` with -inf under a test that reads
+    ``self._suppress_token_ids``, then ``return logits``: what the device path reproduces."""
+    (node,) = ast.parse(textwrap.dedent(inspect.getsource(fn))).body
+    if not isinstance(node, ast.FunctionDef) or node.decorator_list or len(node.args.args) != 2:
+        return False
+    hidden = node.args.args[1].arg
+    body = [
+        s
+        for s in node.body
+        if not (isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant))  # docstring
+    ]
+    match body:
+        case [
+            ast.Assign(targets=[ast.Name(id=name)], value=value),
+            ast.If(test=test, body=if_body, orelse=[]),
+            ast.Return(value=ast.Name(id=returned)),
+        ]:
+            pass
+        case _:
+            return False
+    if name != returned or ast.unparse(value) != f"self.language_model.compute_logits({hidden})":
+        return False
+    if "self._suppress_token_ids" not in ast.unparse(test):
+        return False
+    inner = ast.Module(body=if_body, type_ignores=[])
+    targets = [
+        t
+        for n in ast.walk(inner)
+        for t in (n.targets if isinstance(n, ast.Assign) else [getattr(n, "target", None)])
+        if isinstance(n, (ast.Assign, ast.AugAssign, ast.AnnAssign))
+    ]
+    if any(_assigned_name(t) == name for t in targets):
+        return False  # logits rebound, or changed in place through an item or attribute
+    uses = [
+        n
+        for n in ast.walk(inner)
+        if isinstance(n, ast.Call)
+        and isinstance(n.func, ast.Attribute)
+        and isinstance(n.func.value, ast.Name)
+        and n.func.value.id == name
+    ]
+    return (
+        len(uses) == 1
+        and uses[0].func.attr == "index_fill_"
+        and len(uses[0].args) == 3
+        and ast.unparse(uses[0].args[2]).replace(" ", "") in ("-float('inf')", '-float("inf")')
+    )
+
+
+@pytest.mark.parametrize("name", sorted(DELEGATING_COMPUTE_LOGITS))
+def test_listed_wrapper_delegates_and_only_suppresses(name: str) -> None:
+    target = _class_targets().get(name)
+    assert target is not None, f"{name} is no vLLM or Spyre model class; update the list"
+    module_name, _, cls_name = target.partition(":")
+    cls = getattr(importlib.import_module(module_name), cls_name)
+
+    assert is_suppressing_delegate(cls.compute_logits), (
+        f"{name}.compute_logits does more than its language model's logits and the "
+        "suppress_tokens fill: remove it from DELEGATING_COMPUTE_LOGITS."
+    )
+
+
+class _Suppressing:
+    def compute_logits(self, hidden_states):
+        logits = self.language_model.compute_logits(hidden_states)
+        if logits is not None and self._suppress_token_ids:
+            idx = self._cache()
+            logits.index_fill_(1, idx, -float("inf"))
+        return logits
+
+
+class _SuppressingAndScaling:
+    def compute_logits(self, hidden_states):
+        logits = self.language_model.compute_logits(hidden_states)
+        if logits is not None and self._suppress_token_ids:
+            logits.index_fill_(1, self._idx, -float("inf"))
+            logits.mul_(2)
+        return logits
+
+
+class _SuppressingAndRebinding:
+    def compute_logits(self, hidden_states):
+        logits = self.language_model.compute_logits(hidden_states)
+        if logits is not None and self._suppress_token_ids:
+            logits.index_fill_(1, self._idx, -float("inf"))
+            logits = logits * 2
+        return logits
+
+
+@pytest.mark.parametrize(
+    ("cls", "ok"),
+    [
+        (_Suppressing, True),
+        (_SuppressingAndScaling, False),
+        (_SuppressingAndRebinding, False),
+        (_Plain, False),
+    ],
+)
+def test_the_delegate_check_accepts_only_the_suppress_fill(cls: type, ok: bool) -> None:
+    assert is_suppressing_delegate(cls.compute_logits) is ok

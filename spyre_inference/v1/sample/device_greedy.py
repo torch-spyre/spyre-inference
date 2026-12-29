@@ -71,19 +71,37 @@ PLAIN_COMPUTE_LOGITS = frozenset(
 )
 
 
+# Multimodal wrappers whose ``compute_logits`` is their ``language_model``'s, then a fill of
+# the generation config's ``suppress_tokens`` with -inf (vLLM 0.35's
+# Gemma4ForConditionalGeneration; the Spyre subclass does not override it). The device path
+# goes to the language model and keeps those ids from winning.
+DELEGATING_COMPUTE_LOGITS = frozenset({"SpyreGemma4ForConditionalGeneration"})
+
+
+def logits_owner(model: Any) -> tuple[Any, tuple[int, ...]]:
+    """The module whose ``logits_processor(lm_head, h)`` is ``model.compute_logits``, and the
+    token ids ``model`` suppresses after it: ``model`` itself and none, unless it is a
+    listed multimodal wrapper."""
+    if type(model).__name__ in DELEGATING_COMPUTE_LOGITS:
+        suppressed = getattr(model, "_suppress_token_ids", None) or ()
+        return getattr(model, "language_model", None), tuple(int(i) for i in suppressed)
+    return model, ()
+
+
 def model_supported(model: Any) -> bool:
-    """Whether ``model``'s greedy ids can come from the card: a listed architecture, or a
-    subclass that keeps its ``compute_logits``, whose logits processor keeps the argmax
-    exact (``SpyreLogitsProcessor.greedy_supported``)."""
+    """Whether ``model``'s greedy ids can come from the card: a listed architecture, a
+    subclass that keeps its ``compute_logits``, or a listed wrapper of one, whose logits
+    processor keeps the argmax exact (``SpyreLogitsProcessor.greedy_supported``)."""
     from spyre_inference.custom_ops.logits_processor import SpyreLogitsProcessor
 
-    cls = type(model)
+    owner, _ = logits_owner(model)
+    cls = type(owner)
     listed = next((c for c in cls.__mro__ if c.__name__ in PLAIN_COMPUTE_LOGITS), None)
-    processor = getattr(model, "logits_processor", None)
+    processor = getattr(owner, "logits_processor", None)
     return (
         listed is not None
         and getattr(cls, "compute_logits", None) is getattr(listed, "compute_logits", None)
-        and getattr(model, "lm_head", None) is not None
+        and getattr(owner, "lm_head", None) is not None
         and isinstance(processor, SpyreLogitsProcessor)
         and processor.greedy_supported()
     )

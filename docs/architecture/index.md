@@ -343,6 +343,9 @@ kernels, so the compile guard covers the vision graphs. Upstream's
 `GPUModelRunner._execute_mm_encoder` already sends encoder work through the manager, and
 the embedding merge, encoder cache and decoder are unchanged.
 
+Despite the name, the mixin also serves audio: Granite Speech (`models/granite_speech.py`)
+runs its Conformer encoder through it with `audio` as the modality, one encoder frame per patch.
+
 ![Vision encoder](multimodal-vision-encoder.svg)
 
 Its source is `multimodal-vision-encoder.d2`; regenerate it from `docs/architecture/` with `d2 --layout elk --pad 40 multimodal-vision-encoder.d2 multimodal-vision-encoder.svg`.

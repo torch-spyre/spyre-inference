@@ -68,6 +68,7 @@ members = [
 ]
 constraints = [{ name = "protobuf", marker = "platform_machine == 's390x'", specifier = ">=7.36.1" }]
 overrides = [
+    { name = "av", marker = "sys_platform == 'never'" },
     { name = "fsspec", specifier = ">=2026.6.0" },
     { name = "orjson", specifier = ">=3.11.6,<3.12" },
     { name = "ortools", marker = "platform_machine == 'x86_64'", specifier = ">=9.0" },
@@ -75,6 +76,8 @@ overrides = [
     { name = "pyzmq", specifier = ">=27.2.0" },
     { name = "requests", specifier = ">=2.32.4" },
     { name = "setuptools", specifier = ">=82" },
+    { name = "soundfile", marker = "platform_machine not in 's390x, ppc64le'" },
+    { name = "soxr", marker = "sys_platform == 'never'" },
     { name = "torch", marker = "platform_machine != 'ppc64le'", specifier = "==2.14.1", index = "https://download.pytorch.org/whl/cpu" },
     { name = "torch", marker = "platform_machine == 'ppc64le'", git = "https://github.com/pytorch/pytorch?tag=v2.14.1" },
     { name = "torchaudio", marker = "sys_platform == 'never'" },
@@ -2194,6 +2197,9 @@ wheels = [
 ]
 
 [package.optional-dependencies]
+audio = [
+    { name = "soundfile", marker = "platform_machine not in 's390x, ppc64le'" },
+]
 image = [
     { name = "opencv-python-headless" },
 ]
@@ -5036,9 +5042,6 @@ wheels = [
 name = "spyre-inference"
 source = { editable = "." }
 dependencies = [
-    { name = "scipy", version = "1.17.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
-    { name = "scipy", version = "1.18.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
-    { name = "soundfile", marker = "platform_machine not in 's390x, ppc64le'" },
     { name = "torch", version = "2.14.1a0+git5c48869", source = { git = "https://github.com/pytorch/pytorch?tag=v2.14.1#5c4886908584029761b579af026dcfb627c84070" }, marker = "platform_machine == 'ppc64le'" },
     { name = "torch", version = "2.14.1", source = { registry = "https://download.pytorch.org/whl/cpu" }, marker = "platform_machine != 'ppc64le' and platform_machine != 's390x' and platform_machine != 'x86_64' and sys_platform == 'darwin'" },
     { name = "torch", version = "2.14.1+cpu", source = { registry = "https://download.pytorch.org/whl/cpu" }, marker = "platform_machine == 's390x' or platform_machine == 'x86_64' or (platform_machine != 'ppc64le' and platform_machine != 's390x' and platform_machine != 'x86_64' and sys_platform != 'darwin')" },
@@ -5046,7 +5049,7 @@ dependencies = [
     { name = "torchvision", version = "0.29.1", source = { registry = "https://download.pytorch.org/whl/cpu" }, marker = "platform_machine != 'ppc64le' and platform_machine != 's390x' and platform_machine != 'x86_64' and sys_platform == 'darwin'" },
     { name = "torchvision", version = "0.29.1", source = { git = "https://github.com/pytorch/vision?tag=v0.29.1#1f1a920d685d46dfbe187934b785b7ecb7a182f2" }, marker = "platform_machine == 'ppc64le' or platform_machine == 's390x'" },
     { name = "torchvision", version = "0.29.1+cpu", source = { registry = "https://download.pytorch.org/whl/cpu" }, marker = "platform_machine == 'x86_64' or (platform_machine != 'ppc64le' and platform_machine != 's390x' and platform_machine != 'x86_64' and sys_platform != 'darwin')" },
-    { name = "vllm", extra = ["grpc"] },
+    { name = "vllm", extra = ["audio", "grpc"] },
 ]
 
 [package.dev-dependencies]
@@ -5062,14 +5065,12 @@ triton-cpu = [
 
 [package.metadata]
 requires-dist = [
-    { name = "scipy" },
-    { name = "soundfile", marker = "platform_machine not in 's390x, ppc64le'" },
     { name = "torch", marker = "platform_machine != 'ppc64le'", specifier = "==2.14.1", index = "https://download.pytorch.org/whl/cpu" },
     { name = "torch", marker = "platform_machine == 'ppc64le'", git = "https://github.com/pytorch/pytorch?tag=v2.14.1" },
     { name = "torch-spyre", extras = ["cpsat"], git = "https://github.com/torch-spyre/torch-spyre?rev=e142b43b249de5c20ced734e6077636321ea9e74" },
     { name = "torchvision", marker = "platform_machine != 'ppc64le' and platform_machine != 's390x'", specifier = "==0.29.1", index = "https://download.pytorch.org/whl/cpu" },
     { name = "torchvision", marker = "platform_machine == 'ppc64le' or platform_machine == 's390x'", git = "https://github.com/pytorch/vision?tag=v0.29.1" },
-    { name = "vllm", extras = ["grpc"], git = "https://github.com/vllm-project/vllm?rev=v0.35.0" },
+    { name = "vllm", extras = ["audio", "grpc"], git = "https://github.com/vllm-project/vllm?rev=v0.35.0" },
 ]
 
 [package.metadata.requires-dev]
@@ -5805,6 +5806,12 @@ dependencies = [
 ]
 
 [package.optional-dependencies]
+audio = [
+    { name = "mistral-common", extra = ["audio"] },
+    { name = "scipy", version = "1.17.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
+    { name = "scipy", version = "1.18.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
+    { name = "soundfile", marker = "platform_machine not in 's390x, ppc64le'" },
+]
 grpc = [
     { name = "smg-grpc-servicer", extra = ["vllm"] },
 ]

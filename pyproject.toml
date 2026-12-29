@@ -19,7 +19,8 @@ dependencies = [
     # Only reaches wheel consumers: the `[tool.uv.sources]` pin below drops this
     # specifier from uv's own resolution. `>=0.5.0` would reject the 0.5.0rc1 release.
     "torch-spyre[cpsat]>=0.5.0rc1",
-    "vllm[grpc]>=0.35.0,<0.36",
+    # `audio` is trimmed in override-dependencies: soxr and av are excluded, soundfile skipped on Power/Z.
+    "vllm[grpc,audio]>=0.35.0,<0.36",
 
     # Direct dep so it's picked up from the pytorch-cpu index. Pinned to the
     # [build-system] torch: the csrc/ extension links libtorch, so wheel consumers
@@ -34,13 +35,6 @@ dependencies = [
     # 0.29.1 is the release built against torch 2.14.1. Power/Z have no wheels and
     # build it from source (see [tool.uv.sources]).
     "torchvision==0.29.1",
-
-    # Granite Speech resamples audio to 16 kHz with it; vLLM has it only in its `audio` extra.
-    "scipy",
-
-    # Decodes HTTP audio (`input_audio`, `audio_url`). Power/Z wheels lack libsndfile, and a
-    # missing one raises OSError past vLLM's ImportError guard: pre-installed there.
-    "soundfile; platform_machine not in 's390x, ppc64le'",
 ]
 requires-python = ">=3.11,<3.15"
 dynamic = ["version"]
@@ -108,11 +102,18 @@ override-dependencies = [
     # so it stays on the release built against the pinned torch.
     "torchvision==0.29.1",
 
-    # (transformers imports it at module level via loss_rnnt.py)
+    # In maintenance mode, with no Power/Z wheels: Granite Speech computes its features without it.
     "torchaudio; sys_platform == 'never'",
+
+    # vLLM's `audio` extra, less what we don't ship: soxr (LGPL) only adds a second resampler
+    # next to scipy, and av bundles FFmpeg (GPL) for m4a/webm/mp4 decoding only.
+    "soxr; sys_platform == 'never'",
+    "av; sys_platform == 'never'",
 
     # Skip packages on s390x and ppc64le that are expected to be pre-installed
     "pyarrow; platform_machine not in 's390x, ppc64le'",
+    # Power/Z wheels lack libsndfile, and a missing one raises OSError past vLLM's ImportError guard.
+    "soundfile; platform_machine not in 's390x, ppc64le'",
 
     # torch-spyre's [cpsat] solver needs ortools, which has no ppc64le/s390x wheels
     # (nor aarch64 across our Python range); its own extra only drops s390x. Pin x86_64.
@@ -412,7 +413,7 @@ markers = [
     "granite4_vision: Granite Vision 4 encoder tests (tests/models/test_granite4_vision.py)",
     "blip2: Spyre BLIP-2 Q-Former attention tests (tests/models/test_blip2.py)",
     "siglip: SigLIP tower head-padding tests (tests/models/test_siglip.py)",
-    "multimodal: VLM tests. Local (tests/e2e/test_multimodal.py) is slow and needs a card; the upstream ones are host-side processor tests and need neither",
+    "multimodal: multimodal (vision and audio) tests. Local (tests/e2e/test_multimodal.py) is slow and needs a card; the upstream ones are host-side processor tests and need neither",
     "rmsnorm: RMSNorm and GemmaRMSNorm custom-op tests (tests/custom_ops/test_rms_norm.py)",
     "granite_vision_e2e: End-to-end Granite Vision 4.1 tests (tests/e2e/test_granite_vision.py); slow, needs a card",
     "granite_speech: Granite Speech encoder, projector and feature-extractor tests (tests/models/test_granite_speech.py); CPU-only",

@@ -55,7 +55,7 @@ from spyre_inference.models._vision_encoder import (
     unbind_items,
 )
 from spyre_inference.models.blip2 import use_spyre_qformer_attention
-from spyre_inference.multimodal.utils import STICK, align_up
+from spyre_inference.multimodal.utils import STICK, align_up, linear_weight
 
 if TYPE_CHECKING:
     from vllm.config import ModelConfig, SpeechToTextConfig, VllmConfig
@@ -106,7 +106,9 @@ class SpyreGraniteSpeechFeatureExtractor(GraniteSpeechFeatureExtractor):
         padding_value: float = 0.0,
         **kwargs: Any,
     ) -> None:
-        feature_size = n_mels if kwargs.get("feature_size") is None else kwargs.pop("feature_size")
+        feature_size = kwargs.pop("feature_size", None)
+        if feature_size is None:
+            feature_size = n_mels
         SequenceFeatureExtractor.__init__(
             self,
             feature_size=feature_size,
@@ -285,16 +287,9 @@ class SpyreConformerBlock(granite_speech.GraniteSpeechConformerBlock):
         return torch.where(valid, x, 0.0)
 
 
-def _out_in_weight(layer: nn.Module) -> torch.Tensor:
-    # A Spyre linear has already stored it transposed, ``[in, out + spyre_row_padding]``.
-    w = cast(torch.Tensor, layer.weight).detach()
-    padding = getattr(layer, "spyre_row_padding", None)
-    return w if padding is None else w.t()[: w.shape[1] - padding]
-
-
 def pad_ctc(out: nn.Module, out_mid: nn.Module) -> tuple[nn.Linear, nn.Linear]:
     """Pad the CTC vocabulary to a stick multiple; the padded logits get ``MASK_MIN``."""
-    w, mid_w = _out_in_weight(out), _out_in_weight(out_mid)
+    w, mid_w = linear_weight(out), linear_weight(out_mid)
     b, mid_b = (cast(torch.Tensor, t).detach() for t in (out.bias, out_mid.bias))
     vocab, hidden = w.shape
     pad = align_up(vocab, STICK) - vocab

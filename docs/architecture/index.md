@@ -184,10 +184,7 @@ Three adaptations worth knowing:
   compiled graph and hands each block its own offset-0 row through the `[:, layer_idx, :]`
   the backbone loop already does. A view of the packed tensor carries a different
   `storage_offset` per layer, which torch-spyre guards on, so every layer would compile
-  its own block. The multimodal wrapper allocates its PLE cache on the host as a plain
-  attribute, so `models/gemma4_mm.py` re-registers it as a buffer that follows the model
-  to the device; that runs even text-only, since the default load keeps the wrapper with
-  every modality at 0.
+  its own block.
 
 ### MoE expert weights
 
@@ -450,12 +447,10 @@ disagree.
 ### Cross-layer KV sharing
 
 A layer with a `kv_sharing_target_layer_name` (gemma-4 E2B / E4B) allocates no cache: the
-runner aliases its target's pages in `initialize_kv_cache_tensors`. vLLM adds such a layer to
-its target's KV cache group but not to that group's `UniformTypeKVCacheSpecs`, so the
-per-layer spec lookup in `initialize_attn_backend` would `KeyError`; the runner hands the
-attention backend a copy (`with_kv_sharing_layer_specs`) that maps it to the target's spec,
-leaving the retained config's specs, and so its `page_size_bytes`, physical. YOCO fast prefill
-(`kv_sharing_fast_prefill`) swaps in an attention backend Spyre does not provide and is rejected.
+runner aliases its target's pages in `initialize_kv_cache_tensors`. vLLM adds such a layer,
+under its target's spec, to its target's KV cache group before it builds the attention groups.
+YOCO fast prefill (`kv_sharing_fast_prefill`) swaps in an attention backend Spyre does not
+provide and is rejected.
 
 Because attention kernels are `dynamic=False` too, they are pre-compiled during warmup
 rather than lazily on first use: warmup records per-sequence variants from
@@ -754,14 +749,12 @@ the csrc/ host ops `kernels.bind()` installs; they match triton-cpu bit for bit
 Top-k / top-p is the one sampling step `kernels.bind()` replaces with something other than
 a port: MRV2's `apply_top_k_top_p` sorts the full `[batch, vocab]` logits, which at a 262k
 vocabulary is a large share of each decode step. `spyre_apply_top_k_top_p` takes its place
-at both call sites. With the filter ops loaded, `apply_top_k_top_p_kernels` masks in place.
+at both call sites, where `apply_top_k_top_p_kernels` masks in place.
 Top-k keeps every tie with the k-th value and does not sort. Top-k together with top-p
 sorts those survivors and cuts top-p exactly on them, so a k near the vocabulary size is
 close to a full sort. Top-p alone, including a row whose k is disabled in a mixed batch,
 uses vLLM's approximate CPU kernel: the kept set can differ from a full sort by a few
-boundary tokens, and it does not drop below the requested probability mass. Without those
-ops, top-k uses `topk`, top-k with top-p uses `apply_top_k_top_p_sort_free`, and top-p
-alone sorts.
+boundary tokens, and it does not drop below the requested probability mass.
 
 The filters live in `csrc/cpu/topk_topp_sampler.cpp`, with the vector exp in
 `csrc/cpu/cpu_fast_exp.hpp`. They are built with CMake from `setup.py`, together with the
@@ -774,14 +767,21 @@ AVX512F alone is not enough: the build also uses VL, BW and DQ. The check ignore
 `ATEN_CPU_CAPABILITY`, so pinning ATen's dispatch level keeps the extension.
 The ops register under the fixed `_spyre_C`
 namespace rather than `TORCH_EXTENSION_NAME`, so the two builds share one op name and
-cannot collide with a vLLM `_C` in the same environment. If the extension is missing or
-fails to import, the import logs a warning and the worker refuses to start: the MRV2 host
-ops have no Python fallback.
+cannot collide with a vLLM `_C` in the same environment. The MRV2 host ops have no Python
+fallback, so the extension is required: a failed kernel build fails the install, and an
+extension that is missing or fails to import fails the import of `sampling_kernels.py`,
+and one that lacks an op the runner binds (a stale build) fails the import of `kernels.py`.
 
 ## Transformers backend
 
-When `model_impl="transformers"`, `register_ops` swaps vLLM's `TransformersForCausalLM`
-for `SpyreTransformersForCausalLM` (`spyre_inference/transformers_backend.py`). vLLM's
+Every architecture vLLM resolves to its Transformers backend, by default (Llama, Qwen2,
+Phi-3 and the others vLLM lists so) or with `model_impl="transformers"`, is registered to
+`SpyreTransformersForCausalLM` (`spyre_inference/transformers_backend.py`), or, for the
+pooling/classifier architectures, to `SpyreTransformersEmbeddingModel` and
+`SpyreTransformersForSequenceClassification` (`spyre_inference/transformers_encoder.py`,
+which patches HF encoders' `token_type_ids` gather and applies the RoBERTa position offset
+once); the MoE variants are unsupported.
+Partial rotary embeddings (`partial_rotary_factor < 1`, e.g. Phi-2 and Phi-4-mini) are refused at load. vLLM's
 stock Transformers backend still handles model creation, weight loading, attention
 routing, the KV cache, and scheduling, and its fusers replace HF's linear/norm/GLU
 modules with vLLM layers — which the OOT registrations above then pick up automatically.

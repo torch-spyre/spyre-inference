@@ -149,6 +149,6 @@ once a cheaper compiled vision case exists.
 
 `SMOKE_UNIT_SHARDS`, `E2E_SMOKE_SHARDS`, `E2E_SMOKE_DIST_SHARDS` and
 `REGRESSION_EXTRA_SHARDS` in the `Makefile` set
-the counts, and `.github/workflows/_test_matrix.yaml` declares one job per shard. Resize
-them with the `rebalance-test-shards` skill; `tests/test_sharding.py` checks that the two
-files agree.
+the counts, and CI plans one job per shard from each suite's entry in
+`.github/test-matrix.yaml`. Resize them with the `rebalance-test-shards` skill;
+`tests/test_sharding.py` checks that every shard gets a job.

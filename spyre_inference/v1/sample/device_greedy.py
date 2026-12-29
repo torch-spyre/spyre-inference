@@ -47,8 +47,11 @@ TP_MIN_ROWS = 2
 
 # Causal LMs whose ``compute_logits`` is exactly ``self.logits_processor(self.lm_head, h)``.
 # The device path calls that processor directly, so a model that does anything else in
-# ``compute_logits`` must not be listed. Checked against vLLM 0.34 and the Spyre
-# subclasses, none of which override it.
+# ``compute_logits`` must not be listed. Checked against vLLM 0.35 and the Spyre
+# subclasses, none of which override it. Qwen2ForCausalLM dropped: vLLM 0.35 removed the
+# native class (Qwen2 resolves to the Transformers backend), so nothing can be loaded
+# under that name. LlamaForCausalLM stays for the NATIVE_LLAMA A/B leg, which loads the
+# native class; the default path builds TransformersForCausalLM instead.
 PLAIN_COMPUTE_LOGITS = frozenset(
     {
         "Gemma3ForCausalLM",
@@ -60,7 +63,6 @@ PLAIN_COMPUTE_LOGITS = frozenset(
         "LlamaForCausalLM",
         "MistralForCausalLM",
         "MixtralForCausalLM",
-        "Qwen2ForCausalLM",
         "Qwen3ForCausalLM",
         "SpyreGemma4ForCausalLM",
         "SpyreGptOssForCausalLM",

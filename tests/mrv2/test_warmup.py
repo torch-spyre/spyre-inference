@@ -220,13 +220,40 @@ def test_a_pooling_encoder_traces_its_rectangles_multimodal_or_not(monkeypatch, 
     monkeypatch.setattr(warmup, "encoder_shape_tables", lambda config: tables)
     monkeypatch.setattr(warmup, "encoder_inline_active", lambda: True)
     monkeypatch.setattr(warmup, "_dummy_run", lambda runner, n, skip_attn: None)
-    runner = SimpleNamespace(
-        model_state=SimpleNamespace(forced_plan=forced_plan),
-        vllm_config=None,
-        supports_mm_inputs=mm,
-    )
+    runner = _encoder_runner(forced_plan, max_num_reqs=8, max_model_len=512)
+    runner.supports_mm_inputs = mm
     warmup._warm_encoder_inline_paths(runner, {128})
     assert forced == [((64, 2), False), (None, True)]
+
+
+def _encoder_runner(forced_plan, *, max_num_reqs, max_model_len):
+    return SimpleNamespace(
+        model_state=SimpleNamespace(forced_plan=forced_plan),
+        vllm_config=None,
+        supports_mm_inputs=False,
+        max_num_reqs=max_num_reqs,
+        max_model_len=max_model_len,
+    )
+
+
+def test_a_rectangle_past_max_model_len_is_warmed_at_its_body(monkeypatch) -> None:
+    """CLIP text: one sequence of at most 77 tokens, whose serving step pads to the
+    128x1 body. _dummy_run clamps to num_reqs * max_model_len, so warmup lifts it."""
+    runs = []
+
+    def forced_plan(rect=None, ragged=False):
+        return contextlib.nullcontext()
+
+    tables = SimpleNamespace(rectangles=[(128, 1)], tier_groups=[])
+    monkeypatch.setattr(warmup, "encoder_shape_tables", lambda config: tables)
+    monkeypatch.setattr(warmup, "encoder_inline_active", lambda: True)
+    monkeypatch.setattr(
+        warmup, "_dummy_run", lambda runner, n, skip_attn: runs.append((n, runner.max_model_len))
+    )
+    runner = _encoder_runner(forced_plan, max_num_reqs=1, max_model_len=77)
+    warmup._warm_encoder_inline_paths(runner, {128})
+    assert runs == [(128, 128)]
+    assert runner.max_model_len == 77
 
 
 @pytest.mark.parametrize("mm", [False, True], ids=["text", "multimodal"])

@@ -371,8 +371,8 @@ class TorchSpyrePlatform(CpuPlatform):
 
     @classmethod
     def register_triton_kernel_overrides(cls) -> None:
-        # CpuPlatform's overrides target V1 modules and call the absent vllm._C; MRV2's
-        # kernels are bound to host ops by kernels.bind() in the worker.
+        # CpuPlatform's overrides retune Triton-CPU kernels that kernels.bind() later swaps
+        # for host ops, which read the kernels' heuristics themselves.
         pass
 
     @classmethod

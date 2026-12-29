@@ -475,20 +475,17 @@ class SpyreAttnBucketer:
         self._decode_blocks_buckets: list[int] = [decode_pages]
 
         # The query bucket a spec-decode verify block pads to, from the engine's
-        # speculative config; None without spec decode. The batched verify path only
-        # ever dispatches at this width, so only it gets variants. The width must be
-        # a bucket of its own: the default ladder's step can sit far above K+1, and
-        # padding every verify block to the ladder's next rung would multiply the
-        # band and the walk by the ratio. Appended when missing, as an
-        # SPYRE_ATTN_QUERY_BUCKETS override's missing entries are; clamped to
-        # max_num_batched_tokens, like every other bucket (entries above it are
-        # unreachable: the scheduler never packs more than the budget).
+        # speculative config; None without spec decode or when the configured query
+        # buckets do not include the width. The batched verify path only ever
+        # dispatches at this exact width, so only it gets variants. The default ladder
+        # already includes the clamped verify width; an explicit
+        # SPYRE_ATTN_QUERY_BUCKETS override wins and must cover that width itself, so
+        # nothing is appended to it. Without the width, the per-sequence kernel serves
+        # the group at whatever bucket it aligns up to.
         if verify_query_len:
             verify_query_len = min(verify_query_len, max_batched)
-        if verify_query_len and verify_query_len not in self._query_buckets:
-            self._query_buckets = sorted({*self._query_buckets, verify_query_len})
         self._verify_query_bucket = (
-            self._round_up(verify_query_len, self._query_buckets) if verify_query_len else None
+            verify_query_len if verify_query_len in self._query_buckets else None
         )
 
         # With a page range, the per-sequence kernels take the page count at run time

@@ -72,6 +72,16 @@ class SpyreUnquantizedLMHeadMethod(
     ) -> torch.Tensor:
         return SpyreTransposedWeightMethod.apply(self, layer, x, bias)
 
+    @maybe_compile
+    def apply_aligned(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor,
+        bias: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """``apply`` without the slice back to the vocab, for callers that mask the pad columns."""
+        return self.project_padded(layer, x, bias)
+
 
 def checkpoint_fp8_scales(layer: torch.nn.Module) -> torch.Tensor:
     """The checkpoint's weight scale, one per row of ``layer.weight``, as loaded.
@@ -137,9 +147,37 @@ class SpyreFp8LMHeadMethod(SpyreUnquantizedLMHeadMethod):
             )
         return self._project(layer, x)
 
-    # `spyre.scaled_mm` has no eager kernel, so this compiles under enforce_eager too.
+    def apply_aligned(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor,
+        bias: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if bias is not None or x.dim() > 2:
+            return self.apply(layer, x, bias)
+        return self._project_aligned(layer, x)
+
+    # `spyre.scaled_mm` has no eager kernel, so these compile under enforce_eager too.
     @maybe_compile(force=True)
     def _project(self, layer: torch.nn.Module, x: torch.Tensor) -> torch.Tensor:
+        out = self.project_padded(layer, x)
+        padding = cast(int, layer.spyre_row_padding)
+        if padding:
+            out = out[:, :-padding]
+        return out
+
+    @maybe_compile(force=True)
+    def _project_aligned(self, layer: torch.nn.Module, x: torch.Tensor) -> torch.Tensor:
+        return self.project_padded(layer, x)
+
+    def project_padded(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor,
+        bias: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if bias is not None:
+            raise NotImplementedError("SpyreFp8LMHeadMethod does not yet support embedding_bias.")
         scale_a = getattr(layer, "padded_input_scale", None)
         if scale_a is None:
             scale_a = torch.ops.spyre.quantscalepertokenfp8(
@@ -152,11 +190,7 @@ class SpyreFp8LMHeadMethod(SpyreUnquantizedLMHeadMethod):
             getattr(layer, self.WEIGHT_T_ATTR),  # ty: ignore[invalid-argument-type]
             out_dtype=torch.float16,  # ty: ignore[invalid-argument-type]
         )
-        out = _fp8_gemm_epilogue(y, scale_a, cast(torch.Tensor, layer.padded_weight_scale), None)
-        padding = cast(int, layer.spyre_row_padding)
-        if padding:
-            out = out[:, :-padding]
-        return out
+        return _fp8_gemm_epilogue(y, scale_a, cast(torch.Tensor, layer.padded_weight_scale), None)
 
 
 def ships_fp8_head(head: torch.nn.Module) -> bool:

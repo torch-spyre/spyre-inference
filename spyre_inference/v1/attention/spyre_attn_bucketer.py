@@ -480,7 +480,11 @@ class SpyreAttnBucketer:
         # a bucket of its own: the default ladder's step can sit far above K+1, and
         # padding every verify block to the ladder's next rung would multiply the
         # band and the walk by the ratio. Appended when missing, as an
-        # SPYRE_ATTN_QUERY_BUCKETS override's missing entries are.
+        # SPYRE_ATTN_QUERY_BUCKETS override's missing entries are; clamped to
+        # max_num_batched_tokens, like every other bucket (entries above it are
+        # unreachable: the scheduler never packs more than the budget).
+        if verify_query_len:
+            verify_query_len = min(verify_query_len, max_batched)
         if verify_query_len and verify_query_len not in self._query_buckets:
             self._query_buckets = sorted({*self._query_buckets, verify_query_len})
         self._verify_query_bucket = (

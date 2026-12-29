@@ -123,8 +123,9 @@ float tl_rand32(int64_t seed, int64_t offset) {
 //
 // Layout, as mrv2_rejection lays out its own inputs: grid[0] requests; the reductions
 // are per logits row, request-major in cu_num_logits order, so row cu[r] + s holds
-// the decision for request r's draft token s and each request's last row is its bonus
-// row, never read; draft_tokens, accept_mask and draft_logprobs are [requests, S];
+// the decision for request r's draft token s and row cu[r] + num_drafts is its bonus
+// row (the only row of a zero-draft request), never a draft decision but still
+// NaN-checked; draft_tokens, accept_mask and draft_logprobs are [requests, S];
 // temperature, seed, first_reject and needs_full_row are per request; pos is per
 // logits row.
 void mrv2_reduced_rejection(
@@ -163,6 +164,8 @@ void mrv2_reduced_rejection(
   for (int64_t r = 0; r < grid[0]; ++r) {
     const int64_t start = cu[r];
     const int64_t num_drafts = cu[r + 1] - start - 1;
+    TORCH_CHECK(num_drafts >= 0, "mrv2_reduced_rejection: request ", r,
+                " has an empty row span (cu_num_logits must grow by at least 1)");
     TORCH_CHECK(num_drafts <= width && num_drafts <= draft_tokens_ptr.size(1),
                 "mrv2_reduced_rejection: request ", r, " has ", num_drafts,
                 " drafts but the [requests, S] tensors hold only ", width);
@@ -220,6 +223,17 @@ void mrv2_reduced_rejection(
       accept.set(r * accept_mask_stride + s, accepted);
       if (!accepted) break;
       ++accepted_length;
+    }
+    // The stop row -- the bonus row, or a zero-draft request's only row -- is
+    // read as ids[:, 0] by the caller: fail it closed on the same bad-row test as
+    // a draft row, so a NaN or all-masked stop row runs the full path instead of
+    // emitting a zeroed (TP > 1 combine) or card-topk (TP1) id.
+    {
+      const int64_t row = start + num_drafts;
+      const float* row_values = values + row * topk_values_stride;
+      bool bad = !std::isfinite(lse[row]) || !std::isfinite(row_values[0]);
+      for (int64_t k = 1; k < K && !bad; ++k) bad = std::isnan(row_values[k]);
+      if (bad) full_row = true;
     }
     first.set(r, accepted_length);
     needs.set(r, full_row);

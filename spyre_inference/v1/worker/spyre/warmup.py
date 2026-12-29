@@ -30,7 +30,9 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast
 
 import torch
+import torch.distributed as dist
 from vllm.config import CompilationMode, VllmConfig
+from vllm.distributed import get_tp_group
 from vllm.distributed.ec_transfer import get_ec_transfer, has_ec_transfer
 from vllm.logger import init_logger
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
@@ -278,12 +280,16 @@ def _warm_shard_reductions(wrapper: _SpyreModelWrapper, hidden_states: torch.Ten
     the card's shard reductions against a host reference computed from the same
     rows: the fast path is armed only when they agree. False, logged, when either
     fails: the device reductions are an optimization, so the host path serves
-    instead of the engine failing to start. Every TP rank fails alike
-    (``combine_reductions``), as ``warm_greedy_ids``.
+    instead of the engine failing to start. At TP > 1 the verdict is agreed over
+    the TP group (MIN all-reduce), so a rank-local mismatch or exception disarms
+    every rank together and all of them enter or skip the later widths' collectives
+    alike; inside ``verify_reductions``, ``combine_reductions`` fails every rank
+    alike, as ``warm_greedy_ids``.
 
     The reference recomputes the whole pipeline -- the soft-cap included, when
     the processor has one -- from the raw head projection, so a broken card cap
     is caught, not just a broken reduction of whatever the card produced."""
+    ok = False
     try:
         # The padded, relaid-out rows compute_logits serves the head; a plain view of
         # the body output would compile a second head graph.
@@ -317,14 +323,23 @@ def _warm_shard_reductions(wrapper: _SpyreModelWrapper, hidden_states: torch.Ten
                 "(%s); the host path serves.",
                 detail,
             )
-            return False
     except Exception:
         logger.warning(
             "Device verify reductions failed during warmup; the host path serves.",
             exc_info=True,
         )
-        return False
-    return True
+        ok = False
+    if wrapper.lm_head.tp_size > 1:
+        tp = get_tp_group()
+        agreed = torch.tensor([1.0 if ok else 0.0])
+        dist.all_reduce(agreed, op=dist.ReduceOp.MIN, group=tp.cpu_group)  # ty: ignore[possibly-missing-attribute]
+        if ok and float(agreed) < 1.0:
+            logger.warning(
+                "Device verify reductions failed on another tensor-parallel rank; "
+                "the host path serves on every rank."
+            )
+        ok = bool(float(agreed) >= 1.0)
+    return ok
 
 
 def _warm_logits_widths(
@@ -339,23 +354,34 @@ def _warm_logits_widths(
     With ``greedy``, the device argmax compiles per width too. Only the main process passes
     it: at TP > 1 the device path runs a host all_gather, which the precompile pool replaces
     with stand-ins. With ``reductions``, the verify step's ``verify_reductions`` compiles per
-    width too. Returns whether device greedy and the verify reductions are still usable."""
+    width too: every row bucket a sampled batch reaches, including the verify widths above
+    the dummy run's request rows (``num_reqs * (num_speculative_steps + 1)``, the cap
+    ``logits_row_buckets`` applies), so the serving path never compiles mid-step. Returns
+    whether device greedy and the verify reductions are still usable."""
     wrapper = cast(_SpyreModelWrapper, runner.model)
+    # The verify reductions arm only if at least one width actually ran through
+    # them: with no buckets to warm (an empty compile_sizes opt-out, or
+    # --enforce-eager) they stay off instead of arming untested, uncompiled.
+    reductions_ok = False
     for rows in sorted(wrapper._logits_row_buckets, reverse=True):
         if rows <= widest.shape[0]:
             runner._dummy_sampler_run(widest[:rows])
             if greedy:
                 greedy = warm_greedy_ids(wrapper, widest[:rows])
             if reductions:
-                # One compiled graph per logits width: every row bucket a sampled batch
-                # reaches, at this rank's lm_head width; the serving path must never
-                # compile mid-step.
                 reductions = _warm_shard_reductions(wrapper, widest[:rows])
+                reductions_ok = reductions_ok or reductions
         else:
-            # Wider than any sampled batch: the prompt-logprobs chunk, which only goes
-            # through compute_logits, never the sampler.
-            wrapper.compute_logits(widest.new_zeros(rows, widest.shape[1]))
-    return greedy, reductions
+            # Wider than the dummy run's request rows. A verify step samples up to
+            # max_num_reqs * (num_speculative_steps + 1) rows, so a bucket within that
+            # cap is a verify width; wider is the prompt-logprobs chunk, which only
+            # goes through compute_logits, never the sampler.
+            hidden = widest.new_zeros(rows, widest.shape[1])
+            wrapper.compute_logits(hidden)
+            if reductions and rows <= runner.max_num_reqs * (runner.num_speculative_steps + 1):
+                reductions = _warm_shard_reductions(wrapper, hidden)
+                reductions_ok = reductions_ok or reductions
+    return greedy, bool(reductions and reductions_ok)
 
 
 def _precompile_in_workers(runner: "SpyreModelRunnerV2", calls: list[DummyCall], row_widths):

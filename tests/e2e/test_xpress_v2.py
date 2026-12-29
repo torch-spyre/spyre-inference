@@ -124,9 +124,7 @@ CASES = {
     # to the 512-row target verification bucket.
     "qwen3_tp4_slim": dict(
         target="Qwen/Qwen3-8B",
-        target_revision="b968826d9c46dd6066d109eabc6255188de91218",
         draft="UIUC-SSAIL/Qwen3-8B-XPress-b16",
-        draft_revision="f098ab5bbe4fce37c4a1093266bcd8ad15df5cb5",
         engine=dict(
             max_model_len=2048,
             max_num_seqs=32,
@@ -141,9 +139,7 @@ CASES = {
     "qwen3_tp4_production": dict(
         production=True,
         target="Qwen/Qwen3-8B",
-        target_revision="b968826d9c46dd6066d109eabc6255188de91218",
         draft="UIUC-SSAIL/Qwen3-8B-XPress-b16",
-        draft_revision="f098ab5bbe4fce37c4a1093266bcd8ad15df5cb5",
         engine=dict(
             max_model_len=32768,
             max_num_seqs=32,
@@ -157,9 +153,7 @@ CASES = {
     "gemma4_tp4_production": dict(
         production=True,
         target="google/gemma-4-26B-A4B-it",
-        target_revision="4d7ae4984b7db7de8f8457170b3f1a419ee76d52",
         draft="UIUC-SSAIL/gemma4-26b-a4b-XPress-b16",
-        draft_revision="e69e3580df7a7cd76b77e82ef739803fd88ee445",
         engine=dict(
             max_model_len=32768,
             max_num_seqs=32,
@@ -277,15 +271,15 @@ def _seeded_outputs(case_name: str) -> dict:
         spec = dict(
             method="dflash",
             model=case["draft"],
-            revision=case["draft_revision"],
+            revision=hf_revision(case["draft"]),
             num_speculative_tokens=15,
             xpress_topc=128,
             draft_sample_method=draft_sample_method,
         )
         llm = LLM(
             model=case["target"],
-            revision=case["target_revision"],
-            tokenizer_revision=case["target_revision"],
+            revision=hf_revision(case["target"]),
+            tokenizer_revision=hf_revision(case["target"]),
             dtype="float16",
             enable_prefix_caching=False,
             disable_log_stats=False,

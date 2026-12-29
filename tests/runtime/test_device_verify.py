@@ -156,6 +156,7 @@ def _gate_runner(
     batch_sharder: Any = None,
     sampler: Any = _ABSENT,
     tp: int = 1,
+    masked_token_ids: Any = None,
 ) -> SimpleNamespace:
     return SimpleNamespace(
         device_reductions_ready=ready,
@@ -169,6 +170,7 @@ def _gate_runner(
         rejection_sampler=None if rejection_sampler is _ABSENT else rejection_sampler,
         batch_sharder=batch_sharder,
         sampler=_gate_sampler() if sampler is _ABSENT else sampler,
+        masked_token_ids=masked_token_ids,
     )
 
 
@@ -216,6 +218,13 @@ def test_watermarking_stays_on_the_host() -> None:
     # silently serve unwatermarked tokens, so it keeps the loud failure.
     runner = _gate_runner(rejection_sampler=SimpleNamespace(watermark_key=7))
     assert not dv.eligible(runner, _gate_batch(), None)
+
+
+def test_masked_token_ids_stay_on_the_host() -> None:
+    # The host path masks the configured token ids out of the logits before sampling.
+    runner = _gate_runner(masked_token_ids=torch.tensor([1, 2]))
+    assert not dv.eligible(runner, _gate_batch(), None)
+    assert dv.eligible(_gate_runner(masked_token_ids=None), _gate_batch(), None)
 
 
 def test_model_supported_for_listed_architectures() -> None:
@@ -347,13 +356,24 @@ def test_adaptive_verification_stays_on_the_host() -> None:
         (dict(rejection_sampler=None), dict(), None, "verify step"),
         (dict(speculator=None), dict(), None, "verify step"),
         (dict(rejection_sampler=SimpleNamespace(watermark_key=7)), dict(), None, "watermarked"),
+        (dict(masked_token_ids=torch.tensor([1, 2])), dict(), None, "masked token ids"),
         (dict(batch_sharder=object()), dict(), None, "batch sharder"),
         (dict(), dict(), object(), "grammar"),
         (dict(), dict(structured=True), None, "structured-output"),
         (dict(tp=4), dict(num_reqs=1), None, "fewer rows"),
         (dict(sampler=None), dict(), None, "no sampler"),
-        (dict(sampler=_gate_sampler(flags={"trace_replay_state": object()})), dict(), None, "trace replay"),
-        (dict(sampler=_gate_sampler(flags={"return_sampling_mask": True})), dict(), None, "sampling mask"),
+        (
+            dict(sampler=_gate_sampler(flags={"trace_replay_state": object()})),
+            dict(),
+            None,
+            "trace replay",
+        ),
+        (
+            dict(sampler=_gate_sampler(flags={"return_sampling_mask": True})),
+            dict(),
+            None,
+            "sampling mask",
+        ),
         (dict(sampler=_gate_sampler(flags={"compute_nans": True})), dict(), None, "NaN count"),
         (dict(sampler=_gate_sampler(needs=(1,))), dict(), None, "logits processing"),
         (dict(sampler=_gate_sampler(logprobs_dims=(1, 0))), dict(), None, "logprobs"),
@@ -432,6 +452,132 @@ def test_a_reduced_path_failure_falls_back_to_the_host(
     monkeypatch.setattr(dv, "_sample", _fail)
     assert dv.sample(step.runner, step.hidden, step.batch) == "host"
     assert served == [(step.hidden, step.batch, None)]
+
+
+def test_agree_failed_is_the_min_of_the_ranks(monkeypatch) -> None:
+    calls = []
+
+    def all_reduce(flag, op=None, group=None):
+        calls.append((float(flag), op, group))
+        flag.fill_(min(float(flag), 0.0))  # a peer failed
+
+    monkeypatch.setattr(dv, "get_tp_group", lambda: SimpleNamespace(cpu_group="tp-cpu"))
+    monkeypatch.setattr(
+        dv, "dist", SimpleNamespace(all_reduce=all_reduce, ReduceOp=SimpleNamespace(MIN="min"))
+    )
+    assert dv._agree_failed(False, 4) is True
+    assert calls == [(1.0, "min", "tp-cpu")]
+
+
+def test_agree_failed_on_a_single_card_skips_the_collective(monkeypatch) -> None:
+    def no_tp_group():
+        raise AssertionError("no collective on a single card")
+
+    monkeypatch.setattr(dv, "get_tp_group", no_tp_group)
+    assert dv._agree_failed(True, 1) is True
+    assert dv._agree_failed(False, 1) is False
+
+
+@requires_kernels
+def test_a_healthy_rank_still_falls_back_when_a_tp_peer_failed(monkeypatch, _host_kernels) -> None:
+    """The reduced decision's failure is agreed before the fallback's collectives:
+    a healthy rank raises with the agreed failure instead of continuing alone."""
+    step = _serving_step(5, [3], greedy=[0])
+    step.runner.vllm_config.parallel_config.tensor_parallel_size = 4
+    seen = []
+    monkeypatch.setattr(dv, "_agree_failed", lambda failed, tp: seen.append((failed, tp)) or True)
+
+    def no_fallback(*args):
+        raise AssertionError("the fallback must not run when the agreed step failed")
+
+    monkeypatch.setattr(dv, "_fallback", no_fallback)
+    with pytest.raises(RuntimeError, match="tensor-parallel rank"):
+        dv._sample(step.runner, step.hidden, step.batch)
+    assert seen == [(False, 4)]
+
+
+@requires_kernels
+def test_a_local_reduced_failure_is_agreed_with_the_tp_group(monkeypatch, _host_kernels) -> None:
+    step = _serving_step(5, [3], greedy=[0])
+    step.runner.vllm_config.parallel_config.tensor_parallel_size = 4
+    calls = []
+
+    def all_reduce(flag, op=None, group=None):
+        calls.append((float(flag), op, group))
+        flag.fill_(min(float(flag), 1.0))  # every peer healthy
+
+    def boom(self, hidden):
+        raise RuntimeError("card reduction failed")
+
+    monkeypatch.setattr(dv, "get_tp_group", lambda: SimpleNamespace(cpu_group="tp-cpu"))
+    monkeypatch.setattr(
+        dv, "dist", SimpleNamespace(all_reduce=all_reduce, ReduceOp=SimpleNamespace(MIN="min"))
+    )
+    monkeypatch.setattr(type(step.runner.model), "compute_verify_reductions", boom)
+
+    with pytest.raises(RuntimeError, match="tensor-parallel rank") as caught:
+        dv._sample(step.runner, step.hidden, step.batch)
+    assert isinstance(caught.value.__cause__, RuntimeError)
+    assert calls == [(0.0, "min", "tp-cpu")]
+
+
+def test_transfer_gather_failure_is_agreed_without_hanging(monkeypatch) -> None:
+    step = _serving_step(5, [3])
+    step.runner.vllm_config.parallel_config.tensor_parallel_size = 2
+    status = []
+
+    def all_gather(shards, tensor, group=None):
+        raise RuntimeError("host gather failed")
+
+    def all_reduce(flag, op=None, group=None):
+        status.append((float(flag), op, group))
+        flag.fill_(min(float(flag), 0.0))
+
+    monkeypatch.setattr(
+        dv, "get_tp_group", lambda: SimpleNamespace(world_size=2, cpu_group="tp-cpu")
+    )
+    monkeypatch.setattr(
+        dv,
+        "dist",
+        SimpleNamespace(
+            all_gather=all_gather, all_reduce=all_reduce, ReduceOp=SimpleNamespace(MIN="min")
+        ),
+    )
+    logits = torch.zeros(8, 64, dtype=torch.float16)
+    with pytest.raises(RuntimeError, match="row transfer failed"):
+        dv._transfer(step.runner, logits, [(0, 4)], 64)
+    assert status == [(0.0, "min", "tp-cpu")]
+
+
+def test_tp_verify_reductions_contains_a_promote_failure_in_the_status_row(monkeypatch) -> None:
+    """A tied head's promotion runs inside the packed local: a rank-local failure
+    lands in the status row and combine_reductions fails every rank alike, instead
+    of escaping before the gather peers joined."""
+    from spyre_inference.custom_ops import logits_processor as lp
+
+    def boom(head):
+        raise RuntimeError("promotion failed")
+
+    def all_gather(gathered, packed, group=None):
+        for g in gathered:
+            g.copy_(packed)
+
+    processor = object.__new__(SpyreLogitsProcessor)
+    processor.org_vocab_size = 64
+    processor.soft_cap = None
+    processor.head_dtype = None
+    lm_head = SimpleNamespace(
+        tp_size=2,
+        shard_indices=SimpleNamespace(org_vocab_start_index=0, org_vocab_end_index=64),
+    )
+    hidden = torch.zeros(2, 8, dtype=torch.float16)
+    monkeypatch.setattr(lp, "promote_tied_lm_head", boom)
+    monkeypatch.setattr(
+        lp, "get_tp_group", lambda: SimpleNamespace(world_size=1, cpu_group="tp-cpu")
+    )
+    monkeypatch.setattr(lp, "dist", SimpleNamespace(all_gather=all_gather))
+    with pytest.raises(RuntimeError, match="tensor-parallel rank"):
+        processor.verify_reductions(lm_head, hidden)
 
 
 # ------------------------------------------------------------- a verify step

@@ -465,3 +465,44 @@ def test_all_masked_row_fails_closed() -> None:
     assert needs.tolist() == [False, False, True]
     assert int(r_first[2]) == 0
     _assert_parity(r_first, rejected, r_accept, accept, needs)
+
+
+def test_nan_bonus_row_fails_closed() -> None:
+    """A greedy request that accepted every draft stops on its bonus row, which
+    the draft loop never visits: a NaN bonus row must still fail closed instead
+    of emitting a zeroed (or card-topk) ids[:, 0]."""
+    vocab = 1029
+    g = torch.Generator().manual_seed(10)
+    target, cu, temps, seeds, pos = _batch(g, 3, 4, vocab, greedy=[0, 1, 2])
+    tokens = _drafts(g, target, cu, temps, 4, inside=False)
+    _, top_ids = torch.topk(target, TOPK, dim=-1)
+    # Request 1's drafts are all argmax picks, so its stop row is the bonus row.
+    for s in range(4):
+        tokens[1, s] = int(top_ids[int(cu[1]) + s, 0])
+    target[int(cu[1]) + 4, 100] = float("nan")
+    values, ids, lse = _reductions(target)
+    r_accept, r_first, needs = _reduced(values, ids, lse, cu, temps, seeds, pos, tokens)
+    assert int(r_first[1]) == 4
+    assert needs.tolist() == [False, True, False]
+
+
+def test_nan_zero_draft_row_fails_closed() -> None:
+    """A zero-draft request's only row is its stop row: a NaN there fails closed
+    like any other row the reduced kernel cannot decide."""
+    vocab = 1029
+    g = torch.Generator().manual_seed(11)
+    rows = 5 + 1 + 5
+    target = torch.randn(rows, vocab, generator=g) * 8
+    cu = torch.tensor([0, 5, 6, 11], dtype=torch.int32)
+    temps = torch.zeros(3)
+    seeds = torch.randint(-(2**62), 2**62, (3,), generator=g)
+    pos = torch.randint(0, 3000, (rows,), generator=g)
+    _, top_ids = torch.topk(target, TOPK, dim=-1)
+    tokens = torch.zeros(3, 4, dtype=torch.int64)
+    for s in range(4):
+        tokens[0, s] = int(top_ids[int(cu[0]) + s, 0])
+        tokens[2, s] = int(top_ids[int(cu[2]) + s, 0])
+    target[int(cu[1]), 100] = float("nan")
+    values, ids, lse = _reductions(target)
+    r_accept, r_first, needs = _reduced(values, ids, lse, cu, temps, seeds, pos, tokens)
+    assert needs.tolist() == [False, True, False]

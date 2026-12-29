@@ -85,9 +85,9 @@ class SpyreLogitsProcessor(CompileOutermost, LogitsProcessor):
         of the head's logits, and those device logits (this rank's shard at TP > 1)
         for the full-row fallback's row transfer. The logits never reach the host
         here. Only for a processor where ``reductions_supported`` holds."""
-        promote_tied_lm_head(lm_head)
         rows = hidden_states.shape[0]
         if lm_head.tp_size <= 1:
+            promote_tied_lm_head(lm_head)
             logits = LogitsProcessor._apply_head(self, lm_head, hidden_states, embedding_bias)
             logits = self._cap_on_device(logits)
             values, ids, lse = device_reductions.shard_reductions(
@@ -109,9 +109,10 @@ class SpyreLogitsProcessor(CompileOutermost, LogitsProcessor):
         stashed: list[torch.Tensor] = []
 
         def local():
-            # The head runs inside the pack, as in _tp_greedy_ids: a rank-local
-            # failure lands in the status row instead of skipping the gather the
-            # other ranks joined, and combine_reductions fails every rank alike.
+            # The head and a tied table's promotion run inside the pack: a rank-local
+            # failure lands in the status row instead of skipping the gather the other
+            # ranks joined, and combine_reductions fails every rank alike.
+            promote_tied_lm_head(lm_head)
             logits = LogitsProcessor._apply_head(self, lm_head, hidden_states, embedding_bias)
             logits = self._cap_on_device(logits)
             values, ids, lse = device_reductions.shard_reductions(

@@ -44,6 +44,7 @@ from vllm.v1.attention.backend import (
     AttentionType,
     CommonAttentionMetadata,
     MultipleOf,
+    max_decode_query_len,
 )
 from vllm.v1.attention.backends.utils import split_decodes_and_prefills
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec
@@ -847,8 +848,9 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
             kv_pages=vllm_config.cache_config.num_gpu_blocks,
             # Spec verify blocks run one uniform multi-query group per step; the
             # bucketer warms their width so dispatch never compiles mid-serving.
+            # max_decode_query_len includes a speculator's extra drafting slots.
             verify_query_len=(
-                spec_config.num_speculative_tokens + 1
+                max_decode_query_len(vllm_config)
                 if spec_config is not None and spec_config.num_speculative_tokens is not None
                 else None
             ),
@@ -1416,7 +1418,7 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
         # uniform at the bucket width, target-side (a draft sets causal_override),
         # causal, unwindowed. A trailing prefill chunk at exactly this width matches
         # too and is correct under the same cutoff semantics.
-        verify: dict[str, object] = {}
+        verify: dict[str, Any] = {}
         bucket_width = self._attn_bucketer.verify_query_bucket
         if (
             not per_seq_only
@@ -1659,7 +1661,7 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
         query_start_loc: torch.Tensor,
         real_num_blocks: list[int],
         block_table: torch.Tensor,
-    ) -> dict[str, object] | None:
+    ) -> dict[str, Any] | None:
         """The verify group's batched tensors, or None when no plan holds it.
 
         Plain-family only: the shared-slot layout (sequence-agnostic block slots and a
@@ -1696,30 +1698,33 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
         in_range = cols.unsqueeze(0) < torch.tensor(blocks, dtype=torch.int64).unsqueeze(1)
         block_ids[:w, :n] = (bt[:, :w] * in_range).t()
 
-        # Gather rows [entries * width], entry order (slot, seq) as the decode
-        # gather's; padded rows repeat the sequence's last real row.
+        # Gather rows [b_seqs * width]: each sequence's rows once, in sequence order
+        # (pack repeats the tile per chunk, chunk-major); padded rows repeat the
+        # sequence's last real row and padded sequence slots read row 0. The index
+        # stays below the staging buffer's row count (torch-spyre#4033).
         starts = query_start_loc[members]
         qls = [int(query_lens[m]) for m in members]
-        gather = torch.zeros(blocks_per_chunk * b_seqs * width, dtype=torch.int32)
+        gather = torch.zeros(b_seqs * width, dtype=torch.int32)
         for s in range(n):
             row = (starts[s] + torch.arange(width).clamp(max=qls[s] - 1)).to(torch.int32)
-            for j in range(blocks_per_chunk):
-                base = (j * b_seqs + s) * width
-                gather[base : base + width] = row
+            base = s * width
+            gather[base : base + width] = row
 
         # The band [pbb, b_seqs, 1, q_width, block]: 0 where the position is below the
         # row's cutoff, -inf where not. Cutoffs from the real query length, clamped.
+        # Built directly in the model dtype: a float32 torch.where plus the cast would
+        # hold a second, doubled mask per step (the band is tens of MiB at long context).
         cutoffs = torch.ones(b_seqs, q_width, dtype=torch.int32)
         for s in range(n):
             t = torch.arange(width).clamp(max=qls[s] - 1)
             cut = (int(seq_lens[members[s]]) - qls[s] + t + 1).to(torch.int32)
             cutoffs[s] = cut.repeat(gqa)
-        pos = torch.arange(pbb, dtype=torch.int64).reshape(pbb, 1, 1, 1, 1) * block_size + (
-            torch.arange(block_size).reshape(1, 1, 1, 1, -1)
+        pos = torch.arange(pbb, dtype=torch.int32).reshape(pbb, 1, 1, 1, 1) * block_size + (
+            torch.arange(block_size, dtype=torch.int32).reshape(1, 1, 1, 1, -1)
         )
-        band = torch.where(pos < cutoffs.reshape(1, b_seqs, 1, q_width, 1), 0.0, float("-inf")).to(
-            self.model_dtype
-        )
+        zero = torch.zeros((), dtype=self.model_dtype)
+        neg_inf = torch.full((), float("-inf"), dtype=self.model_dtype)
+        band = torch.where(pos < cutoffs.reshape(1, b_seqs, 1, q_width, 1), zero, neg_inf)
 
         # Scatter rows into dst read as [rows * H, head], padded to the bucket so the
         # compiled unpack sees one shape per bucket (the grouped-decode store pads the
@@ -1933,6 +1938,26 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
                 replace(g, chunk_page_ids_cpu=chunk_page_ids(g, g.rows_cpu.tolist()))
                 for g in metadata.decode_groups
             ]
+        verify_chunk_page_ids_cpu = None
+        if metadata.verify_chunk_page_ids_cpu is not None:
+            # The verify group is the trailing sequences; its page table is rebuilt
+            # as _plan_batched_verify builds it (the band mask and row tables depend
+            # only on positions, so they stay shared).
+            verify_num_seqs = metadata.verify_num_seqs
+            b_seqs = metadata.verify_padded_num_seqs
+            assert verify_num_seqs is not None and b_seqs is not None
+            members = list(
+                range(metadata.num_decode_seqs, metadata.num_decode_seqs + verify_num_seqs)
+            )
+            pbb = metadata.verify_chunk_page_ids_cpu.shape[0]
+            blocks = [blocks_per_seq[m] for m in members]
+            bt = blk_table[members].to(torch.int32)
+            w = min(pbb, bt.shape[1])
+            cols = torch.arange(w)
+            in_range = cols.unsqueeze(0) < torch.tensor(blocks, dtype=torch.int64).unsqueeze(1)
+            block_ids = torch.zeros(pbb, b_seqs, dtype=torch.int32)
+            block_ids[:w, :verify_num_seqs] = (bt[:, :w] * in_range).t()
+            verify_chunk_page_ids_cpu = block_ids
         return replace(
             metadata,
             block_table=blk_table,
@@ -1945,6 +1970,7 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
             ),
             chunk_page_ids_cpu=chunk_page_ids_cpu,
             decode_groups=decode_groups,
+            verify_chunk_page_ids_cpu=verify_chunk_page_ids_cpu,
         )
 
     def build_for_variant(
@@ -2339,8 +2365,9 @@ class SpyreAttentionImpl(AttentionImpl[SpyreAttentionMetadata]):
         assert width is not None
         # The recorder only warms buckets whose padded token count fits the staging
         # buffers; a real group can schedule below that while its bucket does not,
-        # so decline here rather than compile mid-serving.
-        if attn_metadata.verify_padded_num_seqs * width > self.staging_rows:
+        # so decline here rather than compile mid-serving. Strict: the pack gather's
+        # b_seqs * width index must stay a strict subset of the staging source.
+        if attn_metadata.verify_padded_num_seqs * width >= self.staging_rows:
             return False
         assert attn_metadata.verify_blocks_per_chunk is not None
         # The recorder's bound, as decode's (torch-spyre#4033).
@@ -2386,6 +2413,7 @@ class SpyreAttentionImpl(AttentionImpl[SpyreAttentionMetadata]):
             num_heads=self.num_heads,
             num_kv_heads=self.num_kv_heads,
             head_size=self.head_size,
+            chunks=blocks_per_chunk,
         )
         scale, v_scale = self._read_scales()
         attn = _run_with_capped_cores(
@@ -2510,8 +2538,10 @@ class SpyreAttentionImpl(AttentionImpl[SpyreAttentionMetadata]):
             and self._sinks_source is None
             else []
         )
+        # Strict: the pack gather's index (b_seqs * query_len rows) must stay below
+        # the staging buffer's row count (torch-spyre#4033).
         verify_variants = [
-            v for v in verify_variants if v.num_seqs * v.query_len <= self.staging_rows
+            v for v in verify_variants if v.num_seqs * v.query_len < self.staging_rows
         ]
         t_start = time.time()
 
@@ -2647,14 +2677,15 @@ class SpyreAttentionImpl(AttentionImpl[SpyreAttentionMetadata]):
         num_pages: int,
     ) -> int:
         # Checked once, outside the try below: the store these recordings trace needs
-        # staging at least as wide as the widest bucket's token rows — a verify
-        # variant holds num_seqs * query_len of them — and swallowing that would
-        # leave dispatch tracing the fallback scatter instead.
+        # staging wider than the widest bucket's token rows — a verify variant holds
+        # num_seqs * query_len of them, and its query gather must be a strict subset
+        # of the staging source — and swallowing that would leave dispatch tracing
+        # the fallback scatter instead.
         widest = max((v.num_seqs * v.query_len for v in variants), default=0)
-        assert self.staging_rows >= widest, (
-            f"staging buffers hold {self.staging_rows} rows, below the widest variant's "
-            f"{widest} token rows; the recorded variants would not be the ones dispatch "
-            "reaches"
+        assert self.staging_rows > widest, (
+            f"staging buffers hold {self.staging_rows} rows, not more than the widest "
+            f"variant's {widest} token rows; the recorded variants would not be the "
+            "ones dispatch reaches"
         )
 
         recorded: set[tuple[int, int, int, bool, bool, int]] = set()

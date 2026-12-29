@@ -314,9 +314,7 @@ class _Processor(SpyreLogitsProcessor):
 
 def _model(name: str = "LlamaForCausalLM", supported: bool = True, **attrs) -> object:
     attrs.setdefault("lm_head", object())
-    attrs.setdefault(
-        "logits_processor", _Processor() if supported else _Processor(scale=2.0)
-    )
+    attrs.setdefault("logits_processor", _Processor() if supported else _Processor(scale=2.0))
     return type(name, (), attrs)()
 
 

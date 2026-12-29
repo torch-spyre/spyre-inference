@@ -166,6 +166,7 @@ def _run_spyre_attn_test(
     kv_cache_dtype: str = "auto",
     kv_scales: tuple[float, float] = (1.0, 1.0),
     expect_query_widths: set[int] | None = None,
+    expect_verify_calls: int | None = None,
     num_blocks: int = 256,
     stale_cache: bool = False,
 ) -> None:
@@ -288,6 +289,17 @@ def _run_spyre_attn_test(
 
         attn_impl._run_page_attn = spy_run
 
+    verify_calls = 0
+    if expect_verify_calls is not None:
+        real_verify = attn_impl._run_batched_verify
+
+        def spy_verify(*args, **kwargs):
+            nonlocal verify_calls
+            verify_calls += 1
+            return real_verify(*args, **kwargs)
+
+        attn_impl._run_batched_verify = spy_verify
+
     cache_device = torch.device(configure_device)
     fp8 = attn_impl.kv_cache_fp8
     k_scale, v_scale = kv_scales
@@ -354,6 +366,10 @@ def _run_spyre_attn_test(
         assert dispatched_widths == expect_query_widths, (
             f"query widths dispatched: expected {expect_query_widths}, "
             f"got {sorted(dispatched_widths)}"
+        )
+    if expect_verify_calls is not None:
+        assert verify_calls == expect_verify_calls, (
+            f"batched verify dispatches: expected {expect_verify_calls}, got {verify_calls}"
         )
 
     ref_output = ref_attn(
@@ -3406,12 +3422,15 @@ def test_spyre_attn_verification_widths(
     configure_compilation,
     configure_device,
 ):
-    """Speculative verification on the per-sequence kernel, at its own 1 + k query bucket.
+    """Speculative verification at its own 1 + k query bucket.
 
-    None of these widths is a power of two, and the kernel's int32 query-row index ends
-    mid-stick at each.
+    The unwindowed gqa group is one uniform multi-query group and dispatches on the
+    batched verify kernel; the windowed, sink-bearing layout declines that path and
+    keeps the per-sequence kernel at the same bucket. None of these widths is a power
+    of two, and the kernel's int32 query-row index ends mid-stick at each.
     """
     speculative_decoding(k)
+    batched = layout == {}
     _run_spyre_attn_test(
         # Distinct first query rows, one verification across a page boundary, and one short of
         # its k drafts, which pads up to the bucket.
@@ -3420,7 +3439,8 @@ def test_spyre_attn_verification_widths(
         configure_compilation=configure_compilation,
         configure_device=configure_device,
         tolerance=(0.05, 0.05),
-        expect_query_widths={1 + k},
+        expect_query_widths=set() if batched else {1 + k},
+        expect_verify_calls=1 if batched else 0,
         **{"sliding_window": None, **layout},
     )
 

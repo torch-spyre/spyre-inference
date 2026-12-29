@@ -92,6 +92,19 @@ class TestBuckets:
         b = SpyreAttnBucketer(make_config(num_speculative_tokens=511))
         assert b.query_buckets == [1, 512]
 
+    def test_verify_query_len_is_clamped_to_the_token_budget(self):
+        b = SpyreAttnBucketer(
+            make_config(max_num_batched_tokens=4, num_speculative_tokens=7),
+            verify_query_len=8,
+        )
+        assert b.query_buckets == [1, 4]
+        assert b.verify_query_bucket == 4
+
+    def test_verify_query_len_joins_the_query_buckets(self):
+        b = SpyreAttnBucketer(make_config(num_speculative_tokens=3), verify_query_len=4)
+        assert b.query_buckets == [1, 4, 512]
+        assert b.verify_query_bucket == 4
+
     def test_env_override_wins_over_the_speculative_default(self, monkeypatch):
         monkeypatch.setenv("SPYRE_ATTN_QUERY_BUCKETS", "1,512")
         envs.clear_env_cache()

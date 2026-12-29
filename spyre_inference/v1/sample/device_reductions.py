@@ -169,15 +169,12 @@ def crosscheck(
     hv, _ = torch.topk(masked, k, dim=-1)
     if value_atol > 0.0:
         ok_values = all(
-            torch.allclose(
-                torch.sort(values[r]).values, torch.sort(hv[r]).values, atol=value_atol
-            )
+            torch.allclose(torch.sort(values[r]).values, torch.sort(hv[r]).values, atol=value_atol)
             for r in range(rows)
         )
     else:
         ok_values = all(
-            torch.equal(torch.sort(values[r]).values, torch.sort(hv[r]).values)
-            for r in range(rows)
+            torch.equal(torch.sort(values[r]).values, torch.sort(hv[r]).values) for r in range(rows)
         )
     hlse = torch.logsumexp(masked.to(torch.float32), dim=-1)
     got = lse.to(torch.float32)
@@ -200,8 +197,9 @@ def pack_reductions(
 ) -> torch.Tensor:
     """This rank's ``[rows + 1, 2k + 1]`` float64 message: each row's k values, its k
     ids offset by the shard's global ``start``, and its LSE, then a status row, 1 when
-    ``local`` ran. Never raises, so every rank reaches the gather even when its device
-    op fails. float64 holds fp16 values, int64 ids and the LSE exactly."""
+    ``local`` ran. Once the message is allocated it never raises, so every rank reaches
+    the gather even when its device op fails; float64 holds fp16 values, int64 ids and
+    the LSE exactly."""
     packed = torch.zeros(rows + 1, 2 * k + 1, dtype=torch.float64)
     try:
         values, ids, lse = local()

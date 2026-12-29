@@ -311,17 +311,27 @@ def pack_multi_query(
     num_heads: int,
     num_kv_heads: int,
     head_size: int,
+    chunks: int = 1,
 ) -> torch.Tensor:
-    """Gather each entry's query rows into the kernel's packed layout.
+    """Gather each sequence's query rows into the kernel's packed layout.
 
     The step's query is token-major [rows, num_heads, head_size]; the kernel takes one
     row per entry in [num_kv_heads, gqa * query_len, head_size] order, gqa-major over
     tokens (Q-row = group * query_len + t). Rows past a sequence's real query length
     repeat its last real row, so the duplicate scatters in unpack_multi_query stay
-    value-identical.
+    value-identical. ``gather_rows`` holds one chunk's rows ((entries // chunks) *
+    query_len of them): the packed entries are chunk-major, every chunk repeating the
+    same sequences' rows, and the gather's length stays below the query buffer's row
+    count -- a gather selecting its whole source faults the device (torch-spyre#4033).
     """
     gqa = num_heads // num_kv_heads
-    q = query.index_select(0, gather_rows).reshape(entries, query_len, num_heads, head_size)
+    assert chunks >= 1 and entries % chunks == 0, (
+        f"pack_multi_query: entries={entries} must split into chunks={chunks}"
+    )
+    seqs = entries // chunks
+    q = query.index_select(0, gather_rows).reshape(seqs, query_len, num_heads, head_size)
+    if chunks > 1:
+        q = torch.cat([q] * chunks, dim=0)
     return (
         q.reshape(entries, query_len, num_kv_heads, gqa, head_size)
         .permute(0, 2, 3, 1, 4)
@@ -345,8 +355,11 @@ def unpack_multi_query(
     caller can cache it per bucket; ``scatter_rows`` is bucket-length, placing each real
     sequence's rows in ``dst`` (read as [rows * num_heads, head_size]) and pointing the
     padded slots' rows past the batch, where nothing reads. Padded tokens repeat their
-    sequence's last real row.
+    sequence's last real row. A spare leaf row keeps the gather a strict subset of its
+    source: selecting a whole source faults the device (torch-spyre#4033).
     """
-    gathered = attn.reshape(-1, head_size).index_select(0, unpack_rows)
+    flat = attn.reshape(-1, head_size)
+    source = torch.cat([flat, flat[:1]], dim=0)
+    gathered = source.index_select(0, unpack_rows)
     dst.reshape(-1, head_size).index_copy_(0, scatter_rows, gathered[: scatter_rows.shape[0]])
     return dst

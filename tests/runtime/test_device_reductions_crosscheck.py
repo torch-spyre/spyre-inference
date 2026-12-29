@@ -34,15 +34,18 @@ def _reference(logits: torch.Tensor, num_real: int, k: int):
     return values, lse
 
 
-@pytest.mark.parametrize("rows,width,num_real,k", [
-    (4, 512, 512, 64),
-    (4, 512, 300, 64),   # padded shard: pad columns are -inf
-    (1, 1024, 1024, 64),
-    (8, 640, 640, 64),
-    (3, 64, 64, 64),     # width == k
-    (2, 64, 40, 64),     # pads and width == k together (width < k cannot occur:
-                          # vLLM pads every vocab to a multiple of 64, k's bound)
-])
+@pytest.mark.parametrize(
+    "rows,width,num_real,k",
+    [
+        (4, 512, 512, 64),
+        (4, 512, 300, 64),  # padded shard: pad columns are -inf
+        (1, 1024, 1024, 64),
+        (8, 640, 640, 64),
+        (3, 64, 64, 64),  # width == k
+        (2, 64, 40, 64),  # pads and width == k together (width < k cannot occur:
+        # vLLM pads every vocab to a multiple of 64, k's bound)
+    ],
+)
 def test_crosscheck_passes_correct_reductions(rows, width, num_real, k):
     torch.manual_seed(0)
     logits = torch.randn(rows, width, dtype=torch.float32).to(torch.float16)

@@ -30,9 +30,10 @@ compacted to just them, their device rows transferred by the clone-first form
 the pod probe measured (probes/probe_row_d2h.py). Which models take this path
 is fixed at load by ``model_supported`` (warmup's arming gate); which steps, by
 ``eligible``. The whole flow fails closed to the host sampler on any
-error, and every TP rank fails alike (the reductions and the fallback's row
-transfer gather on the host, so each rank sees the same failure), like device
-greedy's assumption.
+error, and every TP rank fails alike: the reductions and the fallback's row
+transfer gather on the host (each failure is carried by a status row/bit, and
+the reduced decision's own failure is agreed over the TP group before the
+fallback's collectives), like device greedy's assumption.
 """
 
 from typing import TYPE_CHECKING, Any, cast
@@ -83,7 +84,9 @@ def model_supported(model: Any) -> bool:
     )
 
 
-def refusal_reason(runner: "SpyreModelRunnerV2", input_batch: Any, grammar_output: Any) -> str | None:
+def refusal_reason(
+    runner: "SpyreModelRunnerV2", input_batch: Any, grammar_output: Any
+) -> str | None:
     """Why ``eligible`` refuses, or None when it does not: the named form of the
     gate, so a per-step refusal is visible in the serving log instead of silent
     (the runner's dispatch logs it whenever the reason changes)."""
@@ -100,6 +103,9 @@ def refusal_reason(runner: "SpyreModelRunnerV2", input_batch: Any, grammar_outpu
     # serve unwatermarked tokens, so a watermarked engine keeps the loud failure.
     if getattr(runner.rejection_sampler, "watermark_key", None) is not None:
         return "a watermarked engine"
+    # The host path masks the configured token ids out of the logits before sampling.
+    if getattr(runner, "masked_token_ids", None) is not None:
+        return "masked token ids"
     parallel = runner.vllm_config.parallel_config
     if runner.batch_sharder is not None:
         return "a batch sharder"
@@ -194,6 +200,17 @@ def sample(runner: "SpyreModelRunnerV2", hidden_states: torch.Tensor, input_batc
     return output
 
 
+def _agree_failed(failed: bool, tp_size: int) -> bool:
+    """Whether this step failed on any TP rank: the local failure bit is MIN-reduced
+    over the TP host group so every rank takes the fail-closed path together."""
+    if tp_size <= 1:
+        return failed
+    tp = get_tp_group()
+    ok = torch.tensor([0.0 if failed else 1.0])
+    dist.all_reduce(ok, op=dist.ReduceOp.MIN, group=tp.cpu_group)  # ty: ignore[possibly-missing-attribute]
+    return float(ok) < 1.0
+
+
 def _sample(runner: "SpyreModelRunnerV2", hidden_states: torch.Tensor, input_batch: Any):
     from vllm.v1.worker.gpu.input_batch import get_num_sampled_and_rejected
     from vllm.v1.worker.gpu.sample.output import SamplerOutput
@@ -206,62 +223,80 @@ def _sample(runner: "SpyreModelRunnerV2", hidden_states: torch.Tensor, input_bat
     num_reqs = input_batch.num_reqs
     steps = runner.num_speculative_steps
 
-    draft_sampled, pos = gather_draft_sampled(
-        input_batch.input_ids,
-        input_batch.positions,
-        input_batch.logits_indices,
-        input_batch.expanded_idx_mapping,
-        input_batch.expanded_local_pos,
-        sampler.req_states.prefill_len.gpu,
-    )
-    draft_tokens = _draft_tokens(draft_sampled, cu, steps)
+    def decide():
+        draft_sampled, pos = gather_draft_sampled(
+            input_batch.input_ids,
+            input_batch.positions,
+            input_batch.logits_indices,
+            input_batch.expanded_idx_mapping,
+            input_batch.expanded_local_pos,
+            sampler.req_states.prefill_len.gpu,
+        )
+        draft_tokens = _draft_tokens(draft_sampled, cu, steps)
 
-    model = cast("_SpyreModelWrapper", runner.model)
-    values, ids, lse, logits = model.compute_verify_reductions(
-        hidden_states[input_batch.logits_indices]
-    )
+        model = cast("_SpyreModelWrapper", runner.model)
+        values, ids, lse, logits = model.compute_verify_reductions(
+            hidden_states[input_batch.logits_indices]
+        )
 
-    temps = sampler.sampling_states.temperature.gpu[input_batch.idx_mapping]
-    seeds = sampler.sampling_states.seeds.gpu[input_batch.idx_mapping]
-    draft_cache = speculator.draft_logits
-    # The wrapper forwards to the bare model's processor; its org_vocab_size is
-    # the width _get_logits slices the full path's copy to.
-    vocab = model.logits_processor.org_vocab_size
-    # An all-greedy batch never reads its q (the drafts are verified by argmax
-    # alone), so the draft-logprob pass is skipped outright. The check is
-    # host-side, device_greedy's pattern; no device sync.
-    all_greedy = bool(
-        np.all(sampler.sampling_states.temperature.np[input_batch.idx_mapping_np] == 0.0)
-    )
-    draft_logprobs = (
-        None
-        if all_greedy or draft_cache is None
-        else _draft_logprobs(draft_cache, input_batch.idx_mapping, draft_tokens, temps, vocab)
-    )
+        temps = sampler.sampling_states.temperature.gpu[input_batch.idx_mapping]
+        seeds = sampler.sampling_states.seeds.gpu[input_batch.idx_mapping]
+        draft_cache = speculator.draft_logits
+        # The wrapper forwards to the bare model's processor; its org_vocab_size is
+        # the width _get_logits slices the full path's copy to.
+        vocab = model.logits_processor.org_vocab_size
+        # An all-greedy batch never reads its q (the drafts are verified by argmax
+        # alone), so the draft-logprob pass is skipped outright. The check is
+        # host-side, device_greedy's pattern; no device sync.
+        all_greedy = bool(
+            np.all(sampler.sampling_states.temperature.np[input_batch.idx_mapping_np] == 0.0)
+        )
+        draft_logprobs = (
+            None
+            if all_greedy or draft_cache is None
+            else _draft_logprobs(draft_cache, input_batch.idx_mapping, draft_tokens, temps, vocab)
+        )
 
-    accept = torch.zeros(num_reqs, steps, dtype=torch.bool)
-    first = torch.zeros(num_reqs, dtype=torch.int32)
-    needs = torch.zeros(num_reqs, dtype=torch.bool)
-    torch.ops._spyre_C.mrv2_reduced_rejection(
-        [num_reqs], accept, steps, first, needs,  # ty: ignore[invalid-argument-type]
-        values, device_reductions.TOPK, ids, device_reductions.TOPK, lse,  # ty: ignore[invalid-argument-type]
-        draft_tokens, steps, cu, draft_logprobs, steps if draft_logprobs is not None else 0,  # ty: ignore[invalid-argument-type]
-        temps, seeds, pos, device_reductions.TOPK, draft_logprobs is not None,  # ty: ignore[invalid-argument-type]
-    )  # fmt: skip
+        accept = torch.zeros(num_reqs, steps, dtype=torch.bool)
+        first = torch.zeros(num_reqs, dtype=torch.int32)
+        needs = torch.zeros(num_reqs, dtype=torch.bool)
+        torch.ops._spyre_C.mrv2_reduced_rejection(
+            [num_reqs], accept, steps, first, needs,  # ty: ignore[invalid-argument-type]
+            values, device_reductions.TOPK, ids, device_reductions.TOPK, lse,  # ty: ignore[invalid-argument-type]
+            draft_tokens, steps, cu, draft_logprobs, steps if draft_logprobs is not None else 0,  # ty: ignore[invalid-argument-type]
+            temps, seeds, pos, device_reductions.TOPK, draft_logprobs is not None,  # ty: ignore[invalid-argument-type]
+        )  # fmt: skip
 
-    # Greedy requests are decided here: every accepted draft is sampled as
-    # drafted, and the row at the stop -- a rejection's replacement or the bonus
-    # -- is ids[:, 0]. The other requests' stop slot is a placeholder their
-    # fallback run overwrites.
-    sampled = torch.zeros(num_reqs, steps + 1, dtype=torch.int64)
-    sampled[:, :steps] = torch.where(accept, draft_tokens.to(torch.int64), 0)
-    # Two index spaces: rows is each stop's global logits row (the ids lookup),
-    # while sampled's column is the within-request position, first itself.
-    rows = cu[:-1].to(torch.int64) + first.to(torch.int64)
-    sampled[torch.arange(num_reqs), first.to(torch.int64)] = ids[rows, 0]
-    # What _insert_resampled_kernel leaves: the accepted length plus the
-    # resampled token, before get_num_sampled_and_rejected caps prefill.
-    num_sampled = first + 1
+        # Greedy requests are decided here: every accepted draft is sampled as
+        # drafted, and the row at the stop -- a rejection's replacement or the bonus
+        # -- is ids[:, 0]. The other requests' stop slot is a placeholder their
+        # fallback run overwrites.
+        sampled = torch.zeros(num_reqs, steps + 1, dtype=torch.int64)
+        sampled[:, :steps] = torch.where(accept, draft_tokens.to(torch.int64), 0)
+        # Two index spaces: rows is each stop's global logits row (the ids lookup),
+        # while sampled's column is the within-request position, first itself.
+        rows = cu[:-1].to(torch.int64) + first.to(torch.int64)
+        sampled[torch.arange(num_reqs), first.to(torch.int64)] = ids[rows, 0]
+        # What _insert_resampled_kernel leaves: the accepted length plus the
+        # resampled token, before get_num_sampled_and_rejected caps prefill.
+        num_sampled = first + 1
+        return draft_sampled, pos, first, needs, sampled, num_sampled, vocab, logits
+
+    tp_size = runner.vllm_config.parallel_config.tensor_parallel_size
+    failure: Exception | None = None
+    try:
+        draft_sampled, pos, first, needs, sampled, num_sampled, vocab, logits = decide()
+    except Exception as exc:
+        failure = exc
+    if failure is not None and tp_size <= 1:
+        raise failure
+    # A rank-local failure anywhere in the reduced decision (its device work,
+    # the gate-fallback selection, the host kernel) is agreed before the
+    # fallback's collectives: every rank raises or every rank continues.
+    if _agree_failed(failure is not None, tp_size):
+        raise RuntimeError(
+            "The reduced verify step failed on a tensor-parallel rank; the host path serves."
+        ) from failure
 
     _fallback(
         runner, input_batch, logits, draft_sampled, pos, first, needs, sampled, num_sampled, vocab
@@ -511,9 +546,9 @@ def _transfer(
     At TP > 1 every rank copies its shard of the ranges and the shards meet in
     the host all_gather, concatenated in rank order as _cpu_all_gather_logits
     does; the ranges are rank-uniform, so the gather count matches. A rank whose
-    clone or convert fails still posts a zeroed shard to every gather, and a
-    status bit agreed after them makes every rank raise together -- the failure
-    falls back on all ranks, never a hang."""
+    clone, convert, gather or concatenation fails still posts a zeroed block per
+    range, and a status bit agreed after them makes every rank raise together --
+    the failure falls back on all ranks, never a hang."""
     tp_size = runner.vllm_config.parallel_config.tensor_parallel_size
     tp = get_tp_group() if tp_size > 1 else None
     eps = None
@@ -547,15 +582,29 @@ def _transfer(
             shard = torch.zeros(rows, logits.shape[-1], dtype=logits.dtype)
         if tp is None:
             blocks.append(shard)
-        else:
+            continue
+        try:
             shards = [torch.empty_like(shard) for _ in range(tp.world_size)]
             dist.all_gather(shards, shard, group=tp.cpu_group)  # ty: ignore[possibly-missing-attribute]
             blocks.append(torch.cat(shards, dim=-1))
+        except Exception:
+            logger.warning("The logits row transfer failed on this rank.", exc_info=True)
+            failed = True
+            # Keep one block per range so every rank's later gathers line up; the
+            # status all-reduce below fails the whole step on every rank.
+            blocks.append(torch.zeros(rows, logits.shape[-1] * tp.world_size, dtype=logits.dtype))
     if tp is not None:
+        try:
+            host = blocks[0] if len(blocks) == 1 else torch.cat(blocks, dim=0)
+        except Exception:
+            logger.warning("The logits row transfer failed on this rank.", exc_info=True)
+            failed = True
+            host = None
         ok = torch.tensor([1.0 if not failed else 0.0])
         dist.all_reduce(ok, op=dist.ReduceOp.MIN, group=tp.cpu_group)  # ty: ignore[possibly-missing-attribute]
-        if float(ok) < 1.0:
+        if float(ok) < 1.0 or host is None:
             raise RuntimeError("The logits row transfer failed on a tensor-parallel rank.")
+        return host[:, :vocab]
     host = blocks[0] if len(blocks) == 1 else torch.cat(blocks, dim=0)
     return host[:, :vocab]
 

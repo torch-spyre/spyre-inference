@@ -50,7 +50,9 @@ def _verify_metadata(seq_lens, query_start_loc, block_table, slot_mapping, **kw)
     vllm_config.scheduler_config.max_num_batched_tokens = 512
     vllm_config.scheduler_config.max_num_seqs = 32
     old_spec = vllm_config.speculative_config
-    vllm_config.speculative_config = SimpleNamespace(num_speculative_tokens=WIDTH - 1)
+    vllm_config.speculative_config = SimpleNamespace(
+        num_speculative_tokens=WIDTH - 1, max_num_new_slots_for_drafting=0
+    )
     try:
         return _build_metadata(
             num_query_heads=HEADS,
@@ -94,6 +96,8 @@ def test_verify_planned_for_uniform_group(default_vllm_config):
     b = md.verify_padded_num_seqs
     pbb = md.verify_chunk_page_ids_cpu.shape[0]
     assert md.verify_band_cpu.shape[0] == pbb
+    assert md.verify_band_cpu.dtype == torch.float16
+    assert set(md.verify_band_cpu.unique().tolist()) <= {0.0, float("-inf")}
     # The band matches the cutoff formula, including the short sequence's clamp.
     for s in range(5):
         ql = qls[s]
@@ -109,16 +113,17 @@ def test_verify_planned_for_uniform_group(default_vllm_config):
                         pbb_row * BLOCK + torch.arange(BLOCK) < cut, 0.0, float("-inf")
                     )
                     assert torch.equal(row[pbb_row], want.to(row.dtype)), (s, t, g, pbb_row)
-    # The gather repeats each sequence's last real row past its query length, and
-    # the padded sequence slots read row 0.
+    # The gather holds each sequence's rows once (pack repeats the tile per
+    # chunk), repeating its last real row past the query length; the padded
+    # sequence slots read row 0.
     gather = md.verify_gather_rows_cpu.reshape(-1, WIDTH)
-    for e in range(gather.shape[0]):
-        s = e % b
+    assert gather.shape[0] == b
+    for s in range(b):
         if s < 5:
             want = int(qsl[s]) + torch.arange(WIDTH).clamp(max=qls[s] - 1)
-            assert torch.equal(gather[e], want.to(torch.int32)), e
+            assert torch.equal(gather[s], want.to(torch.int32)), s
         else:
-            assert gather[e].eq(0).all(), e
+            assert gather[s].eq(0).all(), s
     # The scatter is bucket-length: the real rows land inside the batch, the pad
     # rows past it, where nothing reads.
     scatter = md.verify_scatter_rows_cpu
@@ -185,7 +190,9 @@ def test_verify_declined_for_draft_groups(default_vllm_config):
     from spyre_inference.v1.attention.backends.spyre_attn import SpyreAttentionMetadataBuilder
 
     vllm_config = get_current_vllm_config()
-    vllm_config.speculative_config = SimpleNamespace(num_speculative_tokens=WIDTH - 1)
+    vllm_config.speculative_config = SimpleNamespace(
+        num_speculative_tokens=WIDTH - 1, max_num_new_slots_for_drafting=0
+    )
     # The builder asserts the spec's block size agrees with the cache config's.
     vllm_config.cache_config.block_size = BLOCK
     try:
@@ -287,6 +294,67 @@ def test_unpack_rows_reorder_into_token_major():
     assert all(torch.equal(flat_dst[r], torch.full((HEAD,), 1024.0)) for r in untouched)
 
 
+def test_pack_repeats_one_chunk_tile_across_chunks():
+    """chunks > 1 reads one sequence tile and repeats it chunk-major, so the
+    gather index stays a single copy of the sequences' rows."""
+    seqs, chunks, rows = 3, 2, 64
+    entries = seqs * chunks
+    query = torch.randn(rows, HEADS, HEAD)
+    gather = torch.randint(0, rows, (seqs * WIDTH,), dtype=torch.int32)
+    assert gather.numel() < rows
+    packed = pack_multi_query(
+        query,
+        gather,
+        entries=entries,
+        query_len=WIDTH,
+        num_heads=HEADS,
+        num_kv_heads=KV,
+        head_size=HEAD,
+        chunks=chunks,
+    )
+    assert packed.shape == (entries, KV, GQA * WIDTH, HEAD)
+    for j in range(chunks):
+        for s in range(seqs):
+            e = j * seqs + s
+            for kv in range(KV):
+                for g in range(GQA):
+                    for t in range(WIDTH):
+                        src = query[int(gather[s * WIDTH + t]), kv * GQA + g]
+                        assert torch.equal(packed[e, kv, g * WIDTH + t], src), (j, s, kv, g, t)
+
+
+def test_verify_gathers_are_strict_subsets_of_their_sources(default_vllm_config, monkeypatch):
+    """pack gathers one copy of each sequence's rows, below the staging source's
+    row count, and unpack gathers from a source padded with one spare row:
+    selecting a whole source faults the device (torch-spyre#4033)."""
+    from vllm.config import get_current_vllm_config
+
+    qls, bases = [16, 16, 12, 16, 16], [400, 30, 500, 20, 300]
+    seq_lens, qsl, bt, sm = _uniform_batch(qls, bases)
+    md = _verify_metadata(seq_lens, qsl, bt, sm)
+    staging_rows = get_current_vllm_config().scheduler_config.max_num_batched_tokens + 1
+    assert md.verify_gather_rows_cpu.numel() < staging_rows
+
+    b = md.verify_padded_num_seqs
+    attn = torch.randn(b, KV * GQA * WIDTH, HEAD)
+    dst = torch.zeros(int(qsl[-1]) + 1, HEADS, HEAD)
+    seen = []
+    real = torch.Tensor.index_select
+
+    def record(self, dim, index):
+        seen.append((self.shape[0], index.numel()))
+        return real(self, dim, index)
+
+    monkeypatch.setattr(torch.Tensor, "index_select", record)
+    unpack_multi_query(
+        attn, md.verify_unpack_rows_cpu, md.verify_scatter_rows_cpu.long(), dst, head_size=HEAD
+    )
+    assert len(seen) == 1
+    source_rows, index_len = seen[0]
+    assert source_rows == b * KV * GQA * WIDTH + 1
+    assert index_len < source_rows
+
+
 def _reference(
     query, k_pages, v_pages, block_ids, starts, qls, bases, n_real, width, kv, gqa, head
 ):
@@ -340,13 +408,13 @@ def test_assembled_pipeline_matches_reference(monkeypatch, default_vllm_config):
     # Padded slots keep page 0; the band masks them by rank position.
 
     starts = [0, qls[0], qls[0] + qls[1]]
-    query = torch.randn(starts[-1], heads, head)
-    gather = torch.zeros(bpc * b * width, dtype=torch.int32)
+    query = torch.randn(max(starts[-1], b * width + 1), heads, head)
+    gather = torch.zeros(b * width, dtype=torch.int32)
     for s in range(n_real):
         row = (starts[s] + torch.arange(width).clamp(max=qls[s] - 1)).to(torch.int32)
-        for j in range(bpc):
-            base = (j * b + s) * width
-            gather[base : base + width] = row
+        base = s * width
+        gather[base : base + width] = row
+    assert gather.numel() < query.shape[0]
     q_packed = pack_multi_query(
         query,
         gather,
@@ -355,6 +423,7 @@ def test_assembled_pipeline_matches_reference(monkeypatch, default_vllm_config):
         num_heads=heads,
         num_kv_heads=kv,
         head_size=head,
+        chunks=bpc,
     )
 
     def cutoff(s, t):

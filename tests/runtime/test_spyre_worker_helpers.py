@@ -52,8 +52,7 @@ def test_format_compile_cache_line_reports_the_difference_between_snapshots():
     )
 
     assert line == (
-        "Compile cache: fxgraph 3 hit 2 miss, aotautograd 5 hit 1 miss,"
-        " spyre kernel 1 hit 1 miss"
+        "Compile cache: fxgraph 3 hit 2 miss, aotautograd 5 hit 1 miss, spyre kernel 1 hit 1 miss"
     )
 
 
@@ -61,8 +60,7 @@ def test_format_compile_cache_line_of_identical_snapshots_is_all_zeroes():
     counts = _counts(fxgraph=(5, 1), aotautograd=(4, 1), spyre=(3, 1))
 
     assert worker.format_compile_cache_line(counts, counts) == (
-        "Compile cache: fxgraph 0 hit 0 miss, aotautograd 0 hit 0 miss,"
-        " spyre kernel 0 hit 0 miss"
+        "Compile cache: fxgraph 0 hit 0 miss, aotautograd 0 hit 0 miss, spyre kernel 0 hit 0 miss"
     )
 
 

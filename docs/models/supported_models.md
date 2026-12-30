@@ -41,7 +41,7 @@ carries the same 🚧 in that column until it lands.
 | `phi3` | Phi-3 | `microsoft/Phi-3-mini-4k-instruct` | ✅ | 🚧 | |
 | `granite_swa` | Granite 4.1 | `ibm-granite/granite-4.1-8b` | ✅ | 🚧 | |
 | `granitemoe_swa` | Granite 5.1 | — | ✅ | 🚧 | |
-| `granitemoe` / `granitemoeshared` | Granite 3.x MoE | `ibm-granite/granite-3.1-3b-a800m-instruct` | ⚠️ | 🚧 | Same experts and recipe as Granite 5.1; not run on the card. |
+| `granitemoe` / `granitemoeshared` | Granite 3.x MoE | `ibm-granite/granite-3.1-3b-a800m-instruct` | ✅ | 🚧 | |
 | `gemma4_unified` / `gemma4` | Gemma 4 (dense, PLE/KV-share) | — | ✅ | 🚧 | |
 | `gemma4` MoE | Gemma 4 26B-A4B | `google/gemma-4-26B-A4B-it` | ✅ | 🚧 | |
 | `gemma3_text` / `gemma3` | Gemma 3 | `google/gemma-3-1b-it` | ✅ | 🚧 | |

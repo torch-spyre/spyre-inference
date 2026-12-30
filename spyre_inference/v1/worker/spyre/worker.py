@@ -258,10 +258,6 @@ class SpyreWorkerV2(Worker):
         # Set random seed.
         set_random_seed(self.model_config.seed)
 
-        # As Worker.init_device does: later gc.collect() calls (weight loading, memory
-        # profiling, KV cache sizing) skip the startup heap. Unfrozen after warm-up.
-        freeze_gc_heap()
-
         # As Worker.init_device does, after the distributed init. The platform reports
         # device_type "cpu", so the snapshot is given the Spyre device explicitly.
         self.init_snapshot = MemorySnapshot(device=self._spyre_memory_device())
@@ -278,7 +274,8 @@ class SpyreWorkerV2(Worker):
 
     def load_model(self, *args, **kwargs) -> None:
         super().load_model(*args, **kwargs)
-        # Not in Worker: keeps memory profiling's and warm-up's collections off the model.
+        # After the load, not in init_device as Worker does: a freeze before it shifts when
+        # the load's garbage is collected, and gemma-4-31B's weights then no longer fit.
         freeze_gc_heap()
 
     def _spyre_memory_device(self) -> torch.device:

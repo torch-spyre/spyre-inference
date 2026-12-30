@@ -213,3 +213,12 @@ def test_temperature_is_uploaded_only_when_it_changes(monkeypatch) -> None:
 
 def test_a_runner_without_the_flag_stays_on_the_host() -> None:
     assert not dr.eligible(SimpleNamespace(), _batch(), None)
+
+
+def test_the_forward_override_calls_a_head_method_that_exists() -> None:
+    # The draw reaches the card only on the Spyre path, which CPU tests never run, so a
+    # call to a missing method would first fail there. Keep the names it uses honest.
+    from spyre_inference.custom_ops.logits_processor import SpyreLogitsProcessor
+
+    for name in ("_aligned_head_logits",):
+        assert callable(getattr(SpyreLogitsProcessor, name, None)), name

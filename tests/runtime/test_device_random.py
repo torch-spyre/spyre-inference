@@ -276,3 +276,12 @@ def test_a_nan_logit_in_one_shard_wins_the_combine(monkeypatch) -> None:
     temperature = torch.full((3,), 0.8)
     ids = _combine(shards, keys, temperature)
     assert int(ids[1]) == VOCAB + 5  # as torch.argmax over the full row picks the NaN
+
+
+def test_the_forward_override_calls_a_head_method_that_exists() -> None:
+    # The draw reaches the card only on the Spyre path, which CPU tests never run, so a
+    # call to a missing method would first fail there. Keep the names it uses honest.
+    from spyre_inference.custom_ops.logits_processor import SpyreLogitsProcessor
+
+    for name in ("_aligned_head_logits", "_cap_and_scale", "random_token_ids"):
+        assert callable(getattr(SpyreLogitsProcessor, name, None)), name

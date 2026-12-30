@@ -309,6 +309,26 @@ def test_non_aligned_weight_is_padded(tp_group):
 
 
 @pytest.mark.parallel_lm_head
+def test_apply_aligned_keeps_the_pad_columns(tp_group):
+    """``apply_aligned`` is ``apply`` with the zero-weight pad columns left on."""
+    from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
+
+    layer = ParallelLMHead(128, 64, params_dtype=torch.float16)
+    layer.weight = torch.nn.Parameter(
+        torch.randn(63, 64, dtype=torch.float16) * 0.1, requires_grad=False
+    )
+    layer.quant_method.process_weights_after_loading(layer)
+    x = torch.randn(4, 64, dtype=torch.float16)
+
+    sliced = layer.quant_method.apply(layer, x)
+    aligned = layer.quant_method.apply_aligned(layer, x)
+
+    assert aligned.shape == (4, layer.padded_weight_t.shape[1])
+    torch.testing.assert_close(aligned[:, :63], sliced, atol=0.0, rtol=0.0)
+    assert torch.all(aligned[:, 63:] == 0)
+
+
+@pytest.mark.parallel_lm_head
 @pytest.mark.padding_workaround
 @pytest.mark.unit_smoke
 def test_padded_matmul_and_unpad_slice_run_on_device(spyre_or_cpu_device):
@@ -661,7 +681,9 @@ def test_cpu_all_gather_logits_concatenates_the_vocab_shards_in_rank_order():
     mp.spawn(_cpu_gather_worker, args=(world_size, port, shards), nprocs=world_size)
 
 
-def _tp_greedy_worker(rank: int, world_size: int, port: int, logits: torch.Tensor, vocab: int):
+def _tp_greedy_worker(
+    rank: int, world_size: int, port: int, logits: torch.Tensor, vocab: int, aligned: bool
+):
     import functools
     from types import SimpleNamespace
 
@@ -670,6 +692,7 @@ def _tp_greedy_worker(rank: int, world_size: int, port: int, logits: torch.Tenso
     from vllm.distributed.parallel_state import GroupCoordinator
 
     from spyre_inference.custom_ops.logits_processor import SpyreLogitsProcessor
+    from spyre_inference.custom_ops.parallel_lm_head import SpyreUnquantizedLMHeadMethod
 
     dist.init_process_group(
         "gloo", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=world_size
@@ -684,30 +707,55 @@ def _tp_greedy_worker(rank: int, world_size: int, port: int, logits: torch.Tenso
     per_rank = logits.shape[1] // world_size
     start = rank * per_rank
     shard = logits[:, start : start + per_rank]
+    row_padding = 64
+    # The head's ROW_ALIGN pad columns, large so that a missed mask wins.
+    padded_shard = torch.cat([shard, torch.full((shard.shape[0], row_padding), 100.0)], dim=1)
+    aligned_calls = []
+
+    class _AlignedHead(SpyreUnquantizedLMHeadMethod):
+        def __init__(self):
+            pass
+
+        def apply(self, layer, x, bias=None):
+            return shard
+
+        def apply_aligned(self, layer, x, bias=None):
+            aligned_calls.append(rank)
+            return padded_shard.to(shard.dtype)
+
     lm_head = SimpleNamespace(
         tp_size=world_size,
         shard_indices=SimpleNamespace(
             org_vocab_start_index=start, org_vocab_end_index=min(vocab, start + per_rank)
         ),
-        quant_method=SimpleNamespace(apply=lambda layer, x, bias=None: shard),
+        quant_method=_AlignedHead()
+        if aligned
+        else SimpleNamespace(apply=lambda layer, x, bias=None: shard),
+        spyre_row_padding=row_padding if aligned else 0,
     )
     processor = SimpleNamespace(head_dtype=None, org_vocab_size=vocab)
     processor._shard_argmax = functools.partial(
         SpyreLogitsProcessor._shard_argmax.__wrapped__, processor
     )
     processor._real_columns = functools.partial(SpyreLogitsProcessor._real_columns, processor)
+    processor._aligned_head_logits = functools.partial(
+        SpyreLogitsProcessor._aligned_head_logits, processor
+    )
     hidden = torch.zeros(logits.shape[0], 8, dtype=torch.float16)
 
     ids = SpyreLogitsProcessor._tp_greedy_ids(processor, lm_head, hidden, None)
 
     assert ids.tolist() == logits[:, :vocab].float().argmax(dim=-1).tolist()
+    assert aligned_calls == ([rank] if aligned else [])
     dist.destroy_process_group()
 
 
 @pytest.mark.parallel_lm_head
+@pytest.mark.parametrize("aligned", [False, True], ids=["vocab_width", "aligned_width"])
 @pytest.mark.parametrize("world_size", [2, 4])
-def test_tp_greedy_ids_match_the_argmax_over_the_gathered_vocab(world_size: int):
-    """Each rank sends only its shard's max and id; every rank gets the full-vocab argmax."""
+def test_tp_greedy_ids_match_the_argmax_over_the_gathered_vocab(world_size: int, aligned: bool):
+    """Each rank sends only its shard's max and id; every rank gets the full-vocab argmax,
+    from logits at the vocab width or at the head's aligned width with its pad masked."""
     import socket
 
     import torch.multiprocessing as mp
@@ -722,7 +770,7 @@ def test_tp_greedy_ids_match_the_argmax_over_the_gathered_vocab(world_size: int)
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
 
-    mp.spawn(_tp_greedy_worker, args=(world_size, port, logits, vocab), nprocs=world_size)
+    mp.spawn(_tp_greedy_worker, args=(world_size, port, logits, vocab, aligned), nprocs=world_size)
 
 
 def _greedy_processor(vocab: int, scale: float = 1.0):
@@ -755,7 +803,10 @@ def _greedy_cases(vocab: int, padded: int) -> torch.Tensor:
 @pytest.mark.parametrize("compiled", [False, True])
 # The real vocab off the 64-column alignment of the padded width (Granite's is 49155),
 # and on it (Qwen2.5's 151936 needs no pad).
-@pytest.mark.parametrize(("vocab", "padded"), [(1000, 1024), (49155, 49216), (1024, 1024)])
+# And Granite's at the head's 2,048-aligned width, which the greedy path reads.
+@pytest.mark.parametrize(
+    ("vocab", "padded"), [(1000, 1024), (49155, 49216), (49155, 51200), (1024, 1024)]
+)
 def test_device_argmax_matches_cpu(tp_group, spyre_or_cpu_device, compiled, vocab, padded):
     """``_argmax`` on the card, eager and as its own graph, matches CPU ``torch.argmax``."""
     import functools
@@ -846,6 +897,34 @@ def test_greedy_token_ids_match_the_argmax_of_the_logits(tp_group, spyre_or_cpu_
 
     assert ids.device.type == "cpu"
     assert ids.tolist() == logits.cpu().float().argmax(dim=-1).tolist()
+
+
+@pytest.mark.parallel_lm_head
+@pytest.mark.parametrize("vocab", [63, 2048], ids=["padded", "unpadded"])
+def test_greedy_token_ids_through_a_parallel_lm_head(tp_group, spyre_or_cpu_device, vocab):
+    """Through a real ``ParallelLMHead``, ``greedy_token_ids`` is the argmax of ``forward``'s
+    logits, taken over the head's aligned width when it has pad columns and over the
+    vocab otherwise."""
+    from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
+
+    embedding_dim = 64
+    torch.manual_seed(7)
+    layer = ParallelLMHead(vocab, embedding_dim, params_dtype=torch.float16)
+    layer.weight = torch.nn.Parameter(
+        torch.randn(vocab, embedding_dim, dtype=torch.float16) * 0.1, requires_grad=False
+    )
+    layer.quant_method.process_weights_after_loading(layer)
+    layer.to(spyre_or_cpu_device)
+    hidden = (torch.randn(6, embedding_dim) * 0.5).half().to(spyre_or_cpu_device)
+    processor = _greedy_processor(vocab)
+    assert processor.greedy_supported()
+
+    width = processor._aligned_head_logits(layer, hidden, None).shape[-1]
+    ids = processor.greedy_token_ids(layer, hidden)
+    logits = processor(layer, hidden, embedding_bias=None)
+
+    assert width == (layer.padded_weight_t.shape[1] if vocab % 2048 else vocab)
+    assert ids.tolist() == logits.cpu().float()[:, :vocab].argmax(dim=-1).tolist()
 
 
 @pytest.fixture

@@ -13,8 +13,8 @@
 # limitations under the License.
 
 """init_device installs the device shims and binds the kernels before building the runner,
-freezes the GC heap before the memory snapshot, and compile_or_warm_up_model unfreezes and
-refreezes it only after warming up, as upstream's Worker does.
+freezes the GC heap before the memory snapshot, load_model again after the load, and
+compile_or_warm_up_model unfreezes and refreezes it only after warming up.
 
 Checked on source rather than by running either method: the real thing needs a card,
 and neither branches around any of this, so source order is runtime order.
@@ -50,3 +50,8 @@ def test_warmup_freezes_the_gc_heap_after_warming_up() -> None:
     markers = ["warming_up_model()", "gc.unfreeze()", "freeze_gc_heap()"]
     positions = [source.index(marker) for marker in markers]
     assert positions == sorted(positions)
+
+
+def test_load_model_freezes_the_gc_heap_after_loading() -> None:
+    source = inspect.getsource(SpyreWorkerV2.load_model)
+    assert source.index("super().load_model(") < source.index("freeze_gc_heap()")

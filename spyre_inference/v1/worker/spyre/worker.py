@@ -276,6 +276,11 @@ class SpyreWorkerV2(Worker):
             torch.device("spyre"),
         )
 
+    def load_model(self, *args, **kwargs) -> None:
+        super().load_model(*args, **kwargs)
+        # Not in Worker: keeps memory profiling's and warm-up's collections off the model.
+        freeze_gc_heap()
+
     def _spyre_memory_device(self) -> torch.device:
         # getMemoryInfo checks the index against the card the runtime opened, which is
         # LOCAL_RANK under TP, not spyre:0.

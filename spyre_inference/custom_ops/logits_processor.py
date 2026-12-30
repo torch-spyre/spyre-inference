@@ -43,7 +43,9 @@ class SpyreLogitsProcessor(CompileOutermost, LogitsProcessor):
             and lm_head.tp_size <= 1
         ):
             promote_tied_lm_head(lm_head)
-            logits = LogitsProcessor._apply_head(self, lm_head, hidden_states, embedding_bias)
+            # The 2,048-aligned head output, as device greedy takes it: it splits over all the
+            # cores where the 64-aligned width does not. The pad columns are masked in the draw.
+            logits = self._aligned_head_logits(lm_head, hidden_states, embedding_bias)
             if self.soft_cap is not None:
                 logits = torch.tanh(logits / self.soft_cap) * self.soft_cap
             if self.scale != 1.0:

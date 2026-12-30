@@ -38,7 +38,6 @@ class SpyreNgramSpeculator(upstream.NgramGPUSpeculator):
     def __init__(
         self, vllm_config: "VllmConfig", device: torch.device, req_states: "RequestState"
     ) -> None:
-        from spyre_inference.v1.sample.sampling_kernels import has_sampling_kernels
         from spyre_inference.v1.worker.spyre import kernels
 
         if kernels.use_triton():
@@ -48,9 +47,7 @@ class SpyreNgramSpeculator(upstream.NgramGPUSpeculator):
             host = torch.ops._spyre_C
         except Exception:
             host = None
-        if not has_sampling_kernels() or host is None or not hasattr(
-            host, "mrv2_ngram_scan"
-        ):
+        if host is None or not hasattr(host, "mrv2_ngram_scan"):
             raise RuntimeError(
                 "Spyre N-gram speculation needs the csrc/ host kernels "
                 "(spyre_inference._C with mrv2_ngram_scan). Rebuild the extension."

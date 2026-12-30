@@ -21,11 +21,8 @@ import torch
 
 
 def _op(name: str):
-    from spyre_inference.v1.sample.sampling_kernels import has_sampling_kernels
-
-    if not has_sampling_kernels():
-        return None
     try:
+        from spyre_inference.v1.sample import sampling_kernels  # noqa: F401
         return getattr(torch.ops._spyre_C, name, None)
     except Exception:
         return None

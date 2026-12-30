@@ -198,8 +198,10 @@ def sample_batch(
     positions = input_batch.positions[input_batch.logits_indices].tolist()
     temperature = states.temperature.np[idx].copy()
     rows = len(seeds)
+    tp = runner.vllm_config.parallel_config.tensor_parallel_size
+    logger.info_once("Device random sampling is drawing on the card (tensor parallel %d).", tp)
 
-    if runner.vllm_config.parallel_config.tensor_parallel_size > 1:
+    if tp > 1:
         # Each rank draws over its vocab shard; the wrapper pads the rows to a warmed
         # bucket and returns the host ids of the live rows.
         wrapper = cast(Any, runner.model)

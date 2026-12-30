@@ -45,6 +45,7 @@ def _runner(
     other=False,
     ready=True,
     tp=1,
+    pp=1,
     logprobs=None,
     **overrides,
 ):
@@ -67,7 +68,7 @@ def _runner(
         may_mask_logits=np.full(n, other),
         get_logprobs_dims=lambda idx: logprobs,
     )
-    parallel = SimpleNamespace(tensor_parallel_size=tp, pipeline_parallel_size=1)
+    parallel = SimpleNamespace(tensor_parallel_size=tp, pipeline_parallel_size=pp)
     runner = SimpleNamespace(
         device_random_ready=ready,
         vllm_config=SimpleNamespace(parallel_config=parallel),
@@ -80,10 +81,10 @@ def _runner(
     return runner
 
 
-def _batch(structured: bool = False) -> SimpleNamespace:
+def _batch(structured: bool = False, reqs: int = NUM_REQS) -> SimpleNamespace:
     return SimpleNamespace(
-        num_reqs=NUM_REQS,
-        idx_mapping_np=np.arange(NUM_REQS),
+        num_reqs=reqs,
+        idx_mapping_np=np.arange(reqs),
         has_structured_output_reqs=structured,
     )
 
@@ -100,7 +101,7 @@ def test_anything_else_stays_on_the_host() -> None:
     # top-k and top-p do not compile on torch-spyre yet
     assert not dr.eligible(_runner(top_k=8), _batch(), None)
     assert not dr.eligible(_runner(top_p=0.9), _batch(), None)
-    assert not dr.eligible(_runner(tp=2), _batch(), None)
+    assert not dr.eligible(_runner(pp=2), _batch(), None)
     assert not dr.eligible(_runner(), _batch(structured=True), None)
     assert not dr.eligible(_runner(), _batch(), object())  # grammar bitmask
     assert not dr.eligible(_runner(logprobs=(1, 0)), _batch(), None)
@@ -213,3 +214,65 @@ def test_temperature_is_uploaded_only_when_it_changes(monkeypatch) -> None:
 
 def test_a_runner_without_the_flag_stays_on_the_host() -> None:
     assert not dr.eligible(SimpleNamespace(), _batch(), None)
+
+
+def test_tensor_parallel_batches_are_eligible_from_two_rows() -> None:
+    assert dr.eligible(_runner(tp=2), _batch(), None)
+    assert dr.eligible(_runner(tp=2), _batch(reqs=2), None)
+    # One row: the host all_gather costs more than the full-logits gather it replaces.
+    assert not dr.eligible(_runner(tp=2), _batch(reqs=1), None)
+    assert dr.eligible(_runner(tp=1), _batch(reqs=1), None)
+    # The same host-path rules hold at TP > 1.
+    assert not dr.eligible(_runner(tp=2, top_k=8), _batch(), None)
+    assert not dr.eligible(_runner(tp=2, other=True), _batch(), None)
+
+
+def test_key_offsets_are_distinct_per_rank_and_position() -> None:
+    assert dr.key_offsets([5, 9]) == [5, 9]  # one card: the position, as before
+    offsets = [o for rank in range(4) for o in dr.key_offsets(range(100), 4, rank)]
+    assert len(set(offsets)) == len(offsets) == 400
+
+
+def _shard_scores(logits, keys, temperature):
+    from spyre_inference.v1.sample import device_random
+
+    mask = torch.zeros(logits.shape[-1], dtype=torch.bool)
+    values = device_random._masked_logits(logits, mask, temperature)
+    uniform = _fake_uniform(keys, logits.shape[-1])
+    return values + (-torch.log(-torch.log1p(-uniform)))
+
+
+def _combine(shards, keys, temperature):
+    from spyre_inference.v1.sample import device_greedy
+
+    width = shards[0].shape[-1]
+    rows = shards[0].shape[0]
+    mask = torch.zeros(width, dtype=torch.bool)
+    packed = []
+    for rank, (shard, shard_keys) in enumerate(zip(shards, keys)):
+        values, ids = dr.shard_gumbel_max(shard, mask, temperature, shard_keys)
+        packed.append(device_greedy.pack_shard(lambda v=values, i=ids: (v, i), rank * width, rows))
+    return device_greedy.combine_shards(packed, rows)
+
+
+def test_shard_maxima_combine_to_the_argmax_over_all_shards(monkeypatch) -> None:
+    monkeypatch.setattr(dr, "_stateless_uniform", _fake_uniform)
+    torch.manual_seed(0)
+    logits = torch.randn(3, 2 * VOCAB).half()
+    shards = [logits[:, :VOCAB], logits[:, VOCAB:]]
+    keys = [torch.tensor([1, 2, 3]), torch.tensor([11, 12, 13])]
+    temperature = torch.full((3,), 0.8)
+    scores = torch.cat([_shard_scores(s, k, temperature) for s, k in zip(shards, keys)], dim=1)
+    assert torch.equal(_combine(shards, keys, temperature), scores.argmax(dim=-1))
+
+
+def test_a_nan_logit_in_one_shard_wins_the_combine(monkeypatch) -> None:
+    monkeypatch.setattr(dr, "_stateless_uniform", _fake_uniform)
+    torch.manual_seed(1)
+    logits = torch.randn(3, 2 * VOCAB).half()
+    logits[1, VOCAB + 5] = float("nan")
+    shards = [logits[:, :VOCAB], logits[:, VOCAB:]]
+    keys = [torch.tensor([1, 2, 3]), torch.tensor([11, 12, 13])]
+    temperature = torch.full((3,), 0.8)
+    ids = _combine(shards, keys, temperature)
+    assert int(ids[1]) == VOCAB + 5  # as torch.argmax over the full row picks the NaN

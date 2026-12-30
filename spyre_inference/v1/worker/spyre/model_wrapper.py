@@ -291,6 +291,29 @@ class _SpyreModelWrapper:
         model = self._model
         return model.logits_processor.greedy_token_ids(model.lm_head, padded)[:num_rows]
 
+    def compute_random_ids(
+        self,
+        hidden_states: torch.Tensor,
+        temperature: torch.Tensor,
+        seeds: list[int],
+        positions: list[int],
+    ) -> torch.Tensor:
+        """``[B]`` host token ids drawn on the card at tensor parallel: each rank draws over
+        its vocab shard and only the ``[B]`` maxima and ids cross ranks. The rows are padded
+        to a warmed bucket, the extra rows draw from seed 0 and are dropped. Only for a model
+        where ``device_random.model_supported`` holds."""
+        num_rows = hidden_states.shape[0]
+        padded = self._padded_logits_rows(hidden_states)
+        extra = padded.shape[0] - num_rows
+        if extra > 0:
+            temperature = F.pad(temperature, (0, extra), value=1.0)
+            seeds, positions = seeds + [0] * extra, positions + [0] * extra
+        model = self._model
+        ids = model.logits_processor.random_token_ids(
+            model.lm_head, padded, temperature, seeds, positions
+        )
+        return ids[:num_rows]
+
     def _padded_logits_rows(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """The sampled rows on Spyre, padded to a warmed row bucket."""
         num_rows = hidden_states.shape[0]

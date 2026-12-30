@@ -118,7 +118,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # penalties, logprobs, structured outputs or speculative decoding) draws on the card and
     # copies back only the token ids. The noise is torch-spyre's stateless Threefry RNG
     # (#6916, #7233), keyed per row by the request seed and the token position. Requires the
-    # fp16 upcast (#5856). Single card only. Tokens match this draw, not the host Gumbel
+    # fp16 upcast (#5856). With tensor parallel each card draws over its vocab shard and
+    # only the [B] maxima and ids cross cards. Tokens match this draw, not the host Gumbel
     # kernel.
     "SPYRE_DEVICE_RANDOM": lambda: os.getenv("SPYRE_DEVICE_RANDOM", "0") == "1",
     # On by default: an all-greedy batch with no penalties, masks, logprobs or structured

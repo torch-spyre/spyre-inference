@@ -19,6 +19,12 @@ torch-spyre's stateless Threefry generator (``stateless_uniform``, torch-spyre #
 #7233), keyed per row by the request's seed and the position of the token being sampled.
 A row is the same whatever else is in the batch.
 
+With tensor parallel each card draws over its own vocab shard, with noise from its own key
+(``key_offsets``), and only each row's max score and id cross cards, gathered on the host
+where ``device_greedy.combine_shards`` picks the winner. Gumbel-max needs independent noise
+per column, not the same noise as one card would draw, so a seed gives different tokens at
+different TP sizes but is reproducible at a fixed one.
+
 Only the ``[B]`` token ids are copied back. The draw needs the fp16 upcast (#5856). Its
 token is not the host Gumbel kernel's token for the same seed.
 
@@ -40,10 +46,14 @@ if TYPE_CHECKING:
     from spyre_inference.custom_ops.logits_processor import SpyreLogitsProcessor
     from spyre_inference.v1.worker.spyre.model_runner import SpyreModelRunnerV2
 
+from spyre_inference.v1.sample import device_greedy
+from spyre_inference.v1.sample.device_greedy import TP_MIN_ROWS
+
 logger = init_logger(__name__)
 
 _active: ContextVar[bool] = ContextVar("spyre_device_random", default=False)
 _compiled: Callable[..., torch.Tensor] | None = None
+_compiled_shard: Callable[..., tuple[torch.Tensor, torch.Tensor]] | None = None
 # The last temperature vector sent to the card: (rows, device, bytes) -> device tensor.
 # A request's temperature does not change, so it only differs when the batch does.
 _temperature_cache: tuple[tuple[int, torch.device, bytes], torch.Tensor] | None = None
@@ -62,7 +72,17 @@ def activated() -> Generator[None]:
         _active.reset(token)
 
 
-def row_keys(seeds: Sequence[int], positions: Sequence[int]) -> torch.Tensor:
+def key_offsets(positions: Sequence[int], tp: int = 1, rank: int = 0) -> list[int]:
+    """The Threefry offsets of one rank's rows: ``position * tp + rank``.
+
+    The draws of one step need distinct offsets or seeds (a narrower draw is a prefix of
+    a wider one), so each rank folds itself in. At ``tp=1`` this is the position."""
+    return [int(p) * tp + rank for p in positions]
+
+
+def row_keys(
+    seeds: Sequence[int], positions: Sequence[int], tp: int = 1, rank: int = 0
+) -> torch.Tensor:
     """Host Threefry keys for ``stateless_uniform``, one row per request.
 
     The seed is the request's seed and the offset is the position of the token
@@ -73,7 +93,9 @@ def row_keys(seeds: Sequence[int], positions: Sequence[int]) -> torch.Tensor:
     """
     from torch_spyre.ops import stateless_rng_keys
 
-    return stateless_rng_keys(seeds=[int(s) for s in seeds], offsets=[int(p) for p in positions])
+    return stateless_rng_keys(
+        seeds=[int(s) for s in seeds], offsets=key_offsets(positions, tp, rank)
+    )
 
 
 def eligible(runner: "SpyreModelRunnerV2", input_batch: Any, grammar_output: Any) -> bool:
@@ -85,8 +107,10 @@ def eligible(runner: "SpyreModelRunnerV2", input_batch: Any, grammar_output: Any
         return False
     parallel = runner.vllm_config.parallel_config
     if (
-        parallel.tensor_parallel_size > 1
-        or parallel.pipeline_parallel_size > 1
+        parallel.pipeline_parallel_size > 1
+        # The shard maxima meet in a host all_gather; with one row that costs more than
+        # the full-logits gather it replaces. Same count on every rank.
+        or (parallel.tensor_parallel_size > 1 and input_batch.num_reqs < TP_MIN_ROWS)
         or runner.speculator is not None
         or runner.batch_sharder is not None
         or grammar_output is not None
@@ -175,23 +199,40 @@ def sample_batch(
     temperature = states.temperature.np[idx].copy()
     rows = len(seeds)
 
-    with activated():
-        logits = runner.model_state.compute_sample_logits(hidden_states[input_batch.logits_indices])
-    # The wrapper leaves the logits at their warmed row bucket while the draw is active, so
-    # the kernel only ever sees bucket widths. A kernel per live row count would recompile
-    # whenever the batch size changed. The extra rows draw from seed 0 and are dropped.
-    extra = logits.shape[0] - rows
-    if extra > 0:
-        seeds, positions = seeds + [0] * extra, positions + [0] * extra
-        temperature = np.concatenate([temperature, np.ones(extra, dtype=temperature.dtype)])
-    processor = _logits_processor(runner)
-    token_ids = sample(
-        logits,
-        _pad_mask(runner, logits),
-        torch.from_numpy(temperature),
-        row_keys(seeds, positions),
-        compile_kernel=processor.spyre_compile_enabled,
-    )
+    if runner.vllm_config.parallel_config.tensor_parallel_size > 1:
+        # Each rank draws over its vocab shard; the wrapper pads the rows to a warmed
+        # bucket and returns the host ids of the live rows.
+        wrapper = cast(Any, runner.model)
+        token_ids = wrapper.compute_random_ids(
+            hidden_states[input_batch.logits_indices],
+            torch.from_numpy(temperature),
+            seeds,
+            positions,
+        ).to(torch.int64)
+    else:
+        with activated():
+            logits = runner.model_state.compute_sample_logits(
+                hidden_states[input_batch.logits_indices]
+            )
+        # The wrapper leaves the logits at their warmed row bucket while the draw is
+        # active, so the kernel only ever sees bucket widths. A kernel per live row count
+        # would recompile whenever the batch size changed. The extra rows draw from seed 0
+        # and are dropped.
+        extra = logits.shape[0] - rows
+        if extra > 0:
+            seeds, positions = seeds + [0] * extra, positions + [0] * extra
+            temperature = np.concatenate([temperature, np.ones(extra, dtype=temperature.dtype)])
+        processor = _logits_processor(runner)
+        token_ids = convert(
+            sample(
+                logits,
+                _pad_mask(runner, logits),
+                torch.from_numpy(temperature),
+                row_keys(seeds, positions),
+                compile_kernel=processor.spyre_compile_enabled,
+            ),
+            device="cpu",
+        ).to(torch.int64)[:rows]
     # The same call Sampler.__call__ makes: a request still in chunked prefill samples nothing.
     num_sampled, num_rejected = get_num_sampled_and_rejected(
         input_batch.seq_lens.new_ones(input_batch.num_reqs),
@@ -201,7 +242,7 @@ def sample_batch(
         runner.req_states.prefill_len.gpu,
     )
     output = SamplerOutput(
-        sampled_token_ids=convert(token_ids, device="cpu").to(torch.int64)[:rows].reshape(-1, 1),
+        sampled_token_ids=token_ids.reshape(-1, 1),
         logprobs_tensors=None,
         num_nans=None,
         num_sampled=num_sampled,
@@ -219,6 +260,8 @@ def warm(runner: "SpyreModelRunnerV2", hidden_states: torch.Tensor) -> bool:
     """
     try:
         wrapper = cast(Any, runner.model)
+        if runner.vllm_config.parallel_config.tensor_parallel_size > 1:
+            return _warm_tp(runner, hidden_states)
         with activated():
             logits = wrapper.compute_logits(hidden_states)
         if not isinstance(logits, torch.Tensor) or logits.device.type == "cpu":
@@ -236,6 +279,36 @@ def warm(runner: "SpyreModelRunnerV2", hidden_states: torch.Tensor) -> bool:
         logger.warning("Device random sampling disabled: the draw failed in warmup.", exc_info=True)
         return False
     return True
+
+
+def _warm_tp(runner: "SpyreModelRunnerV2", hidden_states: torch.Tensor) -> bool:
+    """Compile the shard draw at this row width, on every rank in step. A rank whose draw
+    fails still reaches the gather, so every rank gets False together (``combine_shards``)."""
+    from spyre_inference.v1.worker.spyre.model_wrapper import unwrap_model
+
+    if not model_supported(unwrap_model(runner.model)):
+        logger.info("Device random sampling at TP > 1 does not support this model.")
+        return False
+    rows = hidden_states.shape[0]
+    cast(Any, runner.model).compute_random_ids(
+        hidden_states, torch.ones(rows, dtype=torch.float32), [0] * rows, [0] * rows
+    )
+    return True
+
+
+def model_supported(model: Any) -> bool:
+    """Whether the TP draw can take ``model``'s logits from its processor directly: a
+    listed architecture whose ``compute_logits`` is the processor over the lm_head (as for
+    device greedy), with a processor that applies nothing but a soft-cap and a scale."""
+    from spyre_inference.custom_ops.logits_processor import SpyreLogitsProcessor
+
+    processor = getattr(model, "logits_processor", None)
+    return (
+        type(model).__name__ in device_greedy.PLAIN_COMPUTE_LOGITS
+        and getattr(model, "lm_head", None) is not None
+        and isinstance(processor, SpyreLogitsProcessor)
+        and not processor.logits_as_input
+    )
 
 
 def _stateless_uniform(keys: torch.Tensor, cols: int) -> torch.Tensor:
@@ -295,6 +368,43 @@ def gumbel_max_token_ids(
     return _argmax(values + gumbel)
 
 
+def shard_gumbel_max(
+    logits: torch.Tensor,
+    pad_mask: torch.Tensor,
+    temperature: torch.Tensor,
+    keys: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """One TP shard's ``([B] max score, [B] argmax)`` over its own columns.
+
+    The value is NaN when the row has a NaN score, as ``combine_shards`` needs: it is
+    flagged here rather than left to the card's ``amax``, which does not promise it."""
+    values = _masked_logits(logits, pad_mask, temperature)
+    uniform = _stateless_uniform(keys, values.shape[-1])
+    scores = values + (-torch.log(-torch.log1p(-uniform)))
+    ids = _argmax(scores)
+    number = scores.abs() <= float("inf")  # False only for NaN
+    has_nan = torch.amax((~number).to(scores.dtype), dim=-1) > 0
+    top = torch.amax(torch.where(number, scores, float("-inf")), dim=-1)
+    return torch.where(has_nan, float("nan"), top), ids
+
+
+def shard_sample(
+    logits: torch.Tensor,
+    pad_mask: torch.Tensor,
+    temperature: torch.Tensor,
+    keys: torch.Tensor,
+    *,
+    compile_kernel: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``shard_gumbel_max`` with the per-row vectors moved across as ``sample`` does."""
+    from spyre_inference.custom_ops.utils import convert
+
+    device = logits.device
+    return _shard_kernel(compile_kernel)(
+        logits, pad_mask, _device_temperature(temperature, device), convert(keys, device=device)
+    )
+
+
 def sample(
     logits: torch.Tensor,
     pad_mask: torch.Tensor,
@@ -332,6 +442,22 @@ def _device_temperature(temperature: torch.Tensor, device: torch.device) -> torc
     if _temperature_cache is None or _temperature_cache[0] != key:
         _temperature_cache = (key, convert(host, device=device))
     return _temperature_cache[1]
+
+
+def _shard_kernel(compile_kernel: bool) -> Callable[..., tuple[torch.Tensor, torch.Tensor]]:
+    global _compiled_shard
+    if not compile_kernel:
+        return shard_gumbel_max
+    if _compiled_shard is None:
+        from vllm.platforms import current_platform
+
+        _compiled_shard = torch.compile(
+            shard_gumbel_max,
+            backend=current_platform.simple_compile_backend,
+            fullgraph=True,
+            dynamic=False,
+        )
+    return _compiled_shard
 
 
 def _kernel(compile_kernel: bool) -> Callable[..., torch.Tensor]:

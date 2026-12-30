@@ -46,12 +46,60 @@ class SpyreLogitsProcessor(CompileOutermost, LogitsProcessor):
             # The 2,048-aligned head output, as device greedy takes it: it splits over all the
             # cores where the 64-aligned width does not. The pad columns are masked in the draw.
             logits = self._aligned_head_logits(lm_head, hidden_states, embedding_bias)
-            if self.soft_cap is not None:
-                logits = torch.tanh(logits / self.soft_cap) * self.soft_cap
-            if self.scale != 1.0:
-                logits = logits * self.scale
-            return logits
+            return self._cap_and_scale(logits)
         return super().forward(lm_head, hidden_states, embedding_bias, skip_gather)
+
+    def _cap_and_scale(self, logits: torch.Tensor) -> torch.Tensor:
+        """Soft-cap and scale, as upstream's ``_get_logits`` applies them after the head."""
+        if self.soft_cap is not None:
+            logits = torch.tanh(logits / self.soft_cap) * self.soft_cap
+        if self.scale != 1.0:
+            logits = logits * self.scale
+        return logits
+
+    def random_token_ids(
+        self, lm_head, hidden_states, temperature, seeds, positions
+    ) -> torch.Tensor:
+        """``[B]`` host token ids for a temperature draw at tensor parallel. Each rank draws
+        over its own vocab shard with noise from its own key, and only each row's max score
+        and global id cross ranks, gathered on the host. Gumbel-max over the shards is the
+        draw over the full vocab, as independent noise per column makes it exact."""
+        promote_tied_lm_head(lm_head)
+        shard = lm_head.shard_indices
+        start = shard.org_vocab_start_index
+        num_real = min(shard.org_vocab_end_index, self.org_vocab_size) - start
+        rows = hidden_states.shape[0]
+        tp = get_tp_group()
+
+        def local() -> tuple[torch.Tensor, torch.Tensor]:
+            if num_real <= 0:
+                # All padding: ids past every real one, so -inf ties never pick them.
+                return torch.full((rows,), float("-inf")), torch.zeros(rows, dtype=torch.int64)
+            # Built here, not before: a rank whose keys fail still has to reach the gather.
+            keys = device_random.row_keys(seeds, positions, tp.world_size, tp.rank_in_group)
+            logits = self._cap_and_scale(self._aligned_head_logits(lm_head, hidden_states, None))
+            values, ids = device_random.shard_sample(
+                logits,
+                self._pad_columns(logits, num_real),
+                temperature,
+                keys,
+                compile_kernel=self.spyre_compile_enabled,
+            )
+            return convert(values, device="cpu"), convert(ids, device="cpu")
+
+        packed = device_greedy.pack_shard(local, start, rows)
+        gathered = [torch.empty_like(packed) for _ in range(tp.world_size)]
+        dist.all_gather(gathered, packed, group=tp.cpu_group)  # ty: ignore[possibly-missing-attribute]
+        return device_greedy.combine_shards(gathered, rows)
+
+    def _pad_columns(self, logits: torch.Tensor, num_real: int) -> torch.Tensor:
+        """``[width]`` bool, True on the columns past this shard's real vocab, on the logits'
+        device. Built once per shape: a host upload, not an op in the draw's graph."""
+        key = (logits.shape[-1], num_real, logits.device)
+        cache = self.__dict__.setdefault("_random_pad_columns", {})
+        if key not in cache:
+            cache[key] = device_random.padding_mask(logits.shape[-1], num_real, logits.device)
+        return cache[key]
 
     def greedy_supported(self) -> bool:
         """Whether the argmax of the head's raw logits is the argmax of ``forward``'s.

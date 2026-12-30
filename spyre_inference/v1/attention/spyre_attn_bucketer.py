@@ -65,6 +65,7 @@ from vllm.logger import init_logger
 from vllm.v1.attention.backend import max_decode_query_len
 
 from spyre_inference import envs
+from spyre_inference.v1.attention.ops.layout import INT32_ELEMS_PER_STICK
 from spyre_inference.v1.worker.spyre_shape_bucketer import _align_up_pow2, powers_of_two_up_to
 
 logger = init_logger(__name__)
@@ -461,19 +462,6 @@ class SpyreAttnBucketer:
             lambda: sorted({1, verify_len, *range(step, max_batched + 1, step), max_batched}),
         )
 
-        # num_blocks is what the kernel specializes on: the most pages a sequence walks,
-        # those of max_model_len, or under a sliding window those its widest query's
-        # windows touch. A decode sequence's one-token window touches fewer.
-        context_pages = (max_model_len + block_size - 1) // block_size
-        decode_pages = prefill_pages = context_pages
-        if sliding_window is not None:
-            decode_pages = min(context_pages, _window_pages(sliding_window, 1, block_size))
-            prefill_pages = min(
-                context_pages, _window_pages(sliding_window, self._query_buckets[-1], block_size)
-            )
-        self._prefill_blocks_buckets: list[int] = [prefill_pages]
-        self._decode_blocks_buckets: list[int] = [decode_pages]
-
         # The query bucket a spec-decode verify block pads to, from the engine's
         # speculative config; None without spec decode or when the configured query
         # buckets do not include the width. The batched verify path only ever
@@ -487,6 +475,24 @@ class SpyreAttnBucketer:
         self._verify_query_bucket = (
             verify_query_len if verify_query_len in self._query_buckets else None
         )
+
+        # num_blocks is what the kernel specializes on: the most pages a sequence walks,
+        # those of max_model_len, or under a sliding window those its widest query's
+        # windows touch. A plain decode sequence's one-token window touches fewer; a
+        # verify sequence's 1 + k rows touch the wider window the batched verify kernel
+        # walks, so the decode buckets cover it.
+        context_pages = (max_model_len + block_size - 1) // block_size
+        decode_pages = prefill_pages = context_pages
+        if sliding_window is not None:
+            windows_len = self._verify_query_bucket or 1
+            decode_pages = min(
+                context_pages, _window_pages(sliding_window, windows_len, block_size)
+            )
+            prefill_pages = min(
+                context_pages, _window_pages(sliding_window, self._query_buckets[-1], block_size)
+            )
+        self._prefill_blocks_buckets: list[int] = [prefill_pages]
+        self._decode_blocks_buckets: list[int] = [decode_pages]
 
         # With a page range, the per-sequence kernels take the page count at run time
         # instead of padding to the bucket.
@@ -547,15 +553,19 @@ class SpyreAttnBucketer:
                 self._page_range, [n for n in self._num_seqs_buckets if n > served]
             )
 
-        # The verify family takes the plain kernel at every num_seqs bucket —
-        # including those the shared-slot kernels serve for decode — so it needs its
-        # own dynamic chunk ranges there: without one a bucket pads every call's
-        # walk and band to the single blocks bucket, the whole declared page count.
+        # The verify family takes the plain kernel at the buckets whose gather packs
+        # fill whole int32 sticks — including those the shared-slot kernels serve for
+        # decode — so it needs its own dynamic chunk ranges there: without one a bucket
+        # pads every call's walk and band to the single blocks bucket, the whole declared
+        # page count.
         self._verify_chunk_ranges: dict[int, DynamicRange] = {}
         if self._verify_query_bucket is not None and self._page_range is not None:
-            self._verify_chunk_ranges = _declared_chunk_ranges(
-                self._page_range, self._num_seqs_buckets
-            )
+            whole_stick = [
+                n
+                for n in self._num_seqs_buckets
+                if (n * self._verify_query_bucket) % INT32_ELEMS_PER_STICK == 0
+            ]
+            self._verify_chunk_ranges = _declared_chunk_ranges(self._page_range, whole_stick)
 
         logger.info(
             "SpyreAttnBucketer: %d query buckets [%d..%d], at most %d pages for decode, %d "
@@ -590,6 +600,27 @@ class SpyreAttnBucketer:
 
     def find_sequence_bucket(self, num_seqs: int) -> int | None:
         return self._round_up(num_seqs, self._num_seqs_buckets)
+
+    def verify_sequence_bucket(self, num_seqs: int, width: int) -> int | None:
+        """The ``num_seqs`` bucket the batched verify path packs for ``width`` query rows.
+
+        The packed query gather index holds ``bucket * width`` int32 elements; Spyre
+        gathers wrong rows for an index that ends mid-stick, so the bucket must make that
+        index whole sticks. The smallest qualifying bucket at or above ``num_seqs`` is
+        used while it stays within twice the ordinary sequence bucket; None when no such
+        bucket exists (the group falls back to the per-sequence loop).
+        """
+        base = self.find_sequence_bucket(num_seqs)
+        if base is None:
+            return None
+        for bucket in self._num_seqs_buckets:
+            if bucket < num_seqs:
+                continue
+            if bucket > 2 * base:
+                break
+            if (bucket * width) % INT32_ELEMS_PER_STICK == 0:
+                return bucket
+        return None
 
     def find_blocks_bucket(self, num_blocks: int, prefill: bool = False) -> int | None:
         """``num_blocks`` rounded up onto ``blocks_buckets(prefill)``."""
@@ -636,8 +667,8 @@ class SpyreAttnBucketer:
         - Otherwise it runs the bucket's dynamic kernel with just enough chunks for
           ``num_blocks``, and at least ``chunk_range["min"]``.
 
-        ``verify`` picks the verify family's own chunk ranges, which cover every
-        num_seqs bucket. Returns None if no num_blocks bucket holds ``num_blocks``.
+        ``verify`` picks the verify family's own chunk ranges, which exist for its
+        whole-stick num_seqs buckets. Returns None if no num_blocks bucket holds it.
         """
         b_blocks = self.find_batched_blocks_bucket(num_blocks, num_seqs_bucket)
         if b_blocks is None:
@@ -864,19 +895,27 @@ class SpyreAttnBucketer:
     def verify_variants(self) -> list[SpyreAttnBatchedDecodeBucket]:
         """Every plain-family batched variant at the verify width, largest first.
 
-        All num_seqs buckets, including those the shared-slot kernels serve for decode:
-        the verify path always takes the plain family (its band mask and row tables do
-        not fit the shared-slot layout), and its variants key on the query width, so
-        they cannot collide with decode's. With a chunk range, the kernel recorded at
-        the largest blocks bucket runs every smaller chunk count too. Empty without
-        spec decode.
+        The num_seqs buckets the verify sequence-bucket lookup can select (those whose
+        packed gather index fills whole int32 sticks), including buckets the shared-slot
+        kernels serve for decode: the verify path always takes the plain family (its
+        band mask and row tables do not fit the shared-slot layout), and its variants
+        key on the query width, so they cannot collide with decode's. With a chunk
+        range, the kernel recorded at the largest blocks bucket runs every smaller chunk
+        count too. Empty without spec decode.
         """
         width = self._verify_query_bucket
         if width is None:
             return []
+        if self._page_range is None and (
+            self._prefill_blocks_buckets[0] > self._decode_blocks_buckets[0]
+        ):
+            # A windowed verify group's active blocks pad to the prefill bucket, which
+            # no verify plan can round onto the decode bucket; nothing is reachable.
+            return []
         pairs = [
             (nb, num_seqs)
             for num_seqs in self._num_seqs_buckets
+            if self.verify_sequence_bucket(num_seqs, width) == num_seqs
             for nb in self.batched_blocks_buckets(num_seqs)
         ]
         out: list[SpyreAttnBatchedDecodeBucket] = []

@@ -128,6 +128,30 @@ class TestBuckets:
         assert b.query_buckets == [1, 6, 512]
         assert b.verify_query_bucket == 6
 
+    def test_verify_sequence_bucket_rounds_to_whole_sticks(self):
+        b = SpyreAttnBucketer(
+            make_config(num_speculative_tokens=15, max_num_seqs=8), verify_query_len=16
+        )
+        assert b.num_seqs_buckets == [1, 2, 4, 8]
+        assert b.verify_sequence_bucket(1, 16) == 2
+        assert b.verify_sequence_bucket(2, 16) == 2
+        assert b.verify_sequence_bucket(5, 16) == 8
+        assert {v.num_seqs for v in b.verify_variants()} == {2, 4, 8}
+
+    def test_verify_sequence_bucket_none_when_no_whole_stick_bucket_fits(self):
+        b = SpyreAttnBucketer(
+            make_config(num_speculative_tokens=2, max_num_seqs=8), verify_query_len=3
+        )
+        assert b.verify_sequence_bucket(4, 3) is None
+        assert b.verify_variants() == []
+
+    def test_verify_sequence_bucket_uses_the_whole_stick_bucket_when_near_the_cap(self):
+        b = SpyreAttnBucketer(
+            make_config(num_speculative_tokens=2, max_num_seqs=32), verify_query_len=3
+        )
+        assert b.verify_sequence_bucket(17, 3) == 32
+        assert {v.num_seqs for v in b.verify_variants()} == {32}
+
     def test_env_override_wins_over_the_speculative_default(self, monkeypatch):
         monkeypatch.setenv("SPYRE_ATTN_QUERY_BUCKETS", "1,512")
         envs.clear_env_cache()
@@ -905,6 +929,33 @@ class TestSlidingWindowPages:
         assert b.page_range == {"min": 1, "max": 3, "granularity": 1}
         assert b.prefill_page_range == {"min": 1, "max": 11, "granularity": 1}
         assert [b.find_declared_pages(n, prefill=True) for n in (1, 3, 9, 11)] == [2, 3, 9, 11]
+
+    def test_a_verification_window_bounds_the_decode_pages(self):
+        b = SpyreAttnBucketer(
+            make_config(max_model_len=8192, num_speculative_tokens=3),
+            declare_pages=True,
+            sliding_window=128,
+            kv_row=NARROW_KV_ROW,
+            verify_query_len=4,
+        )
+        # Four verification rows' windows span 128 + 4 - 1 positions: one page past the
+        # one-token window's 3, or the batched verify kernel has no bucket for them.
+        assert b.page_range == {"min": 1, "max": 4, "granularity": 1}
+        assert max(v.num_blocks for v in b.verify_variants()) == 4
+        assert b.find_batched_blocks_bucket(4, b.num_seqs_buckets[-1]) is not None
+
+    def test_a_windowed_verification_needs_declared_pages_to_record_variants(self):
+        b = SpyreAttnBucketer(
+            make_config(max_model_len=8192, num_speculative_tokens=3),
+            sliding_window=128,
+            kv_row=NARROW_KV_ROW,
+            verify_query_len=4,
+        )
+        # Without a page range the active blocks pad to the 11-page prefill bucket, which
+        # the verify plan cannot round onto the 4-page decode bucket.
+        assert b.page_range is None
+        assert b.prefill_page_range is None
+        assert b.verify_variants() == []
 
     def test_a_window_wider_than_the_context_walks_the_context(self):
         b = SpyreAttnBucketer(

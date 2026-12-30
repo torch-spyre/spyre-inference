@@ -3392,11 +3392,20 @@ def test_dispatch_declines_a_gather_spanning_the_cache(default_vllm_config, conf
         assert impl._batched_decode_preconditions_met(attn_metadata, pages) is reachable
 
 
-@pytest.mark.parametrize("k", [2, 5, 8])
+@pytest.mark.parametrize(
+    ("k", "batched"),
+    [
+        pytest.param(2, False, id="k2"),
+        pytest.param(5, False, id="k5"),
+        pytest.param(7, True, id="k7"),
+        pytest.param(8, False, id="k8"),
+    ],
+)
 @pytest.mark.parametrize(
     "layout",
     [
         pytest.param({}, id="gqa"),
+        pytest.param(dict(sliding_window=128), id="window128"),
         # gpt-oss: sinks, and a window that starts mid-block.
         pytest.param(
             dict(
@@ -3418,19 +3427,20 @@ def test_spyre_attn_verification_widths(
     default_vllm_config,
     speculative_decoding,
     k,
+    batched,
     layout,
     configure_compilation,
     configure_device,
 ):
     """Speculative verification at its own 1 + k query bucket.
 
-    The unwindowed gqa group is one uniform multi-query group and dispatches on the
-    batched verify kernel; the windowed, sink-bearing layout declines that path and
-    keeps the per-sequence kernel at the same bucket. None of these widths is a power
-    of two, and the kernel's int32 query-row index ends mid-stick at each.
+    The batched verify kernel serves a group only when its packed gather index fills
+    whole int32 sticks: at k = 7 (width 8) the four-sequence bucket's index is 32 int32
+    elements, so the unwindowed, windowed and sink-bearing layouts all dispatch on it.
+    The other widths would end mid-stick and keep the per-sequence kernel at the same
+    bucket.
     """
     speculative_decoding(k)
-    batched = layout == {}
     _run_spyre_attn_test(
         # Distinct first query rows, one verification across a page boundary, and one short of
         # its k drafts, which pads up to the bucket.
@@ -3442,6 +3452,38 @@ def test_spyre_attn_verification_widths(
         expect_query_widths=set() if batched else {1 + k},
         expect_verify_calls=1 if batched else 0,
         **{"sliding_window": None, **layout},
+    )
+
+
+@pytest.mark.parametrize(
+    "configure_compilation",
+    [pytest.param("STOCK_TORCH_COMPILE", id="compiled")],
+    indirect=True,
+)
+@pytest.mark.parametrize(
+    "configure_device", [pytest.param("spyre", id="device_spyre")], indirect=True
+)
+def test_spyre_attn_verification_windowed_multi_chunk(
+    default_vllm_config, speculative_decoding, configure_compilation, configure_device
+):
+    """A Gemma-shaped windowed verify group: five requests pad to bucket 8 (three
+    padded slots), ten active pages run as three chunks, and the window is 1024."""
+    from vllm.config import get_current_vllm_config
+
+    cfg = get_current_vllm_config()
+    cfg.scheduler_config.max_num_seqs = 8
+    cfg.scheduler_config.max_num_batched_tokens = 512
+    cfg.model_config.max_model_len = 2048
+    speculative_decoding(15)
+    _run_spyre_attn_test(
+        seq_lens=[(16, 1934), (16, 1200), (16, 700), (16, 300), (16, 150)],
+        block_size=128,
+        sliding_window=1024,
+        configure_compilation=configure_compilation,
+        configure_device=configure_device,
+        tolerance=(0.05, 0.05),
+        expect_query_widths=set(),
+        expect_verify_calls=1,
     )
 
 

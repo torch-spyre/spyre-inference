@@ -136,17 +136,18 @@ def test_update_block_table_matches_build(
         _eq(getattr(upd, f.name), getattr(ref, f.name), f.name)
 
 
+@pytest.mark.parametrize("window", [None, 512])
 def test_update_block_table_refreshes_the_verify_page_table(
-    default_vllm_config, speculative_decoding, monkeypatch
+    default_vllm_config, speculative_decoding, monkeypatch, window
 ):
     """A spec-decode verify group's page table follows the group's own block table,
     as build() derives it: the shared metadata's decode pages and verify pages both
-    come from the reused table."""
-    speculative_decoding(3)
-    b0 = _builder(None, 2048)
-    b1 = _builder(None, 2048)
+    come from the reused table. A windowed group rebuilds its active page suffix."""
+    speculative_decoding(7)
+    b0 = _builder(window, 2048)
+    b1 = _builder(window, 2048)
     g = torch.Generator().manual_seed(0)
-    query_lens = [1, 4, 4]
+    query_lens = [1, 8, 8]
     seq_lens = [900, 900, 1500]
     width = 2048 // BS
     bt_a = torch.randint(1, 5000, (3, width), dtype=torch.int32, generator=g)

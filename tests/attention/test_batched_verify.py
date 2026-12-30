@@ -42,7 +42,9 @@ GQA = HEADS // KV
 WIDTH = 16  # num_speculative_tokens 15 + 1, and a query bucket
 
 
-def _verify_metadata(seq_lens, query_start_loc, block_table, slot_mapping, **kw):
+def _verify_metadata(
+    seq_lens, query_start_loc, block_table, slot_mapping, *, num_speculative_tokens=WIDTH - 1, **kw
+):
     """Metadata through the real builder with a speculative config installed."""
     from vllm.config import get_current_vllm_config
 
@@ -51,7 +53,7 @@ def _verify_metadata(seq_lens, query_start_loc, block_table, slot_mapping, **kw)
     vllm_config.scheduler_config.max_num_seqs = 32
     old_spec = vllm_config.speculative_config
     vllm_config.speculative_config = SimpleNamespace(
-        num_speculative_tokens=WIDTH - 1, max_num_new_slots_for_drafting=0
+        num_speculative_tokens=num_speculative_tokens, max_num_new_slots_for_drafting=0
     )
     try:
         return _build_metadata(
@@ -225,10 +227,77 @@ def test_verify_declined_for_draft_groups(default_vllm_config):
         vllm_config.speculative_config = None
 
 
-def test_verify_declined_for_windowed_layers(default_vllm_config):
-    seq_lens, qsl, bt, sm = _uniform_batch([16, 16], [300, 500])
-    md = _verify_metadata(seq_lens, qsl, bt, sm, sliding_window=128)
+def test_verify_planned_for_a_windowed_group(default_vllm_config):
+    """A sliding-window group is planned from its active page suffix, with the band's
+    lower cutoff at each row's window start. A short sequence clamps its padded query
+    rows, and the padded sequence slot keeps page 0 with cutoff 1."""
+    window = 128
+    qls, bases = [16, 16, 4], [300, 500, 150]
+    seq_lens, qsl, bt, sm = _uniform_batch(qls, bases)
+    md = _verify_metadata(seq_lens, qsl, bt, sm, sliding_window=window)
+    assert md.verify_num_seqs == 3
+    assert md.verify_padded_num_seqs == 4
+    assert md.verify_query_len == WIDTH
+    pbb = md.verify_chunk_page_ids_cpu.shape[0]
+    assert md.verify_chunk_page_ids_cpu.shape == (pbb, 4)
+    assert md.verify_band_cpu.shape == (pbb, 4, 1, GQA * WIDTH, BLOCK)
+    first_active = [max(0, int(seq_lens[s]) - qls[s] - window + 1) // BLOCK for s in range(3)] + [0]
+    for s in range(4):
+        if s < 3:
+            blocks = (int(seq_lens[s]) + BLOCK - 1) // BLOCK
+            active = blocks - first_active[s]
+            assert active <= pbb
+            for row in range(active):
+                assert int(md.verify_chunk_page_ids_cpu[row, s]) == int(
+                    bt[s, first_active[s] + row]
+                )
+            for row in range(active, pbb):
+                assert int(md.verify_chunk_page_ids_cpu[row, s]) == 0
+        else:
+            assert (md.verify_chunk_page_ids_cpu[:, s] == 0).all()
+        ql = qls[s] if s < 3 else 1
+        base = int(seq_lens[s]) - qls[s] if s < 3 else 0
+        for t in range(WIDTH):
+            tt = min(t, ql - 1)
+            cut = base + tt + 1
+            for g in range(GQA):
+                row_values = md.verify_band_cpu[:, s, 0, g * WIDTH + t]
+                for pbb_row in range(pbb):
+                    pos = (first_active[s] + pbb_row) * BLOCK + torch.arange(BLOCK)
+                    visible = (pos < cut) & (pos >= cut - window)
+                    want = torch.where(visible, 0.0, float("-inf")).to(row_values.dtype)
+                    assert torch.equal(row_values[pbb_row], want), (s, t, g, pbb_row)
+
+
+def test_verify_rounds_the_sequence_bucket_to_whole_sticks(default_vllm_config):
+    """One request's verify group takes bucket 2 so the pack gather index fills whole sticks."""
+    seq_lens, qsl, bt, sm = _uniform_batch([16], [300])
+    md = _verify_metadata(seq_lens, qsl, bt, sm)
+    assert md.verify_num_seqs == 1
+    assert md.verify_padded_num_seqs == 2
+    assert md.verify_gather_rows_cpu.numel() == 2 * WIDTH
+    assert md.verify_gather_rows_cpu.numel() % 32 == 0
+
+
+def test_verify_declined_when_no_bucket_fills_whole_sticks(default_vllm_config):
+    """Width 3 needs a 32-sequence bucket; none within twice four sequences qualifies."""
+    qls, bases = [3, 3, 3, 3], [300, 300, 300, 300]
+    seq_lens, qsl, bt, sm = _uniform_batch(qls, bases)
+    md = _verify_metadata(seq_lens, qsl, bt, sm, num_speculative_tokens=2)
     assert md.verify_padded_num_seqs is None
+
+
+def test_verify_fallback_counter_counts_unserved_requests() -> None:
+    from collections import Counter
+
+    from spyre_inference.v1.attention.backends import spyre_attn as sa
+
+    stats = Counter()
+    fake = SimpleNamespace(_verify_group="layer", verify_fallback_stats=stats)
+    sa.SpyreAttentionMetadataBuilder._count_verify_fallbacks(fake, 4, 0)
+    assert stats == {"steps": 1, "fallback_steps": 1, "fallback_seqs": 4}
+    sa.SpyreAttentionMetadataBuilder._count_verify_fallbacks(fake, 4, 4)
+    assert stats["steps"] == 2 and stats["fallback_steps"] == 1
 
 
 def test_verify_declined_for_non_uniform_widths(default_vllm_config):

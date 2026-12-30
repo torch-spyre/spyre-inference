@@ -148,6 +148,31 @@ def test_configure_rejects_swigluoai_constants_the_kernel_does_not_use(overrides
         configure_spyre_moe_layer(layer, GPT_OSS_MOE_RECIPE)
 
 
+def test_configure_moe_blocks_opts_in_every_gpt_oss_block():
+    """Walks the decoder layers by their ``mlp``, skips anything else, and raises when
+    nothing matched."""
+    from vllm.model_executor.models.gpt_oss import MLPBlock
+
+    from spyre_inference.models.gpt_oss import GPT_OSS_MOE_RECIPE
+    from spyre_inference.moe import configure_moe_blocks
+
+    def decoder():
+        mlp = object.__new__(MLPBlock)
+        # nn.Module.__setattr__ needs _modules etc.; a plain attribute is all this reads.
+        object.__setattr__(mlp, "experts", SimpleNamespace(routed_experts=_gpt_oss_layer()))
+        return SimpleNamespace(mlp=mlp)
+
+    def configure(layers):
+        return configure_moe_blocks(layers, "mlp", MLPBlock, GPT_OSS_MOE_RECIPE, "gpt-oss MoE")
+
+    layers = [decoder(), SimpleNamespace(), decoder()]
+    assert configure(layers) == 2
+    for layer in (layers[0], layers[2]):
+        assert layer.mlp.experts.routed_experts.spyre_moe_recipe is GPT_OSS_MOE_RECIPE
+    with pytest.raises(RuntimeError, match="no decoder layer holds MLPBlock"):
+        configure([SimpleNamespace()])
+
+
 class _RoutedExperts(torch.nn.Module):
     """Stands in for vLLM's, which needs a whole FusedMoEConfig to build."""
 

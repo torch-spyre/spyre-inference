@@ -16,11 +16,13 @@
 
 The expert math for Granite's bias-free ``silu`` / ``topk_softmax`` experts runs on the card
 in ``test_moe_bias.py``'s bias-free row; this file covers what is Granite's own: that the
-recipe is accepted for a layer as vLLM builds it, and that every ``block_sparse_moe`` opts in.
+recipe is accepted for a layer as vLLM builds it, and that every ``block_sparse_moe`` opts in
+through ``configure_moe_blocks``.
 """
 
 from types import SimpleNamespace
 
+import pytest
 import torch
 
 EXPERTS = 8
@@ -66,14 +68,13 @@ def test_configure_accepts_a_granite_layer():
     assert layer.spyre_moe_recipe is GRANITE_MOE_RECIPE
 
 
-def test_configure_granite_moe_layers_opts_in_every_moe_block():
-    """Walks the decoder layers by their ``block_sparse_moe`` and skips anything else."""
+def test_configure_moe_blocks_opts_in_every_granite_block():
+    """Walks the decoder layers by their ``block_sparse_moe``, skips anything else, and
+    raises when nothing matched."""
     from vllm.model_executor.models.granitemoe import GraniteMoeMoE
 
-    from spyre_inference.models.granitemoe import (
-        GRANITE_MOE_RECIPE,
-        configure_granite_moe_layers,
-    )
+    from spyre_inference.models.granitemoe import GRANITE_MOE_RECIPE
+    from spyre_inference.moe import configure_moe_blocks
 
     def decoder():
         moe = object.__new__(GraniteMoeMoE)
@@ -81,9 +82,15 @@ def test_configure_granite_moe_layers_opts_in_every_moe_block():
         object.__setattr__(moe, "experts", SimpleNamespace(routed_experts=_granite_layer()))
         return SimpleNamespace(block_sparse_moe=moe)
 
+    def configure(layers):
+        return configure_moe_blocks(
+            layers, "block_sparse_moe", GraniteMoeMoE, GRANITE_MOE_RECIPE, "Granite MoE"
+        )
+
     layers = [decoder(), SimpleNamespace(), decoder()]
-    assert configure_granite_moe_layers(layers) == 2
+    assert configure(layers) == 2
     for layer in (layers[0], layers[2]):
         routed = layer.block_sparse_moe.experts.routed_experts
         assert routed.spyre_moe_recipe is GRANITE_MOE_RECIPE
-    assert configure_granite_moe_layers([SimpleNamespace()]) == 0
+    with pytest.raises(RuntimeError, match="no decoder layer holds GraniteMoeMoE"):
+        configure([SimpleNamespace()])

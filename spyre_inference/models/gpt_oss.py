@@ -24,18 +24,12 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from vllm.logger import init_logger
 from vllm.model_executor.models.gpt_oss import GptOssForCausalLM, MLPBlock
 
-from spyre_inference.moe import SpyreMoERecipe, configure_spyre_moe_layer
+from spyre_inference.moe import SpyreMoERecipe, configure_moe_blocks
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
-
-    from torch import nn
     from vllm.config import VllmConfig
-
-logger = init_logger(__name__)
 
 GPT_OSS_MOE_RECIPE = SpyreMoERecipe(
     activation="swigluoai",
@@ -47,27 +41,9 @@ GPT_OSS_MOE_RECIPE = SpyreMoERecipe(
 )
 
 
-def configure_gpt_oss_moe_layers(layers: Iterable[nn.Module]) -> int:
-    """Opt every gpt-oss MoE block into ``GPT_OSS_MOE_RECIPE``; returns the count."""
-    configured = 0
-    for layer in layers:
-        mlp = getattr(layer, "mlp", None)
-        if not isinstance(mlp, MLPBlock):
-            continue
-        configure_spyre_moe_layer(mlp.experts.routed_experts, GPT_OSS_MOE_RECIPE)
-        configured += 1
-    if configured:
-        logger.info("Spyre: configured %d gpt-oss MoE layers.", configured)
-    return configured
-
-
 class SpyreGptOssForCausalLM(GptOssForCausalLM):
     """gpt-oss on Spyre with Spyre MoE expert dispatch."""
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__(vllm_config=vllm_config, prefix=prefix)
-        if not configure_gpt_oss_moe_layers(self.model.layers):
-            raise RuntimeError(
-                "gpt-oss, but no decoder layer has an MLPBlock: vLLM has moved the experts; "
-                "update configure_gpt_oss_moe_layers."
-            )
+        configure_moe_blocks(self.model.layers, "mlp", MLPBlock, GPT_OSS_MOE_RECIPE, "gpt-oss MoE")

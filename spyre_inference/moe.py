@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import contextvars
 import threading
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
@@ -291,6 +291,33 @@ def configure_spyre_moe_layer(layer: _RoutedExperts, recipe: SpyreMoERecipe) -> 
     layer = cast("RoutedExperts", layer)
     layer.spyre_moe_recipe = recipe
     layer.spyre_moe_regions = {}
+
+
+def configure_moe_blocks(
+    layers: Iterable[torch.nn.Module],
+    attr: str,
+    block_cls: type[torch.nn.Module],
+    recipe: SpyreMoERecipe,
+    label: str,
+) -> int:
+    """Opt the ``block_cls`` found at ``layer.<attr>`` of each decoder layer into ``recipe``.
+
+    Raises when no layer matched, so an upstream move of the experts fails at load
+    instead of silently running vLLM's own MoE path.
+    """
+    configured = 0
+    for layer in layers:
+        block = getattr(layer, attr, None)
+        if isinstance(block, block_cls):
+            configure_spyre_moe_layer(block.experts.routed_experts, recipe)
+            configured += 1
+    if not configured:
+        raise RuntimeError(
+            f"{label}, but no decoder layer holds {block_cls.__name__} at .{attr}: "
+            "vLLM has moved the experts."
+        )
+    logger.info("Spyre: configured %d %s layers.", configured, label)
+    return configured
 
 
 def _topk(values: torch.Tensor, top_k: int) -> tuple[torch.Tensor, torch.Tensor]:

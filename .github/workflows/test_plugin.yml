@@ -8,14 +8,16 @@ on:
     paths:
       - 'tests/plugin/**'
       - 'Makefile'
-      - '.github/workflows/_test_matrix.yaml'
+      - '.github/test-matrix.yaml'
+      - '.github/scripts/plan_test_matrix.py'
       - '.github/workflows/test_plugin.yml'
   push:
     branches: [main]
     paths:
       - 'tests/plugin/**'
       - 'Makefile'
-      - '.github/workflows/_test_matrix.yaml'
+      - '.github/test-matrix.yaml'
+      - '.github/scripts/plan_test_matrix.py'
       - '.github/workflows/test_plugin.yml'
 
 concurrency:

@@ -25,7 +25,8 @@ import torch
 from vllm.config import VllmConfig
 from vllm.v1.core.kv_cache_config_builder import get_kv_cache_config_builder
 from vllm.v1.core.kv_cache_planning import get_kv_cache_groups_from_builder
-from vllm.v1.kv_cache_interface import FullAttentionSpec, SlidingWindowSpec
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
+from vllm.v1.kv_cache_interface import AttentionSpec
 
 from spyre_inference.v1.attention.backends.spyre_attn import SpyreAttentionImpl
 from spyre_inference.v1.worker import kv_cache_setup
@@ -35,23 +36,20 @@ MiB = 1 << 20
 
 
 def _gemma4_26b() -> dict:
-    """gemma-4-26B-A4B: 30 layers, every sixth global, as vLLM specs them at TP=1."""
-    specs = {}
+    """gemma-4-26B-A4B: 30 layers, every sixth global, as vLLM configures them at TP=1."""
+    layer_configs = {}
     for i in range(30):
         if i % 6 == 5:
-            spec = FullAttentionSpec(
-                block_size=128, num_kv_heads=2, head_size=512, dtype=torch.float16
+            config = FullAttentionManager.layer_config(
+                AttentionSpec(block_size=128, num_kv_heads=2, head_size=512, dtype=torch.float16)
             )
         else:
-            spec = SlidingWindowSpec(
-                block_size=128,
-                num_kv_heads=8,
-                head_size=256,
-                dtype=torch.float16,
+            config = SlidingWindowManager.layer_config(
+                AttentionSpec(block_size=128, num_kv_heads=8, head_size=256, dtype=torch.float16),
                 sliding_window=1024,
             )
-        specs[f"layers.{i}.attn"] = spec
-    return specs
+        layer_configs[f"layers.{i}.attn"] = config
+    return layer_configs
 
 
 def _config(hybrid: bool = True) -> VllmConfig:
@@ -94,18 +92,18 @@ def test_gemma4_keeps_upstreams_groups_and_block_sizes():
     """Upstream grows the global group's blocks to 256 tokens so every page is 1 MiB."""
     config = _kv_cache_config(_config(), _gemma4_26b(), num_blocks=100)
 
-    sizes = sorted(g.kv_cache_spec.block_size for g in config.kv_cache_groups)
+    sizes = sorted(g.block_size for g in config.kv_cache_groups)
     assert sizes == [128] * 5 + [256]
-    assert {g.kv_cache_spec.page_size_bytes for g in config.kv_cache_groups} == {1 * MiB}
+    assert {
+        s.page_size_bytes for g in config.kv_cache_groups for s in g.kv_cache_specs.values()
+    } == {1 * MiB}
 
 
 def test_gemma4_layers_of_one_slot_share_one_allocation(recorded):
     """Five slots, one K/V pair each; the global layer views it as 128-token pages."""
     num_blocks = 100
     config = _kv_cache_config(_config(), _gemma4_26b(), num_blocks)
-    global_group = next(
-        i for i, g in enumerate(config.kv_cache_groups) if g.kv_cache_spec.block_size == 256
-    )
+    global_group = next(i for i, g in enumerate(config.kv_cache_groups) if g.block_size == 256)
     kernel_block_sizes = [128] * len(config.kv_cache_groups)
 
     kv_caches = kv_cache_setup.allocate_spyre_kv_caches(
@@ -125,7 +123,7 @@ def test_gemma4_layers_of_one_slot_share_one_allocation(recorded):
             assert (kind, num_pages, spec.num_kv_heads) == ("view", 2 * num_blocks, 2)
         else:
             assert (num_pages, spec.num_kv_heads) == (num_blocks, 8)
-    global_layers = [n for n, s in _gemma4_26b().items() if isinstance(s, FullAttentionSpec)]
+    global_layers = [n for n, c in _gemma4_26b().items() if c.manager_cls is FullAttentionManager]
     assert sorted(config.kv_cache_groups[global_group].layer_names) == sorted(global_layers)
 
 

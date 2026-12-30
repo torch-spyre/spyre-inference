@@ -30,6 +30,7 @@ import pathlib
 import sys
 
 import pytest
+from spyre_testing_plugin.hf_revisions import hf_revision
 from spyre_testing_plugin.pytest_plugin import spyre_device_count
 
 _helpers_path = pathlib.Path(__file__).parent / "_helpers.py"
@@ -41,9 +42,8 @@ _spec.loader.exec_module(_helpers)  # type: ignore[union-attr]
 # There is no smaller stand-in that exercises the same three-module vision
 # path (SigLIP + BLIP-2 projector + Granite decoder).
 MODEL = "ibm-granite/granite-vision-4.1-4b"
-# The repo ships its own Python under trust_remote_code; run the pinned revision,
-# not whatever its main holds when CI fetches.
-REVISION = "37d591f06319e8f1638b5adcf58bdf50e0f84f7a"
+# The repo ships its own Python under trust_remote_code: run only its pinned revision.
+REVISION = hf_revision(MODEL)
 
 MAX_MODEL_LEN = 4096
 MAX_TOKENS = 16

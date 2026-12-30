@@ -99,3 +99,17 @@ def test_noop_for_a_non_pooling_model(default_vllm_config, tp_group):
 
     assert attn.self.head_dim == 32
     assert attn.output.dense.weight.shape == (384, 384)
+
+
+def test_bert_layer_forwards_attn_backend(default_vllm_config, tp_group):
+    """vLLM 0.35's BertLayer passes ``attn_backend=`` down to both patched inits."""
+    from transformers import BertConfig
+    from vllm.model_executor.models.bert import BertLayer
+
+    install_bert_head_pad(_model_config(orig=32, padded=64))
+
+    config = BertConfig(hidden_size=384, num_attention_heads=12, intermediate_size=1536)
+    layer = BertLayer(config, prefix="encoder.layer.0", attn_backend=None)
+
+    assert layer.attention.self.head_dim == 64
+    assert layer.attention.output.dense.weight.shape == (384, 12 * 64)

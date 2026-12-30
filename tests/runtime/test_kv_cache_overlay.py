@@ -158,9 +158,7 @@ def test_a_kv_sharing_layer_aliases_its_targets_pages(recorded):
         config, {}, {"layers.1.attn": "layers.0.attn"}, torch.device("cpu")
     )
 
-    assert [c[0] for c in recorded] == ["allocate"], (
-        "the sharing layer must not get its own pages"
-    )
+    assert [c[0] for c in recorded] == ["allocate"], "the sharing layer must not get its own pages"
     assert kv_caches["layers.1.attn"] is kv_caches["layers.0.attn"]
 
 

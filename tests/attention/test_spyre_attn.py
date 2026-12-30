@@ -398,7 +398,7 @@ _SHAPES = [
     pytest.param([(1, 128)], id="decode_single", marks=pytest.mark.attention_smoke),
     pytest.param([(1, 300), (1, 64), (1, 512)], id="decode_batch"),
     pytest.param([(64, 64)], id="prefill_single", marks=pytest.mark.attention_smoke),
-    pytest.param([(128, 128), (64, 200)], id="prefill_batch"),
+    pytest.param([(128, 128), (64, 200)], id="prefill_batch", marks=pytest.mark.attention_smoke),
     pytest.param([(64, 300), (1, 128)], id="mixed_batch"),
     # Unbucketed kv_lens: build() appends fully-masked padded blocks, which must leave the
     # output unchanged.

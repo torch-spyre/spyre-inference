@@ -23,6 +23,7 @@ from spyre_inference import envs
 from spyre_inference.v1.sample import device_greedy
 
 from .lazy_compile import CompileOutermost, maybe_compile
+from .parallel_lm_head import SpyreUnquantizedLMHeadMethod
 from .utils import convert
 from .vocab_parallel_embedding import promote_tied_lm_head
 
@@ -52,7 +53,7 @@ class SpyreLogitsProcessor(CompileOutermost, LogitsProcessor):
         promote_tied_lm_head(lm_head)
         if lm_head.tp_size > 1:
             return self._tp_greedy_ids(lm_head, hidden_states, embedding_bias)
-        logits = LogitsProcessor._apply_head(self, lm_head, hidden_states, embedding_bias)
+        logits = self._aligned_head_logits(lm_head, hidden_states, embedding_bias)
         real_columns = self._real_columns(logits, self.org_vocab_size)
         return convert(self._argmax(logits, real_columns), device="cpu")
 
@@ -76,7 +77,7 @@ class SpyreLogitsProcessor(CompileOutermost, LogitsProcessor):
             if num_real <= 0:
                 # All padding: ids past every real one, so -inf ties never pick them.
                 return torch.full((rows,), float("-inf")), torch.zeros(rows, dtype=torch.int64)
-            logits = LogitsProcessor._apply_head(self, lm_head, hidden_states, embedding_bias)
+            logits = self._aligned_head_logits(lm_head, hidden_states, embedding_bias)
             values, ids = self._shard_argmax(logits, self._real_columns(logits, num_real))
             return convert(values, device="cpu"), convert(ids, device="cpu")
 
@@ -85,6 +86,19 @@ class SpyreLogitsProcessor(CompileOutermost, LogitsProcessor):
         gathered = [torch.empty_like(packed) for _ in range(tp.world_size)]
         dist.all_gather(gathered, packed, group=tp.cpu_group)  # ty: ignore[possibly-missing-attribute]
         return device_greedy.combine_shards(gathered, rows)
+
+    def _aligned_head_logits(self, lm_head, hidden_states, embedding_bias) -> torch.Tensor:
+        # TODO(torch-spyre#2214): drop once a stick dim can pad by whole sticks; the
+        # 64-aligned width (Granite: 769 sticks) splits over the cores only along the rows.
+        method = lm_head.quant_method
+        # A head with no pad columns shares the host path's graph.
+        if (
+            isinstance(method, SpyreUnquantizedLMHeadMethod)
+            and getattr(lm_head, "spyre_row_padding", 0)
+            and (self.head_dtype is None or self.head_dtype == hidden_states.dtype)
+        ):
+            return method.apply_aligned(lm_head, hidden_states, bias=embedding_bias)
+        return LogitsProcessor._apply_head(self, lm_head, hidden_states, embedding_bias)
 
     def _real_columns(self, logits: torch.Tensor, num_real: int) -> torch.Tensor:
         """``[1, width]`` bool, True on this shard's real vocab columns, on the logits'

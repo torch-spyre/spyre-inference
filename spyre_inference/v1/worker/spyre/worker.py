@@ -14,6 +14,7 @@
 
 """Spyre worker (vllm/v1/worker/gpu_worker.py:Worker), not CPUWorker: no NUMA or host-RAM init."""
 
+import gc
 import logging
 import os
 from contextlib import AbstractContextManager, nullcontext
@@ -257,6 +258,10 @@ class SpyreWorkerV2(Worker):
         # Set random seed.
         set_random_seed(self.model_config.seed)
 
+        # As Worker.init_device does: later gc.collect() calls (weight loading, memory
+        # profiling, KV cache sizing) skip the startup heap. Unfrozen after warm-up.
+        freeze_gc_heap()
+
         # As Worker.init_device does, after the distributed init. The platform reports
         # device_type "cpu", so the snapshot is given the Spyre device explicitly.
         self.init_snapshot = MemorySnapshot(device=self._spyre_memory_device())
@@ -350,6 +355,8 @@ class SpyreWorkerV2(Worker):
         # Arm right after warm-up, at the level init_device already validated.
         compile_guard.arm(self._compile_guard_level)
         # Each gen-2 GC would otherwise rescan the whole static heap, stalling every TP rank.
+        # Unfreeze first so the collection also frees what died since init_device.
+        gc.unfreeze()
         freeze_gc_heap()
         maybe_attach_gc_debug_callback()
         return CompilationTimes(

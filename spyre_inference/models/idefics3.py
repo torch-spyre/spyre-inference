@@ -47,6 +47,11 @@ def tile_position_ids(patch_mask: torch.Tensor, side: int) -> torch.Tensor:
     Upstream's ``Idefics2VisionEmbeddings.get_position_ids`` for a 3-D mask, kept on the host:
     upstream moves its result to the position embedding's device, which is the card once the
     table is a ``GatherTable``.
+
+    Not a line-for-line copy: the patch grid sizes come from the mask, never ``tgt_sizes``, and
+    the stride is always the padded width ``wp``. Upstream uses the real patch width instead for
+    a single-row grid. The two differ only at padded positions, which the mask sets to 0 anyway,
+    so the indices of real patches match.
     """
     _, hp, wp = patch_mask.shape
     boundaries = torch.arange(1 / side, 1.0, 1 / side)

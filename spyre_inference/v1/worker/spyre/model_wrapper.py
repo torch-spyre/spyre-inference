@@ -266,14 +266,21 @@ class _SpyreModelWrapper:
     def compute_logits(self, hidden_states, *args, **kwargs):
         """Run the lm_head on Spyre over the sampled rows, padded to a warmed row bucket.
 
-        Logits come back on CPU: SpyreLogitsProcessor converts them after the head, in
-        ``_apply_head`` at TP=1 and right after the all_gather in ``_gather_logits`` at TP>1.
+        Logits come back on CPU, except during the device random draw, where they stay on
+        the card at the padded bucket width: SpyreLogitsProcessor converts them after the
+        head in ``_apply_head`` at TP=1 and right after the all_gather in ``_gather_logits``
+        at TP>1; the device random forward bypasses both.
         """
         num_rows = hidden_states.shape[0]
         padded = self._padded_logits_rows(hidden_states)
         logits = self._model.compute_logits(padded, *args, **kwargs)
         if padded.shape[0] != num_rows and logits is not None:
-            logits = logits[:num_rows]
+            # The device random draw takes the bucket-sized rows and drops the extras
+            # itself, so its kernel sees only warmed row counts.
+            from spyre_inference.v1.sample import device_random
+
+            if not device_random.sampling_active():
+                logits = logits[:num_rows]
         return logits
 
     def compute_greedy_ids(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -286,16 +293,31 @@ class _SpyreModelWrapper:
         model = self._model
         return model.logits_processor.greedy_token_ids(model.lm_head, padded)[:num_rows]
 
-    def compute_verify_reductions(self, hidden_states: torch.Tensor):
+    def compute_verify_reductions(
+        self, hidden_states: torch.Tensor, temperature: torch.Tensor | None = None
+    ):
         """Unit 1's on-card verify reductions for the rows ``compute_logits`` would
         project: ``(values, ids, lse, logits)``, the real rows sliced off the padded
         bucket. The logits stay on the card (this rank's shard at TP > 1) for the
-        full-row fallback's row transfer. Only for a model where
+        full-row fallback's row transfer. ``temperature``, when given, is one host
+        value per real row; padded rows use temperature 1. Only for a model where
         ``device_verify.model_supported`` holds."""
         num_rows = hidden_states.shape[0]
         padded = self._padded_logits_rows(hidden_states)
+        temperature_dev = None
+        if temperature is not None:
+            temperature = temperature.to(torch.float32).reshape(-1)
+            if temperature.shape[0] != num_rows:
+                raise ValueError(
+                    f"temperature holds {temperature.shape[0]} rows, expected {num_rows}"
+                )
+            if padded.shape[0] != num_rows:
+                temperature = F.pad(temperature, (0, padded.shape[0] - num_rows), value=1.0)
+            temperature_dev = convert(temperature, device=self._spyre_device)
         model = self._model
-        values, ids, lse, logits = model.logits_processor.verify_reductions(model.lm_head, padded)
+        values, ids, lse, logits = model.logits_processor.verify_reductions(
+            model.lm_head, padded, temperature=temperature_dev
+        )
         return values[:num_rows], ids[:num_rows], lse[:num_rows], logits
 
     def _padded_logits_rows(self, hidden_states: torch.Tensor) -> torch.Tensor:

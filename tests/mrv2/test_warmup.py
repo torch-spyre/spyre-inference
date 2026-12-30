@@ -653,7 +653,7 @@ def _reductions_call(monkeypatch, *, tp_size: int):
     processor = SimpleNamespace(
         org_vocab_size=128,
         soft_cap=None,
-        verify_reductions=lambda head, padded: (None, None, None, logits),
+        verify_reductions=lambda head, padded, temperature=None: (None, None, None, logits),
         _real_columns=lambda t, num_real: (torch.arange(t.shape[-1]) < num_real).reshape(1, -1),
     )
     monkeypatch.setattr(
@@ -713,7 +713,7 @@ def test_tp_reductions_local_failure_still_votes_in_the_agreement(monkeypatch) -
     """An exception on this rank must not skip the collective: it votes 0 and
     every rank gets the agreed False instead of hanging at the next width."""
 
-    def verify_raises(head, padded):
+    def verify_raises(head, padded, temperature=None):
         raise RuntimeError("card reduction failed")
 
     wrapper, hidden = _reductions_call(monkeypatch, tp_size=4)
@@ -793,8 +793,8 @@ def test_run_names_why_a_device_sampling_path_stayed_off(monkeypatch) -> None:
 
     # The runner carries no speculator, so the verify path names that refusal.
     assert (
-        "Device sampling paths: greedy armed, verify reductions off -- no DFlash speculator."
-        in lines
+        "Device sampling paths: greedy armed, verify reductions off -- no DFlash speculator, "
+        "random off -- SPYRE_DEVICE_RANDOM=0." in lines
     )
 
 
@@ -1030,3 +1030,189 @@ def test_run_with_enforce_eager_starts_no_workers(monkeypatch) -> None:
 
     assert pools == [] and checks == [] and resets == []
     assert all(where == "loop" for where, _ in runs)
+
+
+@pytest.mark.parametrize("rows, expected", [(1, [0.6]), (2, [0.6, 0.0])])
+def test_warm_shard_reductions_crosschecks_with_a_mixed_temperature_vector(
+    monkeypatch, rows, expected
+) -> None:
+    logits = torch.randn(2, 128, dtype=torch.float16)
+    shard = SimpleNamespace(org_vocab_start_index=0, org_vocab_end_index=128)
+    lm_head = SimpleNamespace(tp_size=1, shard_indices=shard)
+    seen = {}
+
+    def verify(head, padded, temperature=None):
+        seen["verify"] = temperature
+        return None, None, None, logits
+
+    processor = SimpleNamespace(
+        org_vocab_size=128,
+        soft_cap=None,
+        verify_reductions=verify,
+        _real_columns=lambda t, num_real: (torch.arange(t.shape[-1]) < num_real).reshape(1, -1),
+    )
+    monkeypatch.setattr(
+        warmup.LogitsProcessor,
+        "_apply_head",
+        staticmethod(lambda processor, head, hidden, bias=None: logits),
+    )
+
+    def crosscheck(raw, values, lse, num_real, soft_cap=None, temperature=None):
+        seen["crosscheck"] = temperature
+        seen["values"] = values
+        return True, "test"
+
+    monkeypatch.setattr(warmup.device_reductions, "crosscheck", crosscheck)
+    wrapper = SimpleNamespace(
+        lm_head=lm_head,
+        logits_processor=processor,
+        _padded_logits_rows=lambda hidden: hidden,
+    )
+    assert warmup._warm_shard_reductions(wrapper, torch.zeros(rows, 4)) is True
+    assert seen["verify"].tolist() == pytest.approx(expected)
+    assert seen["crosscheck"].tolist() == pytest.approx(expected)
+    assert seen["values"].dtype == torch.float32
+
+
+def test_warm_device_random_warms_each_bucket(monkeypatch) -> None:
+    calls = []
+    monkeypatch.setattr(
+        warmup.device_random, "warm", lambda runner, hidden: calls.append(hidden.shape[0]) or True
+    )
+    runner = SimpleNamespace(model=SimpleNamespace(_logits_row_buckets=[8, 4, 2]))
+    assert warmup._warm_device_random(runner, torch.zeros(6, 4)) is True
+    assert calls == [4, 2]
+
+
+def test_warm_device_random_stops_on_failure(monkeypatch) -> None:
+    calls = []
+    monkeypatch.setattr(
+        warmup.device_random, "warm", lambda runner, hidden: calls.append(hidden.shape[0]) or False
+    )
+    runner = SimpleNamespace(model=SimpleNamespace(_logits_row_buckets=[8, 4, 2]))
+    assert warmup._warm_device_random(runner, torch.zeros(6, 4)) is False
+    assert calls == [4]
+
+
+def test_warm_device_random_refuses_when_no_bucket_was_warmed(monkeypatch) -> None:
+    calls = []
+    lines: list[str] = []
+    monkeypatch.setattr(
+        warmup.device_random, "warm", lambda runner, hidden: calls.append(hidden.shape[0]) or True
+    )
+    monkeypatch.setattr(warmup.logger, "warning", lambda msg, *args: lines.append(msg % args))
+    runner = SimpleNamespace(model=SimpleNamespace(_logits_row_buckets=[8, 4]))
+    assert warmup._warm_device_random(runner, torch.zeros(2, 4)) is False
+    assert calls == []
+    runner = SimpleNamespace(model=SimpleNamespace(_logits_row_buckets=[]))
+    assert warmup._warm_device_random(runner, torch.zeros(2, 4)) is False
+    assert calls == [] and len(lines) == 2
+
+
+def _random_run_runner(monkeypatch, *, buckets, speculator=None):
+    monkeypatch.setattr(warmup.envs, "SPYRE_DEVICE_RANDOM", True, raising=False)
+    monkeypatch.setattr(warmup, "allocate_staging_buffers", lambda *args: None)
+    monkeypatch.setattr(
+        warmup, "_set_spyre_compilation_settings", lambda config: contextlib.nullcontext()
+    )
+    monkeypatch.setattr(
+        warmup, "_dummy_run", lambda runner, n, skip: (torch.zeros(n, 4), torch.zeros(1, 4))
+    )
+    monkeypatch.setattr(warmup.device_greedy, "unsupported_reason", lambda model: None)
+    monkeypatch.setattr(warmup, "warm_sample_row_gathers", lambda wrapper, h, w, greedy: greedy)
+    monkeypatch.setattr(warmup, "warm_greedy_ids", lambda wrapper, hidden: True)
+    runner = _runner(buckets=(1, 8), max_reqs=2, max_tokens=8)
+    runner.speculator = speculator
+    runner.compilation_config = SimpleNamespace(static_forward_context={})
+    runner.pooling_runner = None
+    runner.supports_mm_inputs = False
+    runner.get_model = lambda: None
+    runner.spyre_kv_caches = {}
+    runner.spyre_device = torch.device("cpu")
+    runner.model = SimpleNamespace(_logits_row_buckets=buckets, compute_logits=lambda hidden: None)
+    runner._dummy_sampler_run = lambda hidden: None
+    return runner
+
+
+def test_run_arms_device_random_when_a_width_warms(monkeypatch) -> None:
+    seen = []
+    monkeypatch.setattr(
+        warmup.device_random, "warm", lambda runner, hidden: seen.append(hidden.shape[0]) or True
+    )
+    lines: list[str] = []
+    monkeypatch.setattr(warmup.logger, "info", lambda msg, *args: lines.append(msg % args))
+    runner = _random_run_runner(monkeypatch, buckets=[1, 8])
+
+    warmup.run(runner)
+
+    assert seen == [1]  # widest is the dummy's 1 sample row
+    assert runner.device_random_ready is True
+    assert any("random armed" in line for line in lines)
+
+
+def test_run_leaves_device_random_off_without_a_warmed_width(monkeypatch) -> None:
+    calls = []
+    monkeypatch.setattr(
+        warmup.device_random, "warm", lambda runner, hidden: calls.append(hidden.shape[0]) or True
+    )
+    lines: list[str] = []
+    monkeypatch.setattr(warmup.logger, "info", lambda msg, *args: lines.append(msg % args))
+    runner = _random_run_runner(monkeypatch, buckets=[])
+
+    warmup.run(runner)
+
+    assert calls == []
+    assert runner.device_random_ready is False
+    assert any("random off -- no width warmed successfully" in line for line in lines)
+
+
+def test_run_names_a_speculator_as_the_random_refusal(monkeypatch) -> None:
+    calls = []
+    monkeypatch.setattr(
+        warmup.device_random, "warm", lambda runner, hidden: calls.append(hidden.shape[0]) or True
+    )
+    lines: list[str] = []
+    monkeypatch.setattr(warmup.logger, "info", lambda msg, *args: lines.append(msg % args))
+    runner = _random_run_runner(monkeypatch, buckets=[1, 8], speculator=SimpleNamespace())
+
+    warmup.run(runner)
+
+    assert calls == []
+    assert runner.device_random_ready is False
+    assert any("random off -- a speculator" in line for line in lines)
+
+
+def test_run_names_an_unsupported_model_as_the_random_refusal(monkeypatch) -> None:
+    calls = []
+    monkeypatch.setattr(
+        warmup.device_random, "warm", lambda runner, hidden: calls.append(hidden.shape[0]) or True
+    )
+    lines: list[str] = []
+    monkeypatch.setattr(warmup.logger, "info", lambda msg, *args: lines.append(msg % args))
+    runner = _random_run_runner(monkeypatch, buckets=[1, 8])
+    monkeypatch.setattr(
+        warmup.device_greedy,
+        "unsupported_reason",
+        lambda model: "the logits are an input",
+    )
+
+    warmup.run(runner)
+
+    assert calls == []
+    assert runner.device_random_ready is False
+    assert any("random off -- the logits are an input" in line for line in lines)
+
+
+def test_run_disarms_random_when_warm_raises(monkeypatch) -> None:
+    def boom(runner, hidden):
+        raise RuntimeError("warm failed")
+
+    monkeypatch.setattr(warmup.device_random, "warm", boom)
+    lines: list[str] = []
+    monkeypatch.setattr(warmup.logger, "info", lambda msg, *args: lines.append(msg % args))
+    runner = _random_run_runner(monkeypatch, buckets=[1, 8])
+
+    warmup.run(runner)
+
+    assert runner.device_random_ready is False
+    assert any("random off -- no width warmed successfully" in line for line in lines)

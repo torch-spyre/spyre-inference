@@ -17,7 +17,7 @@
 Per verify step, each Spyre card reduces its vocab shard of the target model's logits
 to the top-``TOPK`` (value, global-id) pairs per row and the per-row log-sum-exp: about
 130 KB across TP4 instead of the 67 MB full logits, the input side of a fast rejection
-test. Wiring this into the serving path is a later unit; this module is self-contained.
+test. The serving path wires this into its verify steps; the module stays self-contained.
 
 Everything on the card is formulated on ``torch.topk`` with both outputs; the direct
 ``max``/``argmax`` lowering hits a SymInt divmod bug at production shapes (see
@@ -55,17 +55,33 @@ def enabled() -> bool:
     return envs.SPYRE_DEVICE_REDUCTIONS
 
 
+def temperature_scale(temperature: torch.Tensor) -> torch.Tensor:
+    """The divisor for each row: temperature 0 is greedy (unscaled; only its top id is
+    read), any positive temperature scales the logits before the reduction."""
+    return torch.where(temperature > 0, temperature, torch.ones_like(temperature))
+
+
 def _shard_reductions(
-    logits: torch.Tensor, real_columns: torch.Tensor, k: int
+    logits: torch.Tensor,
+    real_columns: torch.Tensor,
+    k: int,
+    temperature: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Each row's top-k (value, local id) pairs over this shard's real columns, and the
     row's log-sum-exp over them: ``([rows, k], [rows, k], [rows])``. The pad columns
     (logit 0.0) are masked to -inf rather than sliced off, as in ``_shard_argmax``:
     the real-vocab boundary need not sit on the tensor's 64-column alignment.
 
+    With ``temperature`` (one value per row), each row is divided by its temperature
+    in float32 before top-k and LSE, so the reduce is over ``softmax(logits / T)`` as
+    upstream's rejection sampler sees it; a temperature-0 row stays unscaled.
+
     NaN needs no on-card flag: NaN sorts first in topk, so a NaN row surfaces as NaN
     in ``values[:, 0]`` and the host detects it."""
     real = torch.where(real_columns, logits, float("-inf"))
+    if temperature is not None:
+        scale = temperature_scale(temperature.to(torch.float32)).unsqueeze(-1)
+        real = real.to(torch.float32) / scale
     values, ids = torch.topk(real, k, dim=-1)
     # The direct max/argmax lowering hits a SymInt divmod bug at production shapes,
     # probes v7/v8. topk's serving composition is guarded by the warmup cross-check
@@ -75,35 +91,44 @@ def _shard_reductions(
     return values, ids, lse
 
 
-# One compiled graph per k, built on first use. The compilation mode cannot be sampled
-# here: a module-level function has no construction point inside the vLLM config
-# context, which is gone by warmup. So spyre tensors compile even under
+# One compiled graph per (k, has temperature), built on first use. The compilation mode
+# cannot be sampled here: a module-level function has no construction point inside the
+# vLLM config context, which is gone by warmup. So spyre tensors compile even under
 # --enforce-eager, like the attention kernels' module-level graphs, and CPU tensors --
 # any host fallback, and the CPU tests -- run the raw kernel.
-_kernels: dict[int, Callable] = {}
+_kernels: dict[tuple[int, bool], Callable] = {}
 
 
 def shard_reductions(
-    logits: torch.Tensor, real_columns: torch.Tensor, k: int = TOPK
+    logits: torch.Tensor,
+    real_columns: torch.Tensor,
+    k: int = TOPK,
+    temperature: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """``_shard_reductions`` as its own compiled graph, the way ``maybe_compile`` serves
     ``_shard_argmax``: an enclosing graph inlines the raw kernel, the card goes through
     ``torch.compile``. Warmup calls this at every warmed logits width, so no serving
     step compiles mid-flight.
 
+    ``temperature`` is a per-row tensor on ``logits``' device, or None for no scaling.
+    Both TP1 and TP>1 call this same kernel; the TP path packs and combines its
+    already-scaled values and LSE unchanged.
+
     An all-pad mask (``num_real <= 0``, as ``_tp_greedy_ids`` guards) returns -inf
     values, zero ids and a -inf LSE without compiling: the raw kernel's max-shifted
     LSE would be NaN for a row with no real columns."""
     rows = logits.shape[0]
     if not bool(real_columns.any()):
+        dtype = torch.float32 if temperature is not None else logits.dtype
         return (
-            logits.new_full((rows, k), float("-inf")),
+            logits.new_full((rows, k), float("-inf"), dtype=dtype),
             torch.zeros(rows, k, dtype=torch.int64),
-            logits.new_full((rows,), float("-inf")),
+            logits.new_full((rows,), float("-inf"), dtype=dtype),
         )
     if torch.compiler.is_compiling() or logits.device.type != "spyre":
-        return _shard_reductions(logits, real_columns, k)
-    kernel = _kernels.get(k)
+        return _shard_reductions(logits, real_columns, k, temperature)
+    key = (k, temperature is not None)
+    kernel = _kernels.get(key)
     if kernel is None:
         from spyre_inference.v1.worker import compile_guard
 
@@ -115,8 +140,8 @@ def shard_reductions(
             fullgraph=True,
             dynamic=False,
         )
-        _kernels[k] = kernel
-    return kernel(logits, real_columns, k)
+        _kernels[key] = kernel
+    return kernel(logits, real_columns, k, temperature)
 
 
 # The LSE cross-check tolerance: fp16 reduction drift measures at ~2e-2 (the
@@ -134,6 +159,7 @@ def crosscheck(
     *,
     soft_cap: float | None = None,
     value_atol: float | None = None,
+    temperature: torch.Tensor | None = None,
 ) -> tuple[bool, str]:
     """Whether the card's shard reductions match a host reference computed from
     the same logits: the warmup's fail-closed guard.
@@ -144,29 +170,53 @@ def crosscheck(
     leading columns this rank reduces. With ``soft_cap`` set, the host reference
     applies ``forward``'s cap to the raw logits first, so the check covers the
     card's cap itself, not just the reduction of whatever the card produced.
+    With ``temperature`` (per-row host values, temperature 0 = greedy unscaled),
+    the reference divides each row by its temperature in float32 first.
 
     The values compare as sorted per-row multisets -- any correct top-k
     selection from the same tensor yields the same values, so a duplicated or
     missing entry fails, while tie-reordered ids (deliberately not compared)
-    pass. Uncapped, the comparison is exact. Capped, the card's tanh
-    legitimately drifts from the host's (~2e-2 in fp16), so the values compare
-    within ``value_atol`` (default 0.05 capped, 0 uncapped) -- a wrong
-    selection's values still sit far below the true top-k, so gross corruption
-    fails while near-tie drift passes. The LSE compares within a tolerance
-    that separates fp16 reduction drift from corruption. Returns ``(ok,
-    detail)`` with the offending diffs named in the detail for the log.
+    pass. Uncapped and unscaled, the comparison is exact. Capped, the card's tanh
+    legitimately drifts from the host's (up to ~6e-2 on fp16 mid-range logits);
+    temperature-scaled rows carry the card's fp32 rounding (~4e-3 measured). So the
+    values compare within ``value_atol`` (default 0.1 capped, 0.01 temperature-scaled,
+    both divided by the smallest positive temperature, 0 unscaled) -- a wrong
+    selection's values still sit far below the true top-k, so gross corruption fails
+    while near-tie drift passes. The LSE compares within a tolerance that separates
+    fp16 reduction drift from corruption, also widened by the smallest positive
+    temperature. Returns ``(ok, detail)`` with the offending diffs named in the
+    detail for the log.
     """
     rows = logits.shape[0]
     if rows == 0:
         return True, "no rows"
     if value_atol is None:
-        value_atol = 0.05 if soft_cap is not None else 0.0
+        if soft_cap is not None:
+            value_atol = 0.1
+        elif temperature is not None:
+            value_atol = 0.01
+        else:
+            value_atol = 0.0
     x = logits
     if soft_cap is not None:
         x = torch.tanh(x / soft_cap) * soft_cap
+    lse_atol = _CROSSCHECK_LSE_ATOL
+    if temperature is not None:
+        scale = temperature_scale(temperature.to(torch.float32)).reshape(-1, 1)
+        x = x.to(torch.float32) / scale
+        positive = temperature.to(torch.float32)
+        positive = positive[positive > 0]
+        if positive.numel():
+            min_temp = float(positive.min())
+            value_atol = value_atol / min_temp if value_atol > 0 else 0.0
+            lse_atol = _CROSSCHECK_LSE_ATOL / min(1.0, min_temp)
     real = torch.arange(x.shape[-1]) < num_real
     masked = x.masked_fill(~real, float("-inf"))
     hv, _ = torch.topk(masked, k, dim=-1)
+    value_diff = max(
+        float((torch.sort(values[r]).values.float() - torch.sort(hv[r]).values.float()).abs().max())
+        for r in range(rows)
+    )
     if value_atol > 0.0:
         ok_values = all(
             torch.allclose(torch.sort(values[r]).values, torch.sort(hv[r]).values, atol=value_atol)
@@ -181,10 +231,11 @@ def crosscheck(
     both_inf = (hlse == float("-inf")) & (got == float("-inf"))
     diff = torch.where(both_inf, torch.zeros_like(hlse), (got - hlse).abs())
     max_diff = float(diff.max())
-    ok_lse = bool(diff.max() <= _CROSSCHECK_LSE_ATOL)
+    ok_lse = bool(diff.max() <= lse_atol)
     detail = (
-        f"values {'match' if ok_values else 'DIFFER'} (atol {value_atol}), "
-        f"max LSE diff {max_diff:.4g} (atol {_CROSSCHECK_LSE_ATOL})"
+        f"values {'match' if ok_values else 'DIFFER'} (atol {value_atol}, "
+        f"max diff {value_diff:.4g}), max LSE diff {max_diff:.4g} "
+        f"(atol {lse_atol})"
     )
     return ok_values and ok_lse, detail
 

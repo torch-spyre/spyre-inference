@@ -35,7 +35,7 @@ from spyre_inference.v1.attention.backends.spyre_attn import (
     SpyrePagedKVCache,
     allocate_staging_buffers,
 )
-from spyre_inference.v1.sample import device_greedy, device_verify
+from spyre_inference.v1.sample import device_greedy, device_random, device_verify
 from spyre_inference.v1.spec_decode.config import validate_dflash_config
 from spyre_inference.v1.worker.model_load import rewarm_after_reload
 from spyre_inference.v1.worker.spyre import bucketing, kv_cache, load, warmup
@@ -62,6 +62,8 @@ class SpyreModelRunnerV2(GPUModelRunner):
         self.spyre_kv_caches: dict[str, SpyrePagedKVCache] = {}
         # Set by load_model.
         self.pooling_on_spyre = False
+        # Set by warmup, once the device draw has compiled at every row width.
+        self.device_random_ready = False
         # Armed at the end of warmup, so the dummy sampler still sees [B, V] logits.
         self.device_greedy_ready = False
         # Same arming: the spec-decode verify reductions the dummy sampler skips.
@@ -123,6 +125,10 @@ class SpyreModelRunnerV2(GPUModelRunner):
     ):
         if device_greedy.eligible(self, input_batch, grammar_output):
             return device_greedy.sample(self, hidden_states, input_batch)
+        # The plain decode draw; a spec-decode engine never takes it (the gate
+        # refuses a speculator), so the verify path below serves all its steps.
+        if device_random.eligible(self, input_batch, grammar_output):
+            return device_random.sample_batch(self, hidden_states, input_batch)
         # The spec-decode counterpart: greedy never serves a verify step. The
         # gate is evaluated once, as a named reason, so a per-step refusal is
         # logged instead of silent.

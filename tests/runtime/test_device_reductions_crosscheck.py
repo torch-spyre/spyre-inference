@@ -22,13 +22,18 @@ test_parallel_lm_head.py`` runs them on the card)."""
 
 import pytest
 import torch
+from spyre_testing_plugin.pytest_plugin import spyre_device_count
 
 from spyre_inference.v1.sample import device_reductions
 
 
-def _reference(logits: torch.Tensor, num_real: int, k: int):
+def _reference(logits: torch.Tensor, num_real: int, k: int, temperature=None):
     real = torch.arange(logits.shape[-1]) < num_real
-    masked = logits.masked_fill(~real, float("-inf"))
+    x = logits
+    if temperature is not None:
+        scale = device_reductions.temperature_scale(temperature.to(torch.float32)).reshape(-1, 1)
+        x = x.to(torch.float32) / scale
+    masked = x.masked_fill(~real, float("-inf"))
     values, _ = torch.topk(masked, k, dim=-1)
     lse = torch.logsumexp(masked.to(torch.float32), dim=-1)
     return values, lse
@@ -191,3 +196,136 @@ def test_crosscheck_capped_mode_fails_a_broken_lse():
     values, lse = _capped_reference(raw, 1024, 64, 30.0)
     ok, _ = device_reductions.crosscheck(raw, values, lse + 1.0, 1024, soft_cap=30.0)
     assert not ok
+
+
+def test_crosscheck_passes_temperature_scaled_reductions():
+    torch.manual_seed(2)
+    logits = torch.randn(6, 512).to(torch.float16)
+    temps = torch.tensor([0.6, 0.0, 0.8, 1.0, 0.5, 1.3], dtype=torch.float32)
+    values, lse = _reference(logits, 512, 64, temperature=temps)
+    ok, detail = device_reductions.crosscheck(logits, values, lse, 512, 64, temperature=temps)
+    assert ok, detail
+
+
+def test_crosscheck_fails_corrupt_reductions_with_temperature():
+    torch.manual_seed(3)
+    logits = torch.randn(4, 512).to(torch.float16)
+    temps = torch.tensor([0.6, 0.8, 1.0, 0.5], dtype=torch.float32)
+    values, lse = _reference(logits, 512, 64, temperature=temps)
+    ok, _ = device_reductions.crosscheck(logits, values, lse + 1.0, 512, 64, temperature=temps)
+    assert not ok
+    ok, detail = device_reductions.crosscheck(logits, values + 1.0, lse, 512, 64, temperature=temps)
+    assert not ok and "values DIFFER" in detail
+
+
+def test_crosscheck_capped_mode_tolerance_bounds_tanh_drift():
+    torch.manual_seed(11)
+    raw = (torch.randn(4, 1024) * 20).to(torch.float16)
+    values, lse = _capped_reference(raw, 1024, 64, 30.0)
+    ok, detail = device_reductions.crosscheck(raw, values + 0.06, lse, 1024, soft_cap=30.0)
+    assert ok, detail
+    ok, detail = device_reductions.crosscheck(raw, values + 0.15, lse, 1024, soft_cap=30.0)
+    assert not ok and "values DIFFER" in detail
+
+
+def test_crosscheck_capped_temperature_scaling_rejects_corrupt_values():
+    torch.manual_seed(12)
+    raw = (torch.randn(4, 256) * 10).to(torch.float16)
+    temps = torch.tensor([0.6, 0.8, 1.0, 0.5], dtype=torch.float32)
+    scaled = (torch.tanh(raw.float() / 30.0) * 30.0) / temps.reshape(-1, 1)
+    values, _ = torch.topk(scaled, 64, dim=-1)
+    lse = torch.logsumexp(scaled, dim=-1)
+    ok, detail = device_reductions.crosscheck(
+        raw, values + 1.0, lse, 256, 64, soft_cap=30.0, temperature=temps
+    )
+    assert not ok and "values DIFFER" in detail
+
+
+def test_crosscheck_temperature_with_uncapped_and_capped_drift():
+    raw = torch.randn(4, 256, dtype=torch.float16)
+    temps = torch.tensor([0.6, 0.8, 1.0, 0.5], dtype=torch.float32)
+    capped = torch.tanh(raw.float() / 30.0) * 30.0
+    scaled = capped / temps.clamp(min=1e-6).reshape(-1, 1)
+    # Card cap drifts ~2e-2 in fp16 before scaling; divide-by-temp magnifies it.
+    drifted = (capped / temps.clamp(min=1e-6).reshape(-1, 1)).to(torch.float16).float()
+    drifted_values, _ = torch.topk(drifted, 64, dim=-1)
+    lse = torch.logsumexp(scaled, dim=-1)
+    ok_capped, detail = device_reductions.crosscheck(
+        raw,
+        drifted_values,
+        lse,
+        256,
+        64,
+        soft_cap=30.0,
+        temperature=temps,
+    )
+    assert ok_capped, detail
+
+
+def test_card_temperature_scaled_reductions_pass_the_crosscheck() -> None:
+    from spyre_testing_plugin.pytest_plugin import spyre_available
+
+    if not spyre_available():
+        pytest.skip("requires Spyre hardware")
+    from spyre_inference.custom_ops.utils import convert
+
+    device = torch.device("spyre")
+    torch.manual_seed(9)
+    raw = torch.randn(8, 1024).half()
+    temps = torch.tensor([0.6, 0.8, 1.0, 0.5, 0.7, 1.3, 0.9, 0.0], dtype=torch.float32)
+    logits_dev = convert(raw, device=device)
+    mask_dev = convert((torch.arange(1024) < 1024).reshape(1, -1), device=device)
+    temp_dev = convert(temps, device=device)
+    values, ids, lse = device_reductions.shard_reductions(
+        logits_dev, mask_dev, temperature=temp_dev
+    )
+    ok, detail = device_reductions.crosscheck(
+        raw,
+        convert(values, device="cpu"),
+        convert(lse, device="cpu"),
+        1024,
+        64,
+        temperature=temps,
+    )
+    assert ok, detail
+    # The greedy row (temperature 0) is unscaled: its top id is the raw argmax.
+    expected_greedy = int(raw[-1].float().argmax())
+    assert int(convert(ids, device="cpu")[-1, 0]) == expected_greedy
+
+
+@pytest.mark.uses_subprocess
+@pytest.mark.distributed_tp4
+@pytest.mark.skipif(
+    spyre_device_count() < 4,
+    reason="needs >=4 Spyre cards; skipping TP=4 on-card reductions test",
+)
+def test_card_tp4_temperature_scaled_reductions_match_the_reference(run_tp_probe) -> None:
+    run_tp_probe("device_reductions_tp", world_size=4, timeout=600.0)
+
+
+def test_card_capped_temperature_scaled_reductions_pass_the_crosscheck() -> None:
+    from spyre_testing_plugin.pytest_plugin import spyre_available
+
+    if not spyre_available():
+        pytest.skip("requires Spyre hardware")
+    from spyre_inference.custom_ops.utils import convert
+
+    device = torch.device("spyre")
+    torch.manual_seed(10)
+    raw = (torch.randn(8, 1024) * 6).half()
+    temps = torch.tensor([0.6, 0.8, 1.0, 0.5, 0.7, 1.3, 0.9, 0.0], dtype=torch.float32)
+    capped = torch.tanh(convert(raw, device=device) / 30.0) * 30.0
+    mask_dev = convert((torch.arange(1024) < 1024).reshape(1, -1), device=device)
+    values, _, lse = device_reductions.shard_reductions(
+        capped, mask_dev, temperature=convert(temps, device=device)
+    )
+    ok, detail = device_reductions.crosscheck(
+        raw,
+        convert(values, device="cpu"),
+        convert(lse, device="cpu"),
+        1024,
+        64,
+        soft_cap=30.0,
+        temperature=temps,
+    )
+    assert ok, detail

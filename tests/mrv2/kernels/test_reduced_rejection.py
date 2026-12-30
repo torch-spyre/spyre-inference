@@ -21,9 +21,9 @@ and seeds: the uniform draws are the same tl.rand stream, so wherever both paths
 the logprob the decisions agree -- the two LSE computations (the full path's block
 partials vs the reductions' max-shifted sum) differ only in fp32 rounding, and the
 fixed seeds keep every comparison clear of that last-ulp window. Rows the reductions
-cannot decide (a sampled test on a token outside the row top-64, a NaN or an
-all-masked row) fail closed: needs_full_row, and the caller re-runs them through the
-full-input kernel.
+cannot decide (a sampled test on a token outside the row top-64 whose logprob upper
+bound leaves the ratio test open, a NaN or an all-masked row) fail closed:
+needs_full_row, and the caller re-runs them through the full-input kernel.
 """
 
 import math
@@ -277,30 +277,93 @@ def test_sampled_target_inside_topk_matches_full_path(vocab: int) -> None:
     assert r_accept.any() and (~r_accept).any()
 
 
-def test_sampled_target_out_of_topk_fails_closed() -> None:
+def test_sampled_target_out_of_topk_decides_the_bound_or_fails_closed() -> None:
     vocab = 1029
     g = torch.Generator().manual_seed(2)
     target, cu, temps, seeds, pos = _batch(g, 4, 5, vocab, greedy=[3])
     tokens = _drafts(g, target, cu, temps, 5, inside=True)
     # Request 0 accepts two crafted drafts, then hits a token outside its row top-64
-    # mid-chain: the prefix stays decided (first_reject 2) and the row fails closed.
+    # whose bound is open (the K-th value minus the LSE is above log u): the prefix
+    # stays decided (first_reject 2) and the row fails closed.
     for s in (0, 1):
         at = _draw_pos(int(seeds[0]), 0.05, 0.95)
         pos[int(cu[0]) + s] = at
         _craft_row(target, tokens, cu, 0, s, int(seeds[0]), at, 1)
-    values, ids, lse = _reductions(target)
-    tokens[0, 2] = next(
-        t for t in range(vocab - 1, -1, -1) if t not in ids[int(cu[0]) + 2].tolist()
-    )
-    row = int(cu[1])
-    outside = next(t for t in range(vocab - 1, -1, -1) if t not in ids[row].tolist())
-    tokens[1, 0] = outside
+    row0 = int(cu[0]) + 2
+    pos[row0] = _draw_pos(int(seeds[0]), 0.001, 0.01)
+    target[row0] = float("-inf")
+    target[row0, :64] = 0.0
+    target[row0, 64] = -1.0  # K-th value 0, bound ~-4.16 > log u
+    tokens[0, 2] = 64
+    # Request 1 hits an out-of-topk token whose bound sits far below log u: the ratio
+    # test rejects without the full row, exactly as the full path does.
+    row1 = int(cu[1])
+    pos[row1] = _draw_pos(int(seeds[1]), 0.2, 0.8)
+    target[row1] = float("-inf")
+    target[row1, :64] = 0.0
+    target[row1, 64] = -100.0
+    tokens[1, 0] = 64
     _, rejected, accept = _full(target, cu, temps, seeds, pos, tokens)
+    values, ids, lse = _reductions(target)
     r_accept, r_first, needs = _reduced(values, ids, lse, cu, temps, seeds, pos, tokens)
-    assert needs.tolist() == [True, True, False, False]
+    assert needs.tolist() == [True, False, False, False]
     assert int(r_first[0]) == 2 and int(r_first[1]) == 0
+    assert not r_accept[1, 0]
     # The full path accepted the crafted prefix too.
     assert int(rejected[0]) >= 2
+    _assert_parity(r_first, rejected, r_accept, accept, needs)
+
+
+def test_sampled_target_out_of_topk_with_draft_logprobs_fails_closed() -> None:
+    # The bound rejection only applies without draft logprobs: a tiny q can make the
+    # full ratio test accept a token below the top-K bound, so the reduced kernel must
+    # still ask for the full row.
+    vocab = 1029
+    g = torch.Generator().manual_seed(13)
+    target, cu, temps, seeds, pos = _batch(g, 1, 1, vocab, greedy=None)
+    temps = torch.ones(1)
+    row = int(cu[0])
+    pos[row] = _draw_pos(int(seeds[0]), 0.2, 0.8)
+    target[row] = float("-inf")
+    target[row, :64] = 0.0
+    target[row, 64] = -10.0  # target logprob ~-14.16, bound ~-4.16 <= log u
+    tokens = torch.zeros(1, 1, dtype=torch.int64)
+    tokens[0, 0] = 64
+    draft_values = torch.full((1, 1, vocab), float("-inf"))
+    draft_values[0, 0, 64] = -20.0
+    draft_values[0, 0, 881] = 0.0
+    scaled = draft_values / temps[:, None, None]
+    dlogp = scaled.log_softmax(-1).gather(2, tokens[..., None]).squeeze(-1)
+    _, rejected, accept = _full(target, cu, temps, seeds, pos, tokens, draft_values)
+    values, ids, lse = _reductions(target)
+    r_accept, r_first, needs = _reduced(
+        values, ids, lse, cu, temps, seeds, pos, tokens, draft_logprobs=dlogp
+    )
+    assert bool(accept[0, 0])  # the full path accepts: q makes the ratio test pass
+    assert int(rejected[0]) > 0
+    assert needs.tolist() == [True]
+    assert int(r_first[0]) == 0
+    assert not r_accept[0, 0]
+
+
+@pytest.mark.parametrize("vocab", [1029, 16421])
+def test_sampled_target_out_of_topk_decisive_rejections_match_full_path(vocab: int) -> None:
+    g = torch.Generator().manual_seed(12)
+    target, cu, temps, seeds, pos = _batch(g, 4, 5, vocab, greedy=None)
+    # One huge logit and a 63-token plateau leave every outside token's bound at -50,
+    # far below the smallest possible log u: all out-of-topk tests are decisive.
+    for row in range(target.shape[0]):
+        target[row] = float("-inf")
+        target[row, 0] = 50.0
+        target[row, 1:TOPK] = 0.0
+    tokens = _drafts(g, target, cu, temps, 5, inside=False)
+    tokens[0, 0] = TOPK + 1  # an outside token, rejected by the bound alone
+    _, rejected, accept = _full(target, cu, temps, seeds, pos, tokens)
+    values, ids, lse = _reductions(target)
+    r_accept, r_first, needs = _reduced(values, ids, lse, cu, temps, seeds, pos, tokens)
+    assert not needs.any()
+    assert r_accept.any() and (~r_accept).any()
+    assert int(r_first[0]) == 0 and not r_accept[0, 0]
     _assert_parity(r_first, rejected, r_accept, accept, needs)
 
 

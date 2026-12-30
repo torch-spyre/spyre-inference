@@ -44,9 +44,14 @@ def _distinct_logits(rows: int, width: int, seed: int = 0) -> torch.Tensor:
     return ((perm.float() - width / 2) * 0.03).half()
 
 
-def _reference(logits: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+def _reference(
+    logits: torch.Tensor, k: int, temperature: torch.Tensor | None = None
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """The full-vocab top-k by (value desc, id asc) and the LSE, in float32."""
     real = logits[:, :VOCAB].float()
+    if temperature is not None:
+        scale = torch.where(temperature > 0, temperature, torch.ones_like(temperature))
+        real = real / scale.float().unsqueeze(1)
     order = real.argsort(dim=-1, descending=True, stable=True)
     m = real.max(dim=-1).values
     lse = (real - m[:, None]).exp().sum(dim=-1).log() + m
@@ -86,7 +91,10 @@ def test_a_nan_row_surfaces_as_nan_in_the_first_value() -> None:
 
 
 def _tp_reductions(
-    logits: torch.Tensor, tp: int, k: int
+    logits: torch.Tensor,
+    tp: int,
+    k: int,
+    temperature: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """What every rank gets from the TP path for ``[B, PADDED]`` logits split over ``tp``."""
     per_rank = PADDED // tp
@@ -98,7 +106,9 @@ def _tp_reductions(
         shard = logits[:, start : start + per_rank]
 
         def local(shard=shard, num_real=num_real):
-            return dr.shard_reductions(shard, real_columns(per_rank, num_real), k)
+            return dr.shard_reductions(
+                shard, real_columns(per_rank, num_real), k, temperature=temperature
+            )
 
         gathered.append(dr.pack_reductions(local, start, rows, k))
     return dr.combine_reductions(gathered, rows, k)
@@ -111,6 +121,29 @@ def test_tp_shards_combine_to_the_full_vocab_reference(tp: int) -> None:
     ref_values, ref_ids, ref_lse = _reference(logits, 8)
     assert torch.equal(ids.to(torch.int64), ref_ids)
     assert torch.allclose(values.float(), ref_values)
+    assert torch.allclose(lse.float(), ref_lse, rtol=1e-2, atol=1e-2)
+
+
+def test_temperature_scales_logits_before_top_k_and_lse() -> None:
+    logits = _distinct_logits(4, PADDED)
+    temps = torch.tensor([0.6, 0.0, 0.8, 1.0])
+    values, ids, lse = dr.shard_reductions(logits, real_columns(PADDED, VOCAB), temperature=temps)
+    ref_values, ref_ids, ref_lse = _reference(logits, dr.TOPK, temperature=temps)
+    assert torch.equal(ids.to(torch.int64), ref_ids)
+    assert torch.allclose(values.float(), ref_values.float())
+    assert torch.allclose(lse.float(), ref_lse, rtol=1e-2, atol=1e-2)
+    # a greedy row (T=0) stays unscaled, so its top value equals the raw max
+    assert torch.allclose(values[1].float(), ref_values[1].float())
+
+
+@pytest.mark.parametrize("tp", [2, 4])
+def test_tp_temperature_scaled_reductions_match_the_full_vocab_reference(tp: int) -> None:
+    logits = _distinct_logits(8, PADDED)
+    temps = torch.tensor([0.6, 0.0, 0.8, 1.0, 0.5, 1.3, 0.7, 0.0])
+    values, ids, lse = _tp_reductions(logits, tp, 8, temperature=temps)
+    ref_values, ref_ids, ref_lse = _reference(logits, 8, temperature=temps)
+    assert torch.equal(ids.to(torch.int64), ref_ids)
+    assert torch.allclose(values.float(), ref_values.float())
     assert torch.allclose(lse.float(), ref_lse, rtol=1e-2, atol=1e-2)
 
 

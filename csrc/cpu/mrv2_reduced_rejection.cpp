@@ -26,7 +26,10 @@
 // (ids[:, 0] is the full path's first-index argmax) and match the full path on
 // sampled in-topk rows except within the ~1e-6 fp32 window where unit 1's
 // max-shifted LSE (and a caller-supplied log-softmax q) associates differently
-// than the full path's per-block partials.
+// than the full path's per-block partials. For a sampled target with greedy
+// drafting, a drafted token outside the row top-K is rejected without the full
+// row when the logprob upper bound (the K-th value minus the LSE) is at or below
+// log(u); only an open bound sets needs_full_row.
 //
 // Caller concerns, not outputs of this op: a row a sampled target REJECTS still needs
 // the full logits for the residual resample (the existing full-input kernel's
@@ -209,6 +212,14 @@ void mrv2_reduced_rejection(
             break;
           }
         if (j < 0) {
+          // Every token outside the top-K has logprob <= the K-th value minus the
+          // LSE. With greedy drafting (draft_logprob 0), a bound at or below log(u)
+          // rejects without the full row; only a bound above it leaves the ratio
+          // test open.
+          if (!HAS_DRAFT_LOGPROBS &&
+              row_values[K - 1] - lse[row] <= std::log(tl_rand32(seed, positions[row]))) {
+            break;
+          }
           full_row = true;
           break;
         }

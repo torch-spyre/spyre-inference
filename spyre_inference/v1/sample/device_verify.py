@@ -45,7 +45,7 @@ from vllm.distributed import get_tp_group
 from vllm.logger import init_logger
 
 from spyre_inference.custom_ops.utils import convert
-from spyre_inference.v1.sample import device_greedy, device_reductions
+from spyre_inference.v1.sample import device_greedy, device_random, device_reductions
 
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu.input_batch import InputBatch
@@ -128,9 +128,9 @@ def refusal_reason(
     if getattr(sampler, "compute_nans", True):
         return "a requested NaN count"
     idx = input_batch.idx_mapping_np
-    needs_processing = getattr(sampler, "needs_logits_processing", None)
-    if needs_processing is None or np.any(needs_processing[idx]):
-        return "requested logits processing (temperature or truncation)"
+    reason = device_random.temperature_only_refusal(sampler, idx)
+    if reason is not None:
+        return reason
     if sampler.get_logprobs_dims(idx) is not None:
         return "requested logprobs"
     spec = runner.vllm_config.speculative_config
@@ -234,13 +234,13 @@ def _sample(runner: "SpyreModelRunnerV2", hidden_states: torch.Tensor, input_bat
         )
         draft_tokens = _draft_tokens(draft_sampled, cu, steps)
 
+        temps = sampler.sampling_states.temperature.gpu[input_batch.idx_mapping]
+        row_temps = sampler.sampling_states.temperature.gpu[input_batch.expanded_idx_mapping]
+        seeds = sampler.sampling_states.seeds.gpu[input_batch.idx_mapping]
         model = cast("_SpyreModelWrapper", runner.model)
         values, ids, lse, logits = model.compute_verify_reductions(
-            hidden_states[input_batch.logits_indices]
+            hidden_states[input_batch.logits_indices], row_temps
         )
-
-        temps = sampler.sampling_states.temperature.gpu[input_batch.idx_mapping]
-        seeds = sampler.sampling_states.seeds.gpu[input_batch.idx_mapping]
         draft_cache = speculator.draft_logits
         # The wrapper forwards to the bare model's processor; its org_vocab_size is
         # the width _get_logits slices the full path's copy to.
@@ -361,6 +361,14 @@ def _draft_logprobs(
     return out
 
 
+def _scaled_host_logits(logits: torch.Tensor, temperatures: torch.Tensor) -> torch.Tensor:
+    """Transferred logits scaled as upstream's ``apply_sampling_params`` does before
+    ``rejection_sample``: float32 rows divided by each request's positive temperature
+    (a temperature-0 row stays raw)."""
+    scale = device_reductions.temperature_scale(temperatures.to(torch.float32)).reshape(-1, 1)
+    return logits.to(torch.float32) / scale
+
+
 def _fallback(
     runner: "SpyreModelRunnerV2",
     input_batch: Any,
@@ -412,8 +420,9 @@ def _fallback(
                 ranges[-1][1] += int(spans[r])
             else:
                 ranges.append([int(starts[r]), int(spans[r])])
+        row_temps = torch.cat([torch.full((int(spans[r]),), float(temps[r])) for r in sel])
         sampled[sel], num_sampled[sel] = rejection_sample(
-            _transfer(runner, logits, ranges, vocab),
+            _scaled_host_logits(_transfer(runner, logits, ranges, vocab), row_temps),
             speculator.draft_logits,
             _rows_slice(draft_sampled, cu, sel),
             _compacted_cu(spans, sel),
@@ -443,6 +452,7 @@ def _fallback(
             stop,
             sel,
             vocab,
+            temps,
         )
 
 
@@ -460,6 +470,7 @@ def _resample_only(
     stop: torch.Tensor,
     sel: list[int],
     vocab: int,
+    temps: torch.Tensor,
 ) -> None:
     """The resample tail of the full path (mrv2_resample + mrv2_insert_resampled)
     over the requests the reduced path fully decided, launched exactly as
@@ -473,10 +484,12 @@ def _resample_only(
     assert sampler is not None and speculator is not None  # eligible() checked
     n = len(sel)
     cu_sel = _compacted_cu(spans, sel)
-    target = torch.zeros(int(cu_sel[-1]), vocab, dtype=logits.dtype)
     # One transfer carries every request's resample row: one TP gather per step,
     # not one per rejecting request.
-    resampled = _transfer(runner, logits, [(int(stop[r]), 1) for r in sel], vocab)
+    resampled = _scaled_host_logits(
+        _transfer(runner, logits, [(int(stop[r]), 1) for r in sel], vocab), temps[sel]
+    )
+    target = torch.zeros(int(cu_sel[-1]), vocab, dtype=resampled.dtype)
     for j, r in enumerate(sel):
         dst = int(cu_sel[j]) + int(first[r])
         target[dst : dst + 1] = resampled[j : j + 1]

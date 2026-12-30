@@ -52,7 +52,7 @@ from spyre_inference.v1.attention.warmup import record_attention_graphs
 from spyre_inference.v1.core.vision_slices import SpyreVisionSliceConnector
 from spyre_inference.v1.pool import select_rows
 from spyre_inference.v1.pool.warmup import warm_pooler_row_widths
-from spyre_inference.v1.sample import device_greedy, device_reductions, device_verify
+from spyre_inference.v1.sample import device_greedy, device_random, device_reductions, device_verify
 from spyre_inference.v1.worker.compile_granularity import compile_granularity
 from spyre_inference.v1.worker.parallel_precompile import precompile_in_workers
 from spyre_inference.v1.worker.spyre.model_wrapper import (
@@ -295,7 +295,15 @@ def _warm_shard_reductions(wrapper: _SpyreModelWrapper, hidden_states: torch.Ten
         # the body output would compile a second head graph.
         padded = wrapper._padded_logits_rows(hidden_states)
         processor = wrapper.logits_processor
-        _, _, _, logits = processor.verify_reductions(wrapper.lm_head, padded)
+        # A mixed temperature vector warms and cross-checks both the scaled sampled
+        # rows and the unscaled greedy rows the verify path serves together.
+        rows = padded.shape[0]
+        pattern = torch.tensor([0.6, 0.0, 0.8, 1.0], dtype=torch.float32)
+        temperatures = pattern.repeat((rows + pattern.numel() - 1) // pattern.numel())[:rows]
+        temperature_dev = convert(temperatures, device=padded.device)
+        _, _, _, logits = processor.verify_reductions(
+            wrapper.lm_head, padded, temperature=temperature_dev
+        )
         # The raw projection this rank reduced (the cap, when the processor has
         # one, was applied to it on the card after this point).
         raw = LogitsProcessor._apply_head(processor, wrapper.lm_head, padded, None)
@@ -309,13 +317,16 @@ def _warm_shard_reductions(wrapper: _SpyreModelWrapper, hidden_states: torch.Ten
         # The device-resident mask the serving path uses (a host-built mask
         # against device logits fails inside the compiled kernel).
         real_columns = processor._real_columns(logits, num_real)
-        values, _, lse = device_reductions.shard_reductions(logits, real_columns)
+        values, _, lse = device_reductions.shard_reductions(
+            logits, real_columns, temperature=temperature_dev
+        )
         ok, detail = device_reductions.crosscheck(
             convert(raw, device="cpu"),
             convert(values, device="cpu"),
             convert(lse, device="cpu"),
             num_real,
             soft_cap=processor.soft_cap,
+            temperature=temperatures,
         )
         if not ok:
             logger.error(
@@ -340,6 +351,26 @@ def _warm_shard_reductions(wrapper: _SpyreModelWrapper, hidden_states: torch.Ten
             )
         ok = bool(float(agreed) >= 1.0)
     return ok
+
+
+def _warm_device_random(runner: "SpyreModelRunnerV2", widest: torch.Tensor) -> bool:
+    """Compile the device random draw at each warmed row width. False keeps the host
+    sampler: no width to warm, a width did not take the device path, or its draw
+    failed."""
+    wrapper = cast(_SpyreModelWrapper, runner.model)
+    warmed = False
+    try:
+        for rows in sorted(wrapper._logits_row_buckets, reverse=True):
+            if rows <= widest.shape[0]:
+                if not device_random.warm(runner, widest[:rows]):
+                    return False
+                warmed = True
+    except Exception:
+        logger.warning("Device random sampling disabled: warmup failed.", exc_info=True)
+        return False
+    if not warmed:
+        logger.warning("Device random sampling has no row width to warm; the host sampler serves.")
+    return warmed
 
 
 def _warm_logits_widths(
@@ -443,6 +474,7 @@ def run(runner: "SpyreModelRunnerV2") -> None:
     allocate_staging_buffers(runner.compilation_config.static_forward_context, runner.spyre_device)
     runner.device_greedy_ready = False
     runner.device_reductions_ready = False
+    runner.device_random_ready = False
     # The refusals are named, not just boolean: an arming that refuses is silent
     # otherwise, and this is the only place the serving log says why a device
     # sampling path stayed off.
@@ -463,8 +495,18 @@ def run(runner: "SpyreModelRunnerV2") -> None:
         reductions_refusal = "no DFlash speculator"
     else:
         reductions_refusal = device_verify.unsupported_reason(model)
+    random_refusal: str | None
+    if not envs.SPYRE_DEVICE_RANDOM:
+        random_refusal = "SPYRE_DEVICE_RANDOM=0"
+    elif runner.pooling_runner is not None:
+        random_refusal = "a pooling model"
+    elif runner.speculator is not None:
+        random_refusal = "a speculator"
+    else:
+        random_refusal = device_greedy.unsupported_reason(model)
     greedy = greedy_refusal is None
     reductions = reductions_refusal is None
+    random_ok = random_refusal is None
     calls = plan(runner)
     logger.info("MRV2 warmup: %d dummy runs %s", len(calls), [c.num_tokens for c in calls])
     t0 = time.time()
@@ -507,6 +549,9 @@ def run(runner: "SpyreModelRunnerV2") -> None:
             check.finish()
         if widest is not None:
             greedy, reductions = _warm_logits_widths(runner, widest, greedy, reductions)
+            # Only the main process checks the device draw: the pool pass above compiles
+            # the graphs in forked workers that do not run it.
+            random_ok = random_ok and _warm_device_random(runner, widest)
         if isinstance(runner.speculator, SpyreDFlashSpeculator):
             runner.speculator.warm_draft_batches()
         if runner.pooling_runner is not None and not runner.model_config.enforce_eager:
@@ -522,17 +567,19 @@ def run(runner: "SpyreModelRunnerV2") -> None:
             _record_vision_graphs(runner, [c.num_tokens for c in calls])
     runner.device_greedy_ready = bool(greedy) and widest is not None
     runner.device_reductions_ready = bool(reductions) and widest is not None
+    runner.device_random_ready = bool(random_ok) and widest is not None
 
     def _state(ready: bool, refusal: str | None) -> str:
         if ready:
             return "armed"
         # A None refusal means the arming passed but no width warmed successfully,
-        # which warns above (warm_greedy_ids / _warm_shard_reductions).
+        # which warns above (warm_greedy_ids / _warm_shard_reductions / _warm_device_random).
         return f"off -- {refusal or 'no width warmed successfully'}"
 
     logger.info(
-        "Device sampling paths: greedy %s, verify reductions %s.",
+        "Device sampling paths: greedy %s, verify reductions %s, random %s.",
         _state(runner.device_greedy_ready, greedy_refusal),
         _state(runner.device_reductions_ready, reductions_refusal),
+        _state(runner.device_random_ready, random_refusal),
     )
     logger.info("MRV2 warmup done in %.3fs.", time.time() - t0)

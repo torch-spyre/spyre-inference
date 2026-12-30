@@ -317,6 +317,97 @@ def probe_compiled_all_reduce_padded(device, device_group, world_size, rank):
         raise AssertionError(f"corrupted under compile: {failures}")
 
 
+def probe_device_random_tp(device, device_group, world_size, rank):
+    """Device random sampling at TP: each card's shard partial with full-vocab
+    token-id noise combines to the TP1 draw, and the host agreement agrees."""
+    import torch
+
+    from spyre_inference.v1.sample import device_random as dr
+
+    ok_true = dr._tp_all_ok(True, world_size)
+    ok_false = dr._tp_all_ok(rank != world_size - 1, world_size)
+    assert ok_true is True, (rank, ok_true)
+    assert ok_false is False, (rank, ok_false)
+
+    full, vocab, rows = 512, 384, 4
+    per_rank = full // world_size
+    torch.manual_seed(11)
+    host = torch.randn(rows, full).half()
+    host[:, vocab:] = 100.0
+    temps = torch.tensor([0.6, 0.8, 1.0, 0.5], dtype=torch.float32)
+    keys = dr.row_keys([21, 22, 23, 24], [30, 31, 32, 33])
+    start = rank * per_rank
+    num_real = max(0, min(vocab, start + per_rank) - start)
+    shard = host[:, start : start + per_rank].contiguous().to(device)
+    mask = dr.padding_mask(per_rank, num_real, device)
+    got = dr.sample_tp(
+        shard,
+        mask,
+        temps,
+        keys,
+        start=start,
+        full_cols=full,
+        compile_kernel=True,
+    )
+    expected = (
+        dr.sample(
+            host.to(device),
+            dr.padding_mask(full, vocab, device),
+            temps,
+            keys,
+            compile_kernel=True,
+        )
+        .cpu()
+        .to(torch.int64)
+    )
+    assert got.tolist() == expected.tolist(), (rank, got.tolist(), expected.tolist())
+    assert max(got.tolist()) < vocab
+
+
+def probe_device_reductions_tp(device, device_group, world_size, rank):
+    """Temperature-scaled verify reductions at TP: each card reduces its vocab
+    shard, the host pack/gather/combine matches the full-vocab reference."""
+    import torch
+    import torch.distributed as dist
+    from vllm.distributed import get_tp_group
+
+    from spyre_inference.custom_ops.utils import convert
+    from spyre_inference.v1.sample import device_reductions as dr
+
+    rows, full, vocab = 4, 512, 384
+    per_rank = full // world_size
+    torch.manual_seed(13)
+    raw = torch.randn(rows, full).half()
+    raw[:, vocab:] = 100.0
+    temps = torch.tensor([0.6, 0.0, 0.8, 0.5], dtype=torch.float32)
+    start = rank * per_rank
+    num_real = max(0, min(vocab, start + per_rank) - start)
+    shard = raw[:, start : start + per_rank].contiguous().to(device)
+    mask = (torch.arange(per_rank) < num_real).reshape(1, -1).to(device)
+    temp_dev = temps.to(device)
+
+    def local():
+        values, ids, lse = dr.shard_reductions(shard, mask, temperature=temp_dev)
+        return (
+            convert(values, device="cpu"),
+            convert(ids, device="cpu"),
+            convert(lse, device="cpu"),
+        )
+
+    packed = dr.pack_reductions(local, start, rows)
+    tp = get_tp_group()
+    gathered = [torch.empty_like(packed) for _ in range(tp.world_size)]
+    dist.all_gather(gathered, packed, group=tp.cpu_group)
+    values, ids, lse = dr.combine_reductions(gathered, rows)
+    values = values.to(torch.float32)
+    lse = lse.to(torch.float32)
+    ok, detail = dr.crosscheck(raw, values, lse, vocab, temperature=temps)
+    assert ok, (rank, detail)
+    scale = dr.temperature_scale(temps).reshape(-1, 1)
+    reference = (raw.float() / scale).masked_fill(torch.arange(full) >= vocab, float("-inf"))
+    assert ids[:, 0].tolist() == reference.argmax(-1).tolist(), rank
+
+
 PROBES = {
     "compiled_all_reduce_padded": probe_compiled_all_reduce_padded,
     "all_reduce_vision_rank3": probe_all_reduce_vision_rank3,
@@ -332,6 +423,8 @@ PROBES = {
     "compiled_all_reduce_multi_block": probe_compiled_all_reduce_multi_block,
     "compiled_all_gather_lastdim": probe_compiled_all_gather_lastdim,
     "compiled_all_gather_lastdim_unaligned": probe_compiled_all_gather_lastdim_unaligned,
+    "device_random_tp": probe_device_random_tp,
+    "device_reductions_tp": probe_device_reductions_tp,
 }
 
 

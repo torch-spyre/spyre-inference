@@ -33,6 +33,7 @@ needs the card. Everything else runs on CPU.
 """
 
 import math
+from collections.abc import Callable
 from types import SimpleNamespace
 from typing import Any
 
@@ -129,14 +130,36 @@ def _gate_sampler(
     logprobs_dims: Any = None,
     flags: dict | None = None,
     has_needs_attr: bool = True,
+    temperature: float | tuple[float, ...] = 0.0,
+    top_k: int | None = None,
+    top_p: float = 1.0,
+    min_p: float = 0.0,
+    may_mask: tuple[int, ...] = (),
+    vocab_size: int = 64,
 ) -> SimpleNamespace:
     processing = np.zeros(MAX_REQS, dtype=bool)
     processing[list(needs)] = True
+    if isinstance(temperature, tuple):
+        temperatures = np.ones(MAX_REQS, dtype=np.float32)
+        temperatures[: len(temperature)] = temperature
+    else:
+        temperatures = np.full(MAX_REQS, temperature, dtype=np.float32)
+    states = SimpleNamespace(
+        vocab_size=vocab_size,
+        temperature=SimpleNamespace(np=temperatures),
+        top_k=SimpleNamespace(np=np.full(MAX_REQS, top_k or vocab_size, dtype=np.int32)),
+        top_p=SimpleNamespace(np=np.full(MAX_REQS, top_p, dtype=np.float32)),
+        min_p=SimpleNamespace(np=np.full(MAX_REQS, min_p, dtype=np.float32)),
+    )
+    masked = np.zeros(MAX_REQS, dtype=bool)
+    masked[list(may_mask)] = True
     sampler = SimpleNamespace(
         get_logprobs_dims=lambda idx: logprobs_dims,
         trace_replay_state=None,
         return_sampling_mask=False,
         compute_nans=False,
+        sampling_states=states,
+        may_mask_logits=masked,
     )
     if has_needs_attr:
         sampler.needs_logits_processing = processing
@@ -314,14 +337,51 @@ def test_logprobs_stay_on_the_host() -> None:
     assert not dv.eligible(runner, _gate_batch(), None)
 
 
+def test_temperature_only_and_mixed_rows_are_eligible() -> None:
+    # A plain temperature draw needs needs_logits_processing set exactly when
+    # temperature is neither 0 nor 1; mixed greedy and sampled rows are one group.
+    assert dv.eligible(
+        _gate_runner(sampler=_gate_sampler(temperature=0.6, needs=(0, 1, 2))), _gate_batch(), None
+    )
+    assert dv.eligible(
+        _gate_runner(sampler=_gate_sampler(temperature=(0.0, 0.8, 1.0), needs=(1,))),
+        _gate_batch(),
+        None,
+    )
+    assert dv.eligible(_gate_runner(sampler=_gate_sampler(temperature=1.0)), _gate_batch(), None)
+
+
+def test_truncation_and_processors_stay_on_the_host() -> None:
+    for sampler in (
+        _gate_sampler(temperature=0.8, top_k=8, needs=(0, 1, 2)),
+        _gate_sampler(temperature=0.8, top_p=0.9, needs=(0, 1, 2)),
+        _gate_sampler(temperature=0.8, min_p=0.1, needs=(0, 1, 2)),
+        _gate_sampler(temperature=0.8, needs=(0, 1, 2), may_mask=(1,)),
+    ):
+        assert not dv.eligible(_gate_runner(sampler=sampler), _gate_batch(), None)
+
+
 def test_penalties_logit_bias_and_bad_words_stay_on_the_host() -> None:
-    runner = _gate_runner(sampler=_gate_sampler(needs=(1,)))
+    runner = _gate_runner(sampler=_gate_sampler(temperature=0.8, needs=(0, 1, 2), may_mask=(1,)))
     assert not dv.eligible(runner, _gate_batch(), None)
 
 
 def test_a_sampler_without_the_processing_flag_fails_closed() -> None:
     runner = _gate_runner(sampler=_gate_sampler(has_needs_attr=False))
     assert not dv.eligible(runner, _gate_batch(), None)
+
+
+@pytest.mark.parametrize("flags", [{"sampling_states": None}, {"may_mask_logits": None}])
+def test_a_sampler_without_its_gate_state_fails_closed(flags: dict) -> None:
+    runner = _gate_runner(sampler=_gate_sampler(flags=flags))
+    assert not dv.eligible(runner, _gate_batch(), None)
+
+
+@pytest.mark.parametrize("temperature", [float("nan"), float("inf"), -0.5])
+def test_invalid_temperatures_stay_on_the_host(temperature: float) -> None:
+    runner = _gate_runner(sampler=_gate_sampler(temperature=temperature))
+    assert not dv.eligible(runner, _gate_batch(), None)
+    assert "invalid temperature" in (dv.refusal_reason(runner, _gate_batch(), None) or "")
 
 
 def test_without_a_speculative_config_stays_on_the_host() -> None:
@@ -376,6 +436,13 @@ def test_adaptive_verification_stays_on_the_host() -> None:
         ),
         (dict(sampler=_gate_sampler(flags={"compute_nans": True})), dict(), None, "NaN count"),
         (dict(sampler=_gate_sampler(needs=(1,))), dict(), None, "logits processing"),
+        (dict(sampler=_gate_sampler(temperature=0.8, top_k=8)), dict(), None, "logits processing"),
+        (
+            dict(sampler=_gate_sampler(temperature=0.8, needs=(0, 1, 2), may_mask=(1,))),
+            dict(),
+            None,
+            "logits processing",
+        ),
         (dict(sampler=_gate_sampler(logprobs_dims=(1, 0))), dict(), None, "logprobs"),
     ],
 )
@@ -506,7 +573,7 @@ def test_a_local_reduced_failure_is_agreed_with_the_tp_group(monkeypatch, _host_
         calls.append((float(flag), op, group))
         flag.fill_(min(float(flag), 1.0))  # every peer healthy
 
-    def boom(self, hidden):
+    def boom(self, hidden, temperature=None):
         raise RuntimeError("card reduction failed")
 
     monkeypatch.setattr(dv, "get_tp_group", lambda: SimpleNamespace(cpu_group="tp-cpu"))
@@ -653,8 +720,10 @@ def _serving_step(
     *,
     greedy: list[int] | None = None,
     temperature: float = 1.0,
+    temperatures: list[float] | None = None,
     draft_cache: bool = False,
     spyre: torch.device | None = None,
+    edit_table: Callable[[torch.Tensor], None] | None = None,
 ) -> SimpleNamespace:
     """One verify step, seeded. The lm_head serves a seeded fp16 logits table, so
     both paths decide from bitwise the same rows -- on CPU the table view itself,
@@ -674,6 +743,8 @@ def _serving_step(
     buckets = [8, 16, 32, 64]
     padded_rows = next(b for b in buckets + [rows] if b >= rows)
     table = (torch.randn(padded_rows, VOCAB, generator=g) * 4).half()
+    if edit_table is not None:
+        edit_table(table)
 
     model = _model(rows=table if spyre is None else convert(table, device=spyre))
     wrapper = model_wrapper._SpyreModelWrapper(
@@ -692,6 +763,8 @@ def _serving_step(
         cu[r + 1] = cu[r] + count + 1
 
     temps = torch.full((MAX_REQS,), temperature)
+    if temperatures is not None:
+        temps[: len(temperatures)] = torch.tensor(temperatures, dtype=torch.float32)
     if greedy is not None:
         temps[greedy] = 0.0
     seeds = torch.randint(-(2**62), 2**62, (MAX_REQS,), generator=g)
@@ -803,8 +876,9 @@ def _craft(step: SimpleNamespace, r: int, s: int, sign: int, q: float | None = N
     step.batch.positions[step.stray + row] = at
     u = _tl_rand32(int(step.seeds[r]), at)
     p = u * (1 + sign * MARGIN) * (q if q is not None else 1.0)
+    temp = float(step.temps[r])
     step.target[row] = float("-inf")
-    step.target[row, 7] = math.log(p / (1 - p))
+    step.target[row, 7] = math.log(p / (1 - p)) * (temp if temp > 0 else 1.0)
     step.target[row, 881] = 0.0
     _set_draft(step, r, s, 7)
     if q is not None:
@@ -838,8 +912,11 @@ def _full_path(step: SimpleNamespace) -> tuple[torch.Tensor, torch.Tensor, torch
         if step.draft_values is None
         else SimpleNamespace(values=step.draft_values, row_mapping=None)
     )
+    row_temps = step.temps[batch.expanded_idx_mapping]
+    scale = torch.where(row_temps > 0, row_temps, torch.ones_like(row_temps)).float()
+    processed = step.target.to(torch.float32) / scale.unsqueeze(1)
     sampled, num_sampled = rejection_sample(
-        step.target,
+        processed,
         cache,
         batch.input_ids[rows],
         step.cu,
@@ -906,6 +983,46 @@ def test_sampled_targets_match_the_full_serving_path(_host_kernels) -> None:
 
 
 @requires_kernels
+@pytest.mark.parametrize(
+    "temperatures",
+    [
+        pytest.param([0.6, 0.8, 1.0], id="sampled_only"),
+        pytest.param([0.6, 0.0, 0.8], id="mixed_greedy_sampled"),
+    ],
+)
+def test_temperature_only_verification_matches_the_full_serving_path(
+    _host_kernels, temperatures
+) -> None:
+    # The verify gate accepts temperature-only steps; the card reductions scale each
+    # row by its temperature before top-k/LSE and the host fallback scales the rows
+    # it re-runs, matching the full path's apply_sampling_params.
+    step = _serving_step(9, [3, 3, 2], temperatures=temperatures)
+    for r, count in enumerate(step.counts):
+        if float(step.temps[r]) != 0.0:
+            for s in range(count - 1):
+                _craft(step, r, s, 1 if (r + s) % 2 == 0 else -1)
+    ref = _full_path(step)
+    output, num_sampled, num_rejected = dv.sample(step.runner, step.hidden, step.batch)
+    _assert_parity(output, num_sampled, num_rejected, ref)
+    assert int(ref[1].min()) < STEPS + 1 and int(ref[1].max()) > 1
+
+
+@requires_kernels
+def test_probabilistic_drafting_with_temperature_matches_the_full_serving_path(
+    _host_kernels,
+) -> None:
+    step = _serving_step(12, [3, 3, 2], temperatures=[0.6, 0.8, 1.0], draft_cache=True)
+    _craft(step, 0, 0, 1, q=0.1)
+    _craft(step, 0, 1, -1, q=0.9)
+    _craft(step, 1, 0, -1, q=0.9)
+    _craft(step, 2, 0, 1, q=0.9)
+    _craft(step, 2, 1, 1, q=0.1)
+    ref = _full_path(step)
+    output, num_sampled, num_rejected = dv.sample(step.runner, step.hidden, step.batch)
+    _assert_parity(output, num_sampled, num_rejected, ref)
+
+
+@requires_kernels
 def test_probabilistic_drafting_matches_the_full_serving_path(_host_kernels) -> None:
     # A draft-logprob cache: q at each drafted token derives from the cache row, the
     # mid-chain rejections a cache makes re-run the full rejection (the resample's
@@ -926,25 +1043,81 @@ def test_probabilistic_drafting_matches_the_full_serving_path(_host_kernels) -> 
 
 @requires_kernels
 def test_undecidable_requests_run_the_full_path_on_their_rows(_host_kernels) -> None:
-    # Request 1's drafted token falls outside its row top-64: the card cannot decide
-    # the request, and the fallback must compact exactly its rows -- the re-derived
-    # cu, the sliced carriers, the request-state ids kept -- and scatter the
-    # full-input kernels' result back. Request 0 is greedy with a padded -1 mid-chain,
-    # request 2 rejects and resamples, request 3 is short (padded -1 drafts).
+    # Request 1's drafted token falls outside its row top-64 with an open bound (the
+    # K-th value minus the LSE sits above log u): the reduced kernel cannot decide the
+    # request, and the fallback must compact exactly its rows -- the re-derived cu,
+    # the sliced carriers, the request-state ids kept -- and scatter the full-input
+    # kernels' result back. Request 0 is greedy with a padded -1 mid-chain, request 2
+    # rejects and resamples, request 3 is short (padded -1 drafts).
     step = _serving_step(3, [STEPS, STEPS, STEPS, 2], greedy=[0, 3])
     _, ids = torch.topk(step.target, TOPK, dim=-1)
     for s in range(2):
         _set_draft(step, 0, s, int(ids[int(step.cu[0]) + s, 0]))  # argmax picks: accept
     _set_draft(step, 0, 2, -1)  # a padded slot the count still claims: reject, replace
     row = int(step.cu[1])
-    outside = next(t for t in range(VOCAB - 1, -1, -1) if t not in ids[row].tolist())
-    _set_draft(step, 1, 0, outside)  # outside the top-64: needs_full_row
+    step.batch.positions[step.stray + row] = _draw_pos(int(step.seeds[1]), 0.001, 0.01)
+    step.target[row] = float("-inf")
+    step.target[row, :TOPK] = 0.0
+    step.target[row, TOPK] = -1.0  # bound ~-4.16 > log u
+    _set_draft(step, 1, 0, TOPK)  # outside the top-64: needs_full_row
     _craft(step, 2, 0, 1)
     _craft(step, 2, 1, -1)  # accept then reject: the residual resample
     ref = _full_path(step)
     output, num_sampled, num_rejected = dv.sample(step.runner, step.hidden, step.batch)
     _assert_parity(output, num_sampled, num_rejected, ref)
     assert int(ref[1][0]) == 3  # the -1 stopped the greedy chain at draft 2
+
+
+@requires_kernels
+def test_out_of_topk_decisive_rejection_transfers_only_the_resample_row(
+    _host_kernels, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    step = _serving_step(15, [3, 3, 2], temperatures=[0.8, 0.8, 0.8])
+    row = int(step.cu[0])
+    step.batch.positions[step.stray + row] = _draw_pos(int(step.seeds[0]), 0.2, 0.8)
+    step.target[row] = float("-inf")
+    step.target[row, :TOPK] = 0.0
+    step.target[row, TOPK] = -100.0  # bound ~-4.16 <= log u: reject without the full row
+    _set_draft(step, 0, 0, TOPK)
+    seen: list[tuple[int, int]] = []
+    real_transfer = dv._transfer
+
+    def record(runner, logits, ranges, vocab):
+        seen.extend((int(start), int(rows)) for start, rows in ranges)
+        return real_transfer(runner, logits, ranges, vocab)
+
+    monkeypatch.setattr(dv, "_transfer", record)
+    ref = _full_path(step)
+    output, num_sampled, num_rejected = dv.sample(step.runner, step.hidden, step.batch)
+    _assert_parity(output, num_sampled, num_rejected, ref)
+    # Request 0's rejected row is served by the resample-only path, which transfers
+    # its stop row alone instead of the whole span.
+    assert (0, 1) in seen
+    assert (0, 4) not in seen
+
+
+@requires_kernels
+@pytest.mark.parametrize(
+    "temperatures",
+    [
+        pytest.param([0.6, 0.8, 1.0], id="sampled_only"),
+        pytest.param([0.6, 0.0, 0.8], id="mixed_greedy_sampled"),
+    ],
+)
+def test_card_temperature_verification_matches_the_full_serving_path(
+    temperatures,
+) -> None:
+    from spyre_testing_plugin.pytest_plugin import spyre_available
+
+    if not spyre_available():
+        pytest.skip("requires Spyre hardware")
+    step = _serving_step(13, [3, 3, 2], temperatures=temperatures, spyre=torch.device("spyre"))
+    for r, count in enumerate(step.counts):
+        for s in range(count):
+            _safe_draft(step, r, s)
+    ref = _full_path(step)
+    output, num_sampled, num_rejected = dv.sample(step.runner, step.hidden, step.batch)
+    _assert_parity(output, num_sampled, num_rejected, ref)
 
 
 @requires_kernels
@@ -958,11 +1131,20 @@ def test_the_fallback_transfers_clone_backed_row_spans(
 
     # On the card: request 1 is undecidable (its whole span transfers), request 2
     # rejects (one resample row transfers), and the greedy requests never transfer.
-    step = _serving_step(4, [STEPS] * 4, greedy=[0, 3], spyre=torch.device("spyre"))
-    _, ids = torch.topk(step.target, TOPK, dim=-1)
+    row1 = STEPS + 1  # request 1's first row (request 0's span comes first)
+
+    def open_bound(table: torch.Tensor) -> None:
+        table[row1] = float("-inf")
+        table[row1, :TOPK] = 0.0
+        table[row1, TOPK] = -1.0
+
+    step = _serving_step(
+        4, [STEPS] * 4, greedy=[0, 3], spyre=torch.device("spyre"), edit_table=open_bound
+    )
     row = int(step.cu[1])
-    outside = next(t for t in range(VOCAB - 1, -1, -1) if t not in ids[row].tolist())
-    _set_draft(step, 1, 0, outside)
+    assert row == row1
+    step.batch.positions[step.stray + row] = _draw_pos(int(step.seeds[1]), 0.001, 0.01)
+    _set_draft(step, 1, 0, TOPK)
     for s in range(STEPS):
         _safe_draft(step, 2, s)
 

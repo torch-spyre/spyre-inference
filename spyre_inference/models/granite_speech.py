@@ -21,7 +21,6 @@ packed items keep upstream's attention blocks and projector windows, and the con
 
 from __future__ import annotations
 
-import functools
 import math
 from collections.abc import Iterable, Sequence
 from typing import TYPE_CHECKING, Any, cast
@@ -29,13 +28,6 @@ from typing import TYPE_CHECKING, Any, cast
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from transformers.audio_utils import mel_filter_bank
-from transformers.feature_extraction_sequence_utils import SequenceFeatureExtractor
-from transformers.feature_extraction_utils import BatchFeature
-from transformers.models.granite_speech.feature_extraction_granite_speech import (
-    GraniteSpeechFeatureExtractor,
-)
-from transformers.models.granite_speech.processing_granite_speech import GraniteSpeechProcessor
 from vllm.config import SpeechToTextConfig
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
@@ -44,8 +36,6 @@ from vllm.model_executor.layers.linear import (
 )
 from vllm.model_executor.models import granite_speech
 from vllm.model_executor.models.utils import StageMissingLayer
-from vllm.multimodal import MULTIMODAL_REGISTRY
-from vllm.multimodal.parse import MultiModalDataParser
 
 from spyre_inference.custom_ops.layer_norm import SpyreLayerNorm
 from spyre_inference.custom_ops.utils import convert
@@ -60,142 +50,6 @@ from spyre_inference.multimodal.utils import STICK, align_up, linear_weight
 
 if TYPE_CHECKING:
     from vllm.config import ModelConfig, VllmConfig
-
-
-class MelSpectrogram(nn.Module):
-    """torchaudio's ``MelSpectrogram`` at its defaults, from ``torch.stft``."""
-
-    window: torch.Tensor
-    fb: torch.Tensor
-
-    def __init__(
-        self, sample_rate: int, n_fft: int, win_length: int, hop_length: int, n_mels: int
-    ) -> None:
-        super().__init__()
-        self.n_fft, self.win_length, self.hop_length = n_fft, win_length, hop_length
-        self.register_buffer("window", torch.hann_window(win_length), persistent=False)
-        fb = mel_filter_bank(n_fft // 2 + 1, n_mels, 0.0, sample_rate / 2, sample_rate)
-        self.register_buffer("fb", torch.from_numpy(fb).float(), persistent=False)
-
-    def forward(self, audio: torch.Tensor) -> torch.Tensor:
-        spec = torch.stft(
-            audio,
-            n_fft=self.n_fft,
-            hop_length=self.hop_length,
-            win_length=self.win_length,
-            window=self.window,
-            center=True,
-            pad_mode="reflect",
-            return_complex=True,
-        )
-        power = spec.abs().pow(2)
-        return torch.matmul(power.transpose(-1, -2), self.fb).transpose(-1, -2)
-
-
-class SpyreGraniteSpeechFeatureExtractor(GraniteSpeechFeatureExtractor):
-    """transformers' feature extractor without torchaudio, kept out of spyre-inference."""
-
-    def __init__(
-        self,
-        sampling_rate: int = 16000,
-        n_fft: int = 512,
-        win_length: int = 400,
-        hop_length: int = 160,
-        n_mels: int = 80,
-        projector_window_size: int = 15,
-        projector_downsample_rate: int = 5,
-        padding_value: float = 0.0,
-        **kwargs: Any,
-    ) -> None:
-        feature_size = kwargs.pop("feature_size", None)
-        if feature_size is None:
-            feature_size = n_mels
-        SequenceFeatureExtractor.__init__(
-            self,
-            feature_size=feature_size,
-            sampling_rate=sampling_rate,
-            padding_value=padding_value,
-            **kwargs,
-        )
-        self.sampling_rate = sampling_rate
-        self.melspec_kwargs = {
-            "sample_rate": sampling_rate,
-            "n_fft": n_fft,
-            "win_length": win_length,
-            "hop_length": hop_length,
-            "n_mels": n_mels,
-        }
-        self.mel_filters = MelSpectrogram(**self.melspec_kwargs)
-        self.projector_window_size = projector_window_size
-        self.projector_downsample_rate = projector_downsample_rate
-
-    def __call__(self, audios: Any, device: str | None = "cpu") -> BatchFeature:
-        batched_audio, audio_lengths = self._get_audios_and_audio_lengths(audios)
-        input_features = self._extract_mel_spectrograms(batched_audio, device=device)
-        audio_embed_sizes = self._get_num_audio_features(audio_lengths)
-        mask = torch.arange(max(audio_embed_sizes)).view(1, -1) < torch.tensor(
-            audio_embed_sizes
-        ).view(-1, 1)
-        return BatchFeature(
-            data={
-                "input_features": input_features,
-                "audio_embed_sizes": audio_embed_sizes,
-                "input_features_mask": mask,
-            }
-        )
-
-    def _extract_mel_spectrograms(self, audio: torch.Tensor, device: str | None = "cpu"):
-        melspec = self.mel_filters
-        if device is not None:
-            melspec = melspec.to(device)
-            audio = audio.to(device)
-        bsz = audio.shape[0]
-        with torch.no_grad():
-            mel = melspec(audio.float())
-            logmel = mel.transpose(-1, -2).clip_(min=1e-10).log10_()
-            mx = logmel.amax(dim=(-2, -1), keepdim=True)
-            logmel = torch.maximum(logmel, mx - 8.0).div_(4).add_(1)
-            if logmel.shape[1] % 2 == 1:
-                logmel = logmel[:, :-1]
-            # Two mel frames per encoder frame.
-            return logmel.reshape(bsz, -1, 2 * logmel.shape[-1])
-
-
-def _feature_extractor(model_config: ModelConfig) -> SpyreGraniteSpeechFeatureExtractor:
-    return _cached_feature_extractor(str(model_config.model), model_config.revision or "main")
-
-
-@functools.lru_cache
-def _cached_feature_extractor(model: str, revision: str) -> SpyreGraniteSpeechFeatureExtractor:
-    return SpyreGraniteSpeechFeatureExtractor.from_pretrained(model, revision=revision)
-
-
-class SpyreGraniteSpeechProcessingInfo(granite_speech.GraniteSpeechProcessingInfo):
-    """Upstream's, with the torchaudio-free feature extractor and scipy resampling."""
-
-    def get_hf_processor(self, **kwargs: object) -> GraniteSpeechProcessor:
-        # kwargs would only override construction (mel settings, fixed by the checkpoint);
-        # call_hf_processor still hands mm_processor_kwargs to the processor's __call__.
-        processor = self.__dict__.get("_spyre_processor")
-        if processor is None:
-            model_config = self.ctx.model_config
-            feature_extractor = _feature_extractor(model_config)
-            tokenizer = self.get_tokenizer()
-            processor = GraniteSpeechProcessor(
-                feature_extractor,
-                tokenizer,
-                chat_template=getattr(tokenizer, "chat_template", None),
-            )
-            self.__dict__["_spyre_processor"] = processor
-        return processor
-
-    def get_data_parser(self) -> MultiModalDataParser:
-        feature_extractor = self.get_hf_processor().audio_processor
-        return MultiModalDataParser(
-            target_sr=feature_extractor.melspec_kwargs["sample_rate"],
-            expected_hidden_size=self._get_expected_hidden_size(),
-            audio_resample_method="scipy",
-        )
 
 
 class SpyreConformerAttention(granite_speech.GraniteSpeechConformerAttention):
@@ -341,11 +195,6 @@ def use_spyre_encoder(encoder: nn.Module) -> None:
     use_spyre_layer_norms(encoder)
 
 
-@MULTIMODAL_REGISTRY.register_processor(
-    granite_speech.GraniteSpeechMultiModalProcessor,
-    info=SpyreGraniteSpeechProcessingInfo,
-    dummy_inputs=granite_speech.GraniteSpeechDummyInputsBuilder,
-)
 class SpyreGraniteSpeechForConditionalGeneration(
     SpyreVisionEncoderMixin, granite_speech.GraniteSpeechForConditionalGeneration
 ):
@@ -417,18 +266,7 @@ class SpyreGraniteSpeechForConditionalGeneration(
         cls, model_config: ModelConfig, task_type: str
     ) -> SpeechToTextConfig:
         """Without a method the decoder resamples with PyAV, which we don't ship."""
-        return SpeechToTextConfig(audio_resample_method="scipy")
-
-    @classmethod
-    def get_num_audio_tokens(
-        cls,
-        audio_duration_s: float,
-        stt_config: SpeechToTextConfig,
-        model_config: ModelConfig,
-    ) -> int | None:
-        """Upstream's builds transformers' processor, which needs torchaudio."""
-        samples = audio_duration_s * stt_config.sample_rate
-        return _feature_extractor(model_config)._get_num_audio_features([samples])[0]  # ty: ignore[invalid-argument-type]
+        return SpeechToTextConfig(audio_resample_method="torchaudio")
 
     def get_input_modality(self, mm_kwargs: dict[str, Any]) -> str:
         return "audio"

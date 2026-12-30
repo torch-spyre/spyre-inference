@@ -82,7 +82,7 @@ corpus instead of a trained drafter, so it has no row in this table. See the
 
 | Architecture | Models | Example HF Models | Spyre Support | LoRA | Notes |
 | --- | --- | --- | --- | --- | --- |
-| Granite Speech 5.0 | — | `ibm-granite/granite-speech-5.0-2b` | ✅ | 🚧 | Audio features are computed on the host without torchaudio. Needs the system libsndfile on s390x/ppc64le (see the installation guide). |
+| Granite Speech 5.0 | — | `ibm-granite/granite-speech-5.0-2b` | ✅ | 🚧 | Needs the system libsndfile on s390x/ppc64le (see the installation guide). |
 
 ## Pooling models
 

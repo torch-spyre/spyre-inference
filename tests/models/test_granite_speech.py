@@ -299,33 +299,6 @@ def test_load_weights_drops_the_bpe_ctc_head(monkeypatch):
     assert loaded == {"encoder.input_linear.weight"}
 
 
-def _feature_extractor():
-    from spyre_inference.models.granite_speech import SpyreGraniteSpeechFeatureExtractor
-
-    return SpyreGraniteSpeechFeatureExtractor()
-
-
-@pytest.mark.parametrize("samples", [1600, 16000 * 3 + 77, 16000 * 12 + 160])
-def test_features_give_the_frames_the_placeholders_count(samples, tmp_path):
-    """The unpadding relies on ``audio_embed_sizes`` matching the encoder's frames, and streaming
-    transcription on ``get_num_audio_tokens`` counting the same, without torchaudio."""
-    from spyre_inference.models.granite_speech import (
-        SpyreGraniteSpeechForConditionalGeneration as Spyre,
-    )
-
-    fe = _feature_extractor()
-    audio = np.random.default_rng(0).uniform(-0.5, 0.5, samples).astype(np.float32)
-    out = fe(audio)
-    frames = out["input_features"].shape[1]
-    assert out["input_features"].shape[2] == 160
-    assert out["audio_embed_sizes"] == [math.ceil(frames / 15) * 3]
-    fe.save_pretrained(tmp_path)
-    model_config = SimpleNamespace(model=tmp_path, revision=None)
-    stt_config = SimpleNamespace(sample_rate=16000)
-    tokens = Spyre.get_num_audio_tokens(samples / 16000, stt_config, model_config)  # ty: ignore[invalid-argument-type]
-    assert tokens == out["audio_embed_sizes"][0]
-
-
 def test_http_audio_decodes():
     """``input_audio`` and ``audio_url`` need a decoder in the runtime dependencies."""
     from scipy.io import wavfile

@@ -297,6 +297,11 @@ def _warm_device_random(runner: "SpyreModelRunnerV2", widest: torch.Tensor) -> b
     """Compile the device random draw at each warmed row width. False keeps the host
     sampler: a width did not take the device path, or its draw failed."""
     wrapper = cast(_SpyreModelWrapper, runner.model)
+    if runner.vllm_config.parallel_config.tensor_parallel_size > 1 and not (
+        device_random.model_supported(unwrap_model(runner.model))
+    ):
+        logger.info("Device random sampling at TP > 1 does not support this model.")
+        return False
     for rows in sorted(wrapper._logits_row_buckets, reverse=True):
         if rows <= widest.shape[0] and not device_random.warm(runner, widest[:rows]):
             return False

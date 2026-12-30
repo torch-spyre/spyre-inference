@@ -284,13 +284,9 @@ def warm(runner: "SpyreModelRunnerV2", hidden_states: torch.Tensor) -> bool:
 
 
 def _warm_tp(runner: "SpyreModelRunnerV2", hidden_states: torch.Tensor) -> bool:
-    """Compile the shard draw at this row width, on every rank in step. A rank whose draw
+    """Compile the shard draw at this row width, on every rank in step (the caller has
+    checked ``model_supported``). A rank whose draw
     fails still reaches the gather, so every rank gets False together (``combine_shards``)."""
-    from spyre_inference.v1.worker.spyre.model_wrapper import unwrap_model
-
-    if not model_supported(unwrap_model(runner.model)):
-        logger.info("Device random sampling at TP > 1 does not support this model.")
-        return False
     rows = hidden_states.shape[0]
     cast(Any, runner.model).compute_random_ids(
         hidden_states, torch.ones(rows, dtype=torch.float32), [0] * rows, [0] * rows

@@ -354,6 +354,7 @@ def run(runner: "SpyreModelRunnerV2") -> None:
     greedy = (
         envs.SPYRE_DEVICE_GREEDY
         and runner.pooling_runner is None
+        and runner.speculator is None
         and device_greedy.model_supported(unwrap_model(runner.model))
     )
     calls = plan(runner)

@@ -321,11 +321,16 @@ def test_run_warms_every_logits_row_bucket_including_the_prompt_logprobs_chunk(
 
 
 @pytest.mark.parametrize(
-    ("env", "supported", "armed"),
-    [(True, True, True), (False, True, False), (True, False, False)],
+    ("env", "supported", "speculator", "armed"),
+    [
+        (True, True, None, True),
+        (False, True, None, False),
+        (True, False, None, False),
+        (True, True, object(), False),
+    ],
 )
 def test_run_arms_device_greedy_for_a_supported_model_and_warms_its_widths(
-    monkeypatch, env: bool, supported: bool, armed: bool
+    monkeypatch, env: bool, supported: bool, speculator: object | None, armed: bool
 ) -> None:
     monkeypatch.setattr(warmup.envs, "SPYRE_DEVICE_GREEDY", env, raising=False)
     monkeypatch.setattr(warmup, "allocate_staging_buffers", lambda *args: None)
@@ -345,6 +350,7 @@ def test_run_arms_device_greedy_for_a_supported_model_and_warms_its_widths(
     runner = _runner(buckets=(1, 2), max_reqs=2, max_tokens=2)
     runner.compilation_config = SimpleNamespace(static_forward_context={})
     runner.pooling_runner = None
+    runner.speculator = speculator
     runner.supports_mm_inputs = False
     runner.get_model = lambda: None
     runner.spyre_kv_caches = {}

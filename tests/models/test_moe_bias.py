@@ -74,12 +74,21 @@ def _checkpoint_like(inter, seed=0, experts=EXPERTS):
 
 # Full-softmax routing, as a biased model adapter requests it (with its own routing function).
 _RECIPE = ("silu", "full_softmax")
-# The persistent forms also run the default top-k routing and Gemma-4's GELU with biases.
+# The persistent forms also run the default top-k routing and Gemma-4's GELU with biases,
+# and Granite MoE's bias-free silu / top-k experts, whose reference takes zero biases.
 _RECIPES = [
-    pytest.param(_RECIPE, id="silu-full"),
-    pytest.param(("silu", "topk_softmax"), id="silu-topk"),
-    pytest.param(("gelu_tanh", "full_softmax"), id="gelu-full"),
+    pytest.param(_RECIPE, True, id="silu-full"),
+    pytest.param(("silu", "topk_softmax"), True, id="silu-topk"),
+    pytest.param(("gelu_tanh", "full_softmax"), True, id="gelu-full"),
+    pytest.param(("silu", "topk_softmax"), False, id="silu-topk-nobias"),
 ]
+
+
+def _expected(x, logits, p, has_bias, recipe):
+    biases = (p["w13_bias"], p["w2_bias"])
+    if not has_bias:
+        biases = tuple(torch.zeros_like(b) for b in biases)
+    return _reference(x, logits, p["w13"], biases[0], p["w2"], biases[1], TOP_K, *recipe)
 
 
 def _routing(hidden_states, gating_output, topk, renormalize):
@@ -307,9 +316,9 @@ def test_gathered_batch_matches_the_biased_reference(inter, tokens, monkeypatch)
 
 @pytest.mark.parametrize("inter", _INTERS)
 @pytest.mark.parametrize("tokens", [16, 64])
-@pytest.mark.parametrize("recipe", _RECIPES)
+@pytest.mark.parametrize(("recipe", "has_bias"), _RECIPES)
 @pytest.mark.unit_smoke(rows=["silu-full-16-tp4"])
-def test_persistent_matches_the_biased_reference(inter, tokens, recipe, monkeypatch):
+def test_persistent_matches_the_biased_reference(inter, tokens, recipe, has_bias, monkeypatch):
     """A prefill-sized batch through the all-expert regions, as ``apply_monolithic`` runs them.
 
     Top-k routing takes the ``topk_probs`` / ``route_selected`` regions instead of
@@ -317,7 +326,7 @@ def test_persistent_matches_the_biased_reference(inter, tokens, recipe, monkeypa
     """
     from spyre_inference import moe as moe_module
 
-    layer, p = _prepared(inter, monkeypatch, recipe=recipe)
+    layer, p = _prepared(inter, monkeypatch, has_bias=has_bias, recipe=recipe)
     layer.spyre_moe_regions = {}
     x, logits = _inputs(tokens, seed=tokens)
     method = object.__new__(moe_module.SpyreUnquantizedFusedMoEMethod)
@@ -325,14 +334,14 @@ def test_persistent_matches_the_biased_reference(inter, tokens, recipe, monkeypa
     assert "experts" in layer.spyre_moe_regions
     if recipe[1] == "topk_softmax":
         assert "route_selected" in layer.spyre_moe_regions
-    expected = _reference(x, logits, p["w13"], p["w13_bias"], p["w2"], p["w2_bias"], TOP_K, *recipe)
+    expected = _expected(x, logits, p, has_bias, recipe)
     torch.testing.assert_close(actual.cpu().float(), expected, atol=3e-2, rtol=3e-2)
 
 
 @pytest.mark.parametrize("inter", [pytest.param(2880, id="tp1"), pytest.param(720, id="tp4")])
-@pytest.mark.parametrize("recipe", _RECIPES)
+@pytest.mark.parametrize(("recipe", "has_bias"), _RECIPES)
 @pytest.mark.unit_smoke(rows=["silu-topk-tp4"])
-def test_traced_dispatch_matches_the_biased_reference(inter, recipe, monkeypatch):
+def test_traced_dispatch_matches_the_biased_reference(inter, recipe, has_bias, monkeypatch):
     """Traced into one graph with in-graph producers, as a compiled block runs one stick of
     tokens: the in-graph persistent form, biases included.
 
@@ -345,7 +354,7 @@ def test_traced_dispatch_matches_the_biased_reference(inter, recipe, monkeypatch
 
     from spyre_inference import moe as moe_module
 
-    layer, p = _prepared(inter, monkeypatch, recipe=recipe)
+    layer, p = _prepared(inter, monkeypatch, has_bias=has_bias, recipe=recipe)
     tokens = get_elem_in_stick(torch.float16)
     x, logits = _inputs(tokens, seed=1)
 
@@ -360,5 +369,5 @@ def test_traced_dispatch_matches_the_biased_reference(inter, recipe, monkeypatch
         actual = compiled(x.to("spyre"), logits.to("spyre"))
     fallbacks = [str(w.message) for w in caught if issubclass(w.category, FallbackWarning)]
     assert not fallbacks, f"the traced dispatch fell back to CPU: {fallbacks}"
-    expected = _reference(x, logits, p["w13"], p["w13_bias"], p["w2"], p["w2_bias"], TOP_K, *recipe)
+    expected = _expected(x, logits, p, has_bias, recipe)
     torch.testing.assert_close(actual.cpu().float(), expected, atol=3e-2, rtol=3e-2)

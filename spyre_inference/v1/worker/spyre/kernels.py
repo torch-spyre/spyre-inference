@@ -99,6 +99,9 @@ HOST_KERNELS: dict[str, str] = {
     "gpu.spec_decode.dflash.speculator._prepare_dflash_inputs_kernel": (
         "mrv2_prepare_dflash_inputs"
     ),
+    # N-gram matching: upstream's two Triton kernels, host-transliterated for Power/Z.
+    "gpu.spec_decode.ngram.speculator._ngram_scan_kernel": "mrv2_ngram_scan",
+    "gpu.spec_decode.ngram.speculator._ngram_finalize_kernel": "mrv2_ngram_finalize",
     "gpu.spec_decode.suffix.speculator._suffix_local_scan_kernel": "mrv2_suffix_local_scan",
     "gpu.spec_decode.suffix.speculator._suffix_finalize_kernel": "mrv2_suffix_finalize",
     "gpu.spec_decode.suffix.speculator._suffix_ingest_kernel": "mrv2_suffix_ingest",
@@ -404,7 +407,6 @@ _REFUSED_SPECULATORS = frozenset(
         "lilicorr",
         "mtp",
         "multi_module_mtp",
-        "ngram",
         "standalone_ar",
         "target_dependent_ar",
     }

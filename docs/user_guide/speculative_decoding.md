@@ -1,9 +1,10 @@
 # Speculative decoding
 
-The V2 runner supports two speculative decoding methods on Spyre: **XPress**
-(`"method": "dflash"`), a trained drafter model, and **suffix decoding**
+The V2 runner supports three speculative decoding methods on Spyre: **XPress**
+(`"method": "dflash"`), a trained drafter model, **N-gram** (`"method": "ngram"`),
+which drafts from the request's own token history, and **suffix decoding**
 (`"method": "suffix"`), which drafts from the request's own history and a
-cross-request corpus instead of a model. Both run through the same refused-at-startup
+cross-request corpus instead of a model. All run through the same refused-at-startup
 checks described in [Model runner](configuration.md#model-runner).
 
 ## XPress speculative decoding
@@ -157,6 +158,43 @@ are collected by the test worker; the serving loop has no timing counters.
 The batch-four test enables `SPYRE_COMPILE_GUARD=error`, including for partial
 prefill and shrinking batches. Warmup compiles the draft context KV stores at
 each target row bucket using the reserved null page.
+
+## N-gram speculative decoding
+
+N-gram speculation uses upstream's MRV2 method: there is no draft model, and each
+step scans the request's own token history for the longest suffix match, then
+proposes the tokens that followed the earlier match. On Spyre the two matcher
+kernels run as host C++ ops (`csrc/cpu/mrv2_ngram_kernels.cpp`), so the method
+works on x86, Power and Z without Triton. Verification reuses the same paged
+attention and rejection sampler as DFlash.
+
+Supported configuration: text-only generate models, FP16, TP=1/2/4, PP=1,
+prefix caching disabled, and `rejection_sample_method="standard"`. Eager execution
+is allowed, but attention still compiles.
+
+The Spyre defaults are deliberately shallower than upstream's: `num_speculative_tokens=2`
+and `prompt_lookup_min=2`, `prompt_lookup_max=4`. On Spyre a speculative step costs
+roughly `c · (K+1)` baseline decode steps, so K≥5 only pays off when acceptance is
+very high. Sweep K∈{1,2,3,4} on the target workload before settling.
+
+```bash
+uv run --no-sync vllm serve Qwen/Qwen3-8B \
+  --dtype float16 --tensor-parallel-size 4 \
+  --max-num-seqs 4 --max-num-batched-tokens 32 \
+  --no-enable-prefix-caching \
+  --speculative-config '{"method": "ngram", "num_speculative_tokens": 2, "prompt_lookup_min": 2, "prompt_lookup_max": 4}'
+```
+
+`max_num_batched_tokens` must be at least `K+1`. To run `max_num_seqs` verification
+steps concurrently it should be `max_num_seqs × (K+1)`; a smaller budget limits
+concurrency. Verification-aware body compile sizes and attention query buckets are
+derived automatically, so no bucket environment variables are needed. Both
+`method="ngram"` and `method="ngram_gpu"` select the same speculator.
+
+Acceptance depends on the workload: copy, summarisation, retrieval-grounded and
+code-editing traffic can match well; open-ended chat often will not. Report
+acceptance rate and per-position acceptance with every throughput result, and
+compare against a baseline with the same prefix-caching setting.
 
 ## Suffix decoding
 

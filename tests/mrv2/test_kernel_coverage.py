@@ -88,11 +88,12 @@ def test_sweep_skips_only_what_refused_speculators_alone_reach(tmp_path, monkeyp
         "gpu.ops._k_op",
         "gpu.ops._k_dup",
         "gpu.runner._k_op",
+        "gpu.spec_decode.ngram.speculator._k_ngram",
         "gpu.spec_decode.eagle.eagle3_utils._k_shared",
         "gpu.spec_decode.eagle.utils._k_rel",
         "gpu.spec_decode.dspark.kernels._k_pkg",
     }
-    assert "gpu.spec_decode.ngram.speculator" in skipped
+    assert "gpu.spec_decode.ngram.speculator" not in skipped
     assert "gpu.spec_decode.eagle.eagle3_utils" not in skipped
 
 

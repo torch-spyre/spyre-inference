@@ -66,6 +66,10 @@ _ADAPTED_ARCHS: dict[str, str] = {
     "GraniteSpeechForConditionalGeneration": (
         "spyre_inference.models.granite_speech:SpyreGraniteSpeechForConditionalGeneration"
     ),
+    # Vision tower only: upstream builds its Llama text model itself.
+    "Idefics3ForConditionalGeneration": (
+        "spyre_inference.models.idefics3:SpyreIdefics3ForConditionalGeneration"
+    ),
     "Ministral3ForCausalLM": "spyre_inference.models.mistral:SpyreMistralForCausalLM",
     "MuseGlimmerForCausalLM": "spyre_inference.models.muse_glimmer:SpyreMuseGlimmerForCausalLM",
     "MuseGlimmerForConditionalGeneration": (

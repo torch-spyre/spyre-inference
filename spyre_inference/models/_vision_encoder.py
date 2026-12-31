@@ -55,6 +55,7 @@ from spyre_inference.v1.worker import compile_guard
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+    from vllm.model_executor.layers.conv import Conv2dLayer
 
 
 @dataclass
@@ -139,7 +140,7 @@ def split_weight_by_group(weight: torch.Tensor, groups: int, *, group_major: boo
     return split.contiguous()
 
 
-def fold_conv_patch_embedding(conv: nn.Conv2d, width: int) -> nn.Module:
+def fold_conv_patch_embedding(conv: Conv2dLayer, width: int) -> nn.Module:
     """A patch-embedding conv (stride = kernel) as a ``[width, D]`` linear weight, ready to swap in.
 
     The ``[D, C, p, p]`` weight is flattened to ``(c, py, px)`` columns, zero-padded to ``width``

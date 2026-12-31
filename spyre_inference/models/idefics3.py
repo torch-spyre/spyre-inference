@@ -78,15 +78,20 @@ class SpyreIdefics2VisionAttention(Idefics2VisionAttention):
     """Upstream's vision attention with the stick-aligned SDPA in place of ``MMEncoderAttention``.
 
     Tiles are the batch axis, so each attends to its own patches only and takes no mask.
+    Upstream's ``Idefics2EncoderLayer`` always passes ``varlen``, so it is accepted here, but it
+    must be ``None``: packed varlen input is not supported.
     """
 
-    def forward(  # ty: ignore[invalid-method-override]
+    def forward(
         self,
         hidden_states: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
+        varlen: object | None = None,
     ) -> torch.Tensor:
         batch, patches, _ = hidden_states.shape
-        assert attention_mask is None, "tiles are batched, so attention takes no mask"
+        assert attention_mask is None and varlen is None, (
+            "tiles are batched, so attention takes no mask or varlen"
+        )
         qkv, _ = self.qkv_proj(hidden_states)
         q, k, v = (
             t.reshape(batch, patches, self.num_heads_per_partition, self.head_dim).transpose(1, 2)

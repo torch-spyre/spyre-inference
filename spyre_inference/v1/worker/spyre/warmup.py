@@ -180,11 +180,6 @@ def _warm_encoder_inline_paths(runner: "SpyreModelRunnerV2", bodies: set[int]) -
                 _max_model_len_at_least(runner, body),
             ):
                 _dummy_run(runner, body, skip_attn=False)
-    # Bin-packing declares no groups: admission keeps every step on a rectangle.
-    for body, groups in tables.tier_groups:
-        if groups and body in bodies:
-            with forced_plan(ragged=True):
-                _dummy_run(runner, body, skip_attn=False)
 
 
 def _warm_encoder_embed_gather(runner: "SpyreModelRunnerV2", bodies: set[int]) -> None:

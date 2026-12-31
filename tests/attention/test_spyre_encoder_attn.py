@@ -35,14 +35,13 @@ from spyre_inference.v1.attention.backends.spyre_encoder_attn import (
     SpyreEncoderAttentionImpl,
     _alignment_units_for,
     _encoder_gather_kernel,
+    _encoder_group_kernel,
     _encoder_rect_kernel,
-    _encoder_sdpa_kernel,
     _kv_block,
     _kv_loop,
     _untiled_attention,
     build_encoder_plan,
     encoder_attn_fits_tiled,
-    encoder_attn_fits_untiled,
     encoder_attn_plan,
     encoder_index_dtype,
     encoder_key_pad_mask,
@@ -68,7 +67,7 @@ def _create_dense_attn_kernel(num_heads: int, num_kv_heads: int, head_size: int)
     """Test helper: bind the non-tensor args the way a forward call would."""
 
     def specialized_dense_attn_kernel(q_rows, k_rows, v_rows, mask, scale):
-        return _encoder_sdpa_kernel(
+        return _encoder_group_kernel(
             q_rows, k_rows, v_rows, mask, scale, 1, num_heads, num_kv_heads, head_size
         )
 
@@ -825,36 +824,23 @@ def test_encoder_build_survives_a_body_bucket_past_max_model_len(default_vllm_co
     "configure_device", [pytest.param("spyre", id="device_spyre")], indirect=True
 )
 @pytest.mark.parametrize("causal", [False, True], ids=["bidirectional", "causal"])
-@pytest.mark.parametrize("batched", [False, True], ids=["grouping_off", "grouping_on"])
 @pytest.mark.parametrize(
     "seq_lens",
     [
-        # All one extent: one group, no remainder.
         pytest.param([(64, 64)] * 4, id="4seqs_same_extent"),
-        # Five members at one extent must split 4 + 1, not pad up to 8.
-        pytest.param([(64, 64)] * 5, id="5seqs_splits_4plus1"),
-        # Different extents must not be grouped together, and members sharing an
-        # extent may still have different real kv_len.
+        # Members sharing an extent may still have different real kv_len.
         pytest.param([(40, 40), (50, 50), (300, 300), (310, 310), (20, 20)], id="mixed_extents"),
     ],
 )
 @torch.inference_mode()
-def test_grouped_attention_matches_the_per_sequence_reference(
+def test_ragged_attention_matches_the_per_sequence_reference(
     default_vllm_config,
     causal: bool,
-    batched: bool,
     seq_lens: list[tuple[int, int]],
     configure_compilation: str,
     configure_device: str,
 ) -> None:
-    """Batching equal-extent requests into one kernel call must not change results.
-
-    Runs the same batch with grouping off and on: both are checked against the
-    bidirectional reference, so a grouping bug cannot hide behind a shared
-    implementation. ``mixed_extents`` also covers members that share an extent
-    while having different real ``kv_len`` -- only their masks differ, and those
-    are concatenated in member order to match the kernel's folded batch dim.
-    """
+    """The ragged path runs each request alone through its own extent's kernel."""
     num_heads, num_kv_heads, head_size, block_size = 12, 12, 64, 64
     dtype = torch.float16
     torch.set_default_device("cpu")
@@ -896,15 +882,11 @@ def test_grouped_attention_matches_the_per_sequence_reference(
         logits_soft_cap=None,
     )
     output = _vllm_style_output(query, torch.device(configure_device))
-    # Pre-built rather than left to the impl, which always groups under a compiled
-    # config: `batched=False` is the shape the eager path builds.
     attn_metadata.encoder_plan = build_encoder_plan(
         attn_metadata,
         rectangles=(),
-        width_cap_for=impl._width_caps_by_rows[max(impl._width_caps_by_rows)],
         device=output.device,
         dtype=dtype,
-        batched=batched,
     )
     impl.forward(
         layer=None,
@@ -916,13 +898,7 @@ def test_grouped_attention_matches_the_per_sequence_reference(
         output=output,
     )
 
-    groups = [getattr(p, "group", 1) for p in attn_metadata.encoder_plan]
-    if batched:
-        assert any(g > 1 for g in groups), (
-            "grouping was enabled but every plan stayed a single sequence"
-        )
-    else:
-        assert groups == [1] * len(groups), "grouping was disabled but a plan batched"
+    assert [getattr(p, "group", 1) for p in attn_metadata.encoder_plan] == [1] * len(seq_lens)
 
     ref_output = ref_encoder_attn(
         query=query, key=key, value=value, query_lens=query_lens, scale=scale, causal=causal
@@ -1039,10 +1015,8 @@ def test_fast_and_ragged_paths_agree(
     fast_md.encoder_plan = build_encoder_plan(
         fast_md,
         rectangles=[(extent, width)],
-        width_cap_for={},
         device=device,
         dtype=dtype,
-        batched=True,
     )
     assert isinstance(fast_md.encoder_plan, EncoderRectPlan), "expected the rectangle path"
     fast_out = _vllm_style_output(grid_q, device)
@@ -1105,10 +1079,7 @@ def test_head_map_takes_every_lane_one_head_fits():
     assert _head_map_lanes(1, 8192, 64) == 1
 
 
-def test_head_map_kernel_matches_sdpa(monkeypatch):
-    from spyre_inference import envs
-
-    monkeypatch.setattr(envs, "SPYRE_ENCODER_OWN_ATTN", True)
+def test_head_map_kernel_matches_sdpa():
     torch.manual_seed(0)
     extent, heads = 2048, 12
     q, k, v = (torch.randn(extent, heads, 64) for _ in range(3))
@@ -1153,10 +1124,8 @@ def _reference(q, k, v, mask):
 def test_own_forms_without_sdpa_match_it(
     monkeypatch, width, extent, heads, kv_heads, budget, form, compiled
 ):
-    from spyre_inference import envs
     from spyre_inference.v1.attention.backends import spyre_encoder_attn as enc
 
-    monkeypatch.setattr(envs, "SPYRE_ENCODER_OWN_ATTN", True)
     if budget is not None:
         monkeypatch.setattr(enc, "_lx_score_elements", lambda per_row=0: budget - per_row)
     # SDPA unreachable: only the backend's own name for torch.nn.functional is replaced.
@@ -1177,11 +1146,9 @@ def test_own_forms_without_sdpa_match_it(
     )
 
 
-def test_ragged_groups_take_own_attention(monkeypatch):
-    from spyre_inference import envs
+def test_ragged_path_takes_own_attention(monkeypatch):
     from spyre_inference.v1.attention.backends import spyre_encoder_attn as enc
 
-    monkeypatch.setattr(envs, "SPYRE_ENCODER_OWN_ATTN", True)
     torch.manual_seed(0)
     group, extent, heads = 2, 128, 4
     q, k, v = (torch.randn(group * extent, heads, 64) for _ in range(3))
@@ -1189,7 +1156,7 @@ def test_ragged_groups_take_own_attention(monkeypatch):
     ref = _reference(*(t.view(group, extent, heads, 64).transpose(1, 2) for t in (q, k, v)), mask)
     # SDPA unreachable: only the backend's own name for torch.nn.functional is replaced.
     monkeypatch.setattr(enc, "F", SimpleNamespace(pad=F.pad))
-    out = _encoder_sdpa_kernel(q, k, v, mask, 0.125, group, heads, heads, 64)
+    out = _encoder_group_kernel(q, k, v, mask, 0.125, group, heads, heads, 64)
     torch.testing.assert_close(out, ref.transpose(1, 2).reshape(-1, heads, 64))
 
 
@@ -1199,21 +1166,6 @@ def test_a_shape_no_form_fits_raises(monkeypatch):
     monkeypatch.setattr(enc, "_lx_score_elements", lambda per_row=0: 1000 - per_row)
     with pytest.raises(ValueError, match="no own encoder attention form"):
         encoder_attn_plan(1, 512, 1, 1, 64)
-
-
-@pytest.mark.parametrize("body", [2048, 4096, 8192])
-def test_untiled_rule_matches_the_planner(body):
-    from spyre_inference.models.bert import sdpa_plan
-
-    for extent in (64, 128, 256, 512, 1024, 2048):
-        for heads in (6, 8, 12, 16):
-            width = body // extent
-            untiled = sdpa_plan(width, extent, heads, heads, 64) == (1, 1, 1, 1)
-            assert encoder_attn_fits_untiled(width, extent, heads) == untiled, (
-                width,
-                extent,
-                heads,
-            )
 
 
 # Swept models' forms under bin-packing (max_num_seqs 32), lanes x rows: a change to
@@ -1259,7 +1211,7 @@ def test_untiled_rule_matches_the_planner(body):
 def test_swept_models_keep_their_forms(
     max_model_len, max_num_batched_tokens, heads, head_groups, forms
 ):
-    tables = _encoder_shape_tables(max_model_len, max_num_batched_tokens, 32, None, binpack=True)
+    tables = _encoder_shape_tables(max_model_len, max_num_batched_tokens, 32, None)
     declared = set(tables.rectangles) | set(tables.packed)
     got = {
         (width, extent): encoder_attn_plan(

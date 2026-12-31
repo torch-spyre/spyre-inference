@@ -158,40 +158,31 @@ then lowered to `R / 64` if it was higher, since no batch wider than that fits.
   up to a power-of-two multiple of 64. Every length is then `64 * 2^k`, so each divides
   `R` and each rectangle covers the body exactly. `SPYRE_ATTN_QUERY_BUCKETS` overrides the
   ladder, rounded the same way.
-- **Attention, rectangular path**: for each length `L`, one rectangle `B = R / L`. The
-  runner pads every sequence to `L` and the batch to `B`, so Q/K/V *are* the grid:
-  one reshape, one `F.scaled_dot_product_attention`, one store, no data movement
-  inside the layer. Taken whenever `num_seqs <= B`.
-- **Attention, ragged path**: for a batch too wide for any rectangle, Q/K/V stay
-  packed and requests are split into *groups* — the requests sharing one padded
-  length. Each group is one fused gather/attend/scatter keyed on `(group width,
-  extent)`, so a ragged step makes one kernel call per group rather than per
-  request. Widths are powers of two up to `B`; a wider group is chunked into
-  descending powers of two.
+- **Rectangles**: for each length `L` from 512 (or the aligned `--max-model-len`, when
+  shorter) up, one rectangle `B = R / L`. The runner pads every sequence to `L` and the
+  batch to `B`, so Q/K/V *are* the grid: no data movement inside the layer.
+- **Packing**: on each body, the shortest rectangle also runs under a block mask when
+  `1 < B < --max-num-seqs`. Requests shorter than its extent then share its lanes,
+  first-fit decreasing, up to 63 per lane. The scheduler admits a step only as far as it
+  still lies on a rectangle, and with attention traced in (below) the worker splits any
+  step that does not into parts that do.
+- **Attention**: spyre-inference's own kernel, sized to what fits on chip: the whole
+  rectangle at once, two head groups with their own projections, or a loop over heads,
+  with a loop over key blocks when one head's scores do not fit.
 
-With `--max-model-len 512 --max-num-seqs 32 --max-num-batched-tokens 2048` that is
-23 shapes: one body, four rectangles (`(64,32) (128,16) (256,8) (512,4)`, each
-exactly 2048 rows), and 18 group pairs. At `--max-num-seqs 4` the group family is
-empty — no batch that narrow can miss the rectangular path — leaving five shapes.
-Those counts assume the rectangular path is opaque; traced into the block graph (see
-below), each rectangle is a block graph of its own rather than an attention kernel.
+With `--max-model-len 512 --max-num-seqs 32 --max-num-batched-tokens 2048` that is one
+body and one rectangle, `(512, 4)`, which also packs. At `--max-num-seqs 4` it does not
+pack, since every batch already fits one request per lane.
 
 The choice is made once per step from the step's metadata, before the forward, and the
-runner counts it in `spyre_encoder_stats` (`rect_steps` / `ragged_steps`). The
-ragged path always runs behind the opaque attention op. When compiled and the head size
-fills whole 64-element sticks, the rectangular path is traced into the block graph
-instead, so each rectangle is its own block graph. In eager mode both paths stay
-opaque, with no block graph; a compiled, unpadded sub-stick head size also keeps
-both paths opaque, sharing one block graph. Pooling models such as granite-30m
-pad their native 32-wide heads to 64 before construction.
-
-Compiled pooling warmup runs one dummy at the body shape. With the rectangular path
-opaque, the first attention call in it traces every declared rectangle and group pair,
-against that call's own tensors (a Spyre tensor's device layout is part of its cache
-key). With it traced in, warmup adds one dummy per rectangle, plus one forced onto the
-ragged path (when any group is reachable) that traces the group pairs. A multimodal
+runner counts it in `spyre_encoder_stats` (`rect_steps` / `ragged_steps`). When compiled
+and the head size fills whole 64-element sticks, attention is traced into the block graph,
+so each rectangle, and each one under its block mask, is a block graph of its own, warmed
+by one dummy run each. Otherwise (eager, or a compiled, unpadded sub-stick head size)
+attention stays behind the opaque attention op, and a step runs one request at a time
+there: the ragged path, compiled on first use rather than at warmup. Pooling models such
+as granite-30m pad their native 32-wide heads to 64 before construction. A multimodal
 pooling model (CLIP) also warms its embeddings-to-grid gather once per rectangle body.
-Eager pooling uses one short dummy and always takes the packed path.
 
 Example:
 

@@ -15,15 +15,15 @@
 """Encoder-only (bidirectional) self-attention for Spyre, without a KV cache.
 
 Selected by ``TorchSpyrePlatform.get_attn_backend_cls`` for ENCODER/ENCODER_ONLY
-layers. Two paths over the step's body buffer (``encoder_body_budgets``): a
-rectangle, when the batch fits one, where Q/K/V already *are* the ``[B, L]`` grid the
-runner laid out; otherwise the packed buffer, with requests grouped by their own extent
-and each group a fused gather/attend/scatter. The runner picks once per step and records
-the choice as the type of ``attn_metadata.encoder_plan``, so no compiled region branches
-on it. The ragged path always crosses the opaque ``unified_attention_with_output``. The
-rectangular path does too unless ``install_encoder`` traced it into the block graph
-(compiled, stick-aligned head size), in which case each rectangle is a block graph of its
-own and the impl below is reached only on the ragged path.
+layers. Attention runs on a rectangle of the step's body buffer (``encoder_body_budgets``),
+where Q/K/V already *are* the ``[B, L]`` grid the runner laid out: one request per lane
+under a key-pad mask, or several sharing a lane of the body's packing rectangle under a
+block mask. ``install_encoder`` traces it into the block graph (compiled, stick-aligned head
+size), so each rectangle is a block graph of its own. A step attention cannot trace in
+(eager, a refused layer, or one that neither splits nor packs) runs each request alone
+through the opaque ``unified_attention_with_output``: a fused gather/attend/scatter, the
+ragged path. The runner picks once per step and records the choice as the type of
+``attn_metadata.encoder_plan``, so no compiled region branches on it.
 
 Three torch-spyre constraints shape the design:
 
@@ -32,7 +32,7 @@ Three torch-spyre constraints shape the design:
   offset.
 * There is no on-device ``arange`` or ``full``, so index and mask tensors are host-built
   and reach the device in one ``convert`` per plan.
-* SDPA decomposes to ``amax`` then ``exp(scores - max)``, which NaNs a fully masked row.
+* The softmax takes ``amax`` then ``exp(scores - max)``, which NaNs a fully masked row.
   Hence the ``finfo.min / 2`` mask fill and the one attendable key a pad lane gets.
 """
 
@@ -53,7 +53,6 @@ from vllm.model_executor.layers.attention.attention import Attention
 from vllm.utils.math_utils import cdiv, next_power_of_2
 from vllm.v1.attention.backend import AttentionLayer
 
-from spyre_inference import envs
 from spyre_inference.custom_ops.utils import convert
 from spyre_inference.v1.attention.backends.spyre_attn import (
     ENCODER_ATTN_TYPES,
@@ -69,7 +68,6 @@ from spyre_inference.v1.worker.spyre_shape_bucketer import (
     encoder_pack,
     encoder_rectangle_for_batch,
     encoder_shape_tables,
-    group_width_caps,
 )
 
 # One Spyre stick of fp16, in tokens. A padded length that is a multiple of this
@@ -302,31 +300,12 @@ def _encoder_rect_kernel(
     The reshapes stay inside the graph so the layout change is the matmul's problem
     rather than standalone d2d copies; these kernels are dispatch-bound, so the
     launch count is what matters.
-
-    ``enable_gqa`` lets SDPA broadcast the KV heads itself, keeping operands 4-D: the
-    rank-5 tensor an explicit expand would build is rejected by
-    ``insert_restickify_padding``.
     """
     q = query.view(width, extent, num_heads, head_size).transpose(1, 2)
     k = key.view(width, extent, num_kv_heads, head_size).transpose(1, 2)
     v = value.view(width, extent, num_kv_heads, head_size).transpose(1, 2)
-    attn = _attend(q, k, v, mask, scale)
+    attn = _own_attention(q, k, v, mask, scale)
     return attn.transpose(1, 2).reshape(width * extent, num_heads, head_size)
-
-
-def _attend(q, k, v, mask, scale):
-    """``[W, H, E, D]`` attention: our own forms under ``SPYRE_ENCODER_OWN_ATTN``, else SDPA."""
-    if envs.SPYRE_ENCODER_OWN_ATTN:
-        return _own_attention(q, k, v, mask, scale)
-    return F.scaled_dot_product_attention(
-        q,
-        k,
-        v,
-        attn_mask=mask,
-        scale=scale,
-        is_causal=False,
-        enable_gqa=(q.shape[1] != k.shape[1]),
-    )
 
 
 def _lx_score_elements(per_row: int = 0) -> int:
@@ -555,7 +534,7 @@ def _encoder_gather_kernel(query, key, value, row_index):
     return q_rows, k_rows, v_rows
 
 
-def _encoder_sdpa_kernel(
+def _encoder_group_kernel(
     q_rows,
     k_rows,
     v_rows,
@@ -574,7 +553,7 @@ def _encoder_sdpa_kernel(
     q = q_rows.reshape(group, extent, num_heads, head_size).transpose(1, 2)
     k = k_rows.reshape(group, extent, num_kv_heads, head_size).transpose(1, 2)
     v = v_rows.reshape(group, extent, num_kv_heads, head_size).transpose(1, 2)
-    attn = _attend(q, k, v, mask, scale)
+    attn = _own_attention(q, k, v, mask, scale)
     return attn.transpose(1, 2).reshape(group * extent, num_heads, head_size)
 
 
@@ -605,7 +584,7 @@ def _encoder_fused_kernel(
     to one per pair.
     """
     q_rows, k_rows, v_rows = _encoder_gather_kernel(query, key, value, row_index)
-    attn = _encoder_sdpa_kernel(
+    attn = _encoder_group_kernel(
         q_rows, k_rows, v_rows, mask, scale, group, num_heads, num_kv_heads, head_size
     )
     out.index_copy_(0, row_index, attn)
@@ -616,14 +595,14 @@ def _encoder_fused_kernel(
 _encoder_rect_compiled = torch.compile(_encoder_rect_kernel, dynamic=False, fullgraph=True)
 _encoder_rect_out_compiled = torch.compile(_encoder_rect_kernel_out, dynamic=False, fullgraph=True)
 _encoder_gather_compiled = torch.compile(_encoder_gather_kernel, dynamic=False)
-_encoder_sdpa_compiled = torch.compile(_encoder_sdpa_kernel, dynamic=False, fullgraph=True)
+_encoder_group_compiled = torch.compile(_encoder_group_kernel, dynamic=False, fullgraph=True)
 _encoder_fused_compiled = torch.compile(_encoder_fused_kernel, dynamic=False, fullgraph=True)
 
 for _kernel in (
     _encoder_rect_kernel,
     _encoder_rect_kernel_out,
     _encoder_gather_kernel,
-    _encoder_sdpa_kernel,
+    _encoder_group_kernel,
     _encoder_fused_kernel,
     _block_mask_from_segments,
 ):
@@ -677,12 +656,9 @@ def build_encoder_plan(
     attn_metadata: SpyreAttentionMetadata,
     *,
     rectangles: Sequence[tuple[int, int]],
-    width_cap_for: dict[int, int],
     device: torch.device,
     dtype: torch.dtype,
-    batched: bool,
     packed_rectangles: Sequence[tuple[int, int]] = (),
-    binpack: bool | None = None,
 ) -> EncoderRectPlan | list[EncoderGroupPlan]:
     """Choose the path for this step and build what its kernels need.
 
@@ -693,11 +669,9 @@ def build_encoder_plan(
     upstream's ``_dummy_run`` puts the whole padded token count in ``seq_lens``.
 
     The masks are causal iff the metadata's ``apply_causal_mask`` is set. One request per
-    lane runs under the key-pad mask; with ``binpack`` (default ``SPYRE_ENCODER_BINPACK``) a
-    batch that does not fit packs into one of ``packed_rectangles`` under a block mask.
+    lane runs under the key-pad mask; a batch that does not fit packs into one of
+    ``packed_rectangles`` under a block mask. Anything else runs each request alone.
     """
-    if binpack is None:
-        binpack = envs.SPYRE_ENCODER_BINPACK
     causal = attn_metadata.apply_causal_mask
     query_start_loc = attn_metadata.query_start_loc.cpu().tolist()
     seq_lens = attn_metadata.seq_lens.cpu().tolist()
@@ -722,7 +696,7 @@ def build_encoder_plan(
     if rect is not None:
         extent, width = rect
         # Batch-pad lanes get one attendable key, not zero: an all-masked query row
-        # NaNs inside SDPA's softmax. Their output is never read.
+        # NaNs inside the softmax. Their output is never read.
         kv_lens = [m[2] for m in members] + [1] * (width - len(members))
         return EncoderRectPlan(
             extent=extent,
@@ -732,7 +706,7 @@ def build_encoder_plan(
         )
     # Bin-packing needs attention traced in: the block mask is a shape only the traced
     # block graph was warmed for.
-    if binpack and encoder_inline_active() and whole and all(m[2] == m[1] for m in members):
+    if encoder_inline_active() and whole and all(m[2] == m[1] for m in members):
         packed = encoder_pack(query_lens, packed_rectangles)
         if packed is not None:
             extent, width, row_starts = packed
@@ -779,20 +753,10 @@ def build_encoder_plan(
             ),
         )
 
-    plans: list[EncoderGroupPlan] = []
-    for extent, group in sorted(by_extent.items()):
-        if not batched:
-            plans.extend(plan([m], extent) for m in group)
-            continue
-        # Descending power-of-two chunks, not padding up to `cap`: padding would attend
-        # phantom sequences. Default 1 keeps an undeclared extent correct, at one compile.
-        cap = width_cap_for.get(extent, 1)
-        offset = 0
-        while offset < len(group):
-            chunk = min(1 << ((len(group) - offset).bit_length() - 1), cap)
-            plans.append(plan(group[offset : offset + chunk], extent))
-            offset += chunk
-    return plans
+    # TODO: run eager steps and refused layers on the rectangles and the block mask too.
+    # The opaque path has never run a packed step, so that needs new work and on-card tests;
+    # until then these steps run each request alone, compiled on first use.
+    return [plan([m], extent) for extent, group in sorted(by_extent.items()) for m in group]
 
 
 def forced_rect_plan(
@@ -832,10 +796,8 @@ def plan_encoder_step(
     metadatas: Iterable[object],
     *,
     rectangles: Sequence[tuple[int, int]],
-    width_cap_for: dict[int, int],
     device: torch.device,
     dtype: torch.dtype,
-    batched: bool,
     packed_rectangles: Sequence[tuple[int, int]] = (),
     forced_rect: tuple[int, int] | None = None,
     forced_packed: bool = False,
@@ -859,10 +821,8 @@ def plan_encoder_step(
                 plan = build_encoder_plan(
                     encoder_md,
                     rectangles=rectangles,
-                    width_cap_for=width_cap_for,
                     device=device,
                     dtype=dtype,
-                    batched=batched,
                     packed_rectangles=packed_rectangles,
                 )
             encoder_md.encoder_plan = plan
@@ -910,24 +870,20 @@ class SpyreEncoderAttentionImpl(SpyreAttentionImpl):
             self._rect_fn = _encoder_rect_compiled
             self._rect_out_fn = _encoder_rect_out_compiled
             self._gather_fn = _encoder_gather_compiled
-            self._sdpa_fn = _encoder_sdpa_compiled
+            self._attn_fn = _encoder_group_compiled
             self._fused_fn = _encoder_fused_compiled
         else:
             self._rect_fn = _encoder_rect_kernel
             self._rect_out_fn = _encoder_rect_kernel_out
             self._gather_fn = _encoder_gather_kernel
-            self._sdpa_fn = _encoder_sdpa_kernel
+            self._attn_fn = _encoder_group_kernel
             self._fused_fn = _encoder_fused_kernel
         # get_current_vllm_config() only works at construction time; forward() runs
         # through a custom-op boundary that loses the context.
         config = get_current_vllm_config()
         tables = encoder_shape_tables(config)
         self._rectangles = list(tables.rectangles)
-        self._groups_by_rows = dict(tables.tier_groups)
         self._budgets = set(tables.budgets)
-        self._width_caps_by_rows = {
-            rows: group_width_caps(groups) for rows, groups in tables.tier_groups
-        }
         self._warmed_rows: set[int] = set()
 
     def record_graphs(self, *args, **kwargs) -> int:
@@ -966,7 +922,7 @@ class SpyreEncoderAttentionImpl(SpyreAttentionImpl):
         return self._gather_fn(query, key, value, row_index)
 
     def _run_attn(self, q_rows, k_rows, v_rows, mask, group, heads, kv_heads, dim):
-        return self._sdpa_fn(
+        return self._attn_fn(
             q_rows,
             k_rows,
             v_rows,
@@ -1023,7 +979,6 @@ class SpyreEncoderAttentionImpl(SpyreAttentionImpl):
             return 0
         self._warmed_rows.add(rows)
         dtype, device = query.dtype, query.device
-        index_dtype = encoder_index_dtype(device)
         traced = 0
 
         # Traced in, a rectangle's shape *is* a block graph, warmed by the runner's
@@ -1037,26 +992,6 @@ class SpyreEncoderAttentionImpl(SpyreAttentionImpl):
             mask = convert(encoder_key_pad_mask(extent, [extent] * width, dtype, causal), device)
             self._run_rect(
                 output, query, key, value, mask, width, extent, num_heads, num_kv_heads, head_size
-            )
-            traced += 1
-
-        for width, extent in self._groups_by_rows.get(rows, ()):
-            row_index = convert(
-                torch.cat([encoder_row_table(0, extent, extent, index_dtype)] * width),
-                device,
-            )
-            mask = convert(encoder_key_pad_mask(extent, [extent] * width, dtype, causal), device)
-            self._run_fused(
-                output,
-                row_index,
-                query,
-                key,
-                value,
-                mask,
-                width,
-                num_heads,
-                num_kv_heads,
-                head_size,
             )
             traced += 1
         return traced
@@ -1092,16 +1027,9 @@ class SpyreEncoderAttentionImpl(SpyreAttentionImpl):
         if plan is None:
             # Fallback for a caller that did not pre-build one. Ragged path only: the grid
             # layout is a contract with ``_preprocess``, so a rectangle the runner did
-            # not lay out would read the wrong rows. Caps are for this buffer's body;
-            # ``query.shape[0]`` is that row count. An unknown count keeps each group
-            # at width 1 rather than borrowing the largest body's cap.
+            # not lay out would read the wrong rows.
             plan = build_encoder_plan(
-                attn_metadata,
-                rectangles=(),
-                width_cap_for=self._width_caps_by_rows.get(query.shape[0], {}),
-                device=query.device,
-                dtype=query.dtype,
-                batched=self._compile_attn,
+                attn_metadata, rectangles=(), device=query.device, dtype=query.dtype
             )
             attn_metadata.encoder_plan = plan
 

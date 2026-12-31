@@ -61,7 +61,7 @@ def _cosine(a, b) -> float:
 
 @pytest.mark.uses_subprocess
 @pytest.mark.parametrize("model", list(MODELS))
-def test_bin_packed_embeddings_match_hf(model, monkeypatch, capfd) -> None:
+def test_bin_packed_embeddings_match_hf(model, capfd) -> None:
     if spyre_device_count() == 0:
         pytest.skip("Spyre device not available")
     from sentence_transformers import SentenceTransformer
@@ -73,14 +73,12 @@ def test_bin_packed_embeddings_match_hf(model, monkeypatch, capfd) -> None:
     lens = [len(st.tokenizer(p)["input_ids"]) for p in REQUESTS]
     max_model_len = st.max_seq_length if "MiniLM" in model else 512
     # The step this test sends can only run packed: more requests than lanes, yet it packs.
-    tables = _encoder_shape_tables(max_model_len, 2048, MAX_NUM_SEQS, None, binpack=True)
+    tables = _encoder_shape_tables(max_model_len, 2048, MAX_NUM_SEQS, None)
     assert tables.packed, tables
     lanes = tables.packed[0][1]
     assert len(REQUESTS) > lanes and sum(lens) <= 2048 and max(lens) <= max_model_len
     assert encoder_pack(lens, tables.packed) is not None
 
-    monkeypatch.setenv("SPYRE_ENCODER_BINPACK", "1")
-    monkeypatch.setenv("SPYRE_ENCODER_OWN_ATTN", "1")
     llm = LLM(
         model=model,
         revision=revision,

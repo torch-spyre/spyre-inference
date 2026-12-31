@@ -73,8 +73,6 @@ def _prompts(tokenizer, count: int, low: int, high: int) -> list[str]:
 @pytest.fixture
 def split_steps(monkeypatch):
     """Every split the worker makes, with admission no longer avoiding them."""
-    monkeypatch.setenv("SPYRE_ENCODER_BINPACK", "1")
-    monkeypatch.setenv("SPYRE_ENCODER_OWN_ATTN", "1")
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
     monkeypatch.setattr(vllm_envs, "VLLM_ENABLE_V1_MULTIPROCESSING", False, raising=False)
     monkeypatch.setattr(TorchSpyreScheduler, "_packed_admission_cap", lambda self: None)
@@ -105,7 +103,7 @@ def test_granite_step_of_five_long_requests_runs_as_two_forwards(split_steps) ->
     # Past half a 512-row lane, so no two share one; five of them still fit 2048 tokens.
     prompts = _prompts(st.tokenizer, 5, 257, 409)
     lens = [len(st.tokenizer(p)["input_ids"]) for p in prompts]
-    tables = _encoder_shape_tables(512, 2048, MAX_NUM_SEQS, None, binpack=True)
+    tables = _encoder_shape_tables(512, 2048, MAX_NUM_SEQS, None)
     assert not encoder_step_fits(lens, tables)
     assert encoder_step_parts(lens, tables) == [(0, 4), (4, 5)]
     refs = st.encode(prompts, normalize_embeddings=True)
@@ -143,7 +141,7 @@ def test_clip_step_of_seventeen_texts_runs_as_two_forwards(split_steps) -> None:
     # Past half a 128-row lane, so 17 texts need 17 of the rectangle's 16 lanes.
     prompts = _prompts(tokenizer, 17, 65, 77)
     lens = [len(tokenizer(p)["input_ids"]) for p in prompts]
-    tables = _encoder_shape_tables(77, 2048, MAX_NUM_SEQS, None, binpack=True)
+    tables = _encoder_shape_tables(77, 2048, MAX_NUM_SEQS, None)
     assert not encoder_step_fits(lens, tables)
     assert encoder_step_parts(lens, tables) == [(0, 16), (16, 17)]
 

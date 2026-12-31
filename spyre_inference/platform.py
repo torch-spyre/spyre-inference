@@ -279,10 +279,6 @@ class TorchSpyrePlatform(CpuPlatform):
     # per-bucket ones.
     _MAX_DEFAULT_MAX_NUM_SEQS = 32
 
-    # Floor of a pooling model's default max_num_seqs, so a long model keeps batching short
-    # documents.
-    _MIN_POOLING_MAX_NUM_SEQS = 4
-
     # A `--max-num-batched-tokens` the user passes (recorded by `pre_register_and_update`) wins.
     _DEFAULT_PREFILL_BUCKET = 512
     _user_max_num_batched_tokens: int | None = None
@@ -329,21 +325,7 @@ class TorchSpyrePlatform(CpuPlatform):
             original(self, usage_context, model_config, parallel_config)
             if user_supplied or self.max_num_seqs is None:
                 return
-            cap = cls._MAX_DEFAULT_MAX_NUM_SEQS
-            if getattr(model_config, "runner_type", None) == "pooling":
-                from spyre_inference.v1.worker.spyre_shape_bucketer import (
-                    pooling_default_max_num_seqs,
-                )
-
-                # Only widen: a long model keeps batching short documents.
-                cap = min(
-                    cap,
-                    max(
-                        cls._MIN_POOLING_MAX_NUM_SEQS,
-                        pooling_default_max_num_seqs(model_config.max_model_len),
-                    ),
-                )
-            self.max_num_seqs = min(self.max_num_seqs, cap)
+            self.max_num_seqs = min(self.max_num_seqs, cls._MAX_DEFAULT_MAX_NUM_SEQS)
 
         _spyre_patched._spyre_patched = True
         EngineArgs._set_default_max_num_seqs_and_batched_tokens_args = _spyre_patched  # ty: ignore[invalid-assignment]
@@ -563,13 +545,12 @@ class TorchSpyrePlatform(CpuPlatform):
         ``max_model_len`` is longer — a step pads to the smallest of those.
 
         The scheduler token cap stays the largest body, so one max-length sequence can
-        be scheduled. The ragged path still covers a batch no rectangle holds.
+        be scheduled.
         """
         from spyre_inference.v1.worker.spyre_shape_bucketer import (
             ENCODER_SEQ_ALIGNMENT,
             POOLING_FAST_BODY_ROWS,
             encoder_budget_rows,
-            encoder_group_shapes,
             encoder_rectangles,
             encoder_shape_tables,
         )
@@ -614,13 +595,13 @@ class TorchSpyrePlatform(CpuPlatform):
         logger.info(
             "Pooling encoder shapes for max_model_len=%d, max_num_seqs=%d, "
             "max_num_batched_tokens=%d: bodies %s; rectangles (L, B) %s; "
-            "ragged groups (width, extent) %s.",
+            "packed (L, B) %s.",
             max_model_len,
             scheduler_config.max_num_seqs,
             tables.budget,
             list(tables.budgets),
             encoder_rectangles(vllm_config),
-            encoder_group_shapes(vllm_config) or "none reachable",
+            list(tables.packed) or "none",
         )
 
     @classmethod

@@ -605,82 +605,76 @@ is what reduces the attention kernels' cache keys to the sequence shapes alone �
 kernels take the body buffer as an argument, so a varying buffer size would multiply every
 attention graph.
 
-On top of that one buffer sit two paths over a single power-of-two length ladder
-(`ENCODER_LEN_ALIGNMENT = 64` doubling up to `max_model_len`, rounded up to a power-of-two
-multiple of 64 — the same rounding a request's own extent gets, so the ladder declares
-exactly the extents a request can be assigned):
+On top of that one buffer sits a power-of-two length ladder (`ENCODER_LEN_ALIGNMENT = 64`
+doubling up to `max_model_len`, rounded up to a power-of-two multiple of 64 — the same
+rounding a request's own extent gets), and the rectangles are declared from it:
 
-1. **Rectangular path** — one rectangle per length, `B = R / L`, so a rectangle is exactly the
-   body buffer. The runner pads each sequence to `L` and the batch to `B` in `_preprocess`
-   (host-side integer tensors for `input_ids`; a multimodal pooling model's `inputs_embeds`,
-   CLIP's, are gathered onto the grid on the device with a host-built index, in MRV2's
-   `prepare_inputs_embeds`), so Q/K/V *are* the grid: `_encoder_rect_kernel`
-   reshapes, runs one `F.scaled_dot_product_attention`, and stores — no data movement
-   inside the layer. For packed-order pooling, `unpad_encoder_grid` compacts the grid
-   at a fixed row count so the gather does not specialise per token total. Homogeneous
-   CLS pooling instead reads each sequence's first grid row and skips the gather.
-2. **Ragged path** — for a batch too wide for any rectangle. Q/K/V stay packed and requests
-   are grouped by their own padded extent; `_encoder_fused_kernel` does gather, attend and
-   scatter for one group in a single graph, keyed on `(width, extent)`. Request boundaries
-   ride in int32 row-index tables, so a card never does offset arithmetic on *shapes* —
-   offsets are data. A group wider than the widest declared width is chunked into
-   descending powers of two, so every dispatch lands on a warmed pair.
+1. **Rectangles** — one per length from `ENCODER_PACK_EXTENT` (512, or the aligned
+   `max_model_len` when shorter) up, `B = R / L`, so a rectangle is exactly the body buffer.
+   The runner pads each sequence to `L` and the batch to `B` (host-side integer tensors for
+   `input_ids`; a multimodal pooling model's `inputs_embeds`, CLIP's, are gathered onto the
+   grid on the device with a host-built index, in MRV2's `prepare_inputs_embeds`), so Q/K/V
+   *are* the grid and `_encoder_rect_kernel` needs no data movement inside the layer. For
+   packed-order pooling, `unpad_encoder_grid` compacts the grid at a fixed row count so the
+   gather does not specialise per token total. Homogeneous CLS pooling instead reads each
+   sequence's first grid row and skips the gather.
+2. **Packing** — on each body whose shortest rectangle has `1 < B < max_num_seqs`, that
+   rectangle (`EncoderShapeTables.packed`) also runs with several requests per lane:
+   `encoder_pack` places them first-fit decreasing, and a block mask built from per-row
+   segment ids keeps each request to its own keys. MEAN pooling reduces each segment on the
+   device. The scheduler's `_packed_admission_cap` admits a step only as far as it still
+   lies on a rectangle; a step that misses anyway is split by `encoder_step_parts` into
+   consecutive parts that each do, and the runner runs one forward per part.
 
-The runner picks between them once per step in `_build_attention_metadata`, through
-`plan_encoder_step`, and records the choice as the *type* of `attn_metadata.encoder_plan`
-(`EncoderRectPlan` versus a list of `EncoderGroupPlan`). It has to run there rather than
-in `forward`: the builder does a D2H read and H2D conversions, which inside a traced
-region become graph nodes.
+Attention itself is spyre-inference's own (`encoder_attn_plan`), sized against the LX
+scratchpad: `untiled` when the whole rectangle's scores fit, `head_groups` when the model
+splits its projections into two halves (`models/bert.py`), else `head_map`, a
+`for_each_tile` over heads, with a loop over key blocks (`_kv_loop`) when one head's scores
+do not fit. Planning raises at startup if no form fits a declared rectangle.
 
-The ragged path always stays behind the opaque `unified_attention_with_output`: it
-dispatches once per group, so tracing it in would make the block graph's structure depend on
-the step's group multiset. The rectangular path is traced *into* the block graph instead
-whenever every encoder layer qualifies — attention compiled, and a head size that fills whole
-sticks (`install_encoder` is the only gate). The runner publishes the rectangle's mask
-(`publish_encoder_grid`), and the layer's forward reads `(width, extent)` off that mask's
-shape, so inductor fuses attention with the projections and the FFN. The rectangle then is
-part of the block graph's shape: one block graph per declared rectangle, plus the
-opaque-attention one the ragged path runs. An unpadded 32-wide encoder layer and any eager
-run keep both paths opaque; pooling models such as granite-30m and MiniLM pad their original
-32-wide heads to 64 before construction. Either way path selection is never a branch inside a
-compiled region: it is decided before the forward, and the traced graph only sees the shape
-it was handed.
+The runner plans once per step in `prepare_attn`, through `plan_encoder_step`, and records
+the choice as the *type* of `attn_metadata.encoder_plan` (`EncoderRectPlan`, a list of
+`EncoderGroupPlan`, or `EncoderStepParts`). It has to run there rather than in `forward`:
+the builder does a D2H read and H2D conversions, which inside a traced region become graph
+nodes.
+
+Attention is traced *into* the block graph whenever every encoder layer qualifies —
+attention compiled, and a head size that fills whole sticks (`install_encoder` is the only
+gate). The runner publishes the rectangle's mask (`publish_encoder_grid`), and the layer's
+forward reads `(width, extent)` off that mask's shape, so inductor fuses attention with the
+projections and the FFN. One block graph per declared rectangle, and one more per packing
+rectangle under its `[W, 1, E, E]` block mask. An unpadded 32-wide encoder layer and any
+eager run keep attention behind the opaque `unified_attention_with_output`, where a step
+runs the ragged path: each request alone (`_forward_groups`), its rows gathered out of the
+packed buffer and scattered back, compiled on first use. Pooling models such as granite-30m and
+MiniLM pad their original 32-wide heads to 64 before construction. Either way path
+selection is never a branch inside a compiled region.
 
 Three torch-spyre constraints shape the rest: a compile input's `storage_offset` is a
 Dynamo guard (torch-spyre#4449, which closed #3770) and for int32 is still dropped
 outright, so rows are gathered with `index_select` rather than sliced — a slice would
-either recompile per offset or read the wrong rows; there is no on-device `arange` or `full`, so every index and mask
-tensor is host-built and converted separately (one mask for a rectangle, a row table and
-a mask per ragged group); and SDPA's
-decomposition does `amax` then `exp(scores - max)`, which NaNs a fully masked row — hence
-the `finfo.min / 2` mask fill and the single attendable key a batch-pad lane gets.
+either recompile per offset or read the wrong rows; there is no on-device `arange` or
+`full`, so every index and mask tensor is host-built and converted separately; and the
+softmax takes `amax` then `exp(scores - max)`, which NaNs a fully masked row — hence the
+`finfo.min / 2` mask fill and the single attendable key a batch-pad lane gets.
 
 ## Encoder / embedding models: compile shape axes
 
 Why: [ADR 0004](adr/0004-every-compiled-shape-known-at-startup.md).
 
-The body always runs at `R` rows. Attention adds one rectangle per declared length on the
-rectangular path and one `(width, extent)` pair per group on the ragged one (a *group* being
-the requests that share one padded extent, attended together in one call). With
-`max_model_len=512`, `max_num_seqs=32` and a 2048-token budget that is four rectangles and
-18 group pairs; at `max_num_seqs=4` the group family is empty, since no batch that narrow can
-miss the rectangular path.
-
-Where those shapes are compiled depends on whether the rectangular path is traced in (see
-above). Opaque, the body compiles once and each rectangle and group pair is its own attention
-kernel — 23 shapes in the example above. Traced in, each rectangle is instead its own block
-graph, warmed by one dummy run per rectangle (`_warm_encoder_inline_paths`), plus the
-opaque-attention block graph whenever a group is reachable; the 18 group pairs remain
-attention kernels.
+The body always runs at `R` rows. With `max_model_len=512`, `max_num_seqs=32` and a
+2048-token budget there is one rectangle, `(512, 4)`, which also packs: two block graphs
+traced in, warmed by one dummy run each (`_warm_encoder_inline_paths`). With attention
+opaque, the rectangle is an attention kernel warmed on the first call instead, and the
+ragged path's kernels compile on first use.
 
 <figure markdown="span">
   ![Encoder target state](encoder-ideal-state.svg){: style="width: 140%; max-width: 1400px; margin-left: -20%" }
   <figcaption>
     Encoder / embedding models under <code>STOCK_TORCH_COMPILE</code>, <strong>ragged path
     only</strong>: attention over the packed list, grouped by each request's padded
-    extent. Predates the rectangular path and the single <code>R</code>-row body, so read the
-    body bucketing and the warmup sweep as historical; the grouping and the row-index
-    tables are still current. Regenerating it needs the <code>d2</code> toolchain.
+    extent. Predates the rectangles, packing and the single <code>R</code>-row body, so read
+    it as historical; only the row-index tables are still current. Regenerating it needs the <code>d2</code> toolchain.
   </figcaption>
 </figure>
 

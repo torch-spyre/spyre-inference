@@ -40,7 +40,6 @@ from vllm.model_executor.models.bert import (
     BertSpladeSparseEmbeddingModel,
 )
 
-from spyre_inference import envs
 from spyre_inference.custom_ops.lazy_compile import CompileOutermost
 from spyre_inference.custom_ops.linear import SpyreUnquantizedLinearMethod, spyre_linear_t
 from spyre_inference.models._token_type import (
@@ -121,44 +120,9 @@ def split_bert_qkv(model: nn.Module) -> None:
         _group_heads(model)
 
 
-# Head groups: where torch-spyre's SDPA planner KV-tiles a rectangle's attention but runs half the
-# heads untiled, two groups with their own Q/K/V matmuls and out-proj rows keep Q, K, V out of HBM.
-# Remove once the planner picks the faster plan itself (torch-spyre/torch-spyre#6567).
+# Head groups: two groups with their own Q/K/V matmuls and out-proj rows, for rectangles whose
+# scores do not fit on chip at once (``encoder_attn_plan``).
 _GROUPS = ENCODER_HEAD_GROUPS
-
-
-def sdpa_plan(
-    width: int,
-    extent: int,
-    heads: int,
-    kv_heads: int,
-    head_dim: int,
-    mask_shape: tuple[int, ...] | None = None,
-) -> tuple[int, int, int, int]:
-    """torch-spyre's SDPA tiling for an encoder rectangle: ``(kv_blocks, q_tiles, head_tiles,
-    batch_tiles)``. The mask defaults to the rectangle's key-pad ``[W, 1, 1, E]``."""
-    from torch_spyre._inductor import config, decompositions
-
-    q, kv = width * heads * extent * head_dim, width * kv_heads * extent * head_dim
-    plan = decompositions._select_sdpa_tiling(
-        batch_size=width,
-        num_heads=heads,
-        num_kvheads=kv_heads,
-        max_seqlen_q=extent,
-        max_seqlen_kv=extent,
-        head_dim=head_dim,
-        element_size=2,
-        num_cores=config.sencores,
-        lx_budget_bytes=decompositions._sdpa_lx_budget_bytes(),
-        mask_shapes=(mask_shape or (width, 1, 1, extent),),
-        # The view(B, L, H, D).transpose(1, 2) head axis is never dense: head tiles stage via HBM.
-        head_tile_staging_bytes=2 * (q + 2 * kv) * 2,
-    )
-    return (plan.num_kv_blocks, plan.num_q_tiles, plan.num_head_tiles, plan.num_batch_tiles)
-
-
-def _kv_tiled(width: int, extent: int, heads: int, kv_heads: int, head_dim: int) -> bool:
-    return sdpa_plan(width, extent, heads, kv_heads, head_dim) != (1, 1, 1, 1)
 
 
 def grouped_rectangles(
@@ -167,18 +131,11 @@ def grouped_rectangles(
     """The ``(width, extent)`` of each ``(extent, width)`` rectangle that head groups untile."""
     if heads % _GROUPS or kv_heads % _GROUPS:
         return frozenset()
-    if envs.SPYRE_ENCODER_OWN_ATTN:
-        return frozenset(
-            (width, extent)
-            for extent, width in rectangles
-            if encoder_attn_plan(width, extent, heads, kv_heads, head_dim, head_groups=True).form
-            == "head_groups"
-        )
     return frozenset(
         (width, extent)
         for extent, width in rectangles
-        if _kv_tiled(width, extent, heads, kv_heads, head_dim)
-        and not _kv_tiled(width, extent, heads // _GROUPS, kv_heads // _GROUPS, head_dim)
+        if encoder_attn_plan(width, extent, heads, kv_heads, head_dim, head_groups=True).form
+        == "head_groups"
     )
 
 

@@ -1428,11 +1428,8 @@ def test_sliced_vision_rejects_embeddings_for_other_modalities(monkeypatch):
         TorchSpyrePlatform.validate_request(_mm_items("audio", embeds), None)
 
 
-@pytest.mark.parametrize(
-    ("max_model_len", "want"),
-    [(128, 16), (256, 8), (512, 4), (514, 4), (2048, 4), (8192, 4)],
-)
-def test_pooling_default_max_num_seqs_widens_short_models_only(monkeypatch, max_model_len, want):
+@pytest.mark.parametrize("max_model_len", [128, 512, 8192])
+def test_pooling_default_max_num_seqs_is_the_cap(monkeypatch, max_model_len):
     from vllm.engine.arg_utils import EngineArgs
 
     from spyre_inference.platform import TorchSpyrePlatform
@@ -1449,7 +1446,7 @@ def test_pooling_default_max_num_seqs_widens_short_models_only(monkeypatch, max_
     model_config = SimpleNamespace(runner_type="pooling", max_model_len=max_model_len)
     args = SimpleNamespace(max_num_seqs=None, max_num_batched_tokens=None)
     EngineArgs._set_default_max_num_seqs_and_batched_tokens_args(args, None, model_config, None)
-    assert args.max_num_seqs == want
+    assert args.max_num_seqs == TorchSpyrePlatform._MAX_DEFAULT_MAX_NUM_SEQS
 
 
 # Only a process's first multi-threaded MKL call is affected, so each check needs a fresh

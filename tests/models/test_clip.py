@@ -142,10 +142,8 @@ def test_text_attention_mask_is_causal_whatever_the_runner_passes(
     plans = build_encoder_plan(
         metadata,
         rectangles=(),
-        width_cap_for={},
         device=torch.device("cpu"),
         dtype=torch.float16,
-        batched=False,
     )
     assert [tuple(p.mask.shape) for p in plans] == [(1, 1, 64, 64)] * 2
     for plan in plans:

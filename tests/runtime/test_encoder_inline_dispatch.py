@@ -360,10 +360,8 @@ class TestPlanEncoderStep:
         return plan_encoder_step(
             metadatas,
             rectangles=encoder_rectangles(_config()),
-            width_cap_for={},
             device=torch.device("cpu"),
             dtype=torch.float16,
-            batched=True,
             forced_rect=forced_rect,
         )
 

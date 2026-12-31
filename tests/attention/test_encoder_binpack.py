@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Bin-packing (SPYRE_ENCODER_BINPACK): the planner's one path and admission's guarantee."""
+"""Bin-packing: the planner's one path and admission's guarantee."""
 
 from types import SimpleNamespace
 
@@ -45,12 +45,9 @@ def _plan(lens, rectangles, packed=(), causal=False):
     return enc.build_encoder_plan(
         _metadata(lens, causal),
         rectangles=rectangles,
-        width_cap_for={},
         device=torch.device("cpu"),
         dtype=torch.float16,
-        batched=True,
         packed_rectangles=packed,
-        binpack=True,
     )
 
 
@@ -156,20 +153,14 @@ _rect_kernel = torch.compile(enc._encoder_rect_kernel, dynamic=False, fullgraph=
     ],
     ids=["bidirectional-512x4", "bidirectional-512x4-tiled", "causal-128x16"],
 )
-def test_packed_kernel_on_device_matches_each_request_alone(monkeypatch, lens, rect, heads, causal):
-    from spyre_inference import envs
-
-    monkeypatch.setattr(envs, "SPYRE_ENCODER_OWN_ATTN", True)
+def test_packed_kernel_on_device_matches_each_request_alone(lens, rect, heads, causal):
     spyre = torch.device("spyre")
     plan = enc.build_encoder_plan(
         _metadata(lens, causal),
         rectangles=[rect],
-        width_cap_for={},
         device=spyre,
         dtype=torch.float16,
-        batched=True,
         packed_rectangles=[rect],
-        binpack=True,
     )
     assert isinstance(plan, enc.EncoderRectPlan) and plan.row_starts is not None
     extent, width = rect
@@ -226,7 +217,7 @@ def test_admission_lets_long_requests_lie_one_per_lane():
 def _tables(max_model_len, max_num_batched_tokens=2048):
     from spyre_inference.v1.worker.spyre_shape_bucketer import _encoder_shape_tables
 
-    return _encoder_shape_tables(max_model_len, max_num_batched_tokens, 32, None, binpack=True)
+    return _encoder_shape_tables(max_model_len, max_num_batched_tokens, 32, None)
 
 
 def test_a_step_admission_would_not_form_splits_into_runs_that_fit():

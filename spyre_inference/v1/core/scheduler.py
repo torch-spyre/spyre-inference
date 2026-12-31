@@ -43,9 +43,9 @@ class TorchSpyreScheduler(Scheduler):
             if self.vllm_config.model_config.runner_type == "pooling"
             else envs.SPYRE_MAX_NUM_PARTIAL_PREFILLS
         )
-        # Bin-packing admission (SPYRE_ENCODER_BINPACK), by the tables the worker plans with.
+        # Bin-packing admission, by the tables the worker plans with.
         self._encoder_tables: EncoderShapeTables | None = None
-        if self.vllm_config.model_config.runner_type == "pooling" and envs.SPYRE_ENCODER_BINPACK:
+        if self.vllm_config.model_config.runner_type == "pooling":
             self._encoder_tables = encoder_shape_tables(self.vllm_config)
         # Upstream builds the connector before it has a scheduler to hand it.
         if isinstance(self.ec_connector, SpyreVisionSliceConnector):

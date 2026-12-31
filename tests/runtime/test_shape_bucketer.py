@@ -23,31 +23,14 @@ from spyre_inference.v1.worker.spyre_shape_bucketer import (
     SpyreShapeBucketer,
     encoder_body_budgets,
     encoder_budget_rows,
-    encoder_group_shapes,
     encoder_len_ladder,
     encoder_rectangle_for_batch,
     encoder_rectangles,
     encoder_shape_tables,
     encoder_width_for,
-    group_width_caps,
     logits_row_buckets,
     next_bucket,
-    pooling_default_max_num_seqs,
 )
-
-
-@pytest.mark.parametrize(
-    "max_model_len, want",
-    [(64, 32), (128, 16), (256, 8), (512, 4), (513, 2), (1024, 2), (2048, 1), (8192, 1)],
-)
-def test_pooling_default_max_num_seqs_never_reaches_the_ragged_path(max_model_len, want):
-    seqs = pooling_default_max_num_seqs(max_model_len)
-    assert seqs == want
-    cfg = MagicMock()
-    cfg.model_config.max_model_len = max_model_len
-    cfg.scheduler_config.max_num_batched_tokens = max(2048, max_model_len)
-    cfg.scheduler_config.max_num_seqs = seqs
-    assert encoder_group_shapes(cfg) == []
 
 
 @pytest.fixture()
@@ -274,7 +257,7 @@ class TestEncoderBudget:
 class TestEncoderRectangles:
     def test_worked_example(self):
         cfg = _pooling_vllm_config(max_model_len=512, max_num_seqs=32, max_num_batched_tokens=2048)
-        assert encoder_rectangles(cfg) == [(64, 32), (128, 16), (256, 8), (512, 4)]
+        assert encoder_rectangles(cfg) == [(512, 4)]
 
     @pytest.mark.parametrize("max_num_seqs", [1, 4, 32])
     @pytest.mark.parametrize("max_model_len", [64, 100, 320, 384, 512, 576, 1024, 4096])
@@ -303,8 +286,7 @@ class TestEncoderRectangles:
     @pytest.mark.parametrize("max_model_len", [64, 100, 320, 384, 512, 576, 1024])
     def test_ladder_declares_every_extent_a_request_can_take(self, max_model_len):
         """``_alignment_units_for`` rounds a request's extent to a power-of-two stick
-        count, so the ladder has to contain exactly those -- an extent it omits is a
-        group width of 1 that warmup never traced, and one it adds is warmed for nothing.
+        count, so the ladder has to contain each of them.
         """
         from spyre_inference.v1.attention.backends.spyre_encoder_attn import (
             ENCODER_LEN_ALIGNMENT,
@@ -351,7 +333,7 @@ class TestLongContextBodyTiers:
         assert capped.rectangles == self._tables().rectangles
 
     def test_a_short_request_stays_on_the_fast_rectangle(self):
-        assert encoder_rectangle_for_batch(1, 100, self._rects(2048)) == (128, 16)
+        assert encoder_rectangle_for_batch(1, 100, self._rects(2048)) == (512, 4)
 
     def test_one_document_past_2k_uses_a_4k_rectangle(self):
         """(4096, 1), not an 8192-row body with a padded twin sequence."""
@@ -371,8 +353,8 @@ class TestLongContextBodyTiers:
         assert encoder_width_for(100, cfg) != 2048 // 100
 
     def test_three_long_documents_still_miss_the_rectangle(self):
-        """B(4096) on the 8192 body is 2. A wider batch stays ragged; a 16K body
-        is the regression the 2048 cap exists to avoid."""
+        """B(4096) on the 8192 body is 2. A wider batch is split; a 16K body is the
+        regression the 2048 cap exists to avoid."""
         assert encoder_rectangle_for_batch(3, 3000, self._rects(8192)) is None
 
     def test_a_larger_body_omits_extents_that_cannot_reach_it(self):
@@ -383,8 +365,6 @@ class TestLongContextBodyTiers:
         assert (2048, 4) in long
         assert (4096, 2) in long
         assert (8192, 1) in long
-        groups = dict(self._tables().tier_groups)[8192]
-        assert all(extent > 1024 for _width, extent in groups)
 
     def test_the_largest_body_stops_at_the_model_length(self):
         """16384 tokens on an 8192 model must not declare a 16K body."""
@@ -392,55 +372,14 @@ class TestLongContextBodyTiers:
         assert encoder_body_budgets(512, 8192, 32) == (2048,)
 
 
-class TestEncoderGroupShapes:
-    def test_worked_example_is_eighteen_pairs(self):
-        cfg = _pooling_vllm_config(max_model_len=512, max_num_seqs=32, max_num_batched_tokens=2048)
-        groups = encoder_group_shapes(cfg)
-        assert len(groups) == 18
-        assert group_width_caps(encoder_shape_tables(cfg).groups) == {
-            64: 32,
-            128: 16,
-            256: 8,
-            512: 4,
-        }
-        # Powers of two only, never wider than the cap.
-        for width, extent in groups:
-            assert width & (width - 1) == 0
-            assert width <= encoder_width_for(extent, cfg)
-
-    def test_empty_when_the_rectangle_cannot_miss(self):
-        """``max_num_seqs`` at or below ``R // longest length`` means every batch fits a
-        rectangle, so the group family is unreachable and warming it is pure cost."""
-        cfg = _pooling_vllm_config(max_model_len=512, max_num_seqs=4, max_num_batched_tokens=2048)
-        assert encoder_group_shapes(cfg) == []
-
-    def test_ragged_only_declares_groups_and_no_rectangles(self, monkeypatch):
-        monkeypatch.setenv("SPYRE_ENCODER_RAGGED", "1")
-        cfg = _pooling_vllm_config(max_model_len=512, max_num_seqs=4, max_num_batched_tokens=2048)
-        assert encoder_rectangles(cfg) == []
-        assert (4, 512) in encoder_group_shapes(cfg)
-        assert encoder_rectangle_for_batch(4, 512, encoder_rectangles(cfg)) is None
-
-    def test_declared_shape_count_matches_the_plan(self):
-        cfg = _pooling_vllm_config(max_model_len=512, max_num_seqs=32, max_num_batched_tokens=2048)
-        assert 1 + len(encoder_rectangles(cfg)) + len(encoder_group_shapes(cfg)) == 23
-
-
 class TestBinpackTables:
-    """``SPYRE_ENCODER_BINPACK``: rectangles from extent 512 up, at most one packing
-    rectangle per body, no ragged groups."""
-
-    @pytest.fixture(autouse=True)
-    def _binpack(self, monkeypatch):
-        monkeypatch.setenv("SPYRE_ENCODER_BINPACK", "1")
+    """Rectangles from extent 512 up, at most one packing rectangle per body."""
 
     def test_a_512_token_model_declares_one_rectangle_that_also_packs(self):
         cfg = _pooling_vllm_config(max_model_len=512, max_num_seqs=32, max_num_batched_tokens=2048)
         tables = encoder_shape_tables(cfg)
         assert tables.rectangles == ((512, 4),)
         assert tables.packed == ((512, 4),)
-        assert encoder_group_shapes(cfg) == []
-        assert all(groups == () for _body, groups in tables.tier_groups)
 
     def test_a_short_model_packs_at_its_own_length(self):
         cfg = _pooling_vllm_config(max_model_len=256, max_num_seqs=32, max_num_batched_tokens=2048)
@@ -464,16 +403,11 @@ class TestBinpackTables:
         assert min(extent for extent, _width in tables.rectangles) == 512
         assert set(tables.packed) <= set(tables.rectangles)
 
-    def test_default_max_num_seqs_is_the_widest_rectangle(self):
-        assert pooling_default_max_num_seqs(512) == pooling_default_max_num_seqs(8192) == 32
-
 
 class TestEncoderDispatch:
     @pytest.fixture()
     def rectangles(self):
-        return encoder_rectangles(
-            _pooling_vllm_config(max_model_len=512, max_num_seqs=32, max_num_batched_tokens=2048)
-        )
+        return [(64, 32), (128, 16), (256, 8), (512, 4)]
 
     @pytest.mark.parametrize(
         ("num_seqs", "max_len", "expected"),
@@ -483,7 +417,7 @@ class TestEncoderDispatch:
             (16, 128, (128, 16)),
             (8, 256, (256, 8)),
             (4, 512, (512, 4)),
-            # One too wide for the length it needs: ragged path, not an error.
+            # One too wide for the length it needs: no rectangle, not an error.
             (33, 64, None),
             (17, 128, None),
             (9, 256, None),
@@ -499,7 +433,7 @@ class TestEncoderDispatch:
     def test_empty_batch_returns_none(self, rectangles):
         assert encoder_rectangle_for_batch(0, 0, rectangles) is None
 
-    def test_no_rectangles_is_the_ragged_path(self):
+    def test_no_rectangles_holds_nothing(self):
         assert encoder_rectangle_for_batch(1, 64, []) is None
 
 

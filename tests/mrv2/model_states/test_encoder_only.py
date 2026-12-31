@@ -36,6 +36,7 @@ from spyre_inference.v1.attention.backends.spyre_encoder_attn import (
     encoder_grid,
     encoder_key_pad_mask,
 )
+from spyre_inference.v1.worker import spyre_shape_bucketer
 from spyre_inference.v1.worker.spyre.model_states.encoder_only import (
     SpyreEncoderOnlyModelState,
 )
@@ -43,11 +44,21 @@ from spyre_inference.v1.worker.spyre_shape_bucketer import encoder_dense_row_ind
 
 from .state_fakes import make_config, make_input_batch
 
-# make_config()'s shapes: rectangles (64, 8) and (128, 4) over a 512-row body.
+# make_config()'s shapes, with the shortest extent at 64: rectangles (64, 8) and (128, 4)
+# over a 512-row body.
 _BUDGET = 512
 _ROBERTA = SimpleNamespace(
     architectures=["XLMRobertaModel"], position_embedding_type="absolute", pad_token_id=1
 )
+
+
+@pytest.fixture(autouse=True)
+def _short_extents(monkeypatch):
+    """Grid mechanics on a small ladder: declare extents from 64, not 512."""
+    monkeypatch.setattr(spyre_shape_bucketer, "ENCODER_PACK_EXTENT", 64)
+    spyre_shape_bucketer._encoder_shape_tables.cache_clear()
+    yield
+    spyre_shape_bucketer._encoder_shape_tables.cache_clear()
 
 
 @pytest.fixture(autouse=True)
@@ -183,19 +194,17 @@ def test_roberta_offset_on_the_packed_path():
 
 
 @pytest.mark.parametrize(
-    ("query_lens", "padded", "force_ragged"),
+    ("query_lens", "padded"),
     [
-        ([3, 2], 5, False),  # no bucketer: the body is not the budget
-        ([100] * 5, _BUDGET, False),  # too wide for the 128-long rectangle
-        ([3, 2], _BUDGET, True),  # warmup forcing the ragged path
+        ([3, 2], 5),  # no bucketer: the body is not the budget
+        ([100] * 5, _BUDGET),  # too wide for the 128-long rectangle
     ],
-    ids=["unpadded", "too-wide", "forced"],
+    ids=["unpadded", "too-wide"],
 )
-def test_ragged_steps_keep_the_body_packed(query_lens, padded, force_ragged):
+def test_ragged_steps_keep_the_body_packed(query_lens, padded):
     state = _state()
     batch = make_input_batch(query_lens, num_tokens_after_padding=padded)
-    with state.forced_plan(ragged=force_ragged):
-        attn_metadata, inputs = _step(state, batch)
+    attn_metadata, inputs = _step(state, batch)
 
     plan = state.encoder_plan
     assert plan is not None and not plan.is_rectangular and plan.grid is None
@@ -249,8 +258,6 @@ def test_multimodal_ragged_embeds_stay_packed(monkeypatch):
     embeds = torch.randn(_BUDGET, 4)
     packed = embeds.clone()
     state = _mm_state(monkeypatch, embeds)
-    with state.forced_plan(ragged=True):
-        assert _mm_step(state, make_input_batch([3, 2], num_tokens_after_padding=_BUDGET)) is embeds
     assert _mm_step(state, make_input_batch([3, 2])) is embeds  # unpadded: no plan fits
     assert torch.equal(embeds, packed)
 
@@ -345,16 +352,10 @@ class TestForcedWarmupPlan:
             _step(state, make_input_batch([_BUDGET // 8] * 8))
         assert state.encoder_plan.grid == (64, 8, [64] * 8, [i * 64 for i in range(8)])
 
-    def test_forced_rectangle_wins_over_forced_ragged(self):
-        state = _state()
-        with state.forced_plan(rect=(64, 8), ragged=True):
-            _step(state, make_input_batch([_BUDGET // 8] * 8))
-        assert state.encoder_plan.is_rectangular
-
     def test_forcing_ends_with_the_block_even_on_error(self):
         """A real step after warmup plans from its own shape again."""
         state = _state()
-        with pytest.raises(KeyError), state.forced_plan(rect=(64, 8), ragged=True):
+        with pytest.raises(KeyError), state.forced_plan(rect=(64, 8)):
             raise KeyError("warmup failed")
         _step(state, make_input_batch([100, 5], num_tokens_after_padding=_BUDGET))
         assert state.encoder_plan.grid == (128, 4, [100, 5], [0, 128])
@@ -381,15 +382,12 @@ def test_a_masking_model_gets_its_mask_aligned_to_the_body(padded):
     assert (state.encoder_plan.grid is None) == (padded == 5)
 
 
-def test_eager_groups_ragged_requests_one_by_one():
-    batch = make_input_batch([64, 64, 64], num_tokens_after_padding=192)
-    compiled, eager = _state(), _state(compiled=False)
-    _step(compiled, batch)
-    _step(eager, batch)
-    compiled_groups, eager_groups = compiled.encoder_plan.attn_plan, eager.encoder_plan.attn_plan
-    assert isinstance(compiled_groups, list) and isinstance(eager_groups, list)
-    assert [g.group for g in compiled_groups] == [2, 1]
-    assert [g.group for g in eager_groups] == [1, 1, 1]
+@pytest.mark.parametrize("compiled", [True, False], ids=["compiled", "eager"])
+def test_ragged_requests_run_one_by_one(compiled):
+    state = _state(compiled=compiled)
+    _step(state, make_input_batch([64, 64, 64], num_tokens_after_padding=192))
+    groups = state.encoder_plan.attn_plan
+    assert isinstance(groups, list) and [g.group for g in groups] == [1, 1, 1]
 
 
 class TestLongContextBodyTiers:
@@ -447,14 +445,17 @@ def test_dispatch_stats_count_each_path():
 
 
 class TestBinpackedSteps:
-    """``SPYRE_ENCODER_BINPACK`` with attention traced in: a batch that fits one request per
-    lane keeps the key-pad mask, a wider one shares the packing rectangle's lanes."""
+    """With attention traced in: a batch that fits one request per lane keeps the key-pad
+    mask, a wider one shares the packing rectangle's lanes."""
+
+    @pytest.fixture(autouse=True)
+    def _short_extents(self):
+        spyre_shape_bucketer._encoder_shape_tables.cache_clear()
 
     @pytest.fixture(autouse=True)
     def _binpack(self, monkeypatch):
         from spyre_inference.v1.attention.backends import spyre_encoder_attn as enc
 
-        monkeypatch.setenv("SPYRE_ENCODER_BINPACK", "1")
         monkeypatch.setattr(enc, "encoder_inline_active", lambda: True)
 
     def _state(self, max_num_seqs: int = 32):

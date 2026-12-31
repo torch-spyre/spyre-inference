@@ -33,7 +33,7 @@ from typing import Any, cast
 import torch
 import torch.nn as nn
 from vllm.config import VllmConfig
-from vllm.config.compilation import CompilationMode, CUDAGraphMode
+from vllm.config.compilation import CUDAGraphMode
 from vllm.logger import init_logger
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu.input_batch import InputBatch
@@ -43,7 +43,6 @@ from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
 from vllm.v1.worker.gpu.states import RequestState
 from vllm.v1.worker.utils import AttentionGroup
 
-from spyre_inference import envs
 from spyre_inference.models.roberta import offset_host_positions, roberta_position_delta
 from spyre_inference.v1.attention.backends import spyre_encoder_attn
 from spyre_inference.v1.attention.backends.spyre_encoder_attn import (
@@ -69,7 +68,6 @@ from spyre_inference.v1.worker.spyre_shape_bucketer import (
     encoder_step_fits,
     encoder_step_parts,
     expand_packed_token_types,
-    group_width_caps,
 )
 
 logger = init_logger(__name__)
@@ -91,13 +89,6 @@ class SpyreEncoderOnlyModelState(SpyreModelStateMixin, EncoderOnlyModelState):
         self._tables = tables
         self._rectangles = list(tables.rectangles)
         self._packed = list(tables.packed)
-        # Per body, ascending. A step padded to 2048 must not use the 8192 caps.
-        self._width_caps_by_rows = {
-            body: group_width_caps(groups) for body, groups in tables.tier_groups
-        }
-        self._bodies = tuple(body for body, _groups in tables.tier_groups)
-        # Grouping only pays off through the compiled kernels.
-        self._batched = vllm_config.compilation_config.mode is CompilationMode.STOCK_TORCH_COMPILE
         # The platform sets float16 for every engine run; the field is typed wider.
         self._mask_dtype = cast(torch.dtype, self.dtype)
         self._position_offset = roberta_position_delta(
@@ -105,9 +96,8 @@ class SpyreEncoderOnlyModelState(SpyreModelStateMixin, EncoderOnlyModelState):
         )
         self._pad_token_id = encoder_pad_token_id(self.model_config)
 
-        # Warmup only, set through forced_plan(); a forced rectangle wins over ragged.
+        # Warmup only, set through forced_plan().
         self._forced_rect: tuple[int, int] | None = None
-        self._force_ragged = False
         self._forced_packed = False
 
         self.encoder_plan: EncoderPlan | None = None
@@ -121,38 +111,21 @@ class SpyreEncoderOnlyModelState(SpyreModelStateMixin, EncoderOnlyModelState):
 
     @contextmanager
     def forced_plan(
-        self, rect: tuple[int, int] | None = None, ragged: bool = False, packed: bool = False
+        self, rect: tuple[int, int] | None = None, packed: bool = False
     ) -> Generator[None]:
         """Warmup only: plan every step inside as ``rect``, a declared ``(extent, width)``
-        rectangle (under its bin-packed mask when ``packed``), or as ragged, whatever the
-        dummy batch's own shape."""
+        rectangle (under its bin-packed mask when ``packed``), whatever the dummy batch's
+        own shape."""
         if rect is not None and rect not in self._rectangles:
             raise ValueError(f"{rect} is not a declared (extent, width): {self._rectangles}")
         if packed and rect not in self._packed:
             raise ValueError(f"{rect} is not a packing rectangle: {self._packed}")
-        previous = self._forced_rect, self._force_ragged, self._forced_packed
-        self._forced_rect, self._force_ragged, self._forced_packed = rect, ragged, packed
+        previous = self._forced_rect, self._forced_packed
+        self._forced_rect, self._forced_packed = rect, packed
         try:
             yield
         finally:
-            self._forced_rect, self._force_ragged, self._forced_packed = previous
-
-    def _width_caps_for(self, rows: int) -> dict[int, int]:
-        """Caps of the body this step belongs to.
-
-        A rectangle's row count is its body, so that key is exact. A ragged step's
-        row count is the packed token count, which is not itself a body: 192 tokens
-        against a 512-row body still use that body's caps, or same-extent requests
-        stop grouping.
-        """
-        if rows in self._width_caps_by_rows:
-            return self._width_caps_by_rows[rows]
-        for body in self._bodies:
-            if body >= rows:
-                return self._width_caps_by_rows[body]
-        if self._bodies:
-            return self._width_caps_by_rows[self._bodies[-1]]
-        return {}
+            self._forced_rect, self._forced_packed = previous
 
     def prepare_attn(
         self,
@@ -190,10 +163,10 @@ class SpyreEncoderOnlyModelState(SpyreModelStateMixin, EncoderOnlyModelState):
         # A rectangle is its body. A 2048 or 4096 step on an 8K model still has one;
         # offering the whole ladder would lay a short grid over a longer buffer.
         def of_body(declared: list[tuple[int, int]]) -> list[tuple[int, int]]:
-            return [] if self._force_ragged else [r for r in declared if r[0] * r[1] == rows]
+            return [r for r in declared if r[0] * r[1] == rows]
 
         parts = None
-        if self._forced_rect is None and not self._force_ragged:
+        if self._forced_rect is None:
             parts = self._split(attn_metadata, rows)
         if parts is not None:
             for part in parts.plans:
@@ -204,10 +177,8 @@ class SpyreEncoderOnlyModelState(SpyreModelStateMixin, EncoderOnlyModelState):
         attn_plan = plan_encoder_step(
             attn_metadata.values(),
             rectangles=of_body(self._rectangles),
-            width_cap_for=self._width_caps_for(rows),
             device=self.spyre_device,
             dtype=self._mask_dtype,
-            batched=self._batched,
             packed_rectangles=of_body(self._packed),
             forced_rect=self._forced_rect,
             forced_packed=self._forced_packed,
@@ -222,7 +193,7 @@ class SpyreEncoderOnlyModelState(SpyreModelStateMixin, EncoderOnlyModelState):
     def _split(self, attn_metadata: dict[str, Any], rows: int) -> EncoderStepParts | None:
         """Parts of a step that fits no rectangle of its body, each on one, by admission's
         rule, so the step still runs only warmed graphs."""
-        if not (envs.SPYRE_ENCODER_BINPACK and spyre_encoder_attn.encoder_inline_active()):
+        if not spyre_encoder_attn.encoder_inline_active():
             return None
         if rows not in self._tables.budgets:
             return None
@@ -257,12 +228,9 @@ class SpyreEncoderOnlyModelState(SpyreModelStateMixin, EncoderOnlyModelState):
                     apply_causal_mask=md.apply_causal_mask,
                 ),
                 rectangles=[r for r in self._rectangles if r[0] * r[1] == body],
-                width_cap_for={},
                 device=self.spyre_device,
                 dtype=self._mask_dtype,
-                batched=self._batched,
                 packed_rectangles=[r for r in self._packed if r[0] * r[1] == body],
-                binpack=True,
             )
             assert isinstance(plan, EncoderRectPlan), (part, body)
             plans.append(plan)

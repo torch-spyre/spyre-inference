@@ -51,30 +51,34 @@ def expand_body_to_grid(
     input_ids: torch.Tensor | None,
     inputs_embeds: torch.Tensor | None,
     positions: torch.Tensor,
-    grid: tuple[int, int, list[int]],
+    grid: tuple[int, int, list[int], list[int]],
     *,
     pad_token_id: int,
     position_offset: int,
+    first_row: int = 0,
 ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor]:
-    """``(input_ids, inputs_embeds, positions)`` for the ``(extent, width, query_lens)`` grid.
+    """``(input_ids, inputs_embeds, positions)`` for the ``(extent, width, query_lens,
+    row_starts)`` grid, its tokens read from the body's rows from ``first_row`` on.
 
     The `input_ids` path packs only integer tensors (tens of KB), avoiding a per-layer
     activation gather. Multimodal pooling with only `inputs_embeds` instead gathers the
     embeddings into the grid on the device, with an index built on the host, so they
     never round-trip through the host. Each result is on its input's device.
     """
-    extent, width, query_lens = grid
+    extent, width, query_lens, row_starts = grid
     num_tokens = sum(query_lens)
+    rows = slice(first_row, first_row + num_tokens)
 
     if input_ids is not None:
         ids, pos = expand_packed_to_encoder_grid(
-            input_ids[:num_tokens].cpu(),
-            positions[:num_tokens].cpu(),
+            input_ids[rows].cpu(),
+            positions[rows].cpu(),
             query_lens,
             width,
             extent,
             pad_token_id=pad_token_id,
             position_offset=position_offset,
+            row_starts=row_starts,
         )
         assert ids.shape[0] == width * extent, (ids.shape[0], width * extent)
         return convert(ids, input_ids.device), inputs_embeds, convert(pos, positions.device)
@@ -85,17 +89,18 @@ def expand_body_to_grid(
     assert inputs_embeds is not None, "upstream must supply ids or embeds"
     _, pos = expand_packed_to_encoder_grid(
         torch.zeros(num_tokens, dtype=torch.int64),
-        positions[:num_tokens].cpu(),
+        positions[rows].cpu(),
         query_lens,
         width,
         extent,
         position_offset=position_offset,
+        row_starts=row_starts,
     )
     # Gathered from the whole body buffer, not a `[:num_tokens]` slice: the gather
     # specialises on its source's row count, which then stays fixed.
+    sources = encoder_grid_source_rows(query_lens, width, extent, row_starts)
     grid_embeds = select_rows(
-        inputs_embeds,
-        torch.tensor(encoder_grid_source_rows(query_lens, width, extent), dtype=torch.int64),
+        inputs_embeds, torch.tensor([first_row + r for r in sources], dtype=torch.int64)
     )
     assert grid_embeds.shape[0] == width * extent, (grid_embeds.shape[0], width * extent)
     return None, grid_embeds, convert(pos, positions.device)

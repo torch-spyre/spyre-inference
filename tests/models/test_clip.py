@@ -142,10 +142,8 @@ def test_text_attention_mask_is_causal_whatever_the_runner_passes(
     plans = build_encoder_plan(
         metadata,
         rectangles=(),
-        width_cap_for={},
         device=torch.device("cpu"),
         dtype=torch.float16,
-        batched=False,
     )
     assert [tuple(p.mask.shape) for p in plans] == [(1, 1, 64, 64)] * 2
     for plan in plans:
@@ -202,9 +200,11 @@ def test_merge_output_keeps_the_standard_device_layout():
     assert out.device_tensor_layout().stride_map == text.device_tensor_layout().stride_map
 
 
-def _align(mask: torch.Tensor, num_tokens: int, grid=None) -> types.SimpleNamespace:
-    model = types.SimpleNamespace(_spyre_mm_token_mask=mask, _spyre_has_text_tokens=True)
-    SpyreCLIPEmbeddingModel.spyre_align_token_mask(model, num_tokens, grid)
+def _align(mask: torch.Tensor, num_tokens: int, grid=None, first_row=0) -> types.SimpleNamespace:
+    model = types.SimpleNamespace(
+        _spyre_mm_token_mask=mask, _spyre_mm_step_mask=mask, _spyre_has_text_tokens=True
+    )
+    SpyreCLIPEmbeddingModel.spyre_align_token_mask(model, num_tokens, grid, first_row)
     return model
 
 
@@ -223,9 +223,17 @@ def test_a_real_text_row_keeps_the_text_tower():
 def test_mask_is_laid_out_like_the_grid():
     # Packed: text (2 rows), then image (1 row). Grid extent 4: request i starts at 4*i,
     # so the image row moves from packed row 2 to grid row 4.
-    model = _align(torch.tensor([False, False, True, False]), 3, grid=(4, 2, [2, 1]))
+    model = _align(torch.tensor([False, False, True, False]), 3, grid=(4, 2, [2, 1], [0, 4]))
     expected = torch.tensor([False, False, False, False, True, False, False, False])
     assert torch.equal(model._spyre_mm_token_mask, expected)
+
+
+def test_each_forward_of_a_split_step_lays_out_its_own_rows():
+    # A split step: the second forward holds the step's rows 2-3, an image row then text.
+    mask = torch.tensor([False, False, True, False])
+    model = _align(mask, 2, grid=(4, 1, [2], [0]), first_row=2)
+    assert torch.equal(model._spyre_mm_token_mask, torch.tensor([True, False, False, False]))
+    assert torch.equal(model._spyre_mm_step_mask, mask)  # the next forward reads it again
 
 
 def test_forward_routes_each_row_itself():

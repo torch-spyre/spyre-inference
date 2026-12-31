@@ -28,21 +28,16 @@ from vllm.config.compilation import CompilationConfig
 
 from spyre_inference.v1.attention.backends import spyre_encoder_attn
 from spyre_inference.v1.attention.backends.spyre_encoder_attn import (
-    ENCODER_LEN_ALIGNMENT,
     EncoderRectPlan,
     SpyreEncoderAttentionImpl,
     build_encoder_plan,
 )
 from spyre_inference.v1.worker.spyre_shape_bucketer import (
-    encoder_group_shapes,
     encoder_rectangles,
     encoder_shape_tables,
-    group_width_caps,
 )
 
-# (max_model_len, max_num_seqs, max_num_batched_tokens). The first is the plan's
-# worked example; the second is the narrow config, where no batch can miss the rectangular
-# path and the group family is therefore empty.
+# (max_model_len, max_num_seqs, max_num_batched_tokens).
 _CONFIGS = [
     (512, 32, 2048),
     (512, 4, 2048),
@@ -114,47 +109,33 @@ class TestWarmKernelsTracesTheDeclaredSet:
         rows = encoder_shape_tables(config).budget
 
         seen_rects: list[tuple[int, int]] = []
-        seen_groups: list[tuple[int, int]] = []
-        real_rect, real_fused = impl._run_rect, impl._run_fused
+        seen_groups: list[int] = []
+        real_rect = impl._run_rect
 
         def record_rect(out, q, k, v, mask, width, extent, *args, **kwargs):
             seen_rects.append((extent, width))
             return real_rect(out, q, k, v, mask, width, extent, *args, **kwargs)
 
-        def record_fused(out, row_index, q, k, v, mask, group, *args, **kwargs):
-            seen_groups.append((group, row_index.shape[0] // group))
-            return real_fused(out, row_index, q, k, v, mask, group, *args, **kwargs)
-
         monkeypatch.setattr(impl, "_run_rect", record_rect)
-        monkeypatch.setattr(impl, "_run_fused", record_fused)
+        monkeypatch.setattr(impl, "_run_fused", lambda out, rows, *a: seen_groups.append(1))
         traced = impl.warm_kernels(*_buffers(impl, rows), impl.num_heads, impl.num_kv_heads, 64)
 
         assert seen_rects == encoder_rectangles(config)
-        assert seen_groups == encoder_group_shapes(config)
-        assert traced == len(seen_rects) + len(seen_groups)
+        assert seen_groups == []
+        assert traced == len(seen_rects)
 
     @pytest.mark.parametrize(("max_model_len", "max_num_seqs", "budget"), _CONFIGS)
     def test_rectangles_are_left_to_the_block_graph_when_inlined(
         self, monkeypatch, max_model_len, max_num_seqs, budget
     ):
-        """Traced in, a rectangle's shape is a block graph the runner's dummy runs compile.
-
-        The group shapes are still this method's: the ragged path stays behind the opaque op.
-        """
+        """Traced in, a rectangle's shape is a block graph the runner's dummy runs compile."""
         monkeypatch.setattr(spyre_encoder_attn, "encoder_inline_active", lambda: True)
         config = _config(max_model_len, max_num_seqs, budget)
         impl = _make_impl(config)
 
-        seen_rects: list[tuple[int, int]] = []
-        seen_groups: list[tuple[int, int]] = []
-        monkeypatch.setattr(
-            impl, "_run_rect", lambda out, q, k, v, m, w, e, *a: seen_rects.append((e, w))
-        )
-        monkeypatch.setattr(
-            impl,
-            "_run_fused",
-            lambda out, rows, q, k, v, m, g, *a: seen_groups.append((g, rows.shape[0] // g)),
-        )
+        seen: list[object] = []
+        monkeypatch.setattr(impl, "_run_rect", lambda *a: seen.append(a))
+        monkeypatch.setattr(impl, "_run_fused", lambda *a: seen.append(a))
         traced = impl.warm_kernels(
             *_buffers(impl, encoder_shape_tables(config).budget),
             impl.num_heads,
@@ -162,9 +143,8 @@ class TestWarmKernelsTracesTheDeclaredSet:
             64,
         )
 
-        assert seen_rects == []
-        assert seen_groups == encoder_group_shapes(config)
-        assert traced == len(seen_groups)
+        assert seen == []
+        assert traced == 0
 
     def test_warmed_against_the_callers_own_output_tensor(self, monkeypatch):
         """Regression: the store's destination layout is part of its cache key.
@@ -254,16 +234,13 @@ class TestEveryReachableBatchLandsOnADeclaredShape:
         config = _config(max_model_len, max_num_seqs, budget)
         rectangles = encoder_rectangles(config)
         declared_rects = set(rectangles)
-        declared_groups = set(encoder_group_shapes(config))
-        caps = group_width_caps(encoder_shape_tables(config).groups)
 
         checked = 0
         for num_seqs in range(1, max_num_seqs + 1):
             for length in (1, 63, 64, 65, 200, max_model_len - 1, max_model_len):
                 if length < 1:
                     continue
-                # Ragged as well as uniform: a step with several extents is what makes
-                # the ragged path's group space multi-dimensional.
+                # Ragged as well as uniform.
                 for lens in (
                     [length] * num_seqs,
                     [max(1, length - i * 37) for i in range(num_seqs)],
@@ -273,40 +250,12 @@ class TestEveryReachableBatchLandsOnADeclaredShape:
                     plan = build_encoder_plan(
                         _fake_metadata(lens),
                         rectangles=rectangles,
-                        width_cap_for=caps,
                         device=torch.device("cpu"),
                         dtype=torch.float16,
-                        batched=True,
                     )
                     if isinstance(plan, EncoderRectPlan):
                         assert (plan.extent, plan.width) in declared_rects
                     else:
-                        for group in plan:
-                            assert (group.group, group.extent) in declared_groups, (
-                                f"undeclared group {(group.group, group.extent)} for lens={lens}"
-                            )
+                        assert [g.group for g in plan] == [1] * len(lens), lens
                     checked += 1
         assert checked > 50, "too few batches checked -- test is near-vacuous"
-
-    def test_a_group_wider_than_the_cap_is_chunked_onto_declared_widths(self):
-        """17 same-extent requests at a cap of 16 must split 16 + 1, not pad to 32."""
-        config = _config(512, 32, 2048)
-        lens = [64] * 17
-        plan = build_encoder_plan(
-            _fake_metadata(lens),
-            # No rectangles, so the ragged path is forced regardless of the batch.
-            rectangles=(),
-            width_cap_for={ENCODER_LEN_ALIGNMENT: 16},
-            device=torch.device("cpu"),
-            dtype=torch.float16,
-            batched=True,
-        )
-        assert [p.group for p in plan] == [16, 1]
-        assert set(encoder_group_shapes(config)) >= {(16, 64), (1, 64)}
-
-
-def test_fallback_width_caps_follow_the_query_body():
-    """A buffer's group cap is that body's, not the largest body's."""
-    impl = _make_impl(_config(8192, 128, 8192))
-    assert impl._width_caps_by_rows[2048][64] == 32
-    assert impl._width_caps_by_rows[8192][64] == 128

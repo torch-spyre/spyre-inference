@@ -153,11 +153,13 @@ def test_a_pooling_warmup_warms_the_row_widths_on_the_recompacted_output(monkeyp
     packed = torch.zeros(8, 4)
     warmed = []
     monkeypatch.setattr(
-        warmup, "encoder_shape_tables", lambda config: SimpleNamespace(rectangles=[(4, 2)])
+        warmup,
+        "encoder_shape_tables",
+        lambda config: SimpleNamespace(rectangles=[(4, 2)], packed=()),
     )
     monkeypatch.setattr(warmup, "select_rows", lambda source, rows: packed)
     monkeypatch.setattr(
-        warmup, "warm_pooler_row_widths", lambda pooler, h, rects, n: warmed.append(h)
+        warmup, "warm_pooler_row_widths", lambda pooler, h, rects, n, packed=(): warmed.append(h)
     )
     runner = SimpleNamespace(
         pooling_runner=SimpleNamespace(dummy_pooler_run=lambda h: None),
@@ -212,18 +214,18 @@ def test_a_pooling_encoder_warms_no_text_embedding() -> None:
 def test_a_pooling_encoder_traces_its_rectangles_multimodal_or_not(monkeypatch, mm) -> None:
     forced = []
 
-    def forced_plan(rect=None, ragged=False):
-        forced.append((rect, ragged))
+    def forced_plan(rect=None, packed=False):
+        forced.append((rect, packed))
         return contextlib.nullcontext()
 
-    tables = SimpleNamespace(rectangles=[(64, 2)], tier_groups=[(128, ((64, 2),))])
+    tables = SimpleNamespace(rectangles=[(64, 2)], packed=[(64, 2)])
     monkeypatch.setattr(warmup, "encoder_shape_tables", lambda config: tables)
     monkeypatch.setattr(warmup, "encoder_inline_active", lambda: True)
     monkeypatch.setattr(warmup, "_dummy_run", lambda runner, n, skip_attn: None)
     runner = _encoder_runner(forced_plan, max_num_reqs=8, max_model_len=512)
     runner.supports_mm_inputs = mm
     warmup._warm_encoder_inline_paths(runner, {128})
-    assert forced == [((64, 2), False), (None, True)]
+    assert forced == [((64, 2), False), ((64, 2), True)]
 
 
 def _encoder_runner(forced_plan, *, max_num_reqs, max_model_len):
@@ -241,10 +243,10 @@ def test_a_rectangle_past_max_model_len_is_warmed_at_its_body(monkeypatch) -> No
     128x1 body. _dummy_run clamps to num_reqs * max_model_len, so warmup lifts it."""
     runs = []
 
-    def forced_plan(rect=None, ragged=False):
+    def forced_plan(rect=None, packed=False):
         return contextlib.nullcontext()
 
-    tables = SimpleNamespace(rectangles=[(128, 1)], tier_groups=[])
+    tables = SimpleNamespace(rectangles=[(128, 1)], packed=[])
     monkeypatch.setattr(warmup, "encoder_shape_tables", lambda config: tables)
     monkeypatch.setattr(warmup, "encoder_inline_active", lambda: True)
     monkeypatch.setattr(

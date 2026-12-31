@@ -36,6 +36,7 @@ from spyre_inference.v1.attention.backends.spyre_encoder_attn import (
     encoder_grid,
     encoder_key_pad_mask,
 )
+from spyre_inference.v1.worker import spyre_shape_bucketer
 from spyre_inference.v1.worker.spyre.model_states.encoder_only import (
     SpyreEncoderOnlyModelState,
 )
@@ -43,11 +44,21 @@ from spyre_inference.v1.worker.spyre_shape_bucketer import encoder_dense_row_ind
 
 from .state_fakes import make_config, make_input_batch
 
-# make_config()'s shapes: rectangles (64, 8) and (128, 4) over a 512-row body.
+# make_config()'s shapes, with the shortest extent at 64: rectangles (64, 8) and (128, 4)
+# over a 512-row body.
 _BUDGET = 512
 _ROBERTA = SimpleNamespace(
     architectures=["XLMRobertaModel"], position_embedding_type="absolute", pad_token_id=1
 )
+
+
+@pytest.fixture(autouse=True)
+def _short_extents(monkeypatch):
+    """Grid mechanics on a small ladder: declare extents from 64, not 512."""
+    monkeypatch.setattr(spyre_shape_bucketer, "ENCODER_PACK_EXTENT", 64)
+    spyre_shape_bucketer._encoder_shape_tables.cache_clear()
+    yield
+    spyre_shape_bucketer._encoder_shape_tables.cache_clear()
 
 
 @pytest.fixture(autouse=True)
@@ -120,7 +131,7 @@ def test_rectangle_lays_every_real_token_on_its_grid_row(query_lens):
 
     plan = state.encoder_plan
     assert plan is not None and plan.is_rectangular
-    assert plan.grid == (64, 8, query_lens)
+    assert plan.grid == (64, 8, query_lens, [i * 64 for i in range(len(query_lens))])
     assert inputs["input_ids"].shape[0] == _BUDGET
     rows = encoder_dense_row_indices(query_lens, 64)
     assert torch.equal(inputs["input_ids"][rows], batch.input_ids[: sum(query_lens)])
@@ -145,7 +156,7 @@ def test_rectangle_rows_follow_the_plan_not_the_body_order():
     """A longer request picks the 128-wide rectangle; the grid follows it."""
     state = _state()
     _, inputs = _step(state, make_input_batch([100, 5], num_tokens_after_padding=_BUDGET))
-    assert state.encoder_plan.grid == (128, 4, [100, 5])
+    assert state.encoder_plan.grid == (128, 4, [100, 5], [0, 128])
     assert inputs["input_ids"][128:133].tolist() == list(range(101, 106))
 
 
@@ -183,19 +194,17 @@ def test_roberta_offset_on_the_packed_path():
 
 
 @pytest.mark.parametrize(
-    ("query_lens", "padded", "force_ragged"),
+    ("query_lens", "padded"),
     [
-        ([3, 2], 5, False),  # no bucketer: the body is not the budget
-        ([100] * 5, _BUDGET, False),  # too wide for the 128-long rectangle
-        ([3, 2], _BUDGET, True),  # warmup forcing the ragged path
+        ([3, 2], 5),  # no bucketer: the body is not the budget
+        ([100] * 5, _BUDGET),  # too wide for the 128-long rectangle
     ],
-    ids=["unpadded", "too-wide", "forced"],
+    ids=["unpadded", "too-wide"],
 )
-def test_ragged_steps_keep_the_body_packed(query_lens, padded, force_ragged):
+def test_ragged_steps_keep_the_body_packed(query_lens, padded):
     state = _state()
     batch = make_input_batch(query_lens, num_tokens_after_padding=padded)
-    with state.forced_plan(ragged=force_ragged):
-        attn_metadata, inputs = _step(state, batch)
+    attn_metadata, inputs = _step(state, batch)
 
     plan = state.encoder_plan
     assert plan is not None and not plan.is_rectangular and plan.grid is None
@@ -226,7 +235,7 @@ def test_multimodal_plans_a_fitting_batch_rectangular(monkeypatch):
     state = _mm_state(monkeypatch, torch.zeros(_BUDGET, 4))
     _step(state, make_input_batch([3, 2], num_tokens_after_padding=_BUDGET))
     assert state.encoder_plan.is_rectangular
-    assert state.encoder_plan.grid == (64, 8, [3, 2])
+    assert state.encoder_plan.grid == (64, 8, [3, 2], [0, 64])
 
 
 def test_multimodal_embeds_land_on_the_grid_rows_of_the_staging_buffer(monkeypatch):
@@ -249,8 +258,6 @@ def test_multimodal_ragged_embeds_stay_packed(monkeypatch):
     embeds = torch.randn(_BUDGET, 4)
     packed = embeds.clone()
     state = _mm_state(monkeypatch, embeds)
-    with state.forced_plan(ragged=True):
-        assert _mm_step(state, make_input_batch([3, 2], num_tokens_after_padding=_BUDGET)) is embeds
     assert _mm_step(state, make_input_batch([3, 2])) is embeds  # unpadded: no plan fits
     assert torch.equal(embeds, packed)
 
@@ -320,7 +327,7 @@ class TestForcedWarmupPlan:
 
         plan = state.encoder_plan
         assert isinstance(plan.attn_plan, EncoderRectPlan)
-        assert plan.grid == (extent, width, [extent] * width)
+        assert plan.grid == (extent, width, [extent] * width, [i * extent for i in range(width)])
         # sum(query_lens) is the body, so the dummy's own buffers pass through.
         assert torch.equal(inputs["input_ids"], dummy.input_ids)
         assert torch.equal(inputs["positions"], dummy.positions)
@@ -343,21 +350,15 @@ class TestForcedWarmupPlan:
         state.encoder_cache = None  # ty: ignore[invalid-assignment]
         with state.forced_plan(rect=(64, 8)):
             _step(state, make_input_batch([_BUDGET // 8] * 8))
-        assert state.encoder_plan.grid == (64, 8, [64] * 8)
-
-    def test_forced_rectangle_wins_over_forced_ragged(self):
-        state = _state()
-        with state.forced_plan(rect=(64, 8), ragged=True):
-            _step(state, make_input_batch([_BUDGET // 8] * 8))
-        assert state.encoder_plan.is_rectangular
+        assert state.encoder_plan.grid == (64, 8, [64] * 8, [i * 64 for i in range(8)])
 
     def test_forcing_ends_with_the_block_even_on_error(self):
         """A real step after warmup plans from its own shape again."""
         state = _state()
-        with pytest.raises(KeyError), state.forced_plan(rect=(64, 8), ragged=True):
+        with pytest.raises(KeyError), state.forced_plan(rect=(64, 8)):
             raise KeyError("warmup failed")
         _step(state, make_input_batch([100, 5], num_tokens_after_padding=_BUDGET))
-        assert state.encoder_plan.grid == (128, 4, [100, 5])
+        assert state.encoder_plan.grid == (128, 4, [100, 5], [0, 128])
 
 
 class _MaskedModel(nn.Module):
@@ -381,15 +382,12 @@ def test_a_masking_model_gets_its_mask_aligned_to_the_body(padded):
     assert (state.encoder_plan.grid is None) == (padded == 5)
 
 
-def test_eager_groups_ragged_requests_one_by_one():
-    batch = make_input_batch([64, 64, 64], num_tokens_after_padding=192)
-    compiled, eager = _state(), _state(compiled=False)
-    _step(compiled, batch)
-    _step(eager, batch)
-    compiled_groups, eager_groups = compiled.encoder_plan.attn_plan, eager.encoder_plan.attn_plan
-    assert isinstance(compiled_groups, list) and isinstance(eager_groups, list)
-    assert [g.group for g in compiled_groups] == [2, 1]
-    assert [g.group for g in eager_groups] == [1, 1, 1]
+@pytest.mark.parametrize("compiled", [True, False], ids=["compiled", "eager"])
+def test_ragged_requests_run_one_by_one(compiled):
+    state = _state(compiled=compiled)
+    _step(state, make_input_batch([64, 64, 64], num_tokens_after_padding=192))
+    groups = state.encoder_plan.attn_plan
+    assert isinstance(groups, list) and [g.group for g in groups] == [1, 1, 1]
 
 
 class TestLongContextBodyTiers:
@@ -402,17 +400,17 @@ class TestLongContextBodyTiers:
     def test_a_short_step_uses_the_2048_rectangle(self):
         state = self._state()
         _step(state, make_input_batch([100], num_tokens_after_padding=2048))
-        assert state.encoder_plan.grid == (128, 16, [100])
+        assert state.encoder_plan.grid == (128, 16, [100], [0])
 
     def test_one_document_past_2k_uses_the_4k_rectangle(self):
         state = self._state()
         _step(state, make_input_batch([3000], num_tokens_after_padding=4096))
-        assert state.encoder_plan.grid == (4096, 1, [3000])
+        assert state.encoder_plan.grid == (4096, 1, [3000], [0])
 
     def test_one_document_past_4k_uses_the_8k_rectangle(self):
         state = self._state()
         _step(state, make_input_batch([5000], num_tokens_after_padding=8192))
-        assert state.encoder_plan.grid == (8192, 1, [5000])
+        assert state.encoder_plan.grid == (8192, 1, [5000], [0])
 
     def test_three_long_documents_stay_ragged(self):
         """Three sequences of extent 4096 do not fit that rectangle (width 2).
@@ -429,7 +427,7 @@ class TestLongContextBodyTiers:
         dummy = make_input_batch([128] * 16, num_tokens_after_padding=2048)
         with state.forced_plan(rect=(128, 16)):
             _step(state, dummy)
-        assert state.encoder_plan.grid == (128, 16, [128] * 16)
+        assert state.encoder_plan.grid == (128, 16, [128] * 16, [i * 128 for i in range(16)])
 
     def test_a_forced_smaller_tier_rejects_another_body(self):
         state = self._state()
@@ -444,3 +442,98 @@ def test_dispatch_stats_count_each_path():
     stats = state.dispatch_stats
     assert (stats.rect_steps, stats.ragged_steps) == (1, 1)
     assert (stats.real_tokens, stats.body_rows, stats.seqs) == (10, _BUDGET + 5, 4)
+
+
+class TestBinpackedSteps:
+    """With attention traced in: a batch that fits one request per lane keeps the key-pad
+    mask, a wider one shares the packing rectangle's lanes."""
+
+    @pytest.fixture(autouse=True)
+    def _short_extents(self):
+        spyre_shape_bucketer._encoder_shape_tables.cache_clear()
+
+    @pytest.fixture(autouse=True)
+    def _binpack(self, monkeypatch):
+        from spyre_inference.v1.attention.backends import spyre_encoder_attn as enc
+
+        monkeypatch.setattr(enc, "encoder_inline_active", lambda: True)
+
+    def _state(self, max_num_seqs: int = 32):
+        return _state(max_model_len=512, max_num_seqs=max_num_seqs, max_num_batched_tokens=2048)
+
+    def test_four_requests_lie_one_per_lane_under_the_key_pad_mask(self):
+        state = self._state()
+        _step(state, make_input_batch([300, 200, 100, 50], num_tokens_after_padding=2048))
+        assert state.encoder_plan.grid == (512, 4, [300, 200, 100, 50], [0, 512, 1024, 1536])
+        assert state.encoder_plan.attn_plan.mask.shape == (4, 1, 1, 512)
+
+    def test_five_requests_share_lanes_under_the_block_mask(self):
+        state = self._state()
+        lens = [300, 200, 100, 50, 40]
+        _, inputs = _step(state, make_input_batch(lens, num_tokens_after_padding=2048))
+        assert state.encoder_plan.grid == (512, 4, lens, [0, 300, 512, 612, 662])
+        assert state.encoder_plan.attn_plan.mask.shape == (4, 1, 512, 512)
+        assert inputs["input_ids"][300:500].tolist() == list(range(301, 501))
+
+    def test_a_rectangle_without_packing_cannot_be_forced_packed(self):
+        state = self._state(max_num_seqs=4)
+        with (
+            pytest.raises(ValueError, match="not a packing rectangle"),
+            state.forced_plan(rect=(512, 4), packed=True),
+        ):
+            pass
+
+    def test_a_step_that_fits_no_rectangle_runs_as_parts(self):
+        from spyre_inference.v1.worker.spyre.model_states.encoder_plan import EncoderStepParts
+        from spyre_inference.v1.worker.spyre.model_wrapper import ENCODER_PARTS
+
+        state = self._state()
+        lens = [400] * 5  # no 512-row lane holds two, and the body has four
+        attn_metadata, inputs = _step(state, make_input_batch(lens, num_tokens_after_padding=2048))
+        parts = state.encoder_plan.attn_plan
+        assert isinstance(parts, EncoderStepParts) and parts.spans == [(0, 4), (4, 5)]
+        assert state.encoder_plan.grid is None  # pooling reads the joined body, packed
+        assert all(md.encoder_plan is parts for md in attn_metadata.values())
+        first, second = inputs[ENCODER_PARTS]
+        assert first.inputs["input_ids"][512:912].tolist() == list(range(401, 801))
+        assert second.inputs["input_ids"][:400].tolist() == list(range(1601, 2001))
+        assert second.inputs["positions"][:400].tolist() == list(range(400))
+
+    def test_the_wrapper_joins_the_parts_in_request_order(self):
+        from spyre_inference.v1.worker.spyre.model_wrapper import ENCODER_PARTS, _SpyreModelWrapper
+
+        class Echo(nn.Module):
+            def forward(self, input_ids, positions, **kwargs):
+                return input_ids.to(torch.float16).unsqueeze(1)
+
+        state = self._state()
+        batch = make_input_batch([400] * 5, num_tokens_after_padding=2048)
+        _, inputs = _step(state, batch)
+        wrapper = _SpyreModelWrapper(Echo(), torch.device("cpu"), model_dtype=torch.float16)
+        # execute_model's defaults, which prepare_inputs overrides.
+        hidden = wrapper(**{"input_ids": batch.input_ids, "positions": batch.positions, **inputs})
+        assert ENCODER_PARTS in inputs and hidden.shape == (2048, 1)
+        assert hidden[:2000, 0].tolist() == list(range(1, 2001))
+        assert not hidden[2000:].any()
+
+    def test_a_split_multimodal_step_reads_each_part_from_the_step_buffer(self, monkeypatch):
+        from spyre_inference.v1.worker.spyre.model_wrapper import ENCODER_PARTS
+
+        buffer = torch.arange(2048, dtype=torch.float32).unsqueeze(1)
+        packed = buffer.clone()
+        monkeypatch.setattr(
+            EncoderOnlyModelState, "prepare_inputs_embeds", lambda self, *a: buffer, raising=False
+        )
+        state = self._state()
+        state.supports_mm_inputs = True
+        state.encoder_cache = None  # ty: ignore[invalid-assignment]
+        batch = make_input_batch([400] * 5, num_tokens_after_padding=2048)
+        _plan(state, batch)
+        state.prepare_inputs_embeds({}, batch, req_states=None)  # ty: ignore[invalid-argument-type]
+        first, second = state.prepare_inputs(batch, req_states=None)[ENCODER_PARTS]
+        # Out of order on purpose: each part was gathered before any overwrote the buffer.
+        second.before()
+        assert torch.equal(second.inputs["inputs_embeds"][:400], packed[1600:2000])
+        first.before()
+        rows = encoder_dense_row_indices([400] * 4, 512)
+        assert torch.equal(first.inputs["inputs_embeds"][rows], packed[:1600])

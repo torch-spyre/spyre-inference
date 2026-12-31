@@ -52,11 +52,12 @@ class _RectAttention(nn.Module):
 
     def forward(self, q, k, v):
         h, d = self.heads, self.head_dim
+        mask = encoder_grid().mask
         a = _encoder_rect_kernel(
             q.view(-1, h, d),
             k.view(-1, h, d),
             v.view(-1, h, d),
-            encoder_grid().mask,
+            torch.zeros(WIDTH, 1, 1, EXTENT, dtype=q.dtype) if mask is None else mask,
             d**-0.5,
             WIDTH,
             EXTENT,
@@ -305,8 +306,19 @@ def test_checkpoint_reload_updates_head_groups_in_place(default_vllm_config, tp_
     assert "Following weights were not loaded from checkpoint" not in caplog.text
 
 
-def test_planner_groups_only_kv_tiled_rectangles():
-    rects = [(64, 32), (128, 16), (256, 8), (512, 4)]
-    assert grouped_rectangles(rects, 16, 16, 64) == {(4, 512)}  # e5-large, bge-reranker-large
-    assert grouped_rectangles(rects, 12, 12, 64) == set()  # granite-embedding
-    assert grouped_rectangles([(64, 8), (128, 4)], 16, 16, 64) == set()  # all-roberta, L 128
+def test_head_groups_cover_what_does_not_fit():
+    # One lane whose single head fits splits heads in the kernel instead.
+    body_2048 = [(64, 32), (128, 16), (256, 8), (512, 4), (1024, 2), (2048, 1)]
+    assert grouped_rectangles(body_2048, 16, 16, 64) == {(4, 512), (2, 1024)}
+    assert grouped_rectangles(body_2048, 12, 12, 64) == {(2, 1024)}
+    body_4096 = [(128, 32), (256, 16), (512, 8), (1024, 4), (2048, 2), (4096, 1)]
+    assert grouped_rectangles(body_4096, 16, 16, 64) == {
+        (16, 256),
+        (8, 512),
+        (4, 1024),
+        (2, 2048),
+        (1, 4096),
+    }
+    assert grouped_rectangles(body_4096, 12, 12, 64) == {(8, 512), (4, 1024), (2, 2048), (1, 4096)}
+    # A half whose key loop would chunk its lanes stays whole: the whole step's loop is faster.
+    assert grouped_rectangles([(512, 8), (512, 16)], 12, 12, 64) == {(8, 512)}

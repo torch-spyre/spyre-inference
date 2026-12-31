@@ -35,6 +35,9 @@ from spyre_inference.v1.worker.spyre_shape_bucketer import SpyreShapeBucketer
 
 logger = init_logger(__name__)
 
+# The model-input key of an encoder step that fits no rectangle: its parts, one forward each.
+ENCODER_PARTS = "spyre_encoder_parts"
+
 
 def model_dtype(model_config) -> torch.dtype:
     """The activation dtype the platform settled on (float16 for every engine run;
@@ -209,6 +212,9 @@ class _SpyreModelWrapper:
             object.__setattr__(self, "_keep_outputs_on_device", keep)
 
     def __call__(self, *args, **kwargs):
+        parts = kwargs.pop(ENCODER_PARTS, None)
+        if parts is not None:
+            return self._run_encoder_parts(parts, args, kwargs)
         # Convert integer tensor inputs to Spyre int64. Do not use int32:
         # stock torch-spyre SDSC cannot schedule integer add (warmup crash
         # ``0_add``). RoBERTa ``position_ids + padding_idx`` is applied on the
@@ -256,6 +262,17 @@ class _SpyreModelWrapper:
         logger.debug("t_token: %.2fms [num tokens %d]", (time.time() - t0) * 1000, num_tokens)
 
         return result
+
+    def _run_encoder_parts(self, parts, args, kwargs) -> torch.Tensor:
+        """One forward per part (``EncoderPart``), its real rows joined in request order and
+        padded to the step's body, the packed layout pooling reads."""
+        rows = kwargs["positions"].shape[0]
+        with self.outputs_on_host() as keep:
+            forward = lambda inputs: self(*args, **{**kwargs, **inputs})  # noqa: E731
+            pieces = [part.run(forward) for part in parts]
+        hidden = torch.cat(pieces)
+        hidden = torch.cat([hidden, hidden.new_zeros(rows - hidden.shape[0], *hidden.shape[1:])])
+        return convert(hidden, self._spyre_device) if keep else hidden
 
     def _to_spyre(self, t):
         return convert(t, device=self._spyre_device) if isinstance(t, torch.Tensor) else t

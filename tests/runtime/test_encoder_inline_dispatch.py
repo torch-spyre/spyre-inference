@@ -301,7 +301,8 @@ class TestTracedForward:
             metadata,
             output,
         )
-        assert torch.equal(traced, opaque.reshape(-1, heads * dim))
+        # One fp16 ulp apart: the opaque side compiles the own softmax, the inline one runs eager.
+        torch.testing.assert_close(traced, opaque.reshape(-1, heads * dim), atol=1e-3, rtol=1e-3)
 
 
 class TestForcedWarmupPlan:
@@ -359,10 +360,8 @@ class TestPlanEncoderStep:
         return plan_encoder_step(
             metadatas,
             rectangles=encoder_rectangles(_config()),
-            width_cap_for={},
             device=torch.device("cpu"),
             dtype=torch.float16,
-            batched=True,
             forced_rect=forced_rect,
         )
 

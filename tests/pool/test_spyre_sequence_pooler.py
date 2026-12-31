@@ -30,17 +30,20 @@ from spyre_inference.v1.pool.spyre_pooler import SpyreSequencePooler, patch_pool
 HIDDEN = 8
 
 
-def _metadata(lens: list[int], task: str) -> PoolingMetadata:
+def _metadata(lens: list[int], task: str, *, scheduled: list[int] | None = None) -> PoolingMetadata:
+    """Metadata for `lens`-token prompts; `scheduled` below `lens` marks the step
+    as a chunked, partially prefilled one."""
     lens_t = torch.tensor(lens, dtype=torch.int64)
-    ends = torch.cumsum(lens_t, dim=0)
+    sched_t = lens_t if scheduled is None else torch.tensor(scheduled, dtype=torch.int64)
+    ends = torch.cumsum(sched_t, dim=0)
     cursor = PoolingCursor(
-        first_token_indices_gpu=ends - lens_t,
+        first_token_indices_gpu=ends - sched_t,
         last_token_indices_gpu=ends - 1,
         prompt_lens_cpu=lens_t,
-        seq_lens_cpu=lens_t,
-        num_scheduled_tokens_cpu=lens_t,
-        partial_prefill=False,
-        finished_mask=[True] * len(lens),
+        seq_lens_cpu=sched_t,
+        num_scheduled_tokens_cpu=sched_t,
+        partial_prefill=not torch.equal(lens_t, sched_t),
+        finished_mask=torch.eq(lens_t, sched_t).tolist(),
     )
     return PoolingMetadata(
         prompt_lens=lens_t,
@@ -85,3 +88,17 @@ def test_head_sees_padded_rows_and_output_is_trimmed(num_reqs, pooling, head, ta
     rows = (ends - torch.tensor(lens)) if first else (ends - 1)
     assert len(out) == num_reqs
     assert torch.equal(torch.stack(list(out)), hidden[rows])
+
+
+def test_cls_pooling_keeps_upstreams_partial_prefill_rejection():
+    """Upstream CLSPool refuses a partial-prefill cursor; SpyreCLSPool swaps its
+    gather for a row-bucketed select_rows and must keep the refusal. On the
+    rectangular path a wrongly reported length reads encoder pad as unscheduled
+    tokens and turns the cursor partial, and pooling then would silently return
+    a mid-prompt row instead of failing loudly (see unpad_encoder_grid)."""
+    pooler = SequencePooler(pooling=CLSPool(), head=EmbeddingPoolerHead())
+    patch_pooler_for_spyre(pooler)
+
+    hidden = torch.randn(4, HIDDEN)
+    with pytest.raises(RuntimeError, match="partial prefill"):
+        pooler(hidden, _metadata([6], "embed", scheduled=[4]))

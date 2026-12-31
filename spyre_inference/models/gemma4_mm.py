@@ -43,6 +43,7 @@ from spyre_inference.models._vision_encoder import (
     segment_mask,
     unbind_items,
 )
+from spyre_inference.models.gemma4 import SpyreGemma4ForCausalLM
 from spyre_inference.multimodal.utils import (
     STICK,
     align_up,
@@ -420,6 +421,10 @@ class SpyreGemma4ForConditionalGeneration(SpyreVisionEncoderMixin, Gemma4ForCond
     # Upstream would cap items per call at largest // smallest budget: 1 with the range below.
     vision_items_limited_by_tokens = True
     vision_blocks_per_step = 10
+
+    @classmethod
+    def verify_kv_sharing_fast_prefill(cls, vllm_config: VllmConfig) -> None:
+        SpyreGemma4ForCausalLM.verify_kv_sharing_fast_prefill(vllm_config)
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         # Transformers builds the tower at vision_config.dtype (bf16), and bf16 + fp16 in a graph

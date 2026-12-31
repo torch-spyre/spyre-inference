@@ -90,6 +90,9 @@ class SpyreModelRunnerV2(GPUModelRunner):
             kv_cache_allocation_context=kv_cache_allocation_context,
         )
         self.cudagraph_manager = bucketing.SpyreBucketManager.from_runner(self)
+        if self.fast_prefill is not None:
+            # Built by upstream against the manager just replaced; pads the logits rows.
+            self.fast_prefill.cudagraph_manager = self.cudagraph_manager
 
     def reload_weights(self, *args: Any, **kwargs: Any) -> None:
         super().reload_weights(*args, **kwargs)

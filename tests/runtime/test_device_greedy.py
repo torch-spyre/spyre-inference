@@ -305,6 +305,33 @@ def test_model_supported_for_listed_architectures() -> None:
     assert dg.model_supported(_model("SpyreGemma4ForCausalLM"))
 
 
+def _listed_base() -> type:
+    def compute_logits(self, hidden_states):
+        return self.logits_processor(self.lm_head, hidden_states)
+
+    return type("GptOssForCausalLM", (), {"compute_logits": compute_logits})
+
+
+def _instance(cls: type) -> object:
+    model = cls()
+    model.lm_head, model.logits_processor = object(), _Processor(True)
+    return model
+
+
+def test_model_supported_for_a_subclass_of_a_listed_architecture() -> None:
+    """A Spyre adapter needs no entry of its own while it inherits ``compute_logits``."""
+    subclass = type("SpyreGptOssForCausalLM", (_listed_base(),), {})
+    assert dg.model_supported(_instance(subclass))
+
+
+def test_model_supported_rejects_a_subclass_that_overrides_compute_logits() -> None:
+    def compute_logits(self, hidden_states):
+        return self.logits_processor(self.lm_head, hidden_states).tanh()
+
+    subclass = type("SpyreGptOssForCausalLM", (_listed_base(),), {"compute_logits": compute_logits})
+    assert not dg.model_supported(_instance(subclass))
+
+
 @pytest.mark.parametrize(
     "model",
     [

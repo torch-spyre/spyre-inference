@@ -47,11 +47,13 @@ TP_MIN_ROWS = 2
 
 # Causal LMs whose ``compute_logits`` is exactly ``self.logits_processor(self.lm_head, h)``.
 # The device path calls that processor directly, so a model that does anything else in
-# ``compute_logits`` must not be listed. Checked against vLLM 0.35 and the Spyre
-# subclasses, none of which override it. Qwen2ForCausalLM dropped: vLLM 0.35 removed the
-# native class (Qwen2 resolves to the Transformers backend), so nothing can be loaded
-# under that name. LlamaForCausalLM stays for the NATIVE_LLAMA A/B leg, which loads the
-# native class; the default path builds TransformersForCausalLM instead.
+# ``compute_logits`` must not be listed. Checked against vLLM 0.35. A subclass of a listed
+# class (every Spyre adapter of one) qualifies through ``model_supported`` while it
+# inherits ``compute_logits`` unchanged, so it needs no entry of its own.
+# Qwen2ForCausalLM dropped: vLLM 0.35 removed the native class (Qwen2 resolves to the
+# Transformers backend), so nothing can be loaded under that name. LlamaForCausalLM stays
+# for the NATIVE_LLAMA A/B leg, which loads the native class; the default path builds
+# TransformersForCausalLM instead.
 PLAIN_COMPUTE_LOGITS = frozenset(
     {
         "Gemma3ForCausalLM",
@@ -65,20 +67,22 @@ PLAIN_COMPUTE_LOGITS = frozenset(
         "MixtralForCausalLM",
         "Qwen3ForCausalLM",
         "SpyreGemma4ForCausalLM",
-        "SpyreGptOssForCausalLM",
-        "SpyreMistralForCausalLM",
     }
 )
 
 
 def model_supported(model: Any) -> bool:
-    """Whether ``model``'s greedy ids can come from the card: a listed architecture whose
-    logits processor keeps the argmax exact (``SpyreLogitsProcessor.greedy_supported``)."""
+    """Whether ``model``'s greedy ids can come from the card: a listed architecture, or a
+    subclass that keeps its ``compute_logits``, whose logits processor keeps the argmax
+    exact (``SpyreLogitsProcessor.greedy_supported``)."""
     from spyre_inference.custom_ops.logits_processor import SpyreLogitsProcessor
 
+    cls = type(model)
+    listed = next((c for c in cls.__mro__ if c.__name__ in PLAIN_COMPUTE_LOGITS), None)
     processor = getattr(model, "logits_processor", None)
     return (
-        type(model).__name__ in PLAIN_COMPUTE_LOGITS
+        listed is not None
+        and getattr(cls, "compute_logits", None) is getattr(listed, "compute_logits", None)
         and getattr(model, "lm_head", None) is not None
         and isinstance(processor, SpyreLogitsProcessor)
         and processor.greedy_supported()

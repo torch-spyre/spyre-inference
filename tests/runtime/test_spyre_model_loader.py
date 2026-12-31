@@ -33,7 +33,7 @@ from vllm.model_executor.layers.linear import MergedColumnParallelLinear, QKVPar
 from vllm.model_executor.layers.quantization.kv_cache import BaseKVCacheMethod
 from vllm.model_executor.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from vllm.model_executor.model_loader import get_model_loader
-from vllm.model_executor.models.utils import WeightsMapper
+from vllm.model_executor.models.utils import StageMissingLayer, WeightsMapper
 from vllm.model_executor.parameter import BasevLLMParameter, ModelWeightParameter
 
 import spyre_inference.model_loader as loader_mod
@@ -866,20 +866,23 @@ def test_pool_is_capped_at_the_device_stream_count(tmp_path, monkeypatch, tp_gro
     assert widths == [32]
 
 
-def test_quantized_keys_without_a_parameter_are_read_on_the_host(
+def test_only_scales_and_dropped_tower_keys_of_a_quantized_model_are_read_on_the_host(
     tmp_path, monkeypatch, tp_group, host_only
 ):
-    weights = {"weight": torch.zeros(1, 4), "k_proj.output_scale": torch.ones(1)}
+    names = ["weight", "unmatched.weight", "k_proj.output_scale", "tower.weight"]
+    weights = {name: torch.zeros(1, 4) for name in names}
     _recorded_checkpoint(tmp_path, monkeypatch, weights)
     reads = {}
     monkeypatch.setattr(loader_mod, "_read_ahead", lambda r, *_: iter(reads.update(r) or ()))
 
     model_config = SimpleNamespace(dtype=torch.float16, quantization="fp8")
     model = nn.Linear(4, 1, bias=False)
+    model.tower = StageMissingLayer("image", nn.Linear(4, 1))
     list(_extra_config_loader({}).get_all_weights(model_config, model))
 
     assert {name for name, read in reads.items() if isinstance(read, loader_mod._CardRead)} == {
-        "weight"
+        "weight",
+        "unmatched.weight",
     }
 
 

@@ -36,7 +36,7 @@ from vllm.model_executor.model_loader.utils import (
     initialize_model,
     process_weights_after_loading,
 )
-from vllm.model_executor.models.utils import WeightsMapper
+from vllm.model_executor.models.utils import StageMissingLayer, WeightsMapper
 from vllm.model_executor.parameter import ModelWeightParameter
 from vllm.utils.torch_utils import set_default_torch_dtype
 
@@ -132,7 +132,9 @@ class SpyreModelLoader(BaseModelLoader):
         tp_size = get_tensor_model_parallel_world_size()
         tp_rank = get_tensor_model_parallel_rank()
         cpu_fallback_names = _get_host_loaded_param_names(model)
-        param_names = {name for name, _ in model.named_parameters()}
+        dropped_towers = tuple(
+            f"{name}." for name, m in model.named_modules() if isinstance(m, StageMissingLayer)
+        )
         _, shard_files = _resolve_checkpoint_files(model_config, self.load_config)
         num_threads = min(self._load_threads, torch.get_num_threads(), _POOL_STREAMS)
         pool = None
@@ -164,10 +166,12 @@ class SpyreModelLoader(BaseModelLoader):
                         k for k in ordered_keys if _param_name_for(model, k) in cpu_fallback_names
                     }
                     if quantized:
-                        # load_weights renames these itself (KV scales) or drops them (the
-                        # weights of a disabled vision tower).
+                        # load_weights renames KV scales itself and drops a disabled tower's keys.
                         cpu_keys |= {
-                            k for k in ordered_keys if _param_name_for(model, k) not in param_names
+                            k
+                            for k in ordered_keys
+                            if k.endswith(("_scale", "_scale_inv", "_zero_point"))
+                            or _param_name_for(model, k).startswith(dropped_towers)
                         }
                     if tp_size > 1:
                         yield from _iter_tp_sharded_weights(
@@ -441,6 +445,7 @@ def _place_fp8_weights_on_card(model: nn.Module) -> None:
             or param.dtype != torch.float8_e4m3fn
             or f"{name}.weight" in host_names
             or any(width % 64 for width in cast(list[int], module.logical_widths))
+            # QFP8WT packs the input dim in pairs of rows, so torch-spyre rejects an odd one.
             or param.shape[1] % 2
         ):
             continue
@@ -463,7 +468,7 @@ def _empty_qfp8wt(k: int, n: int) -> tuple[torch.Tensor, torch.Tensor]:
     fp8, qfp8wt = torch.float8_e4m3fn, ElementArrangement.QFP8WT
     layout = SpyreTensorLayout([k, n], [n, 1], fp8, [0, 1], qfp8wt)
     weight = spyre_empty_with_layout(torch.Size((k, n)), (n, 1), fp8, layout)
-    # As torch_spyre.model_utils.zeros_qfp8wt lays out a rank-3 tensor.
+    # As torch_spyre.model_utils.zeros_qfp8wt lays out a rank-3 tensor (torch-spyre#7544).
     strips_layout = SpyreTensorLayout(
         [n // 64, k, 1, 64],
         [k * 64, 64, 64, 1],

@@ -121,8 +121,8 @@ class SpyreModelRunnerV2(GPUModelRunner):
         input_batch: "InputBatch",
         grammar_output: "GrammarOutput | None",
     ):
-        # The two paths cannot both apply: greedy takes an all-greedy batch, random an
-        # all-sampling one.
+        # One flag (SPYRE_DEVICE_SAMPLING) arms both. An all-greedy batch takes the argmax;
+        # any other eligible batch draws, with its greedy rows taking the argmax in the draw.
         if device_greedy.eligible(self, input_batch, grammar_output):
             return device_greedy.sample(self, hidden_states, input_batch)
         if device_random.eligible(self, input_batch, grammar_output):

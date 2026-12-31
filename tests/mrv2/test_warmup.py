@@ -286,7 +286,7 @@ def test_run_warms_every_logits_row_bucket_including_the_prompt_logprobs_chunk(
     """The sampled rows top out at max_num_reqs, but the prompt-logprobs chunk is wider
     and reaches compute_logits alone; slicing it to the sampled rows left it cold."""
     max_reqs, chunk = 2, 8
-    monkeypatch.setattr(warmup.envs, "SPYRE_DEVICE_GREEDY", False, raising=False)
+    monkeypatch.setattr(warmup.envs, "SPYRE_DEVICE_SAMPLING", False, raising=False)
     monkeypatch.setattr(warmup, "allocate_staging_buffers", lambda *args: None)
     monkeypatch.setattr(
         warmup, "_set_spyre_compilation_settings", lambda config: contextlib.nullcontext()
@@ -327,7 +327,7 @@ def test_run_warms_every_logits_row_bucket_including_the_prompt_logprobs_chunk(
 def test_run_arms_device_greedy_for_a_supported_model_and_warms_its_widths(
     monkeypatch, env: bool, supported: bool, armed: bool
 ) -> None:
-    monkeypatch.setattr(warmup.envs, "SPYRE_DEVICE_GREEDY", env, raising=False)
+    monkeypatch.setattr(warmup.envs, "SPYRE_DEVICE_SAMPLING", env, raising=False)
     monkeypatch.setattr(warmup, "allocate_staging_buffers", lambda *args: None)
     monkeypatch.setattr(
         warmup, "_set_spyre_compilation_settings", lambda config: contextlib.nullcontext()
@@ -405,7 +405,7 @@ def test_warm_logits_widths_keeps_the_host_sampler_when_device_greedy_fails() ->
 
 
 def test_run_does_not_arm_device_greedy_after_a_warmup_failure(monkeypatch) -> None:
-    monkeypatch.setattr(warmup.envs, "SPYRE_DEVICE_GREEDY", True, raising=False)
+    monkeypatch.setattr(warmup.envs, "SPYRE_DEVICE_SAMPLING", True, raising=False)
     monkeypatch.setattr(warmup, "allocate_staging_buffers", lambda *args: None)
     monkeypatch.setattr(
         warmup, "_set_spyre_compilation_settings", lambda config: contextlib.nullcontext()
@@ -578,7 +578,7 @@ def _parallel_runner(monkeypatch, *, cold, max_reqs=2, chunk=8):
     monkeypatch.setenv("SPYRE_PARALLEL_WARMUP_PRECOMPILE", "3")
     # These tests count every compute_logits call; device greedy adds its own
     # (test_warm_logits_widths_compiles_device_greedy_only_when_asked covers it).
-    monkeypatch.setenv("SPYRE_DEVICE_GREEDY", "0")
+    monkeypatch.setenv("SPYRE_DEVICE_SAMPLING", "0")
     envs.clear_env_cache()
     monkeypatch.setattr(torch, "get_num_threads", lambda: 8)
     monkeypatch.setattr(warmup, "allocate_staging_buffers", lambda *args: None)

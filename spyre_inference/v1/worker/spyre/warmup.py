@@ -297,10 +297,8 @@ def _warm_device_random(runner: "SpyreModelRunnerV2", widest: torch.Tensor) -> b
     """Compile the device random draw at each warmed row width. False keeps the host
     sampler: a width did not take the device path, or its draw failed."""
     wrapper = cast(_SpyreModelWrapper, runner.model)
-    if runner.vllm_config.parallel_config.tensor_parallel_size > 1 and not (
-        device_random.model_supported(unwrap_model(runner.model))
-    ):
-        logger.info("Device random sampling at TP > 1 does not support this model.")
+    if not device_random.model_supported(unwrap_model(runner.model)):
+        logger.info("Device random sampling does not support this model.")
         return False
     for rows in sorted(wrapper._logits_row_buckets, reverse=True):
         if rows <= widest.shape[0] and not device_random.warm(runner, widest[:rows]):
@@ -367,7 +365,7 @@ def run(runner: "SpyreModelRunnerV2") -> None:
     allocate_staging_buffers(runner.compilation_config.static_forward_context, runner.spyre_device)
     runner.device_greedy_ready = False
     greedy = (
-        envs.SPYRE_DEVICE_GREEDY
+        envs.SPYRE_DEVICE_SAMPLING
         and runner.pooling_runner is None
         and device_greedy.model_supported(unwrap_model(runner.model))
     )
@@ -385,7 +383,7 @@ def run(runner: "SpyreModelRunnerV2") -> None:
         )
     )
     check = None
-    random_ok = envs.SPYRE_DEVICE_RANDOM and runner.pooling_runner is None
+    random_ok = envs.SPYRE_DEVICE_SAMPLING and runner.pooling_runner is None
     with _set_spyre_compilation_settings(runner.vllm_config), torch.inference_mode():
         if (
             envs.SPYRE_PARALLEL_WARMUP_PRECOMPILE > 0

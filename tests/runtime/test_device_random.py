@@ -44,6 +44,7 @@ def _runner(
     needs=None,
     other=False,
     ready=True,
+    explicit=False,
     tp=1,
     pp=1,
     logprobs=None,
@@ -51,10 +52,13 @@ def _runner(
 ):
     """The attributes ``eligible`` reads, for NUM_REQS plain temperature requests."""
     n = NUM_REQS
-    own = (temperature != 1.0) or (top_k != VOCAB) or (top_p != 1.0)
+    temps = np.broadcast_to(np.asarray(temperature, np.float32), (n,)).copy()  # per row or one
+    seeded = np.broadcast_to(np.asarray(explicit, bool), (n,)).copy()
+    own = ((temps != 1.0) & (temps != 0.0)) | (top_k != VOCAB) | (top_p != 1.0)
     states = SimpleNamespace(
         vocab_size=VOCAB,
-        temperature=_field(np.full(n, temperature, np.float32)),
+        any_explicit_seed=lambda idx: bool(np.any(seeded[idx])),
+        temperature=_field(temps),
         top_k=_field(np.full(n, top_k, np.int32)),
         top_p=_field(np.full(n, top_p, np.float32)),
         min_p=_field(np.full(n, min_p, np.float32)),
@@ -64,7 +68,7 @@ def _runner(
         return_sampling_mask=False,
         compute_nans=False,
         sampling_states=states,
-        needs_logits_processing=np.full(n, own if needs is None else needs),
+        needs_logits_processing=own if needs is None else np.full(n, needs),
         may_mask_logits=np.full(n, other),
         get_logprobs_dims=lambda idx: logprobs,
     )
@@ -96,7 +100,6 @@ def test_plain_temperature_batch_is_eligible() -> None:
 
 def test_anything_else_stays_on_the_host() -> None:
     assert not dr.eligible(_runner(ready=False), _batch(), None)
-    assert not dr.eligible(_runner(temperature=0.0), _batch(), None)  # greedy rows
     assert not dr.eligible(_runner(min_p=0.1), _batch(), None)
     # top-k and top-p do not compile on torch-spyre yet
     assert not dr.eligible(_runner(top_k=8), _batch(), None)
@@ -111,6 +114,26 @@ def test_anything_else_stays_on_the_host() -> None:
     assert not dr.eligible(_runner(trace_replay_state=object()), _batch(), None)
 
 
+def test_greedy_rows_draw_with_the_others() -> None:
+    mixed = [0.0, 0.8, 0.0, 1.0]
+    assert dr.eligible(_runner(temperature=mixed), _batch(), None)
+    assert dr.eligible(_runner(temperature=0.0), _batch(), None)  # all greedy: also valid here
+    # A greedy row still follows the rules of the batch it is in.
+    assert not dr.eligible(_runner(temperature=mixed, other=True), _batch(), None)
+    assert not dr.eligible(_runner(temperature=mixed, top_k=8), _batch(), None)
+
+
+def test_an_explicit_seed_keeps_the_batch_on_the_host() -> None:
+    # The device draw is not the host Gumbel kernel's draw, so a seeded request's tokens
+    # would change with the other requests in its batch.
+    assert not dr.eligible(_runner(explicit=True), _batch(), None)
+    assert not dr.eligible(_runner(explicit=[False, False, True, False]), _batch(), None)
+    assert not dr.eligible(_runner(tp=2, explicit=True), _batch(), None)
+    # A seed on a greedy row is not read by the draw, so it does not matter.
+    seeded_greedy = _runner(temperature=[0.0, 0.8, 0.8, 0.8], explicit=[True, False, False, False])
+    assert dr.eligible(seeded_greedy, _batch(), None)
+
+
 def test_penalties_and_other_processors_stay_on_the_host() -> None:
     # Plain temperature 1.0 needs no processing, so a row that still needs it has a
     # penalty, logit bias, bad words or a thinking budget.
@@ -120,13 +143,6 @@ def test_penalties_and_other_processors_stay_on_the_host() -> None:
     assert not dr.eligible(_runner(temperature=0.8, other=True), _batch(), None)
     assert not dr.eligible(_runner(temperature=1.0, needs=False, other=True), _batch(), None)
     assert dr.eligible(_runner(temperature=0.8, other=False), _batch(), None)
-
-
-def test_sampling_context_restores() -> None:
-    assert not dr.sampling_active()
-    with dr.activated():
-        assert dr.sampling_active()
-    assert not dr.sampling_active()
 
 
 def _fake_uniform(keys: torch.Tensor, cols: int) -> torch.Tensor:
@@ -163,6 +179,30 @@ def test_gumbel_row_depends_only_on_its_key(monkeypatch) -> None:
     alone = dr.gumbel_max_token_ids(row, mask, torch.ones(1), torch.tensor([9]))
     batch = dr.gumbel_max_token_ids(logits, mask, torch.ones(3), torch.tensor([1, 2, 9]))
     assert torch.equal(alone, batch[2:])
+
+
+def test_a_greedy_row_takes_the_argmax_and_the_others_still_draw(monkeypatch) -> None:
+    monkeypatch.setattr(dr, "_stateless_uniform", _fake_uniform)
+    torch.manual_seed(2)
+    logits = torch.randn(4, VOCAB).half()
+    mask = dr.padding_mask(VOCAB, VOCAB, logits.device)
+    temperature = torch.tensor([0.0, 0.8, 0.0, 1.3])
+    for seed in range(6):
+        keys = torch.arange(4) + 10 * seed
+        got = dr.gumbel_max_token_ids(logits, mask, temperature, keys)
+        assert torch.equal(got[[0, 2]], logits[[0, 2]].argmax(dim=-1))  # noise never reaches it
+        drawn = dr.gumbel_max_token_ids(logits, mask, torch.full((4,), 0.8), keys)
+        assert int(got[1]) == int(drawn[1])  # a sampled row ignores its greedy neighbours
+
+
+def test_a_greedy_row_ignores_the_pad_columns(monkeypatch) -> None:
+    monkeypatch.setattr(dr, "_stateless_uniform", _fake_uniform)
+    logits = torch.full((2, PADDED), -1.0).half()
+    logits[:, VOCAB:] = 100
+    logits[:, 7] = 4
+    mask = dr.padding_mask(PADDED, VOCAB, logits.device)
+    got = dr.gumbel_max_token_ids(logits, mask, torch.zeros(2), torch.tensor([1, 2]))
+    assert got.tolist() == [7, 7]
 
 
 def test_padding_columns_take_no_mass(monkeypatch) -> None:
@@ -278,7 +318,7 @@ def test_a_nan_logit_in_one_shard_wins_the_combine(monkeypatch) -> None:
     assert int(ids[1]) == VOCAB + 5  # as torch.argmax over the full row picks the NaN
 
 
-def test_the_forward_override_calls_a_head_method_that_exists() -> None:
+def test_the_head_methods_the_draw_calls_exist() -> None:
     # The draw reaches the card only on the Spyre path, which CPU tests never run, so a
     # call to a missing method would first fail there. Keep the names it uses honest.
     from spyre_inference.custom_ops.logits_processor import SpyreLogitsProcessor

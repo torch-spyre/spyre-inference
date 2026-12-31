@@ -273,12 +273,7 @@ class _SpyreModelWrapper:
         padded = self._padded_logits_rows(hidden_states)
         logits = self._model.compute_logits(padded, *args, **kwargs)
         if padded.shape[0] != num_rows and logits is not None:
-            # The device random draw takes the bucket-sized rows and drops the extras
-            # itself, so its kernel sees only warmed row counts.
-            from spyre_inference.v1.sample import device_random
-
-            if not device_random.sampling_active():
-                logits = logits[:num_rows]
+            logits = logits[:num_rows]
         return logits
 
     def compute_greedy_ids(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -298,10 +293,12 @@ class _SpyreModelWrapper:
         seeds: list[int],
         positions: list[int],
     ) -> torch.Tensor:
-        """``[B]`` host token ids drawn on the card at tensor parallel: each rank draws over
-        its vocab shard and only the ``[B]`` maxima and ids cross ranks. The rows are padded
-        to a warmed bucket, the extra rows draw from seed 0 and are dropped. Only for a model
-        where ``device_random.model_supported`` holds."""
+        """``[B]`` host token ids drawn on the card (at tensor parallel each rank draws over
+        its vocab shard and only the ``[B]`` maxima and ids cross ranks). The rows are padded
+        to a warmed bucket, so the kernel only sees warmed row counts and never recompiles
+        per batch size; the extra rows draw from seed 0 and are dropped. Only for a model
+        where ``device_random.model_supported`` holds, whose ``compute_logits`` is the logits
+        processor over the lm_head, called here directly."""
         num_rows = hidden_states.shape[0]
         padded = self._padded_logits_rows(hidden_states)
         extra = padded.shape[0] - num_rows

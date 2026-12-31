@@ -30,26 +30,6 @@ from .vocab_parallel_embedding import promote_tied_lm_head
 
 @LogitsProcessor.register_oot(name="LogitsProcessor")
 class SpyreLogitsProcessor(CompileOutermost, LogitsProcessor):
-    def forward(self, lm_head, hidden_states, embedding_bias=None, skip_gather=False):
-        """An all-random batch leaves its logits on the card.
-
-        The runner draws there and copies back ids. Every other batch takes the
-        host path, which copies the full rows in ``_apply_head``. Soft-cap and
-        scale run here, before the draw, as they do after ``_get_logits`` upstream.
-        """
-        if (
-            device_random.sampling_active()
-            and not skip_gather
-            and not self.logits_as_input
-            and lm_head.tp_size <= 1
-        ):
-            promote_tied_lm_head(lm_head)
-            # The 2,048-aligned head output, as device greedy takes it: it splits over all the
-            # cores where the 64-aligned width does not. The pad columns are masked in the draw.
-            logits = self._aligned_head_logits(lm_head, hidden_states, embedding_bias)
-            return self._cap_and_scale(logits)
-        return super().forward(lm_head, hidden_states, embedding_bias, skip_gather)
-
     def _cap_and_scale(self, logits: torch.Tensor) -> torch.Tensor:
         """Soft-cap and scale, as upstream's ``_get_logits`` applies them after the head."""
         if self.soft_cap is not None:
@@ -61,11 +41,26 @@ class SpyreLogitsProcessor(CompileOutermost, LogitsProcessor):
     def random_token_ids(
         self, lm_head, hidden_states, temperature, seeds, positions
     ) -> torch.Tensor:
-        """``[B]`` host token ids for a temperature draw at tensor parallel. Each rank draws
-        over its own vocab shard with noise from its own key, and only each row's max score
-        and global id cross ranks, gathered on the host. Gumbel-max over the shards is the
-        draw over the full vocab, as independent noise per column makes it exact."""
+        """``[B]`` host token ids for a temperature draw, taken on the card. The head's
+        2,048-aligned logits split over all the cores where the 64-aligned width does not,
+        and the pad columns are masked in the draw. A row with temperature 0 takes the argmax.
+
+        At tensor parallel each rank draws over its own vocab shard with noise from its own
+        key, and only each row's max score and global id cross ranks, gathered on the host.
+        Gumbel-max over the shards is the draw over the full vocab, as independent noise per
+        column makes it exact."""
         promote_tied_lm_head(lm_head)
+        if lm_head.tp_size <= 1:
+            keys = device_random.row_keys(seeds, positions)
+            logits = self._cap_and_scale(self._aligned_head_logits(lm_head, hidden_states, None))
+            ids = device_random.sample(
+                logits,
+                self._pad_columns(logits, self.org_vocab_size),
+                temperature,
+                keys,
+                compile_kernel=self.spyre_compile_enabled,
+            )
+            return convert(ids, device="cpu")
         shard = lm_head.shard_indices
         start = shard.org_vocab_start_index
         num_real = min(shard.org_vocab_end_index, self.org_vocab_size) - start

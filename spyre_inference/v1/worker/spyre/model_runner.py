@@ -38,7 +38,7 @@ from spyre_inference.v1.attention.backends.spyre_attn import (
 from spyre_inference.v1.sample import device_greedy
 from spyre_inference.v1.spec_decode.config import validate_dflash_config
 from spyre_inference.v1.worker.model_load import rewarm_after_reload
-from spyre_inference.v1.worker.spyre import bucketing, kv_cache, load, warmup
+from spyre_inference.v1.worker.spyre import bucketing, kv_cache, load, sleep_mode, warmup
 from spyre_inference.v1.worker.spyre.model_wrapper import unwrap_model
 from spyre_inference.v1.worker.spyre.pool import output as pool_output
 from spyre_inference.v1.worker.spyre.pool.pooling_runner import SpyrePoolingRunner
@@ -62,11 +62,19 @@ class SpyreModelRunnerV2(GPUModelRunner):
         self.spyre_kv_caches: dict[str, SpyrePagedKVCache] = {}
         # Set by load_model.
         self.pooling_on_spyre = False
+        # With sleep mode: the host tensors the weights were uploaded from, for wake_up.
+        self.sleep_uploads: sleep_mode.Uploads | None = None
         # Armed at the end of warmup, so the dummy sampler still sees [B, V] logits.
         self.device_greedy_ready = False
 
     def load_model(self, *args: Any, **kwargs: Any) -> None:
-        load.load_and_wrap(self, *args, **kwargs)
+        if not self.model_config.enable_sleep_mode:
+            load.load_and_wrap(self, *args, **kwargs)
+            return
+        with sleep_mode.record_uploads(sleep_mode.Uploads()) as uploads:
+            load.load_and_wrap(self, *args, **kwargs)
+        uploads.keep_for(self.model)
+        self.sleep_uploads = uploads
 
     def get_model(self) -> nn.Module:
         model = unwrap_model(self.model)
@@ -93,6 +101,8 @@ class SpyreModelRunnerV2(GPUModelRunner):
 
     def reload_weights(self, *args: Any, **kwargs: Any) -> None:
         super().reload_weights(*args, **kwargs)
+        # The recorded uploads no longer match the weights: sleep reads them back.
+        self.sleep_uploads = None
         rewarm_after_reload(self)
 
     def get_supported_tasks(self) -> tuple[SupportedTask, ...]:

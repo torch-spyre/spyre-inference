@@ -663,6 +663,10 @@ class TorchSpyrePlatform(CpuPlatform):
         # in-place `dist.all_reduce` they wrap, which corrupted compiled TP output.
         return False
 
+    def is_sleep_mode_available(self) -> bool:
+        # The worker frees the weights and KV cache itself (sleep_mode.py), no CuMem pool.
+        return True
+
     @classmethod
     def supports_fp8(cls) -> bool:
         # Linear layers use SpyreFp8LinearKernel (spyre.scaled_mm).

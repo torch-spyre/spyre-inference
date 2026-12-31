@@ -394,6 +394,32 @@ different KV scales therefore compiles the transformer block and each recorded a
 kernel once per distinct pair of scales, which lengthens warmup; one without scales
 compiles them once, as an fp16 cache does.
 
+## FP8 dense weights (online)
+
+An unquantized checkpoint can run its dense linear layers (attention projections and the dense
+MLP) in FP8 through vLLM's online quantization, which quantizes them per output channel while the
+model loads:
+
+```bash
+vllm serve google/gemma-4-26B-A4B-it --quantization online --quantization-config \
+  '{"linear": "fp8_per_channel", "ignore": ["*router*", "*vision*", "*audio*", "*per_layer*"]}'
+```
+
+With only a `linear` spec, routed experts and the LM head keep the model dtype; the `ignore` list
+keeps the MoE router and the vision and audio towers unquantized. `fp8_per_channel` (per-channel
+weights, per-token activations) is the scheme that loads on Spyre: the per-tensor shorthand
+quantizes through vLLM's `_C` ops, which the Spyre build lacks. An FP8 weight's input dimension
+has to fill whole FP8 sticks (128 elements), so under online FP8 the platform pads a gated MLP's
+`intermediate_size` to a multiple of 128 per rank (gemma-4: 2112 to 2176), as it pads to the fp16
+stick otherwise. Check accuracy against the unquantized model before relying on it.
+
+Measured on gemma-4-26B-A4B (one card, TP 1, `--max-model-len 2048`, 1005-token prompts, 256
+output tokens, greedy; mean of three alternating runs), FP8 dense weights raise output throughput
+by 16.1% at 1 running sequence, 5.2% at 8 and 3.9% at 32, and lower time to first token by about
+4%. The gain is largest at low load, where the dense layers are about half the weight bytes each
+decode step reads; at 32 sequences every routed expert streams each step. GSM8K-100 scores 95 and
+96, as with fp16 weights.
+
 ## Model runner
 
 The plugin runs vLLM's Model Runner V2 (MRV2), its only model runner: the V1 runner was

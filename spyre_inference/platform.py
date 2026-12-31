@@ -229,6 +229,19 @@ def _spyre_loader_supported(vllm_config) -> bool:
     )
 
 
+def _online_fp8_linears(model_config) -> bool:
+    """True when vLLM's online quantization (``--quantization online``) gives linear layers
+    FP8 weights, through its ``linear`` spec or any ``targets`` spec."""
+    if getattr(model_config, "quantization", None) != "online":
+        return False
+    args = getattr(model_config, "quantization_config", None)
+    specs = [getattr(args, "linear", None), *(getattr(args, "targets", None) or {}).values()]
+    return any(
+        getattr(getattr(spec, "weight", None), "dtype", None) == torch.float8_e4m3fn
+        for spec in specs
+    )
+
+
 def _has_fp8_weights(model_config) -> bool:
     """True for a checkpoint whose linear layers are FP8: the ``fp8`` method, or a
     compressed-tensors config group with 8-bit float weights that targets more than the
@@ -773,8 +786,8 @@ class TorchSpyrePlatform(CpuPlatform):
 
     @classmethod
     def _maybe_pad_intermediate_size(cls, vllm_config: VllmConfig) -> None:
-        """Round intermediate_size up so each TP rank's shard is a 64-multiple,
-        stashing the original as ``_spyre_orig_intermediate_size``.
+        """Round intermediate_size up so each TP rank's shard is a 64-multiple (128 under
+        online FP8), stashing the original as ``_spyre_orig_intermediate_size``.
 
         A gated MLP whose per-rank ``intermediate_size`` is not a multiple of the fp16
         stick fuses gate+up and slices the up half at an unaligned offset, which Spyre
@@ -787,7 +800,11 @@ class TorchSpyrePlatform(CpuPlatform):
         ``intermediate_size`` is skipped, since the loader cannot reach the stacked tensors
         to pad them. Zero-padding is inert for a gated MLP (see ``custom_ops.mlp_pad``).
         """
-        from spyre_inference.custom_ops.mlp_pad import BLOCK_SIZE, supports_intermediate_padding
+        from spyre_inference.custom_ops.mlp_pad import (
+            BLOCK_SIZE,
+            FP8_BLOCK_SIZE,
+            supports_intermediate_padding,
+        )
 
         # The text config is where a multimodal checkpoint keeps the decoder's MLP width.
         text_config = vllm_config.model_config.hf_text_config
@@ -798,8 +815,12 @@ class TorchSpyrePlatform(CpuPlatform):
                 f"intermediate_size values (got {type(orig).__name__})."
             )
         # TP shards the intermediate dim, so it is the per-rank shard that has to land
-        # on a stick boundary.
-        align = BLOCK_SIZE * vllm_config.parallel_config.tensor_parallel_size
+        # on a stick boundary. Online FP8 needs an FP8 stick: torch-spyre cannot plan an FP8
+        # matmul whose input dim is a half stick (down_proj's K is intermediate_size). The pad
+        # runs on the fp16 weights before they are quantized; FP8 checkpoints, whose scales
+        # would need widening too, keep the fp16 stick.
+        stick = FP8_BLOCK_SIZE if _online_fp8_linears(vllm_config.model_config) else BLOCK_SIZE
+        align = stick * vllm_config.parallel_config.tensor_parallel_size
         if not orig or orig % align == 0:
             return
         if not supports_intermediate_padding(text_config):

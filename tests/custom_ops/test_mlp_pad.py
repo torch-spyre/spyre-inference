@@ -305,12 +305,28 @@ def test_install_allows_dummy_load_format_with_padding():
     install_mlp_pad_weight_loader(loader, hf_config)
 
 
-def _config_stub(*, tp=1, **fields):
+def _config_stub(*, tp=1, quant=None, **fields):
     """Just what ``_maybe_pad_intermediate_size`` reads off a VllmConfig."""
     return SimpleNamespace(
-        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(**fields)),
+        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(**fields), **(quant or {})),
         parallel_config=SimpleNamespace(tensor_parallel_size=tp),
     )
+
+
+def _spec(dtype):
+    """An online ``QuantSpec``: only its weight dtype matters here."""
+    return SimpleNamespace(weight=SimpleNamespace(dtype=dtype))
+
+
+def _online(linear=None, targets=None):
+    """``--quantization online`` with these specs, each given as its weight dtype."""
+    return {
+        "quantization": "online",
+        "quantization_config": SimpleNamespace(
+            linear=None if linear is None else _spec(linear),
+            targets=None if targets is None else {k: _spec(v) for k, v in targets.items()},
+        ),
+    }
 
 
 @pytest.mark.parametrize(
@@ -377,6 +393,39 @@ def test_platform_aligns_intermediate_size_to_the_per_rank_shard(tp, fields, exp
     assert text_config.intermediate_size == (expected or fields["intermediate_size"])
     original = fields["intermediate_size"] if expected else None
     assert original_intermediate_size(text_config) == original
+
+
+@pytest.mark.parametrize(
+    ("tp", "quant", "expected"),
+    [
+        # down_proj's K is intermediate_size: 2112 is 16.5 FP8 sticks, so 2176.
+        (1, _online(linear=torch.float8_e4m3fn), 2176),
+        (2, _online(linear=torch.float8_e4m3fn), 2304),
+        (1, _online(targets={"re:.*mlp\\.down_proj": torch.float8_e4m3fn}), 2176),
+        # Experts-only or non-FP8 online specs, and FP8 checkpoints, keep the fp16 stick.
+        (1, _online(), None),
+        (1, _online(linear=torch.int8), None),
+        (1, {"quantization": "fp8"}, None),
+    ],
+    ids=[
+        "online-fp8",
+        "online-fp8-tp2",
+        "online-fp8-target",
+        "online-none",
+        "online-int8",
+        "fp8-ckpt",
+    ],
+)
+def test_platform_aligns_intermediate_size_to_an_fp8_stick_under_online_fp8(tp, quant, expected):
+    from spyre_inference.platform import TorchSpyrePlatform
+
+    fields = {"model_type": "gemma4", "intermediate_size": 2112}
+    config = _config_stub(tp=tp, quant=quant, **fields)
+    TorchSpyrePlatform._maybe_pad_intermediate_size(config)
+
+    text_config = config.model_config.hf_text_config
+    assert text_config.intermediate_size == (expected or 2112)
+    assert original_intermediate_size(text_config) == (2112 if expected else None)
 
 
 def test_platform_rejects_per_layer_intermediate_sizes():

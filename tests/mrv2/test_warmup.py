@@ -601,7 +601,7 @@ def _parallel_runner(monkeypatch, *, cold, max_reqs=2, chunk=8):
 
     def second_pass_check(expected=None):
         check = SimpleNamespace(expected=expected, finished=False)
-        check.finish = lambda: setattr(check, "finished", True)
+        check.finish = lambda: setattr(check, "finished", True) or (0, 0)
         checks.append(check)
         return check
 
@@ -640,6 +640,7 @@ def _parallel_runner(monkeypatch, *, cold, max_reqs=2, chunk=8):
         runs.append((where(), f"moe={sizes}"))
 
     monkeypatch.setattr(moe, "warm_opaque_regions", warm_opaque_regions)
+    runner.where = where
     return runner, runs, pools, checks, resets
 
 
@@ -692,6 +693,144 @@ def test_run_warms_the_logits_widths_after_the_second_pass_check(monkeypatch) ->
 
     # At TP > 1 the copies after the logits all-gather compile only in the normal pass.
     assert seen == ["pool", True]
+
+
+_real_vision_graph_manager = warmup._vision_graph_manager
+
+
+def _pool_vision(monkeypatch, runner, runs, pools, *, on, cold):
+    """SPYRE_PARALLEL_WARMUP_VISION=on, with a manager whose capture records ("pool" |
+    "loop", "vision") and, when ``cold``, submits one compile in the pool."""
+    from spyre_inference import envs
+
+    monkeypatch.setenv("SPYRE_PARALLEL_WARMUP_VISION", "1" if on else "0")
+    envs.clear_env_cache()
+
+    def capture(graph_pool):
+        runs.append((runner.where(), "vision"))
+        if cold and runner.where() == "pool":
+            pools[-1].submitted += 1
+
+    monkeypatch.setattr(warmup, "_vision_graph_manager", lambda r: SimpleNamespace(capture=capture))
+    monkeypatch.setattr(warmup, "_record_vision_graphs", lambda r, sizes: capture(graph_pool=None))
+
+
+def test_run_compiles_the_vision_budgets_early_in_the_pool(monkeypatch) -> None:
+    runner, runs, pools, checks, resets = _parallel_runner(monkeypatch, cold=True)
+    _pool_vision(monkeypatch, runner, runs, pools, on=True, cold=True)
+
+    warmup.run(runner)
+
+    one_pass = [8, 1, "logits=8", "rows=2", "rows=1"]
+    assert runs == (
+        [("pool", 8), ("pool", "vision")]
+        + [("pool", s) for s in one_pass[1:]]
+        + [("pool", "moe=[8, 1]")]
+        + [("loop", s) for s in one_pass]
+        + [("loop", "vision")]
+    )
+    assert pools[0].submitted == 3 and resets == [True]
+    # The pool's check, then the vision budgets' own around the normal pass.
+    assert len(checks) == 2 and all(c.finished for c in checks)
+
+
+def test_run_leaves_the_vision_budgets_out_of_the_pool_by_default(monkeypatch) -> None:
+    runner, runs, pools, checks, resets = _parallel_runner(monkeypatch, cold=True)
+    _pool_vision(monkeypatch, runner, runs, pools, on=False, cold=True)
+
+    warmup.run(runner)
+
+    assert ("pool", "vision") not in runs and runs[-1] == ("loop", "vision")
+    assert pools[0].submitted == 2 and len(checks) == 1
+
+
+def test_the_pool_vision_pass_leaves_the_encoder_runners_manager_alone(monkeypatch) -> None:
+    from spyre_inference.models._vision_encoder import SpyreVisionEncoderMixin
+
+    runner, runs, pools, checks, resets = _parallel_runner(monkeypatch, cold=True)
+    _pool_vision(monkeypatch, runner, runs, pools, on=True, cold=True)
+    monkeypatch.setattr(warmup, "_vision_graph_manager", _real_vision_graph_manager)
+
+    class _Model(SpyreVisionEncoderMixin):
+        def compile_vision_graphs(self):
+            pass
+
+    class _Manager:
+        def __init__(self, vllm_config, device, dtype, model):
+            pass
+
+        def capture(self, graph_pool):
+            runs.append((runner.where(), "vision"))
+            pools[-1].submitted += 1
+
+    model = _Model()
+    previous = object()
+    runner.get_model = lambda: model
+    runner.supports_mm_inputs = True
+    runner.mm_registry = None
+    runner.model_config.dtype = torch.float16
+    runner.model_state = SimpleNamespace(encoder_runner=SimpleNamespace(cudagraph_manager=previous))
+    monkeypatch.setattr(warmup, "SpyreEncoderGraphManager", _Manager)
+    monkeypatch.setattr(warmup, "_warm_multimodal", lambda *args: None)
+    monkeypatch.setattr(
+        warmup,
+        "MultiModalBudget",
+        lambda *a, **kw: SimpleNamespace(
+            mm_max_toks_per_item={"image": 300}, mm_max_items_per_batch={"image": 2}
+        ),
+    )
+    seen = []
+    monkeypatch.setattr(
+        warmup,
+        "_record_vision_graphs",
+        lambda r, sizes: seen.append(r.model_state.encoder_runner.cudagraph_manager),
+    )
+
+    warmup.run(runner)
+
+    assert runs[:2] == [("pool", 8), ("pool", "vision")] and seen == [previous]
+
+
+def test_a_failing_pool_vision_trace_still_traces_the_buckets(monkeypatch, caplog) -> None:
+    runner, runs, pools, checks, resets = _parallel_runner(monkeypatch, cold=True)
+    _pool_vision(monkeypatch, runner, runs, pools, on=True, cold=True)
+
+    def fail(r):
+        raise RuntimeError("placeholder")
+
+    monkeypatch.setattr(warmup, "_vision_graph_manager", fail)
+    with caplog.at_level("WARNING"):
+        warmup.run(runner)
+
+    one_pass = [8, 1, "logits=8", "rows=2", "rows=1"]
+    assert runs[: len(one_pass)] == [("pool", s) for s in one_pass]
+    assert runs[-1] == ("loop", "vision") and resets == [True]
+    assert any("tracing the vision budgets failed" in r.message for r in caplog.records)
+
+
+def test_run_on_warm_caches_with_pool_vision_keeps_the_real_graphs(monkeypatch) -> None:
+    runner, runs, pools, checks, resets = _parallel_runner(monkeypatch, cold=False)
+    _pool_vision(monkeypatch, runner, runs, pools, on=True, cold=False)
+
+    warmup.run(runner)
+
+    one_pass = [8, 1, "logits=8", "rows=2", "rows=1"]
+    # A restart: the pool stops at the first bucket and never runs the vision budgets.
+    assert runs == [("pool", 8)] + [("loop", s) for s in one_pass] + [("loop", "vision")]
+    assert resets == [] and checks == []
+
+
+def test_run_with_only_the_vision_budgets_cold_compiles_them_in_the_normal_pass(
+    monkeypatch,
+) -> None:
+    """Cached buckets mean a restart: the pool stops before the vision budgets."""
+    runner, runs, pools, checks, resets = _parallel_runner(monkeypatch, cold=False)
+    _pool_vision(monkeypatch, runner, runs, pools, on=True, cold=True)
+
+    warmup.run(runner)
+
+    assert ("pool", "vision") not in runs and runs[-1] == ("loop", "vision")
+    assert pools[0].submitted == 0 and resets == [] and checks == []
 
 
 def test_run_with_enforce_eager_starts_no_workers(monkeypatch) -> None:

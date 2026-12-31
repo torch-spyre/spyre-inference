@@ -590,6 +590,21 @@ jobs:
           echo "folded ${folded} step trace(s) under ${RESULTS}/step-trace"
           echo "ready=${ready}" >> "$GITHUB_OUTPUT"
 
+      # Nothing else keeps them: a trace that folded nothing is otherwise
+      # undiagnosable once the runner is gone (#2212).
+      - name: Upload the serve logs and step traces
+        if: ${{ !cancelled() && env.BENCH_SERVE_STEP_TRACE == '1' }}
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bench-step-trace-${{ matrix.case }}
+          if-no-files-found: ignore
+          retention-days: 14
+          path: |
+            bench-results/cases/*/raw/*/*_server.log
+            bench-results/cases/*/raw/*/*_server.cmd
+            bench-results/cases/*/raw/*/step_trace.rank*.jsonl
+
       # results/, not the bundle: this ingest writes its own bundle.json.
       # Beside either route's measured rows: these carry their own run id.
       - name: Ingest the per-step engine trace into ClickHouse

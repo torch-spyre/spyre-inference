@@ -16,7 +16,9 @@
 
 import logging
 import os
+import time
 from contextlib import AbstractContextManager, nullcontext
+from typing import TYPE_CHECKING
 
 import torch
 import torch._functorch.config
@@ -43,8 +45,12 @@ from spyre_inference.models import register_models
 from spyre_inference.platform import _raise_dynamo_recompile_limits
 from spyre_inference.threading_config import apply_in_process_threading
 from spyre_inference.v1.worker import compile_guard
-from spyre_inference.v1.worker.spyre import device_shims, kernels, triton_gate
+from spyre_inference.v1.worker.spyre import device_shims, kernels, step_trace, triton_gate
 from spyre_inference.v1.worker.spyre.model_runner import SpyreModelRunnerV2
+
+if TYPE_CHECKING:
+    from vllm.v1.core.sched.output import GrammarOutput, IterationDetails, SchedulerOutput
+    from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput
 
 logger = init_logger(__name__)
 
@@ -173,6 +179,10 @@ class SpyreWorkerV2(Worker):
     # SPYRE_COMPILE_GUARD fails there rather than after warmup.
     _compile_guard_level = compile_guard.CompileGuardLevel.OFF
 
+    _step_trace: step_trace.StepTraceWriter | None = None
+    # While a step is in flight: when it started and what it scheduled.
+    _step: "tuple[float, IterationDetails | None] | None" = None
+
     def __init__(self, *args, **kwargs) -> None:
         with triton_gate.v2_worker_init():
             super().__init__(*args, **kwargs)
@@ -266,6 +276,17 @@ class SpyreWorkerV2(Worker):
         device_shims.install()  # torch.cuda Stream/Event placeholders
         kernels.bind_or_raise()  # host ops in place of MRV2's Triton kernels
 
+        if envs.SPYRE_STEP_TRACE_DIR:
+            # As vision slicing does: timing one step needs execute_model and
+            # sample_tokens in lockstep, which a second batch in flight breaks.
+            if self.scheduler_config.async_scheduling:
+                logger.warning(
+                    "SPYRE_STEP_TRACE_DIR is ignored under async scheduling: a step's "
+                    "time would span another step's work."
+                )
+            else:
+                self._step_trace = step_trace.StepTraceWriter(envs.SPYRE_STEP_TRACE_DIR, self.rank)
+
         self.model_runner = SpyreModelRunnerV2(
             self.vllm_config,
             torch.device("spyre"),
@@ -329,8 +350,6 @@ class SpyreWorkerV2(Worker):
     def compile_or_warm_up_model(self) -> CompilationTimes:
         # FIXME: Work around for https://github.com/torch-spyre/torch-spyre/issues/1420
         # Ensure registration of Spyre decompositions before FX Graph tracing
-        import time
-
         import torch._inductor.decomposition
         from torch_spyre._inductor.decompositions import spyre_decompositions
 
@@ -356,6 +375,31 @@ class SpyreWorkerV2(Worker):
             language_model=self.compilation_config.compilation_time,
             encoder=self.compilation_config.encoder_compilation_time,
         )
+
+    # Where upstream puts its CUDA-event timing, which never fires off cuda.
+    def execute_model(
+        self, scheduler_output: "SchedulerOutput"
+    ) -> "ModelRunnerOutput | AsyncModelRunnerOutput | None":
+        if self._step_trace is not None and scheduler_output.total_num_scheduled_tokens:
+            self._step = (time.perf_counter(), scheduler_output.iteration_details)
+        return super().execute_model(scheduler_output)
+
+    def sample_tokens(
+        self, grammar_output: "GrammarOutput | None"
+    ) -> "ModelRunnerOutput | AsyncModelRunnerOutput":
+        output = super().sample_tokens(grammar_output)
+        # A None output means execute_model failed.
+        if self._step_trace is not None and self._step is not None and output is not None:
+            started, details = self._step
+            self._step = None
+            self._step_trace.record(details, (time.perf_counter() - started) * 1000)
+        return output
+
+    def shutdown(self) -> None:
+        if self._step_trace is not None:
+            self._step_trace.close()
+            self._step_trace = None
+        super().shutdown()
 
     def sleep(self, level: int = 1) -> None:
         # No sleep mode on Spyre: the GPU worker's CuMemAllocator offload does not apply.

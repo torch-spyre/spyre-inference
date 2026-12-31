@@ -987,6 +987,25 @@ def _run_fake_serve(monkeypatch, tmp_path, mode: str) -> tuple[str | None, dict]
     return error, json.loads((results / "t_startup.json").read_text())
 
 
+@pytest.mark.parametrize("step_trace", ["1", None])
+def test_the_step_trace_flag_and_its_sidecar_dir_reach_the_server(
+    monkeypatch, tmp_path, step_trace
+):
+    """Off cuda vLLM logs the iteration untimed, so the sidecar is what carries the time."""
+    if step_trace is None:
+        monkeypatch.delenv("BENCH_SERVE_STEP_TRACE", raising=False)
+    else:
+        monkeypatch.setenv("BENCH_SERVE_STEP_TRACE", step_trace)
+
+    error, _ = _run_fake_serve(monkeypatch, tmp_path, "default")
+
+    assert error is None
+    recorded = (tmp_path / "results" / "t_server.cmd").read_text()
+    wanted = step_trace == "1"
+    assert ("--enable-logging-iteration-details" in recorded) is wanted
+    assert (f"SPYRE_STEP_TRACE_DIR={tmp_path / 'results'}" in recorded) is wanted
+
+
 @pytest.mark.parametrize("self_hit", [0, 1])
 def test_cold_warm_records_a_cold_then_a_warm_start(monkeypatch, tmp_path, caplog, self_hit):
     monkeypatch.setenv("FAKE_SELF_HIT", str(self_hit))

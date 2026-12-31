@@ -48,6 +48,7 @@ if TYPE_CHECKING:
     SPYRE_PARALLEL_WARMUP_PRECOMPILE: int = 0
     SPYRE_UPDATE_THREAD_CONFIG: bool = True
     SPYRE_VISION_BLOCKS_PER_STEP: int | None = None
+    SPYRE_STEP_TRACE_DIR: str | None = None
 
 _cache: dict[str, Any] = {}
 
@@ -158,6 +159,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "SPYRE_VISION_BLOCKS_PER_STEP": lambda: (
         int(value) if (value := os.getenv("SPYRE_VISION_BLOCKS_PER_STEP")) else None
     ),
+    # Directory each worker appends its engine-step timings to, as
+    # step_trace.rank<N>.<pid>.jsonl: a row per step with its kind (prefill
+    # or decode), elapsed milliseconds and the counts behind it. Unset
+    # (default) records nothing; the write sits on the decode path. Needs
+    # the server's --enable-logging-iteration-details, which is what makes
+    # the engine describe an iteration; ignored under async scheduling.
+    "SPYRE_STEP_TRACE_DIR": lambda: os.getenv("SPYRE_STEP_TRACE_DIR"),
 }
 # --8<-- [end:env-vars-definition]
 

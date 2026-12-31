@@ -845,11 +845,21 @@ def run_serve_benchmark(
     server_cmd = [*VLLM_CLI, "serve", model]
     server_cmd.extend(build_command_args(server_params))
     # Tens of thousands of lines across a case, so a config's own flag still wins.
-    if os.environ.get("BENCH_SERVE_STEP_TRACE") == "1" and STEP_TRACE_FLAG not in server_cmd:
-        server_cmd.append(STEP_TRACE_FLAG)
+    step_trace_env = {}
+    if os.environ.get("BENCH_SERVE_STEP_TRACE") == "1":
+        if STEP_TRACE_FLAG not in server_cmd:
+            server_cmd.append(STEP_TRACE_FLAG)
+        # Each worker writes its own timed rows beside the log: off cuda
+        # the log line carries no time (vLLM times with CUDA events only).
+        step_trace_env = {"SPYRE_STEP_TRACE_DIR": str(results_dir)}
+        env.update(step_trace_env)
     health_url = f"http://{host}:{port}/health"
 
-    server_env = {**config_env, **(_private_cache_env(cache_root) if cache_root else {})}
+    server_env = {
+        **config_env,
+        **step_trace_env,
+        **(_private_cache_env(cache_root) if cache_root else {}),
+    }
     server_cmd_line = record_command(
         server_cmd, server_env, results_dir / f"{test_name}_server.cmd"
     )

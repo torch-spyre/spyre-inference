@@ -849,8 +849,7 @@ def run_serve_benchmark(
     if os.environ.get("BENCH_SERVE_STEP_TRACE") == "1":
         if STEP_TRACE_FLAG not in server_cmd:
             server_cmd.append(STEP_TRACE_FLAG)
-        # Each worker writes its own timed rows beside the log: off cuda
-        # the log line carries no time (vLLM times with CUDA events only).
+        # Off cuda the log line carries no time, so each worker writes its own.
         step_trace_env = {"SPYRE_STEP_TRACE_DIR": str(results_dir)}
         env.update(step_trace_env)
     health_url = f"http://{host}:{port}/health"

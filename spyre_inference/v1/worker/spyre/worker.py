@@ -277,8 +277,7 @@ class SpyreWorkerV2(Worker):
         kernels.bind_or_raise()  # host ops in place of MRV2's Triton kernels
 
         if envs.SPYRE_STEP_TRACE_DIR:
-            # As vision slicing does: timing one step needs execute_model and
-            # sample_tokens in lockstep, which a second batch in flight breaks.
+            # Timing one step needs execute_model and sample_tokens in lockstep.
             if self.scheduler_config.async_scheduling:
                 logger.warning(
                     "SPYRE_STEP_TRACE_DIR is ignored under async scheduling: a step's "

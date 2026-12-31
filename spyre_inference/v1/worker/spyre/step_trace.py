@@ -42,16 +42,14 @@ class StepTraceWriter:
     def __init__(self, directory: str, rank: int) -> None:
         path = Path(directory)
         path.mkdir(parents=True, exist_ok=True)
-        # Buffered, not line-buffered: a serve case is ~1e5 steps and the
-        # write sits on the decode path this measures. A kill loses the tail.
+        # Buffered: ~1e5 steps a case, on the decode path this measures.
         self._file = (path / f"step_trace.rank{rank}.{os.getpid()}.jsonl").open("a")
         self._index = 0
         self._warned = False
 
     def record(self, details: "IterationDetails | None", step_ms: float) -> None:
         if details is None:
-            # The scheduler fills iteration_details only for
-            # --enable-logging-iteration-details.
+            # Only --enable-logging-iteration-details fills this.
             if not self._warned:
                 self._warned = True
                 logger.warning(

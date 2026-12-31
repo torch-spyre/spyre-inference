@@ -25,6 +25,7 @@ from vllm.multimodal.utils import group_and_batch_mm_kwargs
 from vllm.utils.torch_utils import PIN_MEMORY
 from vllm.v1.worker.encoder_cudagraph import EncoderCudaGraphManager
 
+from spyre_inference import envs
 from spyre_inference.custom_ops.utils import convert
 
 if TYPE_CHECKING:
@@ -227,9 +228,33 @@ class SpyreEncoderGraphManager(EncoderCudaGraphManager):
         ).values
         t0 = time.time()
         with torch.inference_mode():
-            self.model.encoder_cudagraph_forward(self._upload(values), path=path)
+            if envs.SPYRE_VISION_WARMUP_TWO_BLOCKS and self._two_block_warmup_safe(path):
+                self._vision.vision_capture(self._upload(values))
+            else:
+                self.model.encoder_cudagraph_forward(self._upload(values), path=path)
         logger.info("Vision encoder budget %d compiled in %.1fs.", token_budget, time.time() - t0)
         self._staging.setdefault(path, {})[token_budget] = values
+
+    def _two_block_warmup_safe(self, path: str) -> bool:
+        """``vision_capture`` mirrors the mixin's single-path forward; a model that declares
+        paths or overrides any piece of the forward captures through its full forward."""
+        from spyre_inference.models._vision_encoder import SpyreVisionEncoderMixin
+
+        model, cls = self._vision, type(self._vision)
+        # Freezing folds each block's weights into its own graph, so layers stop sharing one;
+        # a model with taps could alias tap inputs differently from the full pass.
+        if torch._inductor.config.freezing or getattr(model, "vision_taps", ()):
+            return False
+        return path == "default" and all(
+            name not in vars(model) and getattr(cls, name) is getattr(SpyreVisionEncoderMixin, name)
+            for name in (
+                "encoder_cudagraph_forward",
+                "vision_start",
+                "vision_advance",
+                "vision_finish",
+                "vision_capture",
+            )
+        )
 
     def _run_budget_graph(
         self,

@@ -1018,3 +1018,76 @@ def test_start_item_needs_a_compiled_budget():
     manager = _manager(_FakeVisionModel(max_tokens=300))
     with pytest.raises(RuntimeError, match="30-token item"):
         manager.start_item({"tokens": [30]})
+
+
+def _counting_model(num_blocks: int = 5) -> tuple[_FakeVisionModel, dict[str, Any]]:
+    model = _FakeVisionModel(num_blocks=num_blocks)
+    calls: dict[str, Any] = {"embed": 0, "blocks": []}
+    embed = model.vision_embed
+
+    def counting_embed(values):
+        calls["embed"] += 1
+        return embed(values)
+
+    model.vision_embed = counting_embed
+    for i, block in enumerate(model.blocks):
+
+        def forward(x, offset, i=i):
+            calls["blocks"].append(i)
+            return x * 2 + i
+
+        block.forward = forward
+    return model, calls
+
+
+def test_capture_runs_the_full_pass_by_default(monkeypatch):
+    monkeypatch.setattr(encoder_graph_module.envs, "SPYRE_VISION_WARMUP_TWO_BLOCKS", False)
+    model, calls = _counting_model()
+    manager = _manager(model)
+    manager._capture_budget_graph(manager.token_budgets[0])
+    assert calls == {"embed": 1, "blocks": [0, 1, 2, 3, 4]}
+    assert len(model.forward_patches) == 1
+    assert set(manager._staging["default"]) == {manager.token_budgets[0]}
+
+
+def test_two_block_warmup_runs_embed_two_layers_and_project(monkeypatch):
+    """Layers 0 and 1 cover both block input layouts; graph 3 sees the full pass's shapes."""
+    monkeypatch.setattr(encoder_graph_module.envs, "SPYRE_VISION_WARMUP_TWO_BLOCKS", True)
+    model, calls = _counting_model()
+    manager = _manager(model)
+    manager._capture_budget_graph(manager.token_budgets[0])
+    assert calls == {"embed": 1, "blocks": [0, 1]}
+    model.encoder_cudagraph_forward(model._vision_empty(manager.token_budgets[0] * MERGE_PATCHES))
+    assert model.forward_patches[0] == model.forward_patches[1]
+    assert set(manager._staging["default"]) == {manager.token_budgets[0]}
+
+
+def test_two_block_warmup_falls_back_when_the_model_declares_taps(monkeypatch):
+    monkeypatch.setattr(encoder_graph_module.envs, "SPYRE_VISION_WARMUP_TWO_BLOCKS", True)
+    model, calls = _counting_model()
+    type(model).vision_taps = (-1, 0, 2)
+    try:
+        manager = _manager(model)
+        manager._capture_budget_graph(manager.token_budgets[0])
+    finally:
+        del type(model).vision_taps
+    assert calls["blocks"] == list(range(len(model.vision_blocks())))
+
+
+def test_two_block_warmup_falls_back_under_freezing(monkeypatch):
+    monkeypatch.setattr(encoder_graph_module.envs, "SPYRE_VISION_WARMUP_TWO_BLOCKS", True)
+    model, calls = _counting_model()
+    manager = _manager(model)
+    with torch._inductor.config.patch(freezing=True):
+        manager._capture_budget_graph(manager.token_budgets[0])
+    assert calls["blocks"] == list(range(len(model.vision_blocks())))
+
+
+def test_two_block_warmup_falls_back_when_the_forward_is_overridden(monkeypatch):
+    monkeypatch.setattr(encoder_graph_module.envs, "SPYRE_VISION_WARMUP_TWO_BLOCKS", True)
+    model, calls = _counting_model()
+    forward = model.encoder_cudagraph_forward
+    model.encoder_cudagraph_forward = lambda inputs, path="default": forward(inputs)
+    manager = _manager(model)
+    manager._capture_budget_graph(manager.token_budgets[0])
+    assert calls["blocks"] == [0, 1, 2, 3, 4]

@@ -127,13 +127,15 @@ def _warm_pooling(runner: "SpyreModelRunnerV2", hidden_states: torch.Tensor) -> 
     runner.pooling_runner.dummy_pooler_run(hidden_states)
     if not runner.pooling_on_spyre:
         return
-    rectangles = list(encoder_shape_tables(runner.vllm_config).rectangles)
+    tables = encoder_shape_tables(runner.vllm_config)
+    rectangles = list(tables.rectangles)
     pooler = cast(VllmModelForPooling, runner.get_model()).pooler
     warm_pooler_row_widths(
         pooler,
         hidden_states,
         rectangles,
         runner.max_num_reqs,
+        packed=tables.packed,
     )
     if rectangles:
         # pool_rows_for's re-compaction gather keeps the buffer's row count.
@@ -169,6 +171,16 @@ def _warm_encoder_inline_paths(runner: "SpyreModelRunnerV2", bodies: set[int]) -
             # _dummy_run clamps to (CLIP text: 77 tokens, a 128x1 rectangle).
             with forced_plan(rect=(extent, width)), _max_model_len_at_least(runner, body):
                 _dummy_run(runner, body, skip_attn=False)
+    # A packing rectangle also runs under its [W, 1, E, E] block mask, a second graph.
+    for extent, width in sorted(tables.packed, reverse=True):
+        body = extent * width
+        if body in bodies:
+            with (
+                forced_plan(rect=(extent, width), packed=True),
+                _max_model_len_at_least(runner, body),
+            ):
+                _dummy_run(runner, body, skip_attn=False)
+    # Bin-packing declares no groups: admission keeps every step on a rectangle.
     for body, groups in tables.tier_groups:
         if groups and body in bodies:
             with forced_plan(ragged=True):

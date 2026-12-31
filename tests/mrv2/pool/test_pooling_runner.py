@@ -43,7 +43,7 @@ class _Head(nn.Module):
 
 
 def _runner(
-    pooling: nn.Module, grid: tuple[int, int, list[int]] | None, device: str = "cpu"
+    pooling: nn.Module, grid: tuple[int, int, list[int], list[int]] | None, device: str = "cpu"
 ) -> SpyrePoolingRunner:
     """The pooler path on ``device``: "cpu" checks the row logic without a card."""
     runner = SpyrePoolingRunner.__new__(SpyrePoolingRunner)
@@ -86,7 +86,7 @@ def _with_state(runner: SpyrePoolingRunner) -> SpyrePoolingRunner:
 
 def test_grid_cls_reads_each_lanes_first_row() -> None:
     extent, query_lens = 8, [3, 1, 2]
-    grid = (extent, 3, query_lens)
+    grid = (extent, 3, query_lens, [0, extent, 2 * extent])
     runner = _with_state(_runner(SpyreCLSPool(), grid))
     batch, req_states = _batch(runner, query_lens)
     hidden = torch.arange(3 * extent, dtype=torch.float32).unsqueeze(1).expand(-1, _HIDDEN)
@@ -111,7 +111,7 @@ def test_ragged_cls_reads_packed_rows() -> None:
 def test_grid_last_unpads_before_pooling() -> None:
     """LAST can't read the grid, so the grid is re-compacted to packed order first."""
     extent, query_lens = 8, [3, 1, 2]
-    grid = (extent, 3, query_lens)
+    grid = (extent, 3, query_lens, [0, extent, 2 * extent])
     runner = _with_state(_runner(SpyreLastPool(), grid))
     batch, req_states = _batch(runner, query_lens)
     hidden = torch.arange(3 * extent, dtype=torch.float32).unsqueeze(1).expand(-1, _HIDDEN)
@@ -136,7 +136,7 @@ def test_finished_mask_comes_from_the_cursor() -> None:
 def test_host_pooling_unpads_the_grid_then_defers_to_upstream(monkeypatch) -> None:
     """FP32 heads pool on the host through upstream's own pool()."""
     extent, query_lens = 4, [2, 1]
-    runner = _with_state(_runner(SpyreCLSPool(), (extent, 2, query_lens)))
+    runner = _with_state(_runner(SpyreCLSPool(), (extent, 2, query_lens, [0, extent])))
     runner.pooling_on_spyre = False
     seen = []
     monkeypatch.setattr(
@@ -225,7 +225,7 @@ def test_grid_cls_on_spyre_matches_the_host() -> None:
     if not spyre_available():
         pytest.skip("Spyre device not available")
     extent, query_lens = 8, [3, 1, 2]
-    grid = (extent, 3, query_lens)
+    grid = (extent, 3, query_lens, [0, extent, 2 * extent])
     torch.manual_seed(0)
     hidden = torch.randn(3 * extent, 64, dtype=torch.float16)
     runner = _with_state(_runner(SpyreCLSPool(), grid, device="spyre"))

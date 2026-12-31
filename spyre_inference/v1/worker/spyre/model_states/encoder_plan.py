@@ -20,33 +20,69 @@ for pooling to read. Warmup forces a
 plan through ``SpyreEncoderOnlyModelState.forced_plan()``, not here.
 """
 
+from collections.abc import Callable
 from dataclasses import dataclass
+from typing import Any
+
+import torch
 
 from spyre_inference.v1.attention.backends.spyre_encoder_attn import (
     EncoderGroupPlan,
     EncoderRectPlan,
 )
+from spyre_inference.v1.worker.spyre_shape_bucketer import encoder_dense_row_indices
+
+
+@dataclass(frozen=True, eq=False)
+class EncoderStepParts:
+    """A step that fits no rectangle: one forward per run of requests that does, real rows
+    joined in request order into the step's flat body."""
+
+    plans: list[EncoderRectPlan]
+    spans: list[tuple[int, int]]
+    """``[start, stop)`` request indices of each part."""
+
+
+@dataclass(frozen=True, eq=False)
+class EncoderPart:
+    """One forward of a split step, as the model wrapper runs it."""
+
+    plan: EncoderRectPlan
+    inputs: dict[str, Any]
+    """The model inputs that differ from the step's, laid out on this part's grid."""
+    before: Callable[[], None]
+    """Publishes this part's mask (and anything else laid out per grid) before the forward."""
+
+    def run(self, forward: Callable[[dict[str, Any]], torch.Tensor]) -> torch.Tensor:
+        """The part's real rows, on the host, in request order."""
+        self.before()
+        hidden = forward(self.inputs)
+        plan = self.plan
+        return hidden[encoder_dense_row_indices(plan.query_lens, plan.extent, plan.starts)]
 
 
 # eq=False: the generated __eq__/__hash__ would compare the plan's tensors and lists.
 @dataclass(frozen=True, eq=False)
 class EncoderPlan:
-    """The current step's encoder dispatch: a dense rectangle or ragged rows."""
+    """The current step's encoder dispatch: a dense rectangle, several, or ragged rows."""
 
-    attn_plan: EncoderRectPlan | list[EncoderGroupPlan]
+    attn_plan: EncoderRectPlan | EncoderStepParts | list[EncoderGroupPlan]
 
     @property
     def is_rectangular(self) -> bool:
         return isinstance(self.attn_plan, EncoderRectPlan)
 
     @property
-    def grid(self) -> tuple[int, int, list[int]] | None:
-        """``(extent, width, query_lens)`` on the rectangular path; None on the ragged one.
+    def grid(self) -> tuple[int, int, list[int], list[int]] | None:
+        """``(extent, width, query_lens, row_starts)`` on the rectangular path; None on the
+        ragged one.
 
-        Real rows are ``encoder_dense_row_indices(query_lens, extent)``, the layout
-        ``unpad_encoder_grid`` unpads; the ragged body is already packed.
+        Request ``i`` occupies grid rows ``row_starts[i] .. + query_lens[i]``: ``i * extent``
+        with one request per lane, anywhere in a lane when bin-packed. That is the layout
+        ``unpad_encoder_grid`` unpads; the ragged body is already packed, and so is a split
+        step's once its parts are joined.
         """
         plan = self.attn_plan
         if not isinstance(plan, EncoderRectPlan):
             return None
-        return plan.extent, plan.width, plan.query_lens
+        return plan.extent, plan.width, plan.query_lens, plan.starts

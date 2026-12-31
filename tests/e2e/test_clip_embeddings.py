@@ -145,6 +145,23 @@ def test_clip_text_embeddings_match_hf_batched() -> None:
 
 @pytest.mark.multimodal
 @pytest.mark.uses_subprocess
+def test_clip_text_embeddings_match_hf_bin_packed(monkeypatch) -> None:
+    """More texts than the (128, 16) packing rectangle has lanes (SPYRE_ENCODER_BINPACK), so
+    several causal requests share a lane under the causal block mask."""
+    _skip_without_spyre()
+    monkeypatch.setenv("SPYRE_ENCODER_BINPACK", "1")
+    monkeypatch.setenv("SPYRE_ENCODER_OWN_ATTN", "1")
+    requests = PROMPTS * 6
+    refs = _hf_text_embeddings(PROMPTS)
+    llm = _llm(max_num_seqs=32)
+    outputs = llm.embed(requests)
+    assert len(outputs) == len(requests)
+    for i, out in enumerate(outputs):
+        _assert_close(f"packed text {i}", out.outputs.embedding, refs[i % len(PROMPTS)])
+
+
+@pytest.mark.multimodal
+@pytest.mark.uses_subprocess
 @pytest.mark.e2e_smoke
 def test_clip_image_embedding_matches_hf() -> None:
     _skip_without_spyre()

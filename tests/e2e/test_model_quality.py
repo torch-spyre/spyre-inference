@@ -98,6 +98,9 @@ MAX_NUM_BATCHED_TOKENS = 64
 COMPILE_SIZES = [MAX_NUM_SEQS, MAX_NUM_BATCHED_TOKENS]
 # gemma-4 MoE groups its expert loop from 128 tokens, so this row prefills on that bucket.
 PREFILL_BUCKET = {"google/gemma-4-26B-A4B": 128}
+# Sized from free memory, gemma-4-31B's KV tensors do not fit beside its weights in the
+# allocator's regions (#2137).
+NUM_GPU_BLOCKS_OVERRIDE = {"google/gemma-4-31B": 64}
 # The guard counts with a bare `tokenizer()`; vLLM can add a special token or two.
 PROMPT_TOKEN_MARGIN = 8
 
@@ -158,6 +161,7 @@ def test_decoder_model_output(
         max_model_len=MAX_MODEL_LEN,
         max_num_seqs=MAX_NUM_SEQS,
         max_num_batched_tokens=prefill,
+        num_gpu_blocks_override=NUM_GPU_BLOCKS_OVERRIDE.get(model),
         compilation_config=compilation_config,
         limit_mm_per_prompt=MM_LIMITS.get(model, {}),
         **vision_kwargs,

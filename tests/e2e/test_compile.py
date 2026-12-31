@@ -127,7 +127,17 @@ def test_basic_llm_inference(model_ref_output, monkeypatch: pytest.MonkeyPatch) 
     """
     monkeypatch.setenv("SPYRE_COMPILE_GUARD", "error")
     model, prompt, ref_output, hf_overrides = model_ref_output
-    _assert_compiled_output(model, prompt, ref_output, monkeypatch, hf_overrides=hf_overrides)
+    # Sized from free memory, gemma-4-31B's KV tensors do not fit beside its weights in
+    # the allocator's regions (#2137).
+    num_gpu_blocks_override = 32 if model == "google/gemma-4-31B" else None
+    _assert_compiled_output(
+        model,
+        prompt,
+        ref_output,
+        monkeypatch,
+        hf_overrides=hf_overrides,
+        num_gpu_blocks_override=num_gpu_blocks_override,
+    )
 
 
 def test_whole_model_granularity(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -298,6 +308,7 @@ def _assert_compiled_output(
     hf_overrides=None,
     model_impl: str | None = None,
     prompt_logprobs: int | None = None,
+    num_gpu_blocks_override: int | None = None,
 ) -> None:
     from vllm import LLM, SamplingParams
     from vllm.config import CompilationConfig
@@ -313,6 +324,7 @@ def _assert_compiled_output(
         max_model_len=128,
         max_num_seqs=2,
         max_num_batched_tokens=8,
+        num_gpu_blocks_override=num_gpu_blocks_override,
         compilation_config=CompilationConfig(compile_sizes=[1, 8]),
         **({"hf_overrides": hf_overrides} if hf_overrides is not None else {}),
     )
@@ -331,6 +343,8 @@ def _assert_compiled_output(
     assert ref_output == output[0].outputs[0].text, "Model produced wrong output!"
     if prompt_logprobs is not None:
         assert output[0].prompt_logprobs, "No prompt logprobs returned!"
+    if num_gpu_blocks_override is not None:
+        return
     # Sized from the card's free memory, which far exceeds what the batch needs.
     cache_config = engine.llm_engine.vllm_config.cache_config
     batch_blocks = kwargs["max_num_seqs"] * math.ceil(

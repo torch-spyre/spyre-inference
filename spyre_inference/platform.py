@@ -149,6 +149,12 @@ def _maybe_uniproc(parallel_config, requested_backend) -> None:
 # DeepSeek, etc.).
 _MOE_EXPERT_ATTRS = ("num_experts", "num_local_experts", "n_routed_experts")
 
+# MoE models whose recipe can group experts in the traced loop from one stick of tokens
+# (SPYRE_MOE_STICK_DECODE_BUCKETS). Only a stick-aligned token count traces the MoE into the
+# block graph; 13-63 decode tokens would run the opaque one-expert-per-trip form.
+_MOE_STICK_DECODE_MODEL_TYPES = frozenset({"gemma4_text"})
+_STICK_TOKENS = 64  # float16 elements per stick; the platform runs every model in float16
+
 
 def _hf_config_has_moe(text_config) -> bool:
     """Return True when the HF text config describes a MoE model.
@@ -162,6 +168,15 @@ def _hf_config_has_moe(text_config) -> bool:
         if val is not None and int(val) > 1:
             return True
     return False
+
+
+def _pads_moe_decode_to_stick(text_config) -> bool:
+    """True when SPYRE_MOE_STICK_DECODE_BUCKETS is on and the model is a listed MoE model."""
+    return (
+        envs.SPYRE_MOE_STICK_DECODE_BUCKETS
+        and _hf_config_has_moe(text_config)
+        and getattr(text_config, "model_type", None) in _MOE_STICK_DECODE_MODEL_TYPES
+    )
 
 
 def _padding_active(vllm_config) -> bool:
@@ -522,6 +537,16 @@ class TorchSpyrePlatform(CpuPlatform):
                 if verify_len > 1:
                     sizes |= {
                         min(next_power_of_2(n * verify_len), max_capture_size) for n in seq_ladder
+                    }
+                model_config = getattr(vllm_config, "model_config", None)
+                text_config = getattr(model_config, "hf_text_config", None)
+                if _pads_moe_decode_to_stick(text_config):
+                    gathered = envs.SPYRE_MOE_GATHERED_MAX_TOKENS
+                    sizes = {
+                        size
+                        if size <= gathered or size % _STICK_TOKENS == 0 or size == max_capture_size
+                        else min(-(-size // _STICK_TOKENS) * _STICK_TOKENS, max_capture_size)
+                        for size in sizes
                     }
                 compile_sizes = sorted(sizes)
                 vllm_config.compilation_config.compile_sizes = compile_sizes

@@ -252,6 +252,20 @@ def test_moe_recipe_reads_the_decoder_experts_and_router_scale(monkeypatch):
     assert recipe.expert_group_tokens == (128, 512)
 
 
+def test_moe_recipe_groups_from_a_stick_with_stick_decode_buckets(monkeypatch):
+    """SPYRE_MOE_STICK_DECODE_BUCKETS lets the recipe group from 64 tokens, its padded size."""
+    monkeypatch.setenv("SPYRE_MOE_STICK_DECODE_BUCKETS", "1")
+    calls = []
+    monkeypatch.setattr(gemma4, "configure_spyre_moe_layer", lambda *a: calls.append(a))
+    moe = SimpleNamespace(
+        experts=SimpleNamespace(routed_experts="routed"),
+        router=SimpleNamespace(per_expert_scale=torch.tensor([2.0, 3.0])),
+    )
+    assert configure_gemma4_moe_layers([moe]) == 1
+    ((_, recipe),) = calls
+    assert recipe.expert_group_tokens == (64, 512)
+
+
 @pytest.mark.parametrize(
     ("flag", "raises"),
     [("enable_moe_block", True), ("use_second_mlp_block", True), (None, False)],

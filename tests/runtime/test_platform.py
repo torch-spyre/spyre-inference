@@ -870,6 +870,55 @@ def test_compile_sizes_default_includes_non_power_of_two_max_num_seqs():
     assert vllm_config.compilation_config.compile_sizes == [1, 2, 4, 6, 512]
 
 
+@pytest.mark.parametrize(
+    ("stick", "max_num_seqs", "expected"),
+    [
+        (False, 32, [1, 2, 4, 8, 16, 32, 512]),
+        (True, 32, [1, 2, 4, 8, 64, 512]),
+        (True, 96, [1, 2, 4, 8, 64, 128, 512]),
+    ],
+    ids=["off", "on", "on-96"],
+)
+def test_compile_sizes_default_rounds_moe_decode_buckets_to_a_stick(
+    monkeypatch, stick, max_num_seqs, expected
+):
+    """With SPYRE_MOE_STICK_DECODE_BUCKETS, buckets above the gathered bound go to a stick."""
+    from spyre_inference import platform as spyre_platform
+    from spyre_inference.platform import TorchSpyrePlatform
+
+    monkeypatch.setenv("SPYRE_MOE_STICK_DECODE_BUCKETS", "1" if stick else "0")
+    monkeypatch.setattr(spyre_platform, "_hf_config_has_moe", lambda cfg: True)
+    # The helper config is Qwen3-0.6B; list its type so the switch alone decides.
+    monkeypatch.setattr(spyre_platform, "_MOE_STICK_DECODE_MODEL_TYPES", frozenset({"qwen3"}))
+    vllm_config = _defaults_config(enforce_eager=False, mode=None)
+    vllm_config.compilation_config.compile_sizes = None
+    vllm_config.scheduler_config.max_num_seqs = max_num_seqs
+    TorchSpyrePlatform.apply_config_platform_defaults(vllm_config)
+    assert vllm_config.compilation_config.compile_sizes == expected
+
+
+@pytest.mark.parametrize(
+    ("stick", "model_type", "experts", "expected"),
+    [
+        (True, "gemma4_text", 128, True),
+        (True, "gemma4_text", 0, False),
+        (True, "qwen3_moe", 128, False),
+        (False, "gemma4_text", 128, False),
+    ],
+    ids=["gemma4-moe", "gemma4-dense", "other-moe", "off"],
+)
+def test_pads_moe_decode_to_stick_only_when_on_for_listed_moe_models(
+    monkeypatch, stick, model_type, experts, expected
+):
+    from types import SimpleNamespace
+
+    from spyre_inference.platform import _pads_moe_decode_to_stick
+
+    monkeypatch.setenv("SPYRE_MOE_STICK_DECODE_BUCKETS", "1" if stick else "0")
+    cfg = SimpleNamespace(model_type=model_type, num_experts=experts)
+    assert bool(_pads_moe_decode_to_stick(cfg)) is expected
+
+
 def test_compile_sizes_user_provided_respected():
     """User-supplied compile_sizes must not be overwritten."""
     from spyre_inference.platform import TorchSpyrePlatform

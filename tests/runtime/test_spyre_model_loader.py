@@ -29,7 +29,11 @@ from safetensors import safe_open
 from safetensors.torch import save_file
 from spyre_testing_plugin.pytest_plugin import spyre_available
 from vllm.config import LoadConfig, ModelConfig, ParallelConfig, VllmConfig
-from vllm.model_executor.layers.linear import MergedColumnParallelLinear, QKVParallelLinear
+from vllm.model_executor.layers.linear import (
+    MergedColumnParallelLinear,
+    QKVParallelLinear,
+    RowParallelLinear,
+)
 from vllm.model_executor.layers.quantization.kv_cache import BaseKVCacheMethod
 from vllm.model_executor.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from vllm.model_executor.model_loader import get_model_loader
@@ -1138,6 +1142,7 @@ def _host_card_weight(rows, cols, tp_rank=0):
     data = torch.zeros(rows, cols, dtype=torch.float8_e4m3fn)
     param = torch.Tensor._make_subclass(SpyreFp8CardWeight, data, False)
     param.strips = torch.zeros(rows // 64, cols, 64, dtype=torch.float8_e4m3fn)
+    param.weight_name = "layer.weight"
     param.write = lambda src, dst: dst.copy_(src)
     param.tp_rank = tp_rank
     return param
@@ -1178,6 +1183,17 @@ def test_fp8_card_weight_loads_what_vllms_parameter_loads(tp_group, tp_rank, ran
     for card, vllm in zip(loaded(_host_card_weight), loaded(_vllm_fp8_param)):
         matrix = card.strips.transpose(1, 2).reshape(vllm.shape)
         assert torch.equal(matrix.view(torch.uint8), vllm.data.view(torch.uint8))
+
+
+@pytest.mark.parametrize(
+    "weight",
+    [torch.zeros(128, 256, dtype=torch.bfloat16), _fp8_weight(128, 192)],
+    ids=["dtype", "shape"],
+)
+def test_fp8_card_weight_names_a_mismatched_checkpoint_weight(tp_group, weight):
+    param = _host_card_weight(128, 128, tp_rank=1)
+    with pytest.raises(ValueError, match=r"layer\.weight: expected .*float8_e4m3fn.*\(128, 128\)"):
+        param.load_row_parallel_weight(weight)
 
 
 def _fp8_model():
@@ -1270,21 +1286,26 @@ def test_fp8_shards_on_card_match_the_whole_weight_dma(tp_group, pooled):
     from spyre_inference.custom_ops.fp8_linear_kernel import _dma_checkpoint_qfp8wt
 
     q, k, v = _fp8_weight(256, 192), _fp8_weight(128, 192), _fp8_weight(128, 192)
+    row = _fp8_weight(128, 384)
     model = nn.Module()
     model.qkv_proj = _bare(QKVParallelLinear, logical_widths=[256, 128, 128])
     model.qkv_proj.weight = _vllm_fp8_param(512, 192)
+    model.o_proj = _bare(RowParallelLinear, logical_widths=[128])
+    model.o_proj.weight = _vllm_fp8_param(128, 192, tp_rank=1)
     torch.empty(1, device="spyre")
     _place_fp8_weights_on_card(model)
-    param = model.qkv_proj.weight
-    assert isinstance(param, SpyreFp8CardWeight)
+    qkv_param, row_param = model.qkv_proj.weight, model.o_proj.weight
+    assert isinstance(qkv_param, SpyreFp8CardWeight) and isinstance(row_param, SpyreFp8CardWeight)
 
     pool = ThreadPoolExecutor(
         2, initializer=_start_upload_thread, initargs=(torch.spyre.current_device(),)
     )
     with pool, _fp8_card_writes(model, pool if pooled else None, 2):
-        _load_qkv(param, q, k, v, 256, 128)
+        _load_qkv(qkv_param, q, k, v, 256, 128)
+        row_param.load_row_parallel_weight(row)
 
-    whole = _dma_checkpoint_qfp8wt(torch.cat([q, k, v]).t().contiguous())
-    written = param.data.t()
-    assert written.device_tensor_layout() == whole.device_tensor_layout()
-    assert torch.equal(written.cpu().view(torch.uint8), whole.cpu().view(torch.uint8))
+    for param, weight in ((qkv_param, torch.cat([q, k, v])), (row_param, row[:, 192:])):
+        whole = _dma_checkpoint_qfp8wt(weight.t().contiguous())
+        written = param.data.t()
+        assert written.device_tensor_layout() == whole.device_tensor_layout()
+        assert torch.equal(written.cpu().view(torch.uint8), whole.cpu().view(torch.uint8))

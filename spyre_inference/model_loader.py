@@ -341,7 +341,8 @@ def _param_name_for(model: nn.Module, key: str) -> str:
 
 
 def _check_all_weights_loaded(model: nn.Module, loaded_weights: set[str] | None) -> None:
-    """Fail if a parameter received no checkpoint tensor, as DefaultModelLoader does.
+    """Fail if a parameter received no checkpoint tensor, also for quantized models, which
+    DefaultModelLoader does not check by default.
 
     ``load_model`` swaps every non-host parameter for an uninitialized
     ``torch.empty(..., device="spyre")`` placeholder, so a parameter the checkpoint never
@@ -377,13 +378,20 @@ class SpyreFp8CardWeight(ModelWeightParameter):
     # torch-spyre rejects a host write into part of a QFP8WT matrix, but every 64 columns of
     # ``out`` are contiguous: this views the same memory as ``[out / 64, in, 64]``.
     strips: torch.Tensor
+    weight_name: str
     write: Callable[[torch.Tensor, torch.Tensor], None]
 
     def _load(self, loaded_weight: torch.Tensor, dim: int, rank: int, size: int, offset: int = 0):
-        shard = loaded_weight.narrow(dim, rank * size, size)
+        part = slice(rank * size, (rank + 1) * size)
+        shard = loaded_weight[part] if dim == 0 else loaded_weight[:, part]
+        expected = (size, self.shape[1]) if dim == 0 else (self.shape[0], size)
+        if shard.shape != expected or shard.dtype != self.dtype:
+            raise ValueError(
+                f"{self.weight_name}: expected a {self.dtype} shard of shape {expected}, but the "
+                f"checkpoint has {shard.dtype} {tuple(shard.shape)}"
+            )
         src = shard.view(-1, 64, shard.shape[1]).transpose(1, 2)
         dst = self.strips[offset // 64 : offset // 64 + src.shape[0]]
-        assert src.shape == dst.shape and src.dtype == dst.dtype
         self.write(src, dst)
 
     def load_column_parallel_weight(self, loaded_weight: torch.Tensor):
@@ -453,6 +461,7 @@ def _place_fp8_weights_on_card(model: nn.Module) -> None:
         card_param = torch.Tensor._make_subclass(SpyreFp8CardWeight, weight.t(), False)
         card_param.__dict__.update(param.__dict__)
         card_param.strips = strips
+        card_param.weight_name = f"{name}.weight"
         module._parameters["weight"] = card_param
 
 

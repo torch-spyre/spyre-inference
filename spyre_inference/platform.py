@@ -232,13 +232,18 @@ def _spyre_loader_supported(vllm_config) -> bool:
     )
 
 
-def _fp8_streams_to_card(model_config) -> bool:
-    """Not with block scales, which no Spyre kernel runs, nor per-tensor compressed-tensors
-    weights, which vLLM requantizes on the host after loading."""
+def _quantization_config(model_config) -> dict | None:
     quant_cfg = getattr(model_config.hf_config, "quantization_config", None) or getattr(
         model_config.hf_text_config, "quantization_config", None
     )
-    if not isinstance(quant_cfg, dict):
+    return quant_cfg if isinstance(quant_cfg, dict) else None
+
+
+def _fp8_streams_to_card(model_config) -> bool:
+    """Not with block scales, which no Spyre kernel runs, nor per-tensor compressed-tensors
+    weights, which vLLM requantizes on the host after loading."""
+    quant_cfg = _quantization_config(model_config)
+    if quant_cfg is None:
         return False
     if model_config.quantization == "fp8":
         return not quant_cfg.get("weight_block_size")
@@ -259,10 +264,8 @@ def _has_fp8_weights(model_config) -> bool:
         return True
     if model_config.quantization != "compressed-tensors":
         return False
-    quant_cfg = getattr(model_config.hf_config, "quantization_config", None) or getattr(
-        model_config.hf_text_config, "quantization_config", None
-    )
-    if not isinstance(quant_cfg, dict):
+    quant_cfg = _quantization_config(model_config)
+    if quant_cfg is None:
         return False
     for group in (quant_cfg.get("config_groups") or {}).values():
         weights = group.get("weights") or {}

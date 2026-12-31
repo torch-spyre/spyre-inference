@@ -22,12 +22,15 @@ adapters opt a layer in with a ``SpyreMoERecipe``.
 from __future__ import annotations
 
 import contextvars
+import os
 import threading
+import time
 from collections.abc import Callable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import wait as wait_futures
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
-from functools import cache
+from functools import cache, partial
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 import torch
@@ -777,12 +780,20 @@ def _to_spyre_expert_weight(
     experts = weight.shape[0]
     per_expert = padded[0].numel() * weight.element_size()
     chunk = max(1, min(experts, _EXPERT_CHUNK_BYTES // max(1, per_expert)))
-    for start in range(0, experts, chunk):
-        part = weight[start : start + chunk]
-        if prepare is not None:
-            part = prepare(part, slice(start, min(start + chunk, experts)))
-        part = F.pad(part, pad) if any(pad) else part.contiguous()
-        copy_tensor(part, dst[start : start + chunk], non_blocking=False)
+
+    def copy_chunks() -> None:
+        for start in range(0, experts, chunk):
+            part = weight[start : start + chunk]
+            if prepare is not None:
+                part = prepare(part, slice(start, min(start + chunk, experts)))
+            part = F.pad(part, pad) if any(pad) else part.contiguous()
+            copy_tensor(part, dst[start : start + chunk], non_blocking=False)
+
+    copies = _deferred_copies.get()
+    if copies is None:
+        copy_chunks()
+    else:
+        copies.append(copy_chunks)
     return dst
 
 
@@ -793,6 +804,15 @@ def _chunked_down_transform(
         return transform(part.transpose(1, 2), experts).transpose(1, 2)
 
     return prepare
+
+
+def _with_host_copies(fn: partial) -> partial:
+    """``fn`` with a copy of each tensor it is bound to, taken now."""
+
+    def copy(value: Any) -> Any:
+        return value.detach().clone() if isinstance(value, torch.Tensor) else value
+
+    return partial(fn.func, *map(copy, fn.args), **{k: copy(v) for k, v in fn.keywords.items()})
 
 
 def _chunk_entry_constants(chunks: int) -> tuple[torch.Tensor, torch.Tensor]:
@@ -913,6 +933,12 @@ _MAX_PREP_THREADS = 16
 
 _prep_thread = threading.local()
 
+# Set while a layer's copies are left for the background upload (SPYRE_MOE_UPLOAD_OVERLAP):
+# _to_spyre_expert_weight then allocates the device pool at once and puts its copies here.
+_deferred_copies: contextvars.ContextVar[list[Callable[[], None]] | None] = contextvars.ContextVar(
+    "spyre_moe_deferred_copies", default=None
+)
+
 
 def _prep_thread_count() -> int:
     """``SPYRE_MOE_PREP_THREADS``, else min(8, torch's threads, this rank's CPU share); 1 to 16."""
@@ -930,20 +956,49 @@ def _start_prep_thread(device_index: int) -> None:
 
 
 class _MoePrep:
-    def __init__(self) -> None:
+    def __init__(self, overlap: bool = False) -> None:
         self._threads: int | None = None
         self._pool: ThreadPoolExecutor | None = None
         self._futures: list[Future[None]] = []
         self._started = False
+        self._overlap = overlap
 
     def prepare(self, layer: RoutedExperts) -> None:
         if self._threads is None:
             self._threads = _prep_thread_count()
+        if self._overlap and self._threads > 1:
+            self._prepare_deferred(layer)
+            return
         if self._threads <= 1 or not self._started:
             # The first layer runs here, which also starts the runtime the threads share.
             _prepare_layer(layer)
             self._started = True
             return
+        self._submit(self._prepare_on_thread, layer)
+
+    def _prepare_deferred(self, layer: RoutedExperts) -> None:
+        """Allocate the layer's device pools here and copy into them on the threads.
+
+        The pools exist before the load returns, so the KV cache sizing sees the memory
+        they take. Only the host-to-device copies run late.
+        """
+        transform = layer.spyre_moe_recipe.prepare_down_weight
+        if transform is not None and not isinstance(transform, partial):
+            # Its tensors cannot be copied before the model moves to the device.
+            _prepare_layer(layer)
+            return
+        copies: list[Callable[[], None]] = []
+        token = _deferred_copies.set(copies)
+        try:
+            _prepare_layer(layer)
+        finally:
+            _deferred_copies.reset(token)
+        # The threads write the pools in the caller's inference mode, which is per thread.
+        inference = torch.is_inference_mode_enabled()
+        for copy in copies:
+            self._submit(self._copy_on_thread, copy, inference)
+
+    def _submit(self, fn: Callable[..., None], *args: Any) -> None:
         if self._pool is None:
             self._pool = ThreadPoolExecutor(
                 max_workers=self._threads,
@@ -957,17 +1012,29 @@ class _MoePrep:
                 self._threads,
                 _EXPERT_CHUNK_BYTES >> 20,
             )
-        self._futures.append(self._pool.submit(self._prepare_on_thread, layer))
+        self._futures.append(self._pool.submit(fn, *args))
 
     @staticmethod
     def _prepare_on_thread(layer: RoutedExperts) -> None:
         with torch.spyre.stream(_prep_thread.stream):
             _prepare_layer(layer)
 
+    @staticmethod
+    def _copy_on_thread(copy: Callable[[], None], inference: bool) -> None:
+        with torch.spyre.stream(_prep_thread.stream), torch.inference_mode(inference):
+            copy()
+
+    def pending(self) -> bool:
+        return bool(self._futures)
+
     def wait(self) -> None:
         futures, self._futures = self._futures, []
         for future in futures:
             future.result()
+
+    def wait_quietly(self) -> None:
+        """Wait for the copies without raising; ``wait`` reports the failures later."""
+        wait_futures(self._futures)
 
     def shutdown(self) -> None:
         self._futures.clear()
@@ -981,21 +1048,69 @@ _active_prep: contextvars.ContextVar[_MoePrep | None] = contextvars.ContextVar(
 )
 
 
+# The background upload left by ``prepare_moe_layers_on_threads(overlap=True)``.
+_pending_upload: _MoePrep | None = None
+
+
 @contextmanager
-def prepare_moe_layers_on_threads() -> Iterator[None]:
+def prepare_moe_layers_on_threads(overlap: bool = False) -> Iterator[None]:
     """Prepare the MoE layers of the model loaded inside on ``SPYRE_MOE_PREP_THREADS`` threads.
 
     The first layer runs on the caller, which starts the runtime; leaving the context waits
     for the rest and re-raises the first failure. Outside it, layers run on the caller.
+
+    With ``overlap`` the caller allocates every layer's device pools and the threads only
+    copy into them. Leaving the context then does not wait: the copies go on in the
+    background, and ``finish_moe_upload`` must run before anything reads the expert
+    weights (a block, an MoE region, a forward).
     """
-    prep = _MoePrep()
+    global _pending_upload
+    finish_moe_upload()
+    prep = _MoePrep(overlap)
     token = _active_prep.set(prep)
+    handed_off = False
     try:
         yield
-        prep.wait()
+        if overlap and prep.pending():
+            _pending_upload, handed_off = prep, True
+        else:
+            prep.wait()
     finally:
         _active_prep.reset(token)
+        if not handed_off:
+            prep.shutdown()
+
+
+def moe_upload_pending() -> bool:
+    """True while a background routed-expert upload may still be copying."""
+    return _pending_upload is not None
+
+
+def finish_moe_upload() -> None:
+    """Wait for the background routed-expert upload, if any; re-raise its first failure."""
+    global _pending_upload
+    prep, _pending_upload = _pending_upload, None
+    if prep is None:
+        return
+    t0 = time.perf_counter()
+    try:
+        prep.wait()
+    finally:
         prep.shutdown()
+    logger.info(
+        "Spyre MoE: waited %.3fs for the background routed-expert upload.",
+        time.perf_counter() - t0,
+    )
+
+
+def _wait_before_fork() -> None:
+    # A forked child must not copy this process in the middle of an upload.
+    prep = _pending_upload
+    if prep is not None:
+        prep.wait_quietly()
+
+
+os.register_at_fork(before=_wait_before_fork)
 
 
 def _prepare_layer_soon(layer: RoutedExperts) -> None:
@@ -1060,6 +1175,10 @@ def _prepare_layer(layer: RoutedExperts) -> None:
     del layer.w13_weight, w13, gate, up  # gate and up are views of w13
     w2 = layer.get_parameter("w2_weight").data
     transform_down = layer.spyre_moe_recipe.prepare_down_weight
+    if transform_down is not None and _deferred_copies.get() is not None:
+        # The copies run after the model moves to the device, which also moves the
+        # tensors the transform reads, so it gets host copies of them now.
+        transform_down = _with_host_copies(transform_down)
     prepare = _chunked_down_transform(transform_down) if transform_down is not None else None
     # Keep the complete stack for persistent compute and expose a view for gathered decode.
     layer.spyre_moe_down = _to_spyre_expert_weight(

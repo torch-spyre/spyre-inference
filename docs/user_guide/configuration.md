@@ -394,6 +394,53 @@ different KV scales therefore compiles the transformer block and each recorded a
 kernel once per distinct pair of scales, which lengthens warmup; one without scales
 compiles them once, as an fp16 cache does.
 
+## Serving layouts on several cards
+
+An engine runs tensor parallelism only (see
+[ADR 0010](../architecture/adr/0010-tensor-parallelism-only-lowered-collectives.md)), but a host
+with several cards can also run several engines, each on its own cards, behind a load balancer.
+`SPYRE_DEVICES` gives each engine its cards, and `SPYRE_NUM_CPUS` with `OMP_NUM_THREADS` its
+share of the host's CPUs:
+
+```bash
+SPYRE_DEVICES=0,1 SPYRE_NUM_CPUS=32 OMP_NUM_THREADS=32 vllm serve google/gemma-4-26B-A4B-it \
+  --tensor-parallel-size 2 --max-num-seqs 64 --kv-cache-dtype fp8 --port 8001 &
+SPYRE_DEVICES=2,3 SPYRE_NUM_CPUS=32 OMP_NUM_THREADS=32 vllm serve google/gemma-4-26B-A4B-it \
+  --tensor-parallel-size 2 --max-num-seqs 64 --kv-cache-dtype fp8 --port 8002 &
+```
+
+Without the CPU share every engine sizes its thread pools for the whole host, and an engine
+that starts after the others can fail with `libgomp: Thread creation failed`.
+
+Which layout serves best depends on the load. An engine fills each step from one
+`max_num_batched_tokens` budget (512 by default), which the running requests' decode tokens and
+the new prompts share. New requests are admitted only as fast as the budget left over prefills
+them, so the number running levels off just under budget × output ÷ (prompt + output) tokens,
+however high `--max-num-seqs` is: about 90 for 1k-token prompts with 256-token outputs, and the
+rest wait in the queue. Several smaller engines each have a budget of their own. On 4 cards, for
+`google/gemma-4-26B-A4B-it` with an FP8 KV cache, 1k-token prompts and 256-token outputs:
+
+| Concurrent requests | Layout | Compared with one TP 4 engine |
+|---|---|---|
+| up to 64 | one TP 4 engine | two TP 2 engines: about 2% less throughput, 13% higher TPOT |
+| 128 | two TP 2 engines, `--max-num-seqs 64` each | about 39% more throughput, 6% lower TPOT, time to first token about a ninth |
+
+With longer outputs or shorter prompts one TP 4 engine ran all 128 requests, and two TP 2
+engines still gave more throughput at 128 concurrent requests, with a lower TPOT: about 20% more
+with 1k-token prompts and 512-token outputs, 16% with 256-token prompts, and 12% with GSM8K
+questions as prompts. At 64, two TP 2 engines gave about 18% less than one TP 4 engine with
+either kind of short prompt. Several engines gain the most when prompts are long and outputs
+short.
+
+Four TP 1 engines (`--max-num-seqs 32` each) at 128 concurrent requests gave about 35% more
+throughput than one TP 4 engine, at a higher TPOT than two TP 2 engines. Raising
+`--max-num-seqs` above 64 per engine didn't help with 1k-token prompts: the engine still levels
+off at about 90 running, and its decode batches pad up to the next compile bucket, so more load
+is better served by more engines. Raising `--max-num-batched-tokens` to 1024 on one TP 4 engine
+instead lets every request run and cuts the time to first token at 128 concurrent requests by
+about three quarters, but lowers the throughput and raises TPOT. GSM8K accuracy was the same in
+every layout.
+
 ## Model runner
 
 The plugin runs vLLM's Model Runner V2 (MRV2), its only model runner: the V1 runner was

@@ -20,23 +20,6 @@ MAX_DFLASH_BATCH_SIZE = 4
 SUPPORTED_DRAFTS = frozenset({"DFlashDraftModel", "Qwen3XPressModel", "DFlashQwen3XPressModel"})
 
 
-def normalize_speculative_config(engine_args) -> None:
-    spec = engine_args.speculative_config
-    if not isinstance(spec, dict):
-        return
-    method = spec.get("method")
-    if method is None:
-        model = str(spec.get("model", "")).lower()
-        # Match vLLM's name-based detection before it applies cache defaults.
-        if "dflash" in model and "eagle-" not in model and "eagle3" not in model:
-            method = "dflash"
-    if method != "dflash":
-        return
-    engine_args.speculative_config = spec | {"method": "dflash"}
-    if engine_args.enable_prefix_caching is None:
-        engine_args.enable_prefix_caching = False
-
-
 def validate_dflash_config(config) -> None:
     spec = config.speculative_config
     if spec is None or spec.method != "dflash":
@@ -72,10 +55,6 @@ def validate_dflash_config(config) -> None:
         raise ValueError(
             "Spyre DFlash/XPress currently requires TP=1, PP=1 and "
             f"max_num_seqs<={MAX_DFLASH_BATCH_SIZE}"
-        )
-    if config.cache_config.enable_prefix_caching:
-        raise ValueError(
-            "Disable prefix caching for Spyre DFlash/XPress: draft context needs every target state"
         )
     if target.model_type not in {"qwen3", "gemma4", "gemma4_text"} or (
         config.model_config.is_multimodal_model

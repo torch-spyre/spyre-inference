@@ -14,7 +14,7 @@ published XPress checkpoints directly for Qwen3-8B and Gemma 4 26B A4B;
 checkpoint conversion is not required.
 
 Supported configuration: compiled FP16, unquantized weights, TP=1, PP=1, up to four
-active requests, and prefix caching disabled. The checkpoint fixes the block at one anchor plus 15 proposals.
+active requests. The checkpoint fixes the block at one anchor plus 15 proposals.
 The four-request cap reflects the batches validated on Spyre so far. Larger
 batches require additional device validation before raising this limit.
 
@@ -27,7 +27,6 @@ uv run --no-sync vllm serve Qwen/Qwen3-8B \
   --tokenizer-revision b968826d9c46dd6066d109eabc6255188de91218 \
   --dtype float16 --tensor-parallel-size 1 \
   --max-num-seqs 1 --max-model-len 512 --max-num-batched-tokens 64 \
-  --no-enable-prefix-caching \
   --compilation-config '{"compile_sizes": [1, 16, 64]}' \
   --speculative-config '{"method": "dflash", "model": "UIUC-SSAIL/Qwen3-8B-XPress-b16", "revision": "f098ab5bbe4fce37c4a1093266bcd8ad15df5cb5", "num_speculative_tokens": 15, "xpress_topc": 128}'
 ```
@@ -75,7 +74,6 @@ uv run --no-sync vllm serve google/gemma-4-26B-A4B-it \
   --hf-overrides '{"architectures": ["Gemma4ForCausalLM"]}' \
   --dtype float16 --tensor-parallel-size 1 \
   --max-num-seqs 1 --max-model-len 256 --max-num-batched-tokens 64 \
-  --no-enable-prefix-caching \
   --compilation-config '{"compile_sizes": [1, 16, 64]}' \
   --speculative-config '{"method": "dflash", "model": "UIUC-SSAIL/gemma4-26b-a4b-XPress-b16", "revision": "e69e3580df7a7cd76b77e82ef739803fd88ee445", "num_speculative_tokens": 15, "xpress_topc": 128}'
 ```

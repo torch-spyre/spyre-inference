@@ -19,60 +19,8 @@ import torch
 
 from spyre_inference.v1.spec_decode.config import (
     MAX_DFLASH_BATCH_SIZE,
-    normalize_speculative_config,
     validate_dflash_config,
 )
-
-
-def test_dflash_bridge_disables_only_the_default_prefix_cache():
-    original = dict(method="dflash", model="checkpoint", num_speculative_tokens=15, xpress_topc=128)
-    args = NS(speculative_config=original, enable_prefix_caching=None)
-    normalize_speculative_config(args)
-    assert original == dict(
-        method="dflash", model="checkpoint", num_speculative_tokens=15, xpress_topc=128
-    )
-    assert args.speculative_config == original
-    assert args.enable_prefix_caching is False
-    args.speculative_config = original
-    args.enable_prefix_caching = True
-    normalize_speculative_config(args)
-    assert args.enable_prefix_caching is True
-
-
-def test_other_methods_pass_through():
-    args = NS(speculative_config=dict(method="ngram"), enable_prefix_caching=None)
-    normalize_speculative_config(args)
-    assert args.speculative_config == dict(method="ngram")
-    assert args.enable_prefix_caching is None
-
-
-@pytest.mark.parametrize("method", [{}, {"method": None}])
-@pytest.mark.parametrize("prefix_cache", [None, False, True])
-def test_inferred_dflash_normalizes_before_vllm_cache_defaults(method, prefix_cache):
-    original = dict(model="z-lab/Qwen3-8B-DFlash", **method)
-    args = NS(speculative_config=original, enable_prefix_caching=prefix_cache)
-    normalize_speculative_config(args)
-    assert args.speculative_config == dict(model=original["model"], method="dflash")
-    assert args.enable_prefix_caching is (prefix_cache is True)
-    assert original == dict(model="z-lab/Qwen3-8B-DFlash", **method)
-
-
-@pytest.mark.parametrize(
-    "spec",
-    [
-        None,
-        {"model": "draft"},
-        {"model": "eagle-DFlash"},
-        {"model": "EAGLE3-DFlash"},
-        {"model": "DFlash", "method": "eagle3"},
-        {"model": "DFlash", "method": "draft_model"},
-    ],
-)
-def test_dflash_inference_preserves_other_methods(spec):
-    args = NS(speculative_config=spec, enable_prefix_caching=None)
-    normalize_speculative_config(args)
-    assert args.speculative_config is spec
-    assert args.enable_prefix_caching is None
 
 
 @pytest.fixture
@@ -120,9 +68,11 @@ def config():
     )
 
 
+@pytest.mark.parametrize("prefix_caching", [False, True])
 @pytest.mark.parametrize("batch", [1, 2, 3, 4])
-def test_published_contract_is_accepted(config, batch):
+def test_published_contract_is_accepted(config, batch, prefix_caching):
     config.scheduler_config.max_num_seqs = batch
+    config.cache_config.enable_prefix_caching = prefix_caching
     config.scheduler_config.max_num_batched_tokens = 128
     validate_dflash_config(config)
     assert config.speculative_config.draft_model_config.hf_config.xpress_topc == 128
@@ -258,7 +208,6 @@ def test_shifted_anchor_layout_is_rejected(config, nested):
         "taps",
         "vocab",
         "missing_refiner",
-        "prefix_cache",
         "batch",
         "bf16",
         "draft_bf16",
@@ -276,8 +225,6 @@ def test_incompatible_checkpoint_or_serving_configuration_fails_early(config, in
         draft.vocab_size = 100
     elif invalid == "missing_refiner":
         del draft.xpress_rank
-    elif invalid == "prefix_cache":
-        config.cache_config.enable_prefix_caching = True
     elif invalid == "batch":
         config.scheduler_config.max_num_seqs = MAX_DFLASH_BATCH_SIZE + 1
     elif invalid == "bf16":

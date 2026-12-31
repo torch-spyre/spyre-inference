@@ -35,6 +35,20 @@ from spyre_inference import envs
 logger = init_logger(__name__)
 
 
+def _tp_ranks() -> tuple[int, int] | None:
+    from torch_spyre._inductor import config as spyre_config
+
+    if not spyre_config.device_agnostic_cache:
+        return None
+    from vllm.distributed import (
+        get_tensor_model_parallel_rank,
+        get_tensor_model_parallel_world_size,
+    )
+
+    world = get_tensor_model_parallel_world_size()
+    return (get_tensor_model_parallel_rank(), world) if world > 1 else None
+
+
 def precompile_in_workers(
     trace: Callable[[Any], bool], warm_regions: Callable[[], None]
 ) -> Any | None:
@@ -42,7 +56,8 @@ def precompile_in_workers(
 
     ``trace`` runs the warm-up's dummy runs inside the pool and returns ``True`` when the
     first bucket found every graph cached (a restart with warm caches), in which case
-    its real graphs stay and nothing else runs. On a cold start ``warm_regions`` then runs
+    nothing else runs and its real graphs stay, unless under TP ranks the pool deferred a
+    cached graph with a collective (``pool.deferred``). On a cold start ``warm_regions`` runs
     the compiled regions a stand-in block never reaches (the experts behind the opaque
     MoE op), and the stand-in graphs are forgotten. Returns the check to ``finish()``
     after the normal pass, or ``None`` when the workers did not run.
@@ -67,21 +82,35 @@ def precompile_in_workers(
     t0 = time.time()
     # At TP > 1 every rank precompiles, so stay within this rank's CPU share.
     workers = max(1, min(envs.SPYRE_PARALLEL_WARMUP_PRECOMPILE, torch.get_num_threads()))
-    with fork_inner_compiles(workers, timeout_s=1800.0, placeholders=True) as pool:
+    ranks = _tp_ranks()
+    if ranks is not None:
+        from vllm.distributed import get_tp_group
+
+        # Not needed for correctness, as no graph with a collective runs in the pool: it keeps
+        # a rank that arrives late from finding its first bucket compiled by the others'
+        # workers and taking the start for warm, which leaves its later graphs uncompiled.
+        get_tp_group().barrier()
+    with fork_inner_compiles(workers, timeout_s=1800.0, placeholders=True, ranks=ranks) as pool:
         warm = trace(pool)
         if not warm:
             warm_regions()
-    if not warm:
+    if ranks is not None:
+        # Each rank's second pass needs the graphs the other ranks compiled.
+        get_tp_group().barrier()
+    deferred = pool.deferred if ranks is not None else 0
+    if not warm or deferred:
         # Forget the stand-in graphs; the normal pass retraces the buckets into cache hits.
-        # A warm start traced real graphs, which the normal pass reuses.
+        # A warm start traced real graphs, which the normal pass reuses, but its cached graphs
+        # with a collective got stand-ins too.
         torch._dynamo.reset()
-    logger.info(
-        "Parallel warm-up precompile: %s in %.1fs.",
-        "skipped, the caches are warm"
-        if warm
-        else f"{pool.submitted} graphs compiled in {workers} workers ({pool.failed} failed)",
-        time.time() - t0,
-    )
+    if warm:
+        outcome = "skipped, the caches are warm"
+    else:
+        outcome = f"{pool.submitted} graphs compiled in {workers} workers ({pool.failed} failed"
+        outcome += f", {pool.left} left to the other ranks)" if ranks is not None else ")"
+    if deferred:
+        outcome += f"; {deferred} cached graphs with a collective left to the normal pass"
+    logger.info("Parallel warm-up precompile: %s in %.1fs.", outcome, time.time() - t0)
     if warm:
         return None
     if pool.failed:

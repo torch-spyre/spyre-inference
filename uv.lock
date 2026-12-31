@@ -68,6 +68,7 @@ members = [
 ]
 constraints = [{ name = "protobuf", marker = "platform_machine == 's390x'", specifier = ">=7.36.1" }]
 overrides = [
+    { name = "datasets", specifier = ">=5.0.1" },
     { name = "fsspec", specifier = ">=2026.6.0" },
     { name = "orjson", specifier = ">=3.11.6,<3.12" },
     { name = "ortools", marker = "platform_machine == 'x86_64'", specifier = ">=9.0" },

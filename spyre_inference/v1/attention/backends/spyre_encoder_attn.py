@@ -74,6 +74,12 @@ from spyre_inference.v1.worker.spyre_shape_bucketer import (
 # cache and so no block walk -- this is alignment, not a block size.
 ENCODER_LEN_ALIGNMENT = 64
 
+# Smallest key block of the own loop: 128 measured slower than SDPA.
+_MIN_KV_BLOCK = 256
+
+# Head groups split a layer's projections in two (models/bert.py).
+ENCODER_HEAD_GROUPS = 2
+
 logger = init_logger(__name__)
 
 
@@ -262,10 +268,6 @@ def encoder_attn_fits_untiled(width: int, extent: int, num_heads: int) -> bool:
     return 2 * width * num_heads * extent * extent <= _lx_score_elements()
 
 
-# Smallest key block of the own loop: 128 measured slower than SDPA.
-_MIN_KV_BLOCK = 256
-
-
 def _kv_block(rows: int, extent: int, head_size: int) -> int | None:
     """Largest key block whose scores fit for ``rows`` query rows. Query rows are never split:
     that re-reads every key per chunk and measured slower than SDPA."""
@@ -297,9 +299,6 @@ def _head_map_lanes(width: int, extent: int, head_size: int) -> int | None:
         None,
     )
 
-
-# Head groups split a layer's projections in two (models/bert.py).
-ENCODER_HEAD_GROUPS = 2
 
 EncoderAttnForm = Literal["untiled", "head_groups", "head_map"]
 

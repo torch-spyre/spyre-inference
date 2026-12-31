@@ -22,18 +22,20 @@ wholly on the card: an accepted draft is sampled as drafted, and the row where
 its chain stops -- a rejection's replacement or the bonus -- is ``ids[:, 0]``,
 the first-index argmax the full path's scan produces.
 
-A sampled request always keeps one row on the host path (its residual resample
-draws a gumbel over the whole vocabulary), and a request the reductions cannot
+A sampled request's residual resample keeps one row on the host path unless the
+card residual draw is armed for greedy drafting: then the card projects only the
+stop rows and keeps each shard's noised top-2, and the host combine drops the
+rejected token without receiving a logits row. A request the reductions cannot
 decide -- a NaN-marked reduction, a drafted token outside the top-64 -- keeps
-all of them: those re-run the existing full-input kernels over a batch
+all of its rows: those re-run the existing full-input kernels over a batch
 compacted to just them, their device rows transferred by the clone-first form
 the pod probe measured (probes/probe_row_d2h.py). Which models take this path
 is fixed at load by ``model_supported`` (warmup's arming gate); which steps, by
-``eligible``. The whole flow fails closed to the host sampler on any
-error, and every TP rank fails alike: the reductions and the fallback's row
-transfer gather on the host (each failure is carried by a status row/bit, and
-the reduced decision's own failure is agreed over the TP group before the
-fallback's collectives), like device greedy's assumption.
+``eligible``. The whole flow fails closed to the host sampler on any error, and
+every TP rank fails alike: the reductions, the card residual draw and the
+fallback's row transfer gather on the host (each failure is carried by a status
+row/bit, and the reduced decision's own failure is agreed over the TP group
+before the fallback's collectives), like device greedy's assumption.
 """
 
 from typing import TYPE_CHECKING, Any, cast
@@ -299,7 +301,17 @@ def _sample(runner: "SpyreModelRunnerV2", hidden_states: torch.Tensor, input_bat
         ) from failure
 
     _fallback(
-        runner, input_batch, logits, draft_sampled, pos, first, needs, sampled, num_sampled, vocab
+        runner,
+        input_batch,
+        hidden_states,
+        logits,
+        draft_sampled,
+        pos,
+        first,
+        needs,
+        sampled,
+        num_sampled,
+        vocab,
     )
 
     num_sampled, num_rejected = get_num_sampled_and_rejected(
@@ -369,9 +381,232 @@ def _scaled_host_logits(logits: torch.Tensor, temperatures: torch.Tensor) -> tor
     return logits.to(torch.float32) / scale
 
 
+_residual_compiled: Any = None
+
+
+def _residual_bucket(model: Any, n: int) -> int | None:
+    """The smallest warmed logits row bucket holding ``n`` resample rows."""
+    for rows in sorted(getattr(model, "_logits_row_buckets", None) or []):
+        if rows >= n:
+            return rows
+    return None
+
+
+def _card_shard(lm_head: Any, processor: Any) -> tuple[int, int]:
+    """This rank's ``(global start, real column count)`` for the card's head."""
+    if lm_head.tp_size > 1:
+        return device_random._shard_span(lm_head, processor)
+    return 0, processor.org_vocab_size
+
+
+def _rejected_tokens(
+    first: torch.Tensor,
+    spans: torch.Tensor,
+    stop: torch.Tensor,
+    draft_sampled: torch.Tensor,
+    sel: list[int],
+    vocab: int,
+) -> list[int]:
+    """Each selected request's rejected draft token, or -1 where none is excluded."""
+    rejected_tokens: list[int] = []
+    for r in sel:
+        if int(first[r]) == int(spans[r]) - 1:
+            rejected_tokens.append(-1)
+            continue
+        rejected = int(draft_sampled[int(stop[r]) + 1])
+        rejected_tokens.append(rejected if 0 <= rejected < vocab else -1)
+    return rejected_tokens
+
+
+def _residual_partial(
+    logits: torch.Tensor,
+    real_columns: torch.Tensor,
+    temperature: torch.Tensor,
+    keys: torch.Tensor,
+    full_cols: int,
+    start: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """One TP rank's top-2 noised scores per row of its vocab shard.
+
+    The host combines the shards and drops the rejected token by global id, so
+    the card needs no exclusion mask. Two candidates per shard suffice: at most
+    one excluded token exists in the full vocabulary. The draw is fp32 like
+    device_random's; the host fp64 gumbel mode differs only in rounding."""
+    values = torch.where(real_columns, logits, float("-inf")).float()
+    values = values / temperature.unsqueeze(1)
+    uniform = device_random._stateless_uniform(keys, full_cols)[:, start : start + values.shape[-1]]
+    scores = values + device_random._gumbel(uniform)
+    top_values, top_ids = torch.topk(scores, 2, dim=-1)
+    return top_values, top_ids
+
+
+def _residual_kernel(compile_kernel: bool):
+    global _residual_compiled
+    if not compile_kernel:
+        return _residual_partial
+    if _residual_compiled is None:
+        from vllm.platforms import current_platform
+
+        _residual_compiled = torch.compile(
+            _residual_partial,
+            backend=current_platform.simple_compile_backend,
+            fullgraph=True,
+            dynamic=False,
+        )
+    return _residual_compiled
+
+
+def _pack_residual_top2(local: Any, rows: int) -> torch.Tensor:
+    """This rank's ``[rows + 1, 4]`` float64 top-2 message plus status row."""
+    packed = torch.zeros(rows + 1, 4, dtype=torch.float64)
+    try:
+        values, ids = local()
+        packed[:rows, :2] = values.to(torch.float64)
+        packed[:rows, 2:4] = ids.to(torch.float64)
+        packed[rows, 0] = 1.0
+    except Exception:
+        logger.warning("The residual draw failed on this tensor-parallel rank.", exc_info=True)
+    return packed
+
+
+def _combine_residual_top2(
+    gathered: list[torch.Tensor], rows: int, excluded: torch.Tensor, vocab: int
+) -> torch.Tensor:
+    """Per-row winner from every rank's top-2 pairs, skipping excluded tokens."""
+    stacked = torch.stack(gathered)
+    if not bool((stacked[:, rows, 0] == 1.0).all()):
+        raise RuntimeError("The residual draw failed on a tensor-parallel rank.")
+    values = stacked[:, :rows, :2]
+    ids = stacked[:, :rows, 2:4].to(torch.int64)
+    flat_values = values.permute(1, 0, 2).reshape(rows, -1)
+    flat_ids = ids.permute(1, 0, 2).reshape(rows, -1)
+    invalid = (flat_ids == excluded.unsqueeze(1)) | (flat_ids < 0) | (flat_ids >= vocab)
+    flat_values = flat_values.masked_fill(invalid, float("-inf"))
+    if bool(flat_values.isnan().any()):
+        raise RuntimeError("The residual draw produced a non-finite score.")
+    best = flat_values.amax(dim=1, keepdim=True)
+    if not bool(torch.isfinite(best).all()):
+        raise RuntimeError("The residual draw produced no finite candidate.")
+    wins = (flat_values == best) & ~invalid
+    return torch.where(wins, flat_ids, torch.iinfo(torch.int64).max).amin(dim=1)
+
+
+def _resample_on_card(
+    runner: "SpyreModelRunnerV2",
+    input_batch: Any,
+    hidden_states: torch.Tensor,
+    draft_sampled: torch.Tensor,
+    pos: torch.Tensor,
+    first: torch.Tensor,
+    sampled: torch.Tensor,
+    num_sampled: torch.Tensor,
+    spans: torch.Tensor,
+    stop: torch.Tensor,
+    sel: list[int],
+    vocab: int,
+    temps: torch.Tensor,
+    rows_bucket: int,
+) -> None:
+    """Draw the residual tokens of ``sel`` on the card for greedy drafting.
+
+    The card projects only the stop rows and keeps their noised top-2 per shard;
+    the host combine drops the rejected token, so the host never receives a
+    logits row. The draw uses the card's Threefry uniforms, which is
+    distribution-identical to, not bitwise the same token as, the host murmur3
+    draw."""
+    sampler = runner.sampler
+    speculator = runner.speculator
+    assert sampler is not None and speculator is not None  # eligible() checked
+    assert speculator.draft_logits is None  # greedy drafting: one-token exclusion
+    model = cast("_SpyreModelWrapper", runner.model)
+    processor = model.logits_processor
+    lm_head = model.lm_head
+    n = len(sel)
+    rejected = _rejected_tokens(first, spans, stop, draft_sampled, sel, vocab)
+    excluded = torch.tensor(rejected + [-1] * (rows_bucket - n), dtype=torch.int64)
+
+    # Every rank-local device step lives in local(): its failure is carried by
+    # the packed status row, so every rank still reaches the gather and the
+    # combine raises on all of them together.
+    def local():
+        hidden_rows = input_batch.logits_indices[stop[sel]]
+        padded = model._padded_logits_rows(hidden_states[hidden_rows])
+        logits_sel = processor._device_logits(lm_head, padded)
+        start, num_real = _card_shard(lm_head, processor)
+        real_columns = processor._real_columns(logits_sel, num_real)
+        full_cols = device_random._tp_full_cols(runner, logits_sel)
+        temp_host = torch.ones(rows_bucket, dtype=torch.float32)
+        temp_host[:n] = temps[sel].to(torch.float32)
+        temperature = device_random._device_temperature(temp_host, logits_sel.device)
+        seeds = sampler.sampling_states.seeds.gpu[input_batch.idx_mapping][sel].tolist()
+        positions = pos[stop[sel]].tolist()
+        pad = rows_bucket - n
+        keys = device_random.row_keys(seeds + [0] * pad, positions + [0] * pad)
+        keys_dev = convert(keys, device=logits_sel.device)
+        values, ids = _residual_kernel(processor.spyre_compile_enabled)(
+            logits_sel, real_columns, temperature, keys_dev, full_cols, start
+        )
+        return convert(values, device="cpu"), convert(ids, device="cpu") + start
+
+    packed = _pack_residual_top2(local, rows_bucket)
+    if runner.vllm_config.parallel_config.tensor_parallel_size > 1:
+        tp = get_tp_group()
+        gathered = [torch.empty_like(packed) for _ in range(tp.world_size)]
+        dist.all_gather(gathered, packed, group=tp.cpu_group)  # ty: ignore[possibly-missing-attribute]
+    else:
+        gathered = [packed]
+    tokens = _combine_residual_top2(gathered, rows_bucket, excluded, vocab)
+    sampled[torch.tensor(sel, dtype=torch.int64), first[sel].to(torch.int64)] = tokens[:n].to(
+        torch.int64
+    )
+    num_sampled[sel] = first[sel] + 1
+
+
+def warm_residual(runner: "SpyreModelRunnerV2", widest: torch.Tensor) -> bool:
+    """Compile the card residual draw at each selected-row bucket. False keeps the
+    host resample fallback: no bucket to warm, or a compile/draw failed."""
+    model = cast("_SpyreModelWrapper", runner.model)
+    processor = model.logits_processor
+    lm_head = model.lm_head
+    buckets = getattr(model, "_logits_row_buckets", None) or []
+    if not buckets:
+        logger.warning(
+            "Device residual sampling has no row bucket to warm; the host resample serves."
+        )
+        return False
+    needed: list[int] = []
+    for rows in sorted(buckets):
+        needed.append(rows)
+        if rows >= int(runner.max_num_reqs):
+            break
+    warmed = False
+    for rows in needed:
+        hidden = widest.new_zeros(rows, widest.shape[1])
+        padded = model._padded_logits_rows(hidden)
+        logits = processor._device_logits(lm_head, padded)
+        start, num_real = _card_shard(lm_head, processor)
+        real_columns = processor._real_columns(logits, num_real)
+        full_cols = device_random._tp_full_cols(runner, logits)
+        temperature = device_random._device_temperature(
+            torch.ones(rows, dtype=torch.float32), logits.device
+        )
+        keys = convert(device_random.row_keys([0] * rows, [0] * rows), device=logits.device)
+        values, ids = _residual_kernel(processor.spyre_compile_enabled)(
+            logits, real_columns, temperature, keys, full_cols, start
+        )
+        if tuple(values.shape) != (rows, 2) or tuple(ids.shape) != (rows, 2):
+            raise ValueError("the residual draw returned the wrong shape")
+        host_ids = (convert(ids, device="cpu") if ids.device.type != "cpu" else ids).to(torch.int64)
+        if int(host_ids.min()) < 0 or int(host_ids.max()) >= num_real:
+            raise ValueError("the residual draw returned an out-of-shard id")
+        warmed = True
+    return warmed
+
+
 def _fallback(
     runner: "SpyreModelRunnerV2",
     input_batch: Any,
+    hidden_states: torch.Tensor,
     logits: torch.Tensor,
     draft_sampled: torch.Tensor,
     pos: torch.Tensor,
@@ -386,15 +621,16 @@ def _fallback(
 
     The compaction keeps every request's row span, the request-state ids its
     temperature and seeds index, and the absolute positions its draws key off,
-    so the decisions match the uncompacted full path bit for bit. A request the
-    reduced path fully decided keeps that decision: only its resample row is
-    transferred, and the resample/insert kernels run over the compacted span --
-    re-running mrv2_rejection for it could flip a near-tie the reduced LSE
-    already decided. The exception is the resample's draft-ratio branch
-    (probabilistic drafting, a mid-chain rejection of a valid draft): its LSE
-    inputs exist only inside mrv2_rejection, computed from per-block partials,
-    so those requests re-run the rejection too rather than mix the two paths'
-    LSEs on one request."""
+    so the full-rerun decisions match the uncompacted full path bit for bit. A
+    request the reduced path fully decided keeps that decision: its residual is
+    drawn on the card when the residual draw is armed for greedy drafting
+    (different, distribution-identical uniforms), otherwise its resample row is
+    transferred and the host resample/insert kernels run over it -- re-running
+    mrv2_rejection for it could flip a near-tie the reduced LSE already decided.
+    The exception is the resample's draft-ratio branch (probabilistic drafting, a
+    mid-chain rejection of a valid draft): its LSE inputs exist only inside
+    mrv2_rejection, computed from per-block partials, so those requests re-run
+    the rejection too rather than mix the two paths' LSEs on one request."""
     from vllm.v1.worker.gpu.spec_decode.rejection_sampler_utils import rejection_sample
 
     sampler = runner.sampler
@@ -438,22 +674,49 @@ def _fallback(
 
     sel = resample_only.nonzero().flatten().tolist()
     if sel:
-        _resample_only(
-            runner,
-            input_batch,
-            logits,
-            draft_sampled,
-            pos,
-            first,
-            sampled,
-            num_sampled,
-            cu,
-            spans,
-            stop,
-            sel,
-            vocab,
-            temps,
+        # Greedy drafting (draft_logits is None) is the one-hot q whose residual
+        # is the target distribution with the rejected token excluded.
+        residual_bucket = (
+            _residual_bucket(runner.model, len(sel))
+            if getattr(runner, "device_residual_ready", False)
+            and speculator.draft_logits is None
+            and logits.device.type == "spyre"
+            else None
         )
+        if residual_bucket is not None:
+            _resample_on_card(
+                runner,
+                input_batch,
+                hidden_states,
+                draft_sampled,
+                pos,
+                first,
+                sampled,
+                num_sampled,
+                spans,
+                stop,
+                sel,
+                vocab,
+                temps,
+                residual_bucket,
+            )
+        else:
+            _resample_only(
+                runner,
+                input_batch,
+                logits,
+                draft_sampled,
+                pos,
+                first,
+                sampled,
+                num_sampled,
+                cu,
+                spans,
+                stop,
+                sel,
+                vocab,
+                temps,
+            )
 
 
 def _resample_only(
@@ -473,10 +736,11 @@ def _resample_only(
     temps: torch.Tensor,
 ) -> None:
     """The resample tail of the full path (mrv2_resample + mrv2_insert_resampled)
-    over the requests the reduced path fully decided, launched exactly as
-    rejection_sample launches it. Only each request's resample row is
-    transferred; the rest of its span is allocated zero, which nothing reads --
-    the kernels index rows through cu_num_logits and the reduced decision."""
+    over the requests the reduced path fully decided. Only each request's
+    resample row is transferred; mrv2_resample runs over those compact rows,
+    with a non-bonus greedy-draft row's rejected token masked on the host, while
+    mrv2_insert_resampled keeps the compacted spans rejection_sample launches
+    it with."""
     from vllm.v1.worker.gpu.spec_decode import rejection_sampler_utils as rsu
 
     sampler = runner.sampler
@@ -484,15 +748,23 @@ def _resample_only(
     assert sampler is not None and speculator is not None  # eligible() checked
     n = len(sel)
     cu_sel = _compacted_cu(spans, sel)
-    # One transfer carries every request's resample row: one TP gather per step,
-    # not one per rejecting request.
+    # One transfer carries every request's resample row: one TP gather for all
+    # selected requests, not one per rejecting request.
     resampled = _scaled_host_logits(
         _transfer(runner, logits, [(int(stop[r]), 1) for r in sel], vocab), temps[sel]
     )
-    target = torch.zeros(int(cu_sel[-1]), vocab, dtype=resampled.dtype)
-    for j, r in enumerate(sel):
-        dst = int(cu_sel[j]) + int(first[r])
-        target[dst : dst + 1] = resampled[j : j + 1]
+    # The compact layout makes the kernel's bonus branch true for every row, so
+    # it reads each target row whole and never reads draft_sampled: a non-bonus
+    # greedy-draft row masks its rejected token on the host first, reproducing
+    # the kernel's residual without zeroing the whole span layout.
+    target = resampled.contiguous()
+    cu_compact = torch.arange(n + 1, dtype=cu_sel.dtype)
+    step_compact = torch.zeros(n, dtype=cu_sel.dtype)
+    expanded_compact = input_batch.expanded_idx_mapping[stop[sel]]
+    pos_compact = pos[stop[sel]]
+    for j, rejected in enumerate(_rejected_tokens(first, spans, stop, draft_sampled, sel, vocab)):
+        if rejected >= 0:
+            target[j, rejected] = float("-inf")
 
     sampled_sel = sampled[sel]
     num_sampled_sel = first[sel]
@@ -513,10 +785,10 @@ def _resample_only(
         target, target.stride(0), zeros,
         values, 0 if values is None else values.stride(0),
         0 if values is None else values.stride(1), row_mapping,
-        zeros, num_sampled_sel, cu_sel, expanded,
-        _rows_slice(draft_sampled, cu, sel),
+        zeros, step_compact, cu_compact, expanded_compact,
+        draft_sampled,
         sampler.sampling_states.temperature.gpu, sampler.sampling_states.seeds.gpu,
-        _rows_slice(pos, cu, sel), None,
+        pos_compact, None,
         None, 0, None, None, 0, 0,
         vocab_size, BLOCK_SIZE=1024, HAS_DRAFT_LOGITS=values is not None,
         USE_FP64=sampler.use_fp64_gumbel, USE_BLOCK_VERIFICATION=False,
@@ -549,19 +821,20 @@ def _transfer(
     also start on a stick boundary (a storage offset that is a multiple of
     elems_per_stick, 64 at fp16): any other offset cannot run as a device d2d
     copy, so torch-spyre stages the clone through the host and the recorded D2H
-    still carries the view's offset. A span starting off a boundary is cloned
-    from the stick below it (at most one stick of extra data) and the padding
-    sliced off on the host -- P6 passed only because its offset (7 x 262144) was
-    aligned, while a production span starts at cu[r] x vocab, arbitrarily
-    aligned. After a torch-spyre bump, re-probe: a view D2H that is both fast
-    and right would drop the clones.
+    still carries the view's offset. The aligned-width path keeps the widths
+    stick-aligned; an unaligned width falls to the direct convert below. After a
+    torch-spyre bump, re-probe: a view D2H that is both fast and right would
+    drop the clones.
 
-    At TP > 1 every rank copies its shard of the ranges and the shards meet in
-    the host all_gather, concatenated in rank order as _cpu_all_gather_logits
-    does; the ranges are rank-uniform, so the gather count matches. A rank whose
-    clone, convert, gather or concatenation fails still posts a zeroed block per
-    range, and a status bit agreed after them makes every rank raise together --
-    the failure falls back on all ranks, never a hang."""
+    At TP > 1 every rank copies its shard of the ranges; the local row blocks are
+    concatenated on the card (each cloned first when the width is stick-aligned)
+    and cross in one same-dtype D2H, then the shards meet in one host all_gather
+    per call, concatenated in rank order as _cpu_all_gather_logits does; the
+    ranges are rank-uniform. A rank whose clone or device concatenation fails
+    still crosses a same-shaped zeroed block; a gather or host concatenation
+    failure leaves no host result, and a status bit agreed after the gather
+    makes every rank raise together -- the failure falls back on all ranks,
+    never a hang."""
     tp_size = runner.vllm_config.parallel_config.tensor_parallel_size
     tp = get_tp_group() if tp_size > 1 else None
     eps = None
@@ -570,55 +843,44 @@ def _transfer(
 
         eps = get_elem_in_stick(logits.dtype)
     width = logits.shape[-1]
-    blocks = []
+    total_rows = sum(rows for _, rows in ranges)
     failed = False
-    for start, rows in ranges:
-        # A region copy, never an index gather: the gather form is what
-        # torch-spyre#4327 breaks. A flat .view(-1) slice is also wrong: its
-        # stick math nests Mod(row, width) inside Mod(., 64) and the device
-        # compiler rejects the expression (nested-Mod limit). vLLM pads every
-        # vocab to a multiple of 64 (DEFAULT_VOCAB_PADDING_SIZE), so the 2-D
-        # row span below starts at a stick boundary in production; an unaligned
-        # width cannot occur there but falls to the slow-but-correct plain
-        # convert here rather than trusting the clone.
-        try:
-            view = logits[start : start + rows]
-            if eps is None or width % eps == 0:
-                shard = convert(view.clone(), device="cpu")
-            else:
-                shard = convert(view, device="cpu")
-        except Exception:
-            if tp is None:
-                raise
-            logger.warning("The logits row transfer failed on this rank.", exc_info=True)
-            failed = True
-            shard = torch.zeros(rows, logits.shape[-1], dtype=logits.dtype)
+    try:
+        if eps is not None and width % eps != 0:
+            # A region copy, never an index gather: the gather form is what
+            # torch-spyre#4327 breaks. A flat .view(-1) slice is also wrong: its
+            # stick math nests Mod(row, width) inside Mod(., 64) and the device
+            # compiler rejects the expression (nested-Mod limit). vLLM pads every
+            # vocab to a multiple of 64 (DEFAULT_VOCAB_PADDING_SIZE), so the 2-D
+            # row spans start at a stick boundary in production; an unaligned
+            # width falls to the slow-but-correct plain convert here rather than
+            # trusting the clone.
+            shards = [convert(logits[start : start + rows], device="cpu") for start, rows in ranges]
+            local = shards[0] if len(shards) == 1 else torch.cat(shards, dim=0)
+        else:
+            blocks = [logits[start : start + rows].clone() for start, rows in ranges]
+            device_local = blocks[0] if len(blocks) == 1 else torch.cat(blocks, dim=0)
+            local = convert(device_local, device="cpu")
+    except Exception:
         if tp is None:
-            blocks.append(shard)
-            continue
-        try:
-            shards = [torch.empty_like(shard) for _ in range(tp.world_size)]
-            dist.all_gather(shards, shard, group=tp.cpu_group)  # ty: ignore[possibly-missing-attribute]
-            blocks.append(torch.cat(shards, dim=-1))
-        except Exception:
-            logger.warning("The logits row transfer failed on this rank.", exc_info=True)
-            failed = True
-            # Keep one block per range so every rank's later gathers line up; the
-            # status all-reduce below fails the whole step on every rank.
-            blocks.append(torch.zeros(rows, logits.shape[-1] * tp.world_size, dtype=logits.dtype))
-    if tp is not None:
-        try:
-            host = blocks[0] if len(blocks) == 1 else torch.cat(blocks, dim=0)
-        except Exception:
-            logger.warning("The logits row transfer failed on this rank.", exc_info=True)
-            failed = True
-            host = None
-        ok = torch.tensor([1.0 if not failed else 0.0])
-        dist.all_reduce(ok, op=dist.ReduceOp.MIN, group=tp.cpu_group)  # ty: ignore[possibly-missing-attribute]
-        if float(ok) < 1.0 or host is None:
-            raise RuntimeError("The logits row transfer failed on a tensor-parallel rank.")
-        return host[:, :vocab]
-    host = blocks[0] if len(blocks) == 1 else torch.cat(blocks, dim=0)
+            raise
+        logger.warning("The logits row transfer failed on this rank.", exc_info=True)
+        failed = True
+        local = torch.zeros(total_rows, width, dtype=logits.dtype)
+    if tp is None:
+        return local[:, :vocab]
+    gathered = [torch.empty_like(local) for _ in range(tp.world_size)]
+    host = None
+    try:
+        dist.all_gather(gathered, local, group=tp.cpu_group)  # ty: ignore[possibly-missing-attribute]
+        host = torch.cat(gathered, dim=-1)
+    except Exception:
+        logger.warning("The logits row transfer failed on this rank.", exc_info=True)
+        failed = True
+    ok = torch.tensor([1.0 if not failed else 0.0])
+    dist.all_reduce(ok, op=dist.ReduceOp.MIN, group=tp.cpu_group)  # ty: ignore[possibly-missing-attribute]
+    if float(ok) < 1.0 or host is None:
+        raise RuntimeError("The logits row transfer failed on a tensor-parallel rank.")
     return host[:, :vocab]
 
 

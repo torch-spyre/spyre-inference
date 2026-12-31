@@ -45,7 +45,7 @@ from vllm.v1.worker.gpu.spec_decode.rejection_sampler_utils import rejection_sam
 
 from spyre_inference.custom_ops.logits_processor import SpyreLogitsProcessor
 from spyre_inference.custom_ops.utils import convert
-from spyre_inference.v1.sample import device_reductions
+from spyre_inference.v1.sample import device_random, device_reductions
 from spyre_inference.v1.sample import device_verify as dv
 from spyre_inference.v1.sample.sampling_kernels import has_sampling_kernels
 from spyre_inference.v1.worker.spyre import model_wrapper
@@ -614,6 +614,215 @@ def test_transfer_gather_failure_is_agreed_without_hanging(monkeypatch) -> None:
     with pytest.raises(RuntimeError, match="row transfer failed"):
         dv._transfer(step.runner, logits, [(0, 4)], 64)
     assert status == [(0.0, "min", "tp-cpu")]
+
+
+def test_transfer_batches_the_host_gather_for_multiple_ranges(monkeypatch) -> None:
+    step = _serving_step(5, [3])
+    step.runner.vllm_config.parallel_config.tensor_parallel_size = 2
+    logits = torch.arange(8 * 4, dtype=torch.float16).reshape(8, 4)
+    calls = []
+
+    def convert(t, device=None, dtype=None, **kwargs):
+        return t
+
+    def all_gather(shards, tensor, group=None):
+        calls.append(tuple(tensor.shape))
+        shards[0].copy_(tensor)
+        shards[1].copy_(tensor + 100)
+
+    def all_reduce(flag, op=None, group=None):
+        pass
+
+    monkeypatch.setattr(dv, "convert", convert)
+    monkeypatch.setattr(
+        dv, "get_tp_group", lambda: SimpleNamespace(world_size=2, cpu_group="tp-cpu")
+    )
+    monkeypatch.setattr(
+        dv,
+        "dist",
+        SimpleNamespace(
+            all_gather=all_gather, all_reduce=all_reduce, ReduceOp=SimpleNamespace(MIN="min")
+        ),
+    )
+    host = dv._transfer(step.runner, logits, [(1, 2), (5, 1)], 8)
+    assert calls == [(3, 4)]
+    local_rows = torch.cat([logits[1:3], logits[5:6]], dim=0)
+    assert torch.equal(host, torch.cat([local_rows, local_rows + 100], dim=-1))
+
+
+def test_residual_top2_combine_skips_the_rejected_token(monkeypatch) -> None:
+    def fake_uniform(keys, cols):
+        rows = keys.shape[0]
+        base = torch.arange(rows, dtype=torch.float32).unsqueeze(1) * 0.01
+        col = torch.arange(cols, dtype=torch.float32).unsqueeze(0)
+        return 0.2 + 0.6 * ((base + col * 0.13) % 1.0)
+
+    monkeypatch.setattr(device_random, "_stateless_uniform", fake_uniform)
+    logits = torch.zeros(2, 4, dtype=torch.float16)
+    logits[0] = torch.tensor([0.0, 20.0, 1.0, 50.0], dtype=torch.float16)
+    logits[1] = torch.tensor([0.0, 1.0, 20.0, 50.0], dtype=torch.float16)
+    real_columns = torch.tensor([[True, True, True, False]])
+    temperature = torch.full((2,), 0.01, dtype=torch.float32)
+    keys = torch.zeros(2, dtype=torch.int32)
+    values, ids = dv._residual_partial(logits, real_columns, temperature, keys, 4, 0)
+    assert ids.tolist() == [[1, 2], [2, 1]]
+    assert values[0, 0] > values[0, 1] and values[1, 0] > values[1, 1]
+    packed = dv._pack_residual_top2(lambda: (values, ids), 2)
+    assert dv._combine_residual_top2([packed], 2, torch.tensor([-1, -1]), 4).tolist() == [1, 2]
+    assert dv._combine_residual_top2([packed], 2, torch.tensor([1, 2]), 4).tolist() == [2, 1]
+    other = dv._pack_residual_top2(
+        lambda: (
+            torch.tensor([[1500.0, 1.0], [1.0, 1500.0]]),
+            torch.tensor([[4, 5], [5, 4]]),
+        ),
+        2,
+    )
+    assert dv._combine_residual_top2([packed, other], 2, torch.tensor([1, 2]), 6).tolist() == [
+        4,
+        4,
+    ]
+    assert dv._combine_residual_top2([packed, other], 2, torch.tensor([2, 1]), 6).tolist() == [
+        1,
+        2,
+    ]
+    bad = dv._pack_residual_top2(lambda: (torch.tensor([[float("nan"), 0.0], [1.0, 0.0]]), ids), 2)
+    with pytest.raises(RuntimeError, match="non-finite"):
+        dv._combine_residual_top2([bad], 2, torch.tensor([-1, -1]), 4)
+    empty = dv._pack_residual_top2(
+        lambda: (torch.tensor([[float("-inf"), float("-inf")], [1.0, 0.0]]), ids),
+        2,
+    )
+    with pytest.raises(RuntimeError, match="no finite"):
+        dv._combine_residual_top2([empty], 2, torch.tensor([-1, -1]), 4)
+
+
+def test_residual_draw_matches_softmax_with_excluded_token(monkeypatch) -> None:
+    rows = 4000
+
+    def fake_uniform(keys, cols):
+        generator = torch.Generator().manual_seed(1234)
+        return torch.rand(keys.shape[0], cols, generator=generator)
+
+    monkeypatch.setattr(device_random, "_stateless_uniform", fake_uniform)
+    logits = torch.tensor([[0.0, 1.0, 2.0, 3.0]], dtype=torch.float16).expand(rows, -1)
+    real_columns = torch.ones(1, 4, dtype=torch.bool)
+    temperature = torch.ones(rows, dtype=torch.float32)
+    keys = torch.zeros(rows, dtype=torch.int32)
+    values, ids = dv._residual_partial(logits, real_columns, temperature, keys, 4, 0)
+    packed = dv._pack_residual_top2(lambda: (values, ids), rows)
+    base = torch.softmax(torch.tensor([0.0, 1.0, 2.0, 3.0]), dim=-1)
+    tokens = dv._combine_residual_top2([packed], rows, torch.full((rows,), -1), 4)
+    counts = torch.bincount(tokens, minlength=4).float() / rows
+    assert float((counts - base).abs().max()) < 0.05
+    tokens = dv._combine_residual_top2([packed], rows, torch.full((rows,), 3), 4)
+    residual = base.clone()
+    residual[3] = 0.0
+    residual /= residual.sum()
+    counts = torch.bincount(tokens, minlength=4).float() / rows
+    assert float((counts - residual).abs().max()) < 0.05
+    assert counts[3] == 0.0
+
+
+def test_rejected_tokens_handles_bonus_invalid_and_out_of_vocab() -> None:
+    first = torch.tensor([0, 2, 0, 0, 0])
+    spans = torch.tensor([3, 3, 1, 2, 2])
+    stop = torch.tensor([0, 5, 9, 12, 14])
+    draft_sampled = torch.full((20,), -1, dtype=torch.int64)
+    draft_sampled[1] = 7
+    draft_sampled[13] = 3
+    draft_sampled[15] = VOCAB
+    assert dv._rejected_tokens(first, spans, stop, draft_sampled, [0, 1, 2, 3, 4], VOCAB) == [
+        7,
+        -1,
+        -1,
+        3,
+        -1,
+    ]
+
+
+def test_fallback_prefers_card_residual_only_when_armed(monkeypatch) -> None:
+    step = _serving_step(5, [3], temperatures=[0.8])
+    batch = step.batch
+    rows = int(batch.cu_num_logits[-1])
+    first = torch.zeros(1, dtype=torch.int32)
+    needs = torch.zeros(1, dtype=torch.bool)
+    sampled = torch.zeros(1, STEPS + 1, dtype=torch.int64)
+    num_sampled = torch.zeros(1, dtype=torch.int32)
+    draft_sampled = torch.full((rows,), -1, dtype=torch.int64)
+    pos = torch.zeros(rows, dtype=torch.int64)
+    calls: list[tuple] = []
+
+    def card(
+        runner, input_batch, hidden, draft, p, f, s, n, spans, stop, sel, vocab, temps, bucket
+    ):
+        calls.append(("card", sel, bucket))
+
+    monkeypatch.setattr(dv, "_resample_on_card", card)
+    monkeypatch.setattr(dv, "_resample_only", lambda *args: calls.append(("host",)))
+    spyre_logits = SimpleNamespace(device=SimpleNamespace(type="spyre"))
+
+    def run(logits):
+        dv._fallback(
+            step.runner,
+            batch,
+            step.hidden,
+            logits,
+            draft_sampled,
+            pos,
+            first,
+            needs,
+            sampled,
+            num_sampled,
+            VOCAB,
+        )
+
+    run(spyre_logits)
+    assert calls == [("host",)]
+    step.runner.device_residual_ready = True
+    run(spyre_logits)
+    assert calls[-1] == ("card", [0], 8)
+    step.runner.speculator.draft_logits = SimpleNamespace(values=torch.zeros(1), row_mapping=None)
+    run(spyre_logits)
+    assert calls[-1] == ("host",)
+    step.runner.speculator.draft_logits = None
+    run(SimpleNamespace(device=SimpleNamespace(type="cpu")))
+    assert calls[-1] == ("host",)
+
+
+def test_warm_residual_warms_buckets_through_max_reqs(monkeypatch) -> None:
+    rows_seen: list[int] = []
+
+    def fake_kernel(logits, real_columns, temperature, keys, full_cols, start):
+        rows = logits.shape[0]
+        rows_seen.append(rows)
+        return torch.zeros(rows, 2), torch.zeros(rows, 2, dtype=torch.int64)
+
+    processor = SimpleNamespace(
+        org_vocab_size=4,
+        spyre_compile_enabled=False,
+        _device_logits=lambda lm_head, padded: torch.zeros(padded.shape[0], 4),
+        _real_columns=lambda logits, num_real: torch.ones(1, 4, dtype=torch.bool),
+    )
+    fake_model = SimpleNamespace(
+        _logits_row_buckets=[32, 8, 1],
+        _padded_logits_rows=lambda hidden: hidden,
+        logits_processor=processor,
+        lm_head=SimpleNamespace(tp_size=1),
+    )
+    runner = SimpleNamespace(model=fake_model, max_num_reqs=10)
+    monkeypatch.setattr(dv, "_residual_kernel", lambda compile_kernel: fake_kernel)
+    monkeypatch.setattr(device_random, "_tp_full_cols", lambda runner, logits: logits.shape[-1])
+    monkeypatch.setattr(
+        device_random, "_device_temperature", lambda temperature, device: temperature
+    )
+    monkeypatch.setattr(
+        device_random,
+        "row_keys",
+        lambda seeds, positions: torch.zeros(len(seeds), dtype=torch.int32),
+    )
+    monkeypatch.setattr(dv, "convert", lambda t, device=None, dtype=None, **kwargs: t)
+    assert dv.warm_residual(runner, torch.zeros(2, 4)) is True
+    assert rows_seen == [1, 8, 32]
 
 
 def test_tp_verify_reductions_contains_a_promote_failure_in_the_status_row(monkeypatch) -> None:
@@ -1189,9 +1398,7 @@ def test_the_fallback_transfers_clone_backed_row_spans(
         assert offset == 0
         assert dst is None or dst == src
     # Request 1's whole span (the card cannot decide it) plus request 2's single
-    # resample row: never the full logits. Each range is cloned from the stick
-    # boundary below its start, so it carries less than one stick of padding
-    # ahead of the span.
+    # resample row: never the full logits, one cloned range per call.
     from torch_spyre._C import get_elem_in_stick
 
     stick = get_elem_in_stick(torch.float16)

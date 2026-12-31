@@ -373,6 +373,26 @@ def _warm_device_random(runner: "SpyreModelRunnerV2", widest: torch.Tensor) -> b
     return warmed
 
 
+def _warm_device_residual(runner: "SpyreModelRunnerV2", widest: torch.Tensor) -> bool:
+    """Compile the card residual draw at each selected-row bucket. False keeps the
+    host resample fallback."""
+    tp_size = int(runner.vllm_config.parallel_config.tensor_parallel_size)
+    try:
+        ok = device_verify.warm_residual(runner, widest)
+    except Exception:
+        logger.warning("Device residual sampling disabled: warmup failed.", exc_info=True)
+        ok = False
+    try:
+        ok = device_random._tp_all_ok(ok, tp_size)
+    except Exception:
+        logger.warning(
+            "Device residual sampling disabled: the tensor-parallel agreement failed.",
+            exc_info=True,
+        )
+        return False
+    return ok
+
+
 def _warm_logits_widths(
     runner: "SpyreModelRunnerV2",
     widest: torch.Tensor,
@@ -475,6 +495,7 @@ def run(runner: "SpyreModelRunnerV2") -> None:
     runner.device_greedy_ready = False
     runner.device_reductions_ready = False
     runner.device_random_ready = False
+    runner.device_residual_ready = False
     # The refusals are named, not just boolean: an arming that refuses is silent
     # otherwise, and this is the only place the serving log says why a device
     # sampling path stayed off.
@@ -507,6 +528,7 @@ def run(runner: "SpyreModelRunnerV2") -> None:
     greedy = greedy_refusal is None
     reductions = reductions_refusal is None
     random_ok = random_refusal is None
+    residual_ok = False
     calls = plan(runner)
     logger.info("MRV2 warmup: %d dummy runs %s", len(calls), [c.num_tokens for c in calls])
     t0 = time.time()
@@ -552,6 +574,12 @@ def run(runner: "SpyreModelRunnerV2") -> None:
             # Only the main process checks the device draw: the pool pass above compiles
             # the graphs in forked workers that do not run it.
             random_ok = random_ok and _warm_device_random(runner, widest)
+            if (
+                reductions
+                and getattr(getattr(runner, "spyre_device", None), "type", None) == "spyre"
+                and getattr(runner.speculator, "draft_logits", None) is None
+            ):
+                residual_ok = _warm_device_residual(runner, widest)
         if isinstance(runner.speculator, SpyreDFlashSpeculator):
             runner.speculator.warm_draft_batches()
         if runner.pooling_runner is not None and not runner.model_config.enforce_eager:
@@ -568,6 +596,7 @@ def run(runner: "SpyreModelRunnerV2") -> None:
     runner.device_greedy_ready = bool(greedy) and widest is not None
     runner.device_reductions_ready = bool(reductions) and widest is not None
     runner.device_random_ready = bool(random_ok) and widest is not None
+    runner.device_residual_ready = bool(residual_ok) and widest is not None
 
     def _state(ready: bool, refusal: str | None) -> str:
         if ready:
@@ -581,5 +610,9 @@ def run(runner: "SpyreModelRunnerV2") -> None:
         _state(runner.device_greedy_ready, greedy_refusal),
         _state(runner.device_reductions_ready, reductions_refusal),
         _state(runner.device_random_ready, random_refusal),
+    )
+    logger.info(
+        "Device verify residual sampling %s.",
+        "armed" if runner.device_residual_ready else "off",
     )
     logger.info("MRV2 warmup done in %.3fs.", time.time() - t0)

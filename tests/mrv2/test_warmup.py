@@ -1109,6 +1109,100 @@ def test_warm_device_random_refuses_when_no_bucket_was_warmed(monkeypatch) -> No
     assert calls == [] and len(lines) == 2
 
 
+def test_warm_device_residual_agrees_over_tp(monkeypatch) -> None:
+    calls = []
+    monkeypatch.setattr(warmup.device_verify, "warm_residual", lambda runner, widest: True)
+    monkeypatch.setattr(
+        warmup.device_random,
+        "_tp_all_ok",
+        lambda ok, tp: calls.append((ok, tp)) or True,
+    )
+    runner = SimpleNamespace(
+        vllm_config=SimpleNamespace(parallel_config=SimpleNamespace(tensor_parallel_size=2))
+    )
+    assert warmup._warm_device_residual(runner, torch.zeros(2, 4)) is True
+    assert calls == [(True, 2)]
+
+
+def test_warm_device_residual_disables_on_failure(monkeypatch) -> None:
+    calls = []
+    lines: list[str] = []
+
+    def boom(runner, widest):
+        raise RuntimeError("compile failed")
+
+    monkeypatch.setattr(warmup.device_verify, "warm_residual", boom)
+    monkeypatch.setattr(
+        warmup.device_random,
+        "_tp_all_ok",
+        lambda ok, tp: calls.append((ok, tp)) or False,
+    )
+    monkeypatch.setattr(
+        warmup.logger, "warning", lambda msg, *args, **kwargs: lines.append(msg % args)
+    )
+    runner = SimpleNamespace(
+        vllm_config=SimpleNamespace(parallel_config=SimpleNamespace(tensor_parallel_size=1))
+    )
+    assert warmup._warm_device_residual(runner, torch.zeros(2, 4)) is False
+    assert calls == [(False, 1)]
+    assert any("warmup failed" in line for line in lines)
+
+
+@pytest.mark.parametrize("draft_logits,expected", [(None, True), (object(), False)])
+def test_run_arms_device_residual_only_for_greedy_drafting(
+    monkeypatch, draft_logits, expected
+) -> None:
+    class _Speculator:
+        def __init__(self, draft_logits) -> None:
+            self.draft_logits = draft_logits
+
+        def warm_draft_batches(self) -> None:
+            pass
+
+    monkeypatch.setattr(warmup, "SpyreDFlashSpeculator", _Speculator)
+    monkeypatch.setattr(warmup.envs, "SPYRE_DEVICE_REDUCTIONS", True, raising=False)
+    monkeypatch.setattr(warmup.envs, "SPYRE_DEVICE_GREEDY", False, raising=False)
+    monkeypatch.setattr(warmup.device_verify, "unsupported_reason", lambda model: None)
+    monkeypatch.setattr(warmup, "allocate_staging_buffers", lambda *args: None)
+    monkeypatch.setattr(
+        warmup, "_set_spyre_compilation_settings", lambda config: contextlib.nullcontext()
+    )
+    monkeypatch.setattr(
+        warmup,
+        "_dummy_run",
+        lambda runner, num_tokens, skip_attn: (
+            torch.zeros(num_tokens, 4),
+            torch.zeros(min(num_tokens, 2), 4),
+        ),
+    )
+    monkeypatch.setattr(warmup, "_warm_shard_reductions", lambda wrapper, hidden: True)
+    monkeypatch.setattr(
+        warmup, "warm_sample_row_gathers", lambda wrapper, hidden, widths, greedy: greedy
+    )
+    called: list[int] = []
+    monkeypatch.setattr(
+        warmup,
+        "_warm_device_residual",
+        lambda runner, widest: called.append(widest.shape[0]) or True,
+    )
+    runner = _runner(buckets=(1, 2), max_reqs=2, max_tokens=2)
+    runner.compilation_config = SimpleNamespace(static_forward_context={})
+    runner.pooling_runner = None
+    runner.supports_mm_inputs = False
+    runner.get_model = lambda: None
+    runner.spyre_kv_caches = {}
+    runner.spyre_device = torch.device("spyre")
+    runner.model = SimpleNamespace(_logits_row_buckets=[1, 2], compute_logits=lambda h: None)
+    runner._dummy_sampler_run = lambda hidden: None
+    runner.speculator = _Speculator(draft_logits)
+
+    warmup.run(runner)
+
+    assert runner.device_reductions_ready is True
+    assert runner.device_residual_ready is expected
+    assert bool(called) is expected
+
+
 def _random_run_runner(monkeypatch, *, buckets, speculator=None):
     monkeypatch.setattr(warmup.envs, "SPYRE_DEVICE_RANDOM", True, raising=False)
     monkeypatch.setattr(warmup, "allocate_staging_buffers", lambda *args: None)

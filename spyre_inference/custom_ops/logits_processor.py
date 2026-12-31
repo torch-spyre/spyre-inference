@@ -86,6 +86,12 @@ class SpyreLogitsProcessor(CompileOutermost, LogitsProcessor):
         see its own capped logits, as ``forward`` returns."""
         return self.unsupported_reason(True) is None
 
+    def _device_logits(self, lm_head, hidden_states, embedding_bias=None):
+        """The capped logits on the card for a device sampling path bypassing forward."""
+        promote_tied_lm_head(lm_head)
+        logits = LogitsProcessor._apply_head(self, lm_head, hidden_states, embedding_bias)
+        return self._cap_on_device(logits)
+
     def _cap_on_device(self, logits: torch.Tensor) -> torch.Tensor:
         """``forward``'s soft-cap, applied where a device path bypasses ``forward``.
 
@@ -107,9 +113,7 @@ class SpyreLogitsProcessor(CompileOutermost, LogitsProcessor):
         processor where ``reductions_supported`` holds."""
         rows = hidden_states.shape[0]
         if lm_head.tp_size <= 1:
-            promote_tied_lm_head(lm_head)
-            logits = LogitsProcessor._apply_head(self, lm_head, hidden_states, embedding_bias)
-            logits = self._cap_on_device(logits)
+            logits = self._device_logits(lm_head, hidden_states, embedding_bias)
             values, ids, lse = device_reductions.shard_reductions(
                 logits,
                 self._real_columns(logits, self.org_vocab_size),
@@ -134,9 +138,7 @@ class SpyreLogitsProcessor(CompileOutermost, LogitsProcessor):
             # The head and a tied table's promotion run inside the pack: a rank-local
             # failure lands in the status row instead of skipping the gather the other
             # ranks joined, and combine_reductions fails every rank alike.
-            promote_tied_lm_head(lm_head)
-            logits = LogitsProcessor._apply_head(self, lm_head, hidden_states, embedding_bias)
-            logits = self._cap_on_device(logits)
+            logits = self._device_logits(lm_head, hidden_states, embedding_bias)
             values, ids, lse = device_reductions.shard_reductions(
                 logits, self._real_columns(logits, num_real), temperature=temperature
             )

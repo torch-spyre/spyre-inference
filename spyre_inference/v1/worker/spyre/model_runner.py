@@ -68,6 +68,7 @@ class SpyreModelRunnerV2(GPUModelRunner):
         self.device_greedy_ready = False
         # Same arming: the spec-decode verify reductions the dummy sampler skips.
         self.device_reductions_ready = False
+        self.device_residual_ready = False
 
     def load_model(self, *args: Any, **kwargs: Any) -> None:
         load.load_and_wrap(self, *args, **kwargs)

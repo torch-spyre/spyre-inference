@@ -141,13 +141,6 @@ def pixtral_rope_tables(
     return cos.reshape(-1, head_dim), sin.reshape(-1, head_dim)
 
 
-def offset_major_merge_weight(weight: torch.Tensor, merge: int) -> torch.Tensor:
-    """The merging layer's ``[D_out, D * merge**2]`` weight (columns in ``unfold``'s
-    ``(c, ki, kj)`` order) as ``[merge**2, D, D_out]``, one slice per offset group."""
-    out_dim, in_dim = weight.shape
-    return weight.reshape(out_dim, in_dim // merge**2, merge**2).permute(2, 1, 0).contiguous()
-
-
 def unpermute_hf_vision_rope(weights, args: pixtral.VisionEncoderArgs):
     """Undo HF's rotate-half q/k row permute: this tower rotates interleaved pairs, like wq/wk.
     Goes with ``load_weights`` once vllm#71488 is pinned (see its TODO)."""

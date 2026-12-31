@@ -52,8 +52,19 @@ _ADAPTED_ARCHS: dict[str, str] = {
     ),
     "Gemma4ForCausalLM": "spyre_inference.models.gemma4:SpyreGemma4ForCausalLM",
     "GptOssForCausalLM": "spyre_inference.models.gpt_oss:SpyreGptOssForCausalLM",
+    "GraniteMoeForCausalLM": "spyre_inference.models.granitemoe:SpyreGraniteMoeForCausalLM",
+    "GraniteMoeSharedForCausalLM": (
+        "spyre_inference.models.granitemoe:SpyreGraniteMoeSharedForCausalLM"
+    ),
+    # vLLM serves granitemoe_swa checkpoints with GraniteMoeSharedForCausalLM.
+    "GraniteMoeSWAForCausalLM": (
+        "spyre_inference.models.granitemoe:SpyreGraniteMoeSharedForCausalLM"
+    ),
     "Granite4VisionForConditionalGeneration": (
         "spyre_inference.models.granite4_vision:SpyreGranite4VisionForConditionalGeneration"
+    ),
+    "GraniteSpeechForConditionalGeneration": (
+        "spyre_inference.models.granite_speech:SpyreGraniteSpeechForConditionalGeneration"
     ),
     # Vision tower only: upstream builds its Llama text model itself.
     "Idefics3ForConditionalGeneration": (

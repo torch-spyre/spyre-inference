@@ -24,12 +24,14 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 list(APPEND CXX_COMPILE_FLAGS "-fopenmp")
 
 # Link the libgomp torch loads, falling back to the toolchain's when torch was
-# built from source (Power) or distro-packaged and vendors none.
-prepare_torch_gomp_shim(TORCH_GOMP_SHIM_DIR)
-if(TORCH_GOMP_SHIM_DIR)
-  find_library(OPEN_MP NAMES gomp PATHS "${TORCH_GOMP_SHIM_DIR}" NO_DEFAULT_PATH REQUIRED)
+# built from source (Power, Z) or distro-packaged and vendors none.
+prepare_gomp_shim(GOMP_SHIM_DIR)
+if(GOMP_SHIM_DIR)
+  find_library(OPEN_MP NAMES gomp PATHS "${GOMP_SHIM_DIR}" NO_DEFAULT_PATH REQUIRED)
 else()
-  find_library(OPEN_MP NAMES gomp REQUIRED)
+  message(FATAL_ERROR "No libgomp found: torch vendors none, and ${CMAKE_CXX_COMPILER} "
+    "-print-file-name finds neither libgomp.so nor libgomp.so.1. "
+    "Install GCC's OpenMP runtime.")
 endif()
 
 execute_process(COMMAND cat /proc/cpuinfo

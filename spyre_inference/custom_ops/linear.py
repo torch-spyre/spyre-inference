@@ -115,6 +115,10 @@ class SpyreTransposedWeightMethod:
     def build_weight_t(self, layer: torch.nn.Module, w: torch.Tensor) -> None:
         """Pad and transpose `w` into `WEIGHT_T_ATTR`. `w` need not be `layer.weight`:
         a tied lm-head builds from a host copy, after the device move."""
+        # A dropped pooling head (StageMissingLayer) leaves `weight` on meta;
+        # transposing it would only produce an equally meta WEIGHT_T_ATTR.
+        if w.is_meta:
+            return
         # SpyreModelLoader streams weights in [in, out] order, so the transpose is free.
         if w.device.type == "spyre" and self.ROW_ALIGN is None:
             layer.spyre_row_padding = 0
@@ -143,18 +147,27 @@ class SpyreTransposedWeightMethod:
     def _pad_short_rows(self, layer: torch.nn.Module) -> bool:
         return False
 
+    def project_padded(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor,
+        bias: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """``apply`` before it drops the ``ROW_ALIGN`` pad columns."""
+        return spyre_linear_t(
+            x,
+            getattr(layer, self.WEIGHT_T_ATTR),
+            bias,
+            pad_rows=self._pad_short_rows(layer),
+        )
+
     def apply(
         self,
         layer: torch.nn.Module,
         x: torch.Tensor,
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        out = spyre_linear_t(
-            x,
-            getattr(layer, self.WEIGHT_T_ATTR),
-            bias,
-            pad_rows=self._pad_short_rows(layer),
-        )
+        out = self.project_padded(layer, x, bias)
         padding = cast(int, layer.spyre_row_padding)
         if padding:
             # Drop the trailing pad columns; the slice lowers on-device eagerly

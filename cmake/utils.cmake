@@ -54,15 +54,16 @@ macro (append_cmake_prefix_path PKG EXPR)
   list(APPEND CMAKE_PREFIX_PATH ${_PREFIX_PATH})
 endmacro()
 
-# Find the libgomp shipped with the PyTorch wheel and create a shim dir with
-#   libgomp.so    -> libgomp-<hash>.so...
-#   libgomp.so.1  -> libgomp-<hash>.so...
-# so the extension links the same OpenMP runtime torch loads.
-# OUTPUT: TORCH_GOMP_SHIM_DIR ("" if torch vendors none, e.g. a source build)
-function(prepare_torch_gomp_shim TORCH_GOMP_SHIM_DIR)
-  set(${TORCH_GOMP_SHIM_DIR} "" PARENT_SCOPE)
+# Find the libgomp the CPU kernels link and create a shim dir with
+#   libgomp.so    -> <it>
+#   libgomp.so.1  -> <it>
+# Torch's own when its wheel vendors one, else the toolchain's: a source-built
+# torch (Power, Z) vendors none and RHEL10 ships no bare libgomp.so.
+# OUTPUT: GOMP_SHIM_DIR ("" if no libgomp was found at all)
+function(prepare_gomp_shim GOMP_SHIM_DIR)
+  set(${GOMP_SHIM_DIR} "" PARENT_SCOPE)
 
-  run_python(_TORCH_GOMP_PATH
+  run_python(_GOMP_PATH
     "
 import os, glob
 import torch
@@ -77,17 +78,35 @@ print(candidates[0] if candidates else '')
 "
     "failed to probe for libgomp")
 
-  if(_TORCH_GOMP_PATH STREQUAL "" OR NOT EXISTS "${_TORCH_GOMP_PATH}")
+  if(_GOMP_PATH STREQUAL "" OR NOT EXISTS "${_GOMP_PATH}")
+    # -print-file-name echoes back, relative, a name it cannot resolve.
+    foreach(_soname "libgomp.so" "libgomp.so.1")
+      execute_process(
+        COMMAND "${CMAKE_CXX_COMPILER}" "-print-file-name=${_soname}"
+        OUTPUT_VARIABLE _GOMP_PATH
+        RESULT_VARIABLE _GOMP_RET
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+        ERROR_QUIET)
+      if(_GOMP_RET EQUAL 0 AND IS_ABSOLUTE "${_GOMP_PATH}" AND EXISTS "${_GOMP_PATH}")
+        get_filename_component(_GOMP_PATH "${_GOMP_PATH}" REALPATH)
+        break()
+      endif()
+      set(_GOMP_PATH "")
+    endforeach()
+  endif()
+
+  if(_GOMP_PATH STREQUAL "")
     return()
   endif()
+  message(STATUS "OpenMP runtime for the CPU kernels: ${_GOMP_PATH}")
 
   set(_shim "${CMAKE_BINARY_DIR}/gomp_shim")
   file(MAKE_DIRECTORY "${_shim}")
   execute_process(COMMAND ${CMAKE_COMMAND} -E rm -f "${_shim}/libgomp.so" "${_shim}/libgomp.so.1")
-  execute_process(COMMAND ${CMAKE_COMMAND} -E create_symlink "${_TORCH_GOMP_PATH}" "${_shim}/libgomp.so")
-  execute_process(COMMAND ${CMAKE_COMMAND} -E create_symlink "${_TORCH_GOMP_PATH}" "${_shim}/libgomp.so.1")
+  execute_process(COMMAND ${CMAKE_COMMAND} -E create_symlink "${_GOMP_PATH}" "${_shim}/libgomp.so")
+  execute_process(COMMAND ${CMAKE_COMMAND} -E create_symlink "${_GOMP_PATH}" "${_shim}/libgomp.so.1")
 
-  set(${TORCH_GOMP_SHIM_DIR} "${_shim}" PARENT_SCOPE)
+  set(${GOMP_SHIM_DIR} "${_shim}" PARENT_SCOPE)
 endfunction()
 
 #

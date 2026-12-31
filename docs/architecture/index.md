@@ -343,6 +343,9 @@ kernels, so the compile guard covers the vision graphs. Upstream's
 `GPUModelRunner._execute_mm_encoder` already sends encoder work through the manager, and
 the embedding merge, encoder cache and decoder are unchanged.
 
+Despite the name, the mixin also serves audio: Granite Speech (`models/granite_speech.py`)
+runs its Conformer encoder through it with `audio` as the modality, one encoder frame per patch.
+
 ![Vision encoder](multimodal-vision-encoder.svg)
 
 Its source is `multimodal-vision-encoder.d2`; regenerate it from `docs/architecture/` with `d2 --layout elk --pad 40 multimodal-vision-encoder.d2 multimodal-vision-encoder.svg`.
@@ -558,12 +561,23 @@ impl passes them. The attention math itself stays fp16.
 The scales are per-tensor and per-layer, read from the layer's `_k_scale_float` /
 `_v_scale_float` (1.0 for a checkpoint without a `kv_cache_scheme`) at model load and
 again after `reload_weights`, which re-warms when they change, and passed to the kernels
-as Python floats, skipped entirely at 1.0. A KV-sharing layer takes its target's scales. A `[1]` scale tensor would let layers
-with different scales share one compiled block, but its broadcast fails torch-spyre's
-pointwise layout pass. Baking them in costs one attention variant set per distinct scale
-pair at warmup, and one block compile per distinct pair in the model graph: free for a
-checkpoint without KV scales, where every layer is 1.0, and up to one per layer for a
-calibrated one.
+as Python floats, skipped entirely at 1.0. torch-spyre bakes such a scalar into the program
+as a compile-time constant even when it is passed as a `[1]` tensor (whose broadcast also
+fails the pointwise layout pass), so each distinct scale pair costs an attention variant set
+at warmup and a block compile in the model graph. To keep that to one pair, load folds every
+layer's scales into its projections (`v1/worker/kv_scale_fold.py`), relative to a shared
+power-of-two reference pair fixed at the first load: K and V divide out the layer's ratio to
+the reference and Q takes the K ratio back (in `qkv_proj`'s columns, or in the q/k RMSNorm
+weights, which would undo a column scale), and `o_proj` multiplies the V ratio back, so the
+cache still holds `K / k_scale` and `V / v_scale` and every folded layer runs at the
+reference. Each folded tensor records the factor it holds, so a full or partial
+`reload_weights` refolds only the tensors or scales it changed. A KV-sharing layer folds
+only its query and reads its target's pages at the reference; one that cannot fold reads
+them with its target's raw scales. A layer is left unfolded, keeping its own constants, when
+it has no fused `qkv_proj` and `o_proj`, an attention norm other than a weighted `RMSNorm`
+`q_norm` / `k_norm` pair (Gemma's `(1 + w)` norms, a weightless `v_norm` or `qk_norm`), or a
+fold that would push a weight past fp16's range or a scale below its normal range; load logs
+each skip.
 
 Key constraints:
 
@@ -749,14 +763,12 @@ the csrc/ host ops `kernels.bind()` installs; they match triton-cpu bit for bit
 Top-k / top-p is the one sampling step `kernels.bind()` replaces with something other than
 a port: MRV2's `apply_top_k_top_p` sorts the full `[batch, vocab]` logits, which at a 262k
 vocabulary is a large share of each decode step. `spyre_apply_top_k_top_p` takes its place
-at both call sites. With the filter ops loaded, `apply_top_k_top_p_kernels` masks in place.
+at both call sites, where `apply_top_k_top_p_kernels` masks in place.
 Top-k keeps every tie with the k-th value and does not sort. Top-k together with top-p
 sorts those survivors and cuts top-p exactly on them, so a k near the vocabulary size is
 close to a full sort. Top-p alone, including a row whose k is disabled in a mixed batch,
 uses vLLM's approximate CPU kernel: the kept set can differ from a full sort by a few
-boundary tokens, and it does not drop below the requested probability mass. Without those
-ops, top-k uses `topk`, top-k with top-p uses `apply_top_k_top_p_sort_free`, and top-p
-alone sorts.
+boundary tokens, and it does not drop below the requested probability mass.
 
 The filters live in `csrc/cpu/topk_topp_sampler.cpp`, with the vector exp in
 `csrc/cpu/cpu_fast_exp.hpp`. They are built with CMake from `setup.py`, together with the
@@ -769,9 +781,10 @@ AVX512F alone is not enough: the build also uses VL, BW and DQ. The check ignore
 `ATEN_CPU_CAPABILITY`, so pinning ATen's dispatch level keeps the extension.
 The ops register under the fixed `_spyre_C`
 namespace rather than `TORCH_EXTENSION_NAME`, so the two builds share one op name and
-cannot collide with a vLLM `_C` in the same environment. If the extension is missing or
-fails to import, the import logs a warning and the worker refuses to start: the MRV2 host
-ops have no Python fallback.
+cannot collide with a vLLM `_C` in the same environment. The MRV2 host ops have no Python
+fallback, so the extension is required: a failed kernel build fails the install, and an
+extension that is missing or fails to import fails the import of `sampling_kernels.py`,
+and one that lacks an op the runner binds (a stale build) fails the import of `kernels.py`.
 
 ## Transformers backend
 

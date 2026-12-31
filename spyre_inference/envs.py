@@ -44,6 +44,8 @@ if TYPE_CHECKING:
     SPYRE_MOE_GATHERED_MAX_TOKENS: int = 8
     SPYRE_MOE_CHUNKS: int | None = None
     SPYRE_MOE_PREP_THREADS: int = 0
+    SPYRE_MOE_IMPL: str = "current"
+    SPYRE_MOE_SPARSE_MIN_TOKENS: int = 64
     SPYRE_NUM_CPUS: int = 0
     SPYRE_PARALLEL_WARMUP_PRECOMPILE: int = 0
     SPYRE_UPDATE_THREAD_CONFIG: bool = True
@@ -53,6 +55,14 @@ _cache: dict[str, Any] = {}
 
 
 # --8<-- [start:env-vars-definition]
+def _default_sparse_min_tokens() -> int:
+    """64 tokens, the shortest chunk measured: with nested tile-copy elision
+    (torch-spyre#7339) and expert tiles sized to the chunk
+    (sparse_moe.sparse_prefill_granularity), sparse prefill is faster at every chunk
+    size measured, 64 to 8192 tokens."""
+    return 64
+
+
 environment_variables: dict[str, Callable[[], Any]] = {
     # Comma-separated Spyre device indices to run on, mapping each tensor-parallel
     # local rank to a physical card. Unset lets the runtime pick the default device(s).
@@ -136,6 +146,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # device at the same time during load. "0" (default) uses min(8, torch threads), this
     # worker's share of the CPU budget, at most 16; "1" prepares one layer after another.
     "SPYRE_MOE_PREP_THREADS": lambda: int(os.getenv("SPYRE_MOE_PREP_THREADS", "0")),
+    "SPYRE_MOE_IMPL": lambda: os.getenv("SPYRE_MOE_IMPL", "current"),
+    # Smallest prefill chunk SPYRE_MOE_IMPL=sparse/sparse_prefill routes through the
+    # RFC 48 sparse experts. Gemma 4 26B-A4B layer 0 (TP1, real router), current/sparse
+    # ms with nested tile-copy elision (torch-spyre#7339): 30.9/28.5 at 64 tokens,
+    # 40.6/32.2 at 1024, 61.6/35.6 at 2048, 124.9/50.4 at 4096, 370.7/74.8 at 8192.
+    "SPYRE_MOE_SPARSE_MIN_TOKENS": lambda: int(
+        os.getenv("SPYRE_MOE_SPARSE_MIN_TOKENS") or _default_sparse_min_tokens()
+    ),
     # Forked processes compiling the warm-up buckets' graphs side by side; "0" (default)
     # compiles them in order. Capped at this rank's torch thread count. Each one takes about
     # 1 GB of host memory (torch-spyre's measurement).

@@ -67,11 +67,41 @@ if TYPE_CHECKING:
         spyre_moe_chunk_scale: torch.Tensor
         spyre_moe_chunk_offsets: torch.Tensor
         spyre_moe_route_identity: torch.Tensor
+        spyre_moe_token_ids: torch.Tensor
+        spyre_moe_expert_ids: torch.Tensor
+        spyre_moe_sparse_chunks: int
+        spyre_moe_sparse_gate: torch.Tensor
+        spyre_moe_sparse_up: torch.Tensor
+        spyre_moe_sparse_down: torch.Tensor
+        spyre_moe_impl: str
 
 
 logger = init_logger(__name__)
 
 _MOE_COMPILER_CONFIG = {"frontend_pool_allocation": True}
+# The RFC 48 sparse regions run nested loops whose programs the runtime re-addresses
+# before every launch. A backend-owned scratch pool has a compile-time address, so that
+# correction is settled when compiling instead: Gemma 4 26B-A4B layer 0 at 8192 tokens
+# goes from 244 to 210 ms and compiles about 3x faster. The cost is that the kernel keeps
+# its pool while loaded; a model has few sparse MoE kernels.
+_SPARSE_COMPILER_CONFIG = {"frontend_pool_allocation": False}
+# And, where torch-spyre has it: LX relayouts between differently divided ops inside the
+# loop body instead of an HBM round trip (Gemma 4 26B-A4B layer 0, 8192 tokens: 83.2 ->
+# 74.5 ms). The split of the expert matmuls is a spyre_hint in the loop body
+# (sparse_moe._token_split_hint); the expert matmuls read their weight slices directly
+# where torch-spyre elides nested tile copies (torch-spyre#7339).
+_SPARSE_LOOP_COMPILER_CONFIG = {"lx_same_tile_group_relayout": True}
+
+
+def _sparse_compiler_config() -> dict:
+    from torch_spyre._inductor import config as spyre_config
+
+    return {
+        **_SPARSE_COMPILER_CONFIG,
+        **{k: v for k, v in _SPARSE_LOOP_COMPILER_CONFIG.items() if hasattr(spyre_config, k)},
+    }
+
+
 _PERSISTENT_COMPILER_CONFIG = {"allow_all_ops_in_lx_planning": True}
 
 
@@ -211,11 +241,16 @@ def configure_spyre_moe_layer(layer: _RoutedExperts, recipe: SpyreMoERecipe) -> 
     double MoE weight memory, so unsupported configurations must be rejected here.
     """
     moe = layer.moe_config
+    mode = envs.SPYRE_MOE_IMPL
+    if mode not in ("current", "sparse_prefill", "sparse"):
+        raise ValueError(f"invalid SPYRE_MOE_IMPL: {mode!r}")
     _validate_recipe(layer, recipe)
     if not isinstance(layer.quant_method, UnquantizedFusedMoEMethod):
         raise NotImplementedError("Spyre MoE backend does not support quantized experts.")
     if moe.is_lora_enabled:
         raise NotImplementedError("Spyre MoE backend does not support LoRA experts.")
+    if mode != "current" and (moe.has_bias or recipe.activation == "swigluoai"):
+        raise NotImplementedError("RFC 48 sparse MoE requires bias-free SiLU or GELU experts.")
     parallel = moe.moe_parallel_config
     # TP only narrows each expert's ``M``, and MoERunner all-reduces the partial sums.
     # The other axes would split the expert stacks the regions hold whole.
@@ -290,6 +325,7 @@ def configure_spyre_moe_layer(layer: _RoutedExperts, recipe: SpyreMoERecipe) -> 
             recipe = replace(recipe, expert_group=1)
     layer = cast("RoutedExperts", layer)
     layer.spyre_moe_recipe = recipe
+    layer.spyre_moe_impl = mode
     layer.spyre_moe_regions = {}
 
 
@@ -679,6 +715,77 @@ def _experts(layer: RoutedExperts, x: torch.Tensor, route: torch.Tensor) -> torc
         layer.spyre_moe_down,
         layer.spyre_moe_recipe.activation,
         layer.spyre_moe_biases,
+    )
+
+
+def _sparse(
+    layer: RoutedExperts,
+    x: torch.Tensor,
+    router_logits: torch.Tensor,
+    decode: bool,
+    probs: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Route as the current path does, then run the RFC 48 sparse experts.
+
+    ``probs`` is the full softmax already reduced in ``spyre_moe_route_dtype`` by
+    its own region, as ``apply`` does for the current path. Traced into the block
+    graph there is none: an in-graph fp32 softmax cannot be lowered, so routing
+    stays in the logits' dtype, as on the current in-graph path.
+    """
+    from spyre_inference.sparse_moe import (
+        sparse_decode_chunked,
+        sparse_prefill,
+        sparse_prefill_granularity,
+    )
+
+    recipe = layer.spyre_moe_recipe
+    if recipe.routing == "full_softmax":
+        if probs is None:
+            probs = _probs(router_logits, router_logits.dtype)
+        _, indices = _topk(probs, layer.top_k)
+        score = torch.ops.spyre.keep_by_index(
+            probs,  # ty: ignore[invalid-argument-type]
+            indices,  # ty: ignore[invalid-argument-type]
+            -1,  # ty: ignore[invalid-argument-type]
+            0.0,  # ty: ignore[invalid-argument-type]
+        )
+        score = score / score.sum(-1, keepdim=True)
+    else:
+        # The softmax of a row with the unselected experts at -inf is the softmax
+        # over the selected logits, in dense expert order (see _topk_probs); a
+        # scatter of the selected weights back into the row does not lower.
+        # ``indices`` keeps each token's K experts even where a weight underflows.
+        _, indices = _topk(router_logits, layer.top_k)
+        masked = torch.ops.spyre.keep_by_index(
+            router_logits,  # ty: ignore[invalid-argument-type]
+            indices,  # ty: ignore[invalid-argument-type]
+            -1,  # ty: ignore[invalid-argument-type]
+            float("-inf"),  # ty: ignore[invalid-argument-type]
+        )
+        score = torch.softmax(masked, dim=-1)
+    if decode:
+        return sparse_decode_chunked(
+            x,
+            score,
+            layer.spyre_moe_sparse_gate,
+            layer.spyre_moe_sparse_up,
+            layer.spyre_moe_sparse_down,
+            layer.spyre_moe_expert_ids,
+            layer.spyre_moe_sparse_chunks,
+            recipe.activation,
+        )
+    return sparse_prefill(
+        x,
+        score,
+        layer.spyre_moe_gate,
+        layer.spyre_moe_up,
+        layer.spyre_moe_down,
+        layer.spyre_moe_token_ids,
+        recipe.activation,
+        granularity=sparse_prefill_granularity(x.shape[0]),
+        top_k=layer.top_k,
+        selected_experts=indices,
+        expert_ids=layer.spyre_moe_expert_ids,
     )
 
 
@@ -1084,6 +1191,26 @@ def _prepare_layer(layer: RoutedExperts) -> None:
         else dtype
     )
     layer.spyre_moe_route_identity = torch.eye(stick, dtype=dtype).to("spyre")
+    mode = getattr(layer, "spyre_moe_impl", "current")
+    if mode != "current":
+        chunk = 512 * ((experts + layer.top_k - 1) // layer.top_k)
+        layer.spyre_moe_token_ids = (
+            torch.arange(chunk, dtype=torch.int32)[:, None, None]
+            .expand(chunk, 1, 32)
+            .contiguous()
+            .to("spyre")
+        )
+        layer.spyre_moe_expert_ids = torch.arange(experts, dtype=torch.int32).to("spyre")
+    if mode == "sparse":
+        from spyre_inference.sparse_moe import sparse_decode_chunk_count
+
+        # Sparse decode gathers each selected expert as hidden slices of the same
+        # pools, so the gather has indices to split across cores.
+        sparse_chunks = sparse_decode_chunk_count(hidden, stick, spyre_config.sencores)
+        layer.spyre_moe_sparse_chunks = sparse_chunks
+        layer.spyre_moe_sparse_gate = _chunk_pool_alias(layer.spyre_moe_gate, sparse_chunks)
+        layer.spyre_moe_sparse_up = _chunk_pool_alias(layer.spyre_moe_up, sparse_chunks)
+        layer.spyre_moe_sparse_down = _down_chunk_pool_alias(layer.spyre_moe_down, sparse_chunks)
     logger.info_once(
         "Spyre: relaid out routed-expert stacks (%d experts, hidden=%d, intermediate=%d%s).",
         experts,
@@ -1152,6 +1279,31 @@ class SpyreUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
     ) -> torch.Tensor:
         layer = cast("RoutedExperts", layer)
         tokens = x.shape[0]
+        mode = getattr(layer, "spyre_moe_impl", "current")
+        decode = mode == "sparse" and tokens <= 32
+        sparse_prefill = (
+            mode != "current"
+            and tokens > envs.SPYRE_MOE_GATHERED_MAX_TOKENS
+            and tokens >= envs.SPYRE_MOE_SPARSE_MIN_TOKENS
+        )
+        if decode or sparse_prefill:
+            if torch.compiler.is_compiling():
+                return _sparse(layer, x, router_logits, decode)
+            moe_scope, persistent_scope = _compiler_scopes()
+            probs = None
+            if layer.spyre_moe_recipe.routing == "full_softmax":
+                # Its own region, so the softmax reduces in spyre_moe_route_dtype as
+                # on the current path (an in-graph fp32 softmax cannot be lowered).
+                with moe_scope:
+                    probs = _region(layer, "probs", _probs)(
+                        router_logits, layer.spyre_moe_route_dtype
+                    )
+            from torch_spyre._inductor import config as spyre_config
+
+            with moe_scope, persistent_scope, spyre_config.patch(_sparse_compiler_config()):
+                return _region(layer, "sparse_decode" if decode else "sparse_prefill", _sparse)(
+                    layer, x, router_logits, decode, probs
+                )
         if torch.compiler.is_compiling():
             # Traced into the block graph, which SpyreMoERunner only does for stick-aligned
             # batches: the persistent form runs inline, without compiled regions or their

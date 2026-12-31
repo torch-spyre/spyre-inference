@@ -13,7 +13,8 @@
 # limitations under the License.
 
 """init_device installs the device shims and binds the kernels before building the runner,
-and compile_or_warm_up_model freezes the GC heap only after warming up.
+load_model freezes the GC heap after the load, not before it, and compile_or_warm_up_model
+unfreezes and refreezes it only after warming up.
 
 Checked on source rather than by running either method: the real thing needs a card,
 and neither branches around any of this, so source order is runtime order.
@@ -30,7 +31,11 @@ def test_init_device_installs_shims_and_binds_kernels_before_building_the_runner
     kernels.bind_or_raise() before anything the runner constructs needs a
     bound kernel."""
     source = inspect.getsource(SpyreWorkerV2.init_device)
-    markers = ["device_shims.install()", "kernels.bind_or_raise()", "SpyreModelRunnerV2("]
+    markers = [
+        "device_shims.install()",
+        "kernels.bind_or_raise()",
+        "SpyreModelRunnerV2(",
+    ]
     positions = [source.index(marker) for marker in markers]
     assert positions == sorted(positions), (
         f"expected {markers} in that order in SpyreWorkerV2.init_device"
@@ -39,4 +44,16 @@ def test_init_device_installs_shims_and_binds_kernels_before_building_the_runner
 
 def test_warmup_freezes_the_gc_heap_after_warming_up() -> None:
     source = inspect.getsource(SpyreWorkerV2.compile_or_warm_up_model)
-    assert source.index("warming_up_model()") < source.index("freeze_gc_heap()")
+    markers = ["warming_up_model()", "gc.unfreeze()", "freeze_gc_heap()"]
+    positions = [source.index(marker) for marker in markers]
+    assert positions == sorted(positions)
+
+
+def test_load_model_freezes_the_gc_heap_after_loading() -> None:
+    source = inspect.getsource(SpyreWorkerV2.load_model)
+    assert source.index("super().load_model(") < source.index("freeze_gc_heap()")
+
+
+def test_init_device_does_not_freeze_the_gc_heap() -> None:
+    """A freeze before the load leaves gemma-4-31B's weights no room on the card."""
+    assert "freeze_gc_heap" not in inspect.getsource(SpyreWorkerV2.init_device)

@@ -14,6 +14,7 @@
 
 """Spyre worker (vllm/v1/worker/gpu_worker.py:Worker), not CPUWorker: no NUMA or host-RAM init."""
 
+import gc
 import logging
 import os
 from contextlib import AbstractContextManager, nullcontext
@@ -271,6 +272,12 @@ class SpyreWorkerV2(Worker):
             torch.device("spyre"),
         )
 
+    def load_model(self, *args, **kwargs) -> None:
+        super().load_model(*args, **kwargs)
+        # After the load, not in init_device as Worker does: a freeze before it shifts when
+        # the load's garbage is collected, and gemma-4-31B's weights then no longer fit.
+        freeze_gc_heap()
+
     def _spyre_memory_device(self) -> torch.device:
         # getMemoryInfo checks the index against the card the runtime opened, which is
         # LOCAL_RANK under TP, not spyre:0.
@@ -350,6 +357,8 @@ class SpyreWorkerV2(Worker):
         # Arm right after warm-up, at the level init_device already validated.
         compile_guard.arm(self._compile_guard_level)
         # Each gen-2 GC would otherwise rescan the whole static heap, stalling every TP rank.
+        # Unfreeze first so the collection also frees what died since init_device.
+        gc.unfreeze()
         freeze_gc_heap()
         maybe_attach_gc_debug_callback()
         return CompilationTimes(

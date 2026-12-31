@@ -48,6 +48,7 @@ if TYPE_CHECKING:
     SPYRE_PARALLEL_WARMUP_PRECOMPILE: int = 0
     SPYRE_UPDATE_THREAD_CONFIG: bool = True
     SPYRE_VISION_BLOCKS_PER_STEP: int | None = None
+    SPYRE_VISION_ROW_TILE: int = 0
 
 _cache: dict[str, Any] = {}
 
@@ -158,6 +159,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "SPYRE_VISION_BLOCKS_PER_STEP": lambda: (
         int(value) if (value := os.getenv("SPYRE_VISION_BLOCKS_PER_STEP")) else None
     ),
+    # Row-tiled vision encoder (Gemma 4, opt-in): the row-wise parts of every encoder layer
+    # (norms, projections, MLP) and the patch embedding compile once at this many patch rows and
+    # serve every token budget; only attention compiles per budget. Must divide every budget's
+    # patch count (576 for Gemma 4). 0 (default) keeps one block graph per budget.
+    "SPYRE_VISION_ROW_TILE": lambda: int(os.getenv("SPYRE_VISION_ROW_TILE", "0") or 0),
 }
 # --8<-- [end:env-vars-definition]
 

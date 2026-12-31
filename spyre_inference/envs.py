@@ -39,6 +39,7 @@ if TYPE_CHECKING:
     SPYRE_BLOCKED_TRANSPOSE: bool = True
     SPYRE_KERNEL_CACHE: bool = False
     SPYRE_LOGITS_CPU_GATHER: bool = False
+    SPYRE_LOGITS_FLAT_COPY: bool = False
     SPYRE_DEVICE_GREEDY: bool = True
     SPYRE_MAX_NUM_PARTIAL_PREFILLS: int = 1
     SPYRE_MOE_GATHERED_MAX_TOKENS: int = 8
@@ -113,6 +114,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # shards are gathered on the CPU. Needs OMP_WAIT_POLICY=PASSIVE (spinning OpenMP
     # threads otherwise slow the next step).
     "SPYRE_LOGITS_CPU_GATHER": lambda: os.getenv("SPYRE_LOGITS_CPU_GATHER", "0") == "1",
+    # Off by default. "1" flattens the logits to one dense row on the card before each copy to
+    # the host and views them back there, so the per-element D2H conversion skips the 2-D
+    # layout's de-sticking (gemma-4's [128, 262144] on one card: the copy about a fifth faster).
+    "SPYRE_LOGITS_FLAT_COPY": lambda: os.getenv("SPYRE_LOGITS_FLAT_COPY", "0") == "1",
     # On by default: an all-greedy batch with no penalties, masks, logprobs or structured
     # outputs takes torch.argmax on the card and copies back only the token ids, for the
     # models device_greedy.model_supported lists. "0" turns it off. With tensor parallel each

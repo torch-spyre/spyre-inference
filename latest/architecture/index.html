@@ -4206,12 +4206,23 @@ impl passes them. The attention math itself stays fp16.</p>
 <p>The scales are per-tensor and per-layer, read from the layer's <code>_k_scale_float</code> /
 <code>_v_scale_float</code> (1.0 for a checkpoint without a <code>kv_cache_scheme</code>) at model load and
 again after <code>reload_weights</code>, which re-warms when they change, and passed to the kernels
-as Python floats, skipped entirely at 1.0. A KV-sharing layer takes its target's scales. A <code>[1]</code> scale tensor would let layers
-with different scales share one compiled block, but its broadcast fails torch-spyre's
-pointwise layout pass. Baking them in costs one attention variant set per distinct scale
-pair at warmup, and one block compile per distinct pair in the model graph: free for a
-checkpoint without KV scales, where every layer is 1.0, and up to one per layer for a
-calibrated one.</p>
+as Python floats, skipped entirely at 1.0. torch-spyre bakes such a scalar into the program
+as a compile-time constant even when it is passed as a <code>[1]</code> tensor (whose broadcast also
+fails the pointwise layout pass), so each distinct scale pair costs an attention variant set
+at warmup and a block compile in the model graph. To keep that to one pair, load folds every
+layer's scales into its projections (<code>v1/worker/kv_scale_fold.py</code>), relative to a shared
+power-of-two reference pair fixed at the first load: K and V divide out the layer's ratio to
+the reference and Q takes the K ratio back (in <code>qkv_proj</code>'s columns, or in the q/k RMSNorm
+weights, which would undo a column scale), and <code>o_proj</code> multiplies the V ratio back, so the
+cache still holds <code>K / k_scale</code> and <code>V / v_scale</code> and every folded layer runs at the
+reference. Each folded tensor records the factor it holds, so a full or partial
+<code>reload_weights</code> refolds only the tensors or scales it changed. A KV-sharing layer folds
+only its query and reads its target's pages at the reference; one that cannot fold reads
+them with its target's raw scales. A layer is left unfolded, keeping its own constants, when
+it has no fused <code>qkv_proj</code> and <code>o_proj</code>, an attention norm other than a weighted <code>RMSNorm</code>
+<code>q_norm</code> / <code>k_norm</code> pair (Gemma's <code>(1 + w)</code> norms, a weightless <code>v_norm</code> or <code>qk_norm</code>), or a
+fold that would push a weight past fp16's range or a scale below its normal range; load logs
+each skip.</p>
 <p>Key constraints:</p>
 <ul>
 <li><strong>KV length</strong>: not bucketed. Each sequence keeps its own block count within a page range

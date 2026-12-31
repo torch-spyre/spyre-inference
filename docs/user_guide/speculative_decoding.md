@@ -84,6 +84,15 @@ The explicit `xpress_topc=128` overrides this checkpoint's 512-candidate default
 The draft shares the target's raw embedding and output-head weights, matching
 upstream; Gemma's embedding scaling and logit softcap remain in the target.
 
+Measured on one card with the four-request settings above and `--max-model-len 512`
+(GSM8K questions through the chat endpoint, up to 256 output tokens, greedy): one request
+takes about 42% less time per output token than without the drafter (1.56x the output
+throughput), and four requests reach about 2.6x the throughput of one. The draft keeps a
+mean of about 10 of each 16-token block on these answers. The same settings start with
+`--max-model-len 2048`, which GSM8K-100 needs for its 512-token answers; it scores 95 there,
+against 96 without speculative decoding. Greedy text still diverges from ordinary decoding
+early in most answers, through the near-tied FP16 scores described under Validation.
+
 ### Refinement and compatibility
 
 The refiner follows [merged vLLM XPress](https://github.com/vllm-project/vllm/pull/54448):

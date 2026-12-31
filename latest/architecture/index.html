@@ -3887,6 +3887,8 @@ inputs and runs those graphs. Warmup compiles every budget, largest first, after
 kernels, so the compile guard covers the vision graphs. Upstream's
 <code>GPUModelRunner._execute_mm_encoder</code> already sends encoder work through the manager, and
 the embedding merge, encoder cache and decoder are unchanged.</p>
+<p>Despite the name, the mixin also serves audio: Granite Speech (<code>models/granite_speech.py</code>)
+runs its Conformer encoder through it with <code>audio</code> as the modality, one encoder frame per patch.</p>
 <p><img alt="Vision encoder" src="multimodal-vision-encoder.svg" /></p>
 <p>Its source is <code>multimodal-vision-encoder.d2</code>; regenerate it from <code>docs/architecture/</code> with <code>d2 --layout elk --pad 40 multimodal-vision-encoder.d2 multimodal-vision-encoder.svg</code>.</p>
 <p>Adding a model means one file in <code>models/</code> (plus its <code>_ADAPTED_ARCHS</code> entry): the subclass

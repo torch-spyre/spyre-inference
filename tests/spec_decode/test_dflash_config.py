@@ -109,7 +109,7 @@ def config():
         model_config=NS(
             hf_text_config=target,
             max_model_len=2048,
-            is_multimodal_model=False,
+            supports_multimodal_inputs=False,
             dtype=torch.float16,
             enforce_eager=False,
             quantization=None,
@@ -178,7 +178,7 @@ def test_invalid_draft_attention_types_are_rejected(config, layer_types):
 @pytest.mark.parametrize("model_type,multimodal", [("llama", False), ("gemma4_text", True)])
 def test_unsupported_targets_are_rejected(config, model_type, multimodal):
     config.model_config.hf_text_config.model_type = model_type
-    config.model_config.is_multimodal_model = multimodal
+    config.model_config.supports_multimodal_inputs = multimodal
     with pytest.raises(ValueError, match="text targets"):
         validate_dflash_config(config)
 

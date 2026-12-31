@@ -104,7 +104,7 @@ def vision_slicing(vllm_config: VllmConfig) -> VisionSlicing | None:
     if (
         explicit == 0
         or model_config.runner_type != "generate"
-        or not model_config.is_multimodal_model
+        or not model_config.supports_multimodal_inputs
     ):
         return None
     model_cls = spyre_model_cls(model_config.architecture)

@@ -47,8 +47,8 @@ def _language_backbones(model: torch.nn.Module) -> NamedModules | None:
     """A multimodal model's language submodules; None if they cannot be isolated.
 
     Read from ``_mark_language_model``, which native and Transformers-backend models
-    both call; ``get_language_model()`` is the fallback. A non-multimodal model (e.g.
-    ``GEMMA4_TEXT_BACKBONE_OVERRIDE`` under a composite config) is its own backbone.
+    both call; ``get_language_model()`` is the fallback. A non-multimodal model (e.g. a
+    towerless gemma-4 loaded as ``Gemma4ForCausalLM``) is its own backbone.
     """
     from vllm.model_executor.models.interfaces import supports_multimodal
 

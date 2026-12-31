@@ -893,7 +893,7 @@ class TorchSpyrePlatform(CpuPlatform):
 
         cls._vision_token_limits = {}
         model_config = vllm_config.model_config
-        if model_config.enforce_eager or not model_config.is_multimodal_model:
+        if model_config.enforce_eager or not model_config.supports_multimodal_inputs:
             return
         model_cls = spyre_model_cls(model_config.architecture)
         if model_cls is None or not issubclass(model_cls, SpyreVisionEncoderMixin):

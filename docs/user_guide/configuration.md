@@ -394,6 +394,24 @@ different KV scales therefore compiles the transformer block and each recorded a
 kernel once per distinct pair of scales, which lengthens warmup; one without scales
 compiles them once, as an fp16 cache does.
 
+## Gemma-4: logits gather on several cards
+
+With tensor parallel each rank all-gathers the logits on the cards and then copies the full
+vocabulary to the host, where the device-to-host copy converts every fp16 element. Gemma-4's
+vocabulary has 262,144 tokens, so at tens of running sequences that copy is a large part of
+each decode step. `SPYRE_LOGITS_CPU_GATHER=1` (#1283) makes each rank copy only its own vocab
+shard and gathers the shards on the CPU:
+
+```bash
+SPYRE_LOGITS_CPU_GATHER=1 vllm serve google/gemma-4-26B-A4B-it --tensor-parallel-size 4 --kv-cache-dtype fp8
+```
+
+On gemma-4-26B-A4B, at 64 concurrent requests on one 4-card engine, it served about 20% more
+output tokens per second on GSM8K questions and 10-13% more on 1k-token prompts; at 128 on two
+2-card engines, about 5% more. GSM8K-100 was unchanged. At one or two running sequences each
+step is a few milliseconds slower, as the shards then meet in a CPU all-gather every step for
+little saved copying.
+
 ## Model runner
 
 The plugin runs vLLM's Model Runner V2 (MRV2), its only model runner: the V1 runner was

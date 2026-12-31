@@ -1,0 +1,57 @@
+defaults:
+  server_health_timeout: 3600
+  environment_variables:
+    DTLOG_LEVEL: error
+  server_parameters:
+    enable-chunked-prefill: true
+    enable-prefix-caching: true
+    kv-cache-dtype: auto
+    load-format: auto
+    max-model-len: 32768
+    max-num-seqs: 32
+    model: mistralai/Mistral-Small-3.2-24B-Instruct-2506
+    tensor-parallel-size: 4
+  parameters:
+    backend: vllm
+    custom-output-len: -1
+    dataset-name: custom
+    disable-shuffle: true
+    endpoint: /v1/completions
+    ignore-eos: true
+    max-concurrency: 5
+    metric-percentiles: 99,100
+    num-prompts: 200
+    num-warmups: 0
+    percentile-metrics: ttft,tpot,itl,e2el
+    skip-chat-template: true
+    temperature: 0.1
+  container_parameters:
+    container_cpu: 24
+    container_memory: 64G
+    container_shm_size: 4G
+
+tests:
+  - test_name: serve_mistral-small32-24b_tp4_sampling_aiops
+    labels: [base]
+    parameters:
+      dataset-path: ${SPYRE_AIOPS_DATASET}
+
+  - test_name: serve_mistral-small32-24b_tp4_sampling_cics
+    labels: [reference]
+    parameters:
+      dataset-path: ${SPYRE_CICS_DATASET}
+
+  - test_name: serve_mistral-small32-24b_tp4_sampling_db2
+    labels: [reference]
+    parameters:
+      dataset-path: ${SPYRE_DB2_DATASET}
+
+  - test_name: serve_mistral-small32-24b_tp4_sampling_ims
+    labels: [reference]
+    parameters:
+      dataset-path: ${SPYRE_IMS_DATASET}
+
+  - test_name: serve_mistral-small32-24b_tp4_sampling_tls
+    labels: [reference]
+    parameters:
+      dataset-path: ${SPYRE_TLS_DATASET}

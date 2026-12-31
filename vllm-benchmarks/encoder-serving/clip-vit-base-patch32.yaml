@@ -1,0 +1,113 @@
+defaults:
+  server_health_timeout: 1800
+  server_parameters:
+    enable-prefix-caching: false
+    load-format: auto
+    max-model-len: 77
+    max-num-seqs: 8
+    mm-processor-cache-gb: 0
+    model: openai/clip-vit-base-patch32
+    runner: pooling
+    tensor-parallel-size: 1
+  parameters:
+    endpoint: /v1/embeddings
+    metric-percentiles: 99,100
+    model: openai/clip-vit-base-patch32
+    num-prompts: 10000
+    num-warmups: 100
+    percentile-metrics: e2el
+  container_parameters:
+    container_cpu: 12
+    container_memory: 16g
+    container_shm_size: 1G
+
+tests:
+  - test_name: serve_clip-vit-base-patch32_text_mc4
+    labels: [reference]
+    parameters:
+      backend: openai-embeddings
+      dataset-name: random
+      max-concurrency: 4
+      random-input-len: 32
+      random-range-ratio: 0.5
+
+  - test_name: serve_clip-vit-base-patch32_text_mc8
+    labels: [reference]
+    parameters:
+      backend: openai-embeddings
+      dataset-name: random
+      max-concurrency: 8
+      random-input-len: 32
+      random-range-ratio: 0.5
+
+  - test_name: serve_clip-vit-base-patch32_text_mc16
+    labels: [reference]
+    parameters:
+      backend: openai-embeddings
+      dataset-name: random
+      max-concurrency: 16
+      random-input-len: 32
+      random-range-ratio: 0.5
+
+  - test_name: serve_clip-vit-base-patch32_text_mc32
+    labels: [base]
+    parameters:
+      backend: openai-embeddings
+      dataset-name: random
+      max-concurrency: 32
+      random-input-len: 32
+      random-range-ratio: 0.5
+
+  - test_name: serve_clip-vit-base-patch32_text_mc64
+    labels: [reference]
+    parameters:
+      backend: openai-embeddings
+      dataset-name: random
+      max-concurrency: 64
+      random-input-len: 32
+      random-range-ratio: 0.5
+
+  - test_name: serve_clip-vit-base-patch32_image_mc4
+    labels: [reference]
+    parameters:
+      backend: openai-embeddings-clip
+      custom-ensure-client-side-data: true
+      dataset-name: custom_image
+      dataset-path: ${SPYRE_RANDOM_IMAGES_224_DATASET}
+      max-concurrency: 4
+
+  - test_name: serve_clip-vit-base-patch32_image_mc8
+    labels: [reference]
+    parameters:
+      backend: openai-embeddings-clip
+      custom-ensure-client-side-data: true
+      dataset-name: custom_image
+      dataset-path: ${SPYRE_RANDOM_IMAGES_224_DATASET}
+      max-concurrency: 8
+
+  - test_name: serve_clip-vit-base-patch32_image_mc16
+    labels: [reference]
+    parameters:
+      backend: openai-embeddings-clip
+      custom-ensure-client-side-data: true
+      dataset-name: custom_image
+      dataset-path: ${SPYRE_RANDOM_IMAGES_224_DATASET}
+      max-concurrency: 16
+
+  - test_name: serve_clip-vit-base-patch32_image_mc32
+    labels: [base]
+    parameters:
+      backend: openai-embeddings-clip
+      custom-ensure-client-side-data: true
+      dataset-name: custom_image
+      dataset-path: ${SPYRE_RANDOM_IMAGES_224_DATASET}
+      max-concurrency: 32
+
+  - test_name: serve_clip-vit-base-patch32_image_mc64
+    labels: [reference]
+    parameters:
+      backend: openai-embeddings-clip
+      custom-ensure-client-side-data: true
+      dataset-name: custom_image
+      dataset-path: ${SPYRE_RANDOM_IMAGES_224_DATASET}
+      max-concurrency: 64

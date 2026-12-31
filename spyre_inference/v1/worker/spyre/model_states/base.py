@@ -31,6 +31,7 @@ import torch
 import torch.nn as nn
 from vllm.config import VllmConfig
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
+from vllm.v1.worker.gpu.model_states import default as upstream_default
 from vllm.v1.worker.gpu.model_states import interface as upstream_interface
 
 from spyre_inference.v1.worker.spyre.mm.encoder_runner import SpyreEncoderRunner
@@ -53,10 +54,19 @@ class SpyreModelStateMixin:
         upstream_interface.EncoderRunner = functools.partial(  # ty: ignore[invalid-assignment]
             SpyreEncoderRunner, spyre_device=spyre_device
         )
+        # get_rope_state asserts SupportsMRoPE, a runtime-checkable Protocol: isinstance
+        # reads members statically, past load.py's _SpyreModelWrapper.__getattr__.
+        get_rope_state = upstream_default.get_rope_state
+
+        def get_bare_model_rope_state(model_config, model, **kwargs):
+            return get_rope_state(model_config, unwrap_model(model), **kwargs)
+
+        upstream_default.get_rope_state = get_bare_model_rope_state  # ty: ignore[invalid-assignment]
         try:
             super().__init__(vllm_config, model, encoder_cache, device)  # ty: ignore[too-many-positional-arguments]
         finally:
             upstream_interface.EncoderRunner = encoder_runner_cls
+            upstream_default.get_rope_state = get_rope_state
         self.spyre_device = spyre_device
 
     def get_supported_generation_tasks(self) -> Any:

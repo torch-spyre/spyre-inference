@@ -35,6 +35,16 @@ from spyre_inference.v1.worker.spyre.worker import _kv_block_layout
 MiB = 1 << 20
 
 
+def _single_full_attention_config(num_blocks: int = 10):
+    """One full-attention layer, as upstream places it for a KV-sharing model's target."""
+    layer_configs = {
+        "layers.0.attn": FullAttentionManager.layer_config(
+            AttentionSpec(block_size=128, num_kv_heads=2, head_size=64, dtype=torch.float16)
+        )
+    }
+    return _kv_cache_config(_config(hybrid=False), layer_configs, num_blocks)
+
+
 def _gemma4_26b() -> dict:
     """gemma-4-26B-A4B: 30 layers, every sixth global, as vLLM configures them at TP=1."""
     layer_configs = {}
@@ -136,6 +146,31 @@ def test_without_the_hybrid_manager_every_layer_gets_its_own_pages(recorded):
     assert [c[0] for c in recorded] == ["allocate"] * 30
     by_head = {c[2].head_size: c[2] for c in recorded}
     assert by_head[256].num_kv_heads == 8 and by_head[512].num_kv_heads == 2
+
+
+def test_a_kv_sharing_layer_aliases_its_targets_pages(recorded):
+    """Gemma-4 E2B/E4B: upstream drops KV-sharing layers from its layer configs, so they
+    never reach the KVCacheTensors and are absent from the allocated pages. The
+    `shared_layers` loop is the only thing that gives such a layer pages to bind."""
+    config = _single_full_attention_config()
+
+    kv_caches = kv_cache_setup.allocate_spyre_kv_caches(
+        config, {}, {"layers.1.attn": "layers.0.attn"}, torch.device("cpu")
+    )
+
+    assert [c[0] for c in recorded] == ["allocate"], "the sharing layer must not get its own pages"
+    assert kv_caches["layers.1.attn"] is kv_caches["layers.0.attn"]
+
+
+def test_a_kv_sharing_target_outside_the_config_fails_loudly(recorded):
+    """A shared_layers entry whose target allocates no pages must not leave the sharing
+    layer silently uncached; it fails as a KeyError naming the target."""
+    config = _single_full_attention_config()
+
+    with pytest.raises(KeyError, match="layers.9.attn"):
+        kv_cache_setup.allocate_spyre_kv_caches(
+            config, {}, {"layers.1.attn": "layers.9.attn"}, torch.device("cpu")
+        )
 
 
 def test_two_layers_of_one_group_at_one_offset_are_rejected(recorded):

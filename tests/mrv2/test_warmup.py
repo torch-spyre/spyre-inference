@@ -153,11 +153,13 @@ def test_a_pooling_warmup_warms_the_row_widths_on_the_recompacted_output(monkeyp
     packed = torch.zeros(8, 4)
     warmed = []
     monkeypatch.setattr(
-        warmup, "encoder_shape_tables", lambda config: SimpleNamespace(rectangles=[(4, 2)])
+        warmup,
+        "encoder_shape_tables",
+        lambda config: SimpleNamespace(rectangles=[(4, 2)], packed=()),
     )
     monkeypatch.setattr(warmup, "select_rows", lambda source, rows: packed)
     monkeypatch.setattr(
-        warmup, "warm_pooler_row_widths", lambda pooler, h, rects, n: warmed.append(h)
+        warmup, "warm_pooler_row_widths", lambda pooler, h, rects, n, packed=(): warmed.append(h)
     )
     runner = SimpleNamespace(
         pooling_runner=SimpleNamespace(dummy_pooler_run=lambda h: None),
@@ -216,7 +218,7 @@ def test_a_pooling_encoder_traces_its_rectangles_multimodal_or_not(monkeypatch, 
         forced.append((rect, ragged))
         return contextlib.nullcontext()
 
-    tables = SimpleNamespace(rectangles=[(64, 2)], tier_groups=[(128, ((64, 2),))])
+    tables = SimpleNamespace(rectangles=[(64, 2)], packed=[], tier_groups=[(128, ((64, 2),))])
     monkeypatch.setattr(warmup, "encoder_shape_tables", lambda config: tables)
     monkeypatch.setattr(warmup, "encoder_inline_active", lambda: True)
     monkeypatch.setattr(warmup, "_dummy_run", lambda runner, n, skip_attn: None)
@@ -244,7 +246,7 @@ def test_a_rectangle_past_max_model_len_is_warmed_at_its_body(monkeypatch) -> No
     def forced_plan(rect=None, ragged=False):
         return contextlib.nullcontext()
 
-    tables = SimpleNamespace(rectangles=[(128, 1)], tier_groups=[])
+    tables = SimpleNamespace(rectangles=[(128, 1)], packed=[], tier_groups=[])
     monkeypatch.setattr(warmup, "encoder_shape_tables", lambda config: tables)
     monkeypatch.setattr(warmup, "encoder_inline_active", lambda: True)
     monkeypatch.setattr(

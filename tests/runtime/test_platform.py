@@ -870,6 +870,34 @@ def test_compile_sizes_default_includes_non_power_of_two_max_num_seqs():
     assert vllm_config.compilation_config.compile_sizes == [1, 2, 4, 6, 512]
 
 
+@pytest.mark.parametrize(
+    ("moe", "gathered", "expected"),
+    [
+        (True, None, [1, 2, 4, 8, 16, 32, 512]),
+        (True, "12", [1, 2, 4, 8, 12, 16, 32, 512]),
+        (False, "12", [1, 2, 4, 8, 16, 32, 512]),
+    ],
+    ids=["moe-default", "moe-12", "dense-12"],
+)
+def test_compile_sizes_default_adds_the_gathered_bound_for_moe(
+    monkeypatch, moe, gathered, expected
+):
+    """An MoE model gets a decode bucket at a gathered bound set above 8; a dense one does not."""
+    from spyre_inference import platform as spyre_platform
+    from spyre_inference.platform import TorchSpyrePlatform
+
+    if gathered is None:
+        monkeypatch.delenv("SPYRE_MOE_GATHERED_MAX_TOKENS", raising=False)
+    else:
+        monkeypatch.setenv("SPYRE_MOE_GATHERED_MAX_TOKENS", gathered)
+    monkeypatch.setattr(spyre_platform, "_hf_config_has_moe", lambda cfg: moe)
+    vllm_config = _defaults_config(enforce_eager=False, mode=None)
+    vllm_config.compilation_config.compile_sizes = None
+    vllm_config.scheduler_config.max_num_seqs = 32
+    TorchSpyrePlatform.apply_config_platform_defaults(vllm_config)
+    assert vllm_config.compilation_config.compile_sizes == expected
+
+
 def test_compile_sizes_user_provided_respected():
     """User-supplied compile_sizes must not be overwritten."""
     from spyre_inference.platform import TorchSpyrePlatform

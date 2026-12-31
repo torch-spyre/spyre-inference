@@ -126,6 +126,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Largest packed-token count handled by a compiled loop of single-token gathered kernels.
     # Larger batches use one all-expert kernel because its fixed weight-read cost is amortized.
     # "8" (default) is measured on gemma-4-26B-A4B: gathered wins up to 8 at TP1 and TP4.
+    # Above 8 an MoE model also gets a decode bucket at that size, so a step with that many
+    # running sequences is not padded to the next power of two. gemma-4-26B-A4B: "12".
     "SPYRE_MOE_GATHERED_MAX_TOKENS": lambda: int(os.getenv("SPYRE_MOE_GATHERED_MAX_TOKENS", "8")),
     # Override the automatically selected hidden-axis chunk count for gathered MoE. Unset
     # derives it from top_k, stick alignment and the core count.

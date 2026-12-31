@@ -144,11 +144,12 @@ Three adaptations worth knowing:
   gathered, which reads only a token's routed experts but lowers one token at a time, and
   all-expert persistent. Dispatch looks only at the packed token count: up to
   `SPYRE_MOE_GATHERED_MAX_TOKENS` — a decode batch, or a prompt that buckets that short — the
-  gathered form is driven once per token, and above it the all-expert form takes the whole
-  batch in one call. A multi-token batch whose rows are not stick-addressable takes the
-  all-expert form whatever its size, since each row's storage offset has to span whole sticks
-  for the compiled loop to address it; a single token is handed to the gathered form whole, so
-  it never needs that.
+  gathered form is driven once per token, and above it the all-expert form takes the whole batch
+  in one call. Set above 8, the bound also adds a decode bucket of that size for MoE models, so
+  9-12 running sequences with gemma-4-26B-A4B's 12 are not padded to 16. A multi-token batch
+  whose rows are not stick-addressable takes the all-expert form whatever its size, since each
+  row's storage offset has to span whole sticks for the compiled loop to address it; a single
+  token is handed to the gathered form whole, so it never needs that.
   Traced into a compiled block, the all-expert form is one `for_each_tile` loop over the
   experts, one expert per trip on all cores. A model's recipe can run G experts per trip
   (`SpyreMoERecipe.expert_group`, default 1) for the stick-aligned batch sizes in

@@ -217,6 +217,19 @@ def test_item_tokens_match_patches_per_token(tp_group):
     assert sum(tokens) * model.patches_per_token == patches
 
 
+def test_tiles_larger_than_image_size_are_rejected(tp_group):
+    model = _spyre_model(_config(num_layers=1))
+    side = IMAGE_SIZE + PATCH * SCALE
+    mm_kwargs = {
+        "pixel_values": torch.zeros(1, 3, side, side),
+        "pixel_attention_mask": torch.ones(1, side, side, dtype=torch.bool),
+        "num_patches": torch.tensor([1]),
+    }
+
+    with pytest.raises(ValueError, match=f"tiles must be {IMAGE_SIZE}x{IMAGE_SIZE}"):
+        model.vision_inputs(mm_kwargs)
+
+
 def test_tiles_are_whole_padding_units(tp_group):
     model = _spyre_model(_config(num_layers=1))
 

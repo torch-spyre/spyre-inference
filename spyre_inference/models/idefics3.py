@@ -97,7 +97,7 @@ class SpyreIdefics2VisionAttention(Idefics2VisionAttention):
             t.reshape(batch, patches, self.num_heads_per_partition, self.head_dim).transpose(1, 2)
             for t in qkv.chunk(3, dim=-1)
         )
-        out = padded_sdpa(q, k, v, attention_mask, scale=self.scale)
+        out = padded_sdpa(q, k, v, None, scale=self.scale)
         out = out.transpose(1, 2).reshape(batch, patches, -1)
         out, _ = self.out_proj(out)
         return out
@@ -178,8 +178,8 @@ class SpyreIdefics3ForConditionalGeneration(
         pixel_values = convert(mm_kwargs["pixel_values"], device="cpu")
         pixel_mask = convert(mm_kwargs["pixel_attention_mask"], device="cpu")
         tiles, c, h, w = pixel_values.shape
-        if h % (p * m) or w % (p * m):
-            raise ValueError(f"{h}x{w} is not a multiple of {p * m}")
+        if (h, w) != (vision.image_size, vision.image_size):
+            raise ValueError(f"tiles must be {vision.image_size}x{vision.image_size}, got {h}x{w}")
         hp, wp = h // p, w // p
 
         grids = pixel_values.reshape(tiles, c, hp, p, wp, p).permute(0, 2, 4, 1, 3, 5)

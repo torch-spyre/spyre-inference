@@ -336,6 +336,7 @@ jobs:
       HF_TOKEN: ${{ secrets.HF_TOKEN }}
       # Traces are cached on the RWX PVC every runner pod mounts.
       STORAGE_1_DIR: /storage-1/spyre-inference
+      HF_HOME: /storage-1/spyre-inference/.cache/huggingface
       SPYRE_BENCH_DATA_DIR: /storage-1/spyre-inference/.cache/artifacts
       ARTIFACTORY_BASE_URL: ${{ secrets.ARTIFACTORY_BASE_URL }}
       ARTIFACTORY_DATA_PATH: ${{ secrets.ARTIFACTORY_DATA_PATH }}
@@ -361,33 +362,16 @@ jobs:
           repository: ${{ inputs.repository || github.repository }}
           ref: ${{ inputs.ref || github.sha }}
 
-      - name: Install Spyre RPMs
-        if: ${{ !inputs.use_prebaked_image }}
-        uses: ./.github/actions/spyre-rpm-install
-
-      - name: Set up uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      # The same setup as the test legs and the perf job. A prebaked run uses the image's venv:
+      # a project .venv here would be what bench-case runs (AIU_SETUP_CMD prefers it).
+      - name: Set up the test environment
+        uses: ./.github/actions/setup-test-env
         with:
-          enable-cache: false
-
-      - name: uv cache (NFS)
-        if: ${{ !inputs.use_prebaked_image }}
-        uses: ./.github/actions/uv-nfs-cache
-        with:
-          storage-root: ${{ env.STORAGE_1_DIR }}/.cache/uv
-
-      - name: Install spyre-inference
-        run: |
-          source "$HOME/.bashrc"
-          source /etc/profile.d/ibm-aiu-setup.sh
-          uv sync --frozen --group dev
-          uv pip show torch torch-spyre vllm spyre-inference 2>/dev/null || true
-
-      - name: Activate the freshly-built venv
-        if: ${{ !inputs.use_prebaked_image }}
-        run: |
-          echo "VIRTUAL_ENV=${GITHUB_WORKSPACE}/.venv" >> "$GITHUB_ENV"
-          echo "${GITHUB_WORKSPACE}/.venv/bin" >> "$GITHUB_PATH"
+          use_prebaked_image: ${{ inputs.use_prebaked_image }}
+          uv_cache_root: ${{ env.STORAGE_1_DIR }}/.cache/uv
+          runner_labels: ${{ format('["x86_64","spyre_pf_x{0}","linux","{1}"]', matrix.accelerators, inputs.runner_label) }}
+          kernels_wheel: 'false'
+          hf_token: ${{ secrets.HF_TOKEN }}
 
       # Its own venv: the engine must survive the tree's `uv sync`.
       - name: Install the engine

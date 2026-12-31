@@ -588,6 +588,66 @@ def test_enforce_eager_is_the_only_eager_switch():
     assert vllm_config.compilation_config.mode == CompilationMode.STOCK_TORCH_COMPILE
 
 
+def test_lora_keeps_the_compiled_mode():
+    """CpuPlatform.check_and_update_config forces CompilationMode.NONE whenever
+    lora_config is set; on Spyre that skips attention warmup and the first real
+    request then fails the compile guard, so the compiled default must come back."""
+    from vllm.config import CompilationMode
+    from vllm.config.lora import LoRAConfig
+
+    from spyre_inference.platform import TorchSpyrePlatform
+
+    vllm_config = _defaults_config(enforce_eager=False, mode=None)
+    vllm_config.lora_config = LoRAConfig()
+
+    TorchSpyrePlatform.check_and_update_config(vllm_config)
+
+    assert vllm_config.compilation_config.mode == CompilationMode.STOCK_TORCH_COMPILE
+
+
+def test_lora_with_enforce_eager_stays_eager():
+    from vllm.config import CompilationMode
+    from vllm.config.lora import LoRAConfig
+
+    from spyre_inference.platform import TorchSpyrePlatform
+
+    vllm_config = _defaults_config(enforce_eager=True, mode=None)
+    vllm_config.lora_config = LoRAConfig()
+
+    TorchSpyrePlatform.check_and_update_config(vllm_config)
+
+    assert vllm_config.compilation_config.mode == CompilationMode.NONE
+
+
+def test_without_lora_the_compiled_mode_is_unaffected():
+    from vllm.config import CompilationMode
+
+    from spyre_inference.platform import TorchSpyrePlatform
+
+    vllm_config = _defaults_config(enforce_eager=False, mode=None)
+
+    TorchSpyrePlatform.check_and_update_config(vllm_config)
+
+    assert vllm_config.lora_config is None
+    assert vllm_config.compilation_config.mode == CompilationMode.STOCK_TORCH_COMPILE
+
+
+@pytest.mark.parametrize("key", ["max_autotune", "freezing"])
+def test_lora_with_inductor_freezing_or_max_autotune_is_rejected(key):
+    """A spike showed freezing breaks the LoRA graph with 'ConstantBuffer ... does not
+    have FixedTiledLayout'."""
+    from vllm.config.lora import LoRAConfig
+
+    from spyre_inference.platform import TorchSpyrePlatform
+
+    vllm_config = _defaults_config(enforce_eager=False, mode=None)
+    vllm_config.lora_config = LoRAConfig()
+    vllm_config.compilation_config.inductor_compile_config[key] = True
+
+    with pytest.raises(ValueError, match="LoRA together with Inductor"):
+        TorchSpyrePlatform.check_and_update_config(vllm_config)
+
+
 def test_collectives_bypass_the_vllm_custom_op_wrappers():
     """Collectives must reach `SpyreCommunicator` directly, not via torch.ops.vllm.*."""
     from spyre_inference.platform import TorchSpyrePlatform

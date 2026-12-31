@@ -73,6 +73,14 @@ class SpyreModelRunnerV2(GPUModelRunner):
         assert isinstance(model, nn.Module), type(model)
         return model
 
+    def load_lora_model(
+        self, model: nn.Module, vllm_config: VllmConfig, device: torch.device
+    ) -> nn.Module:
+        # The wrapper's __getattr__ forwarding fails SupportsLoRA's isinstance check
+        # (inspect.getattr_static skips it); load_lora_model mutates in place and returns it.
+        super().load_lora_model(unwrap_model(model), vllm_config, device)
+        return model
+
     def initialize_kv_cache(
         self,
         kv_cache_config: KVCacheConfig,

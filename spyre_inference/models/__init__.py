@@ -55,6 +55,9 @@ _ADAPTED_ARCHS: dict[str, str] = {
     "Granite4VisionForConditionalGeneration": (
         "spyre_inference.models.granite4_vision:SpyreGranite4VisionForConditionalGeneration"
     ),
+    "GraniteSpeechForConditionalGeneration": (
+        "spyre_inference.models.granite_speech:SpyreGraniteSpeechForConditionalGeneration"
+    ),
     "Ministral3ForCausalLM": "spyre_inference.models.mistral:SpyreMistralForCausalLM",
     "MuseGlimmerForCausalLM": "spyre_inference.models.muse_glimmer:SpyreMuseGlimmerForCausalLM",
     "MuseGlimmerForConditionalGeneration": (

@@ -19,7 +19,9 @@ dependencies = [
     # Only reaches wheel consumers: the `[tool.uv.sources]` pin below drops this
     # specifier from uv's own resolution. `>=0.5.0` would reject the 0.5.0rc1 release.
     "torch-spyre[cpsat]>=0.5.0rc1",
-    "vllm[grpc]>=0.35.0,<0.36",
+    # `audio` is trimmed in override-dependencies: soxr and av are excluded. Its soundfile needs the
+    # system libsndfile on Power/Z, where no wheel bundles it (see the installation guide).
+    "vllm[grpc,audio]>=0.35.0,<0.36",
 
     # Direct dep so it's picked up from the pytorch-cpu index. Pinned to the
     # [build-system] torch: the csrc/ extension links libtorch, so wheel consumers
@@ -34,6 +36,11 @@ dependencies = [
     # 0.29.1 is the release built against torch 2.14.1. Power/Z have no wheels and
     # build it from source (see [tool.uv.sources]).
     "torchvision==0.29.1",
+
+    # Audio features and resampling (transformers' extractors, vLLM's default resampler).
+    # A py3-none wheel on LibTorch's stable ABI, so it isn't tied to one torch release.
+    # Power/Z have no wheels and build it from source (see [tool.uv.sources]).
+    "torchaudio==2.11.1",
 ]
 requires-python = ">=3.11,<3.15"
 dynamic = ["version"]
@@ -101,8 +108,10 @@ override-dependencies = [
     # so it stays on the release built against the pinned torch.
     "torchvision==0.29.1",
 
-    # (transformers imports it at module level via loss_rnnt.py)
-    "torchaudio; sys_platform == 'never'",
+    # vLLM's `audio` extra, less what we don't ship: soxr (LGPL) only adds another resampler
+    # next to torchaudio and scipy, and av bundles FFmpeg (GPL) for m4a/webm/mp4 decoding only.
+    "soxr; sys_platform == 'never'",
+    "av; sys_platform == 'never'",
 
     # Skip packages on s390x and ppc64le that are expected to be pre-installed
     "pyarrow; platform_machine not in 's390x, ppc64le'",
@@ -160,6 +169,16 @@ CMAKE_ARGS = "--fresh"
 BUILD_VERSION = "0.29.1"
 PYTORCH_VERSION = "2.14.1"
 
+# Power/Z source build: same version as the wheel, CPU only, without the RNNT and
+# forced-alignment ops (training and timestamps; vLLM uses neither).
+[tool.uv.extra-build-variables.torchaudio]
+BUILD_VERSION = "2.11.1"
+USE_CUDA = "0"
+USE_ROCM = "0"
+BUILD_RNNT = "0"
+BUILD_ALIGN = "0"
+BUILD_CUDA_CTC_DECODER = "0"
+
 [tool.uv.extra-build-variables.torch-spyre]
 # Must equal [tool.spyre-rpms] bundle: a change makes uv rebuild a cached torch-spyre wheel against the new RPMs.
 SPYRE_RPM_BUNDLE = "main_snap_2026_12_21_18"
@@ -183,6 +202,11 @@ torchvision = [
   { git = "https://github.com/pytorch/vision", tag = "v0.29.1", marker = "platform_machine == 'ppc64le' or platform_machine == 's390x'" },
   { index = "pytorch-cpu", marker = "platform_machine != 'ppc64le' and platform_machine != 's390x'" },
 ]
+torchaudio = [
+  # No Power/Z wheels on either index; build from the release tag.
+  { git = "https://github.com/pytorch/audio", tag = "v2.11.1", marker = "platform_machine == 'ppc64le' or platform_machine == 's390x'" },
+  { index = "pytorch-cpu", marker = "platform_machine != 'ppc64le' and platform_machine != 's390x'" },
+]
 # Testing plugin package
 spyre-testing-plugin = { workspace = true }
 
@@ -190,9 +214,10 @@ spyre-testing-plugin = { workspace = true }
 members = ["tests/plugin"]
 
 [tool.uv.extra-build-dependencies]
-# Pin the same torch version for building torch-spyre and torchvision to avoid any ABI drift
+# Pin the same torch version for building torch-spyre, torchvision and torchaudio to avoid any ABI drift
 torch-spyre = ["torch==2.14.1"]
 torchvision = ["torch==2.14.1"]
+torchaudio = ["torch==2.14.1"]
 vllm = ["torch"] # Makes uv resolve torch during build-isolation via the sources defined here rather than pypi, avoiding failure on s390x
 
 # The pytorch-cpu index here ensures we always pull the cpu version of torch everywhere
@@ -254,6 +279,14 @@ requires-dist = [
     "scipy; extra == 'scipy'",
 ]
 provides-extras = ["gdown", "scipy"]
+
+# Vendored static metadata for the source-built (ppc64le/s390x) torchaudio, copied
+# from torchaudio 2.11.1 on PyPI.
+[[tool.uv.dependency-metadata]]
+name = "torchaudio"
+version = "2.11.1"
+requires-python = ">=3.10"
+requires-dist = ["torch>=2.11"]
 
 # spyre-rpms.lock is generated from this; after editing, re-run
 # `python3 scripts/lock_spyre_rpms.py`. Bump SPYRE_RPM_BUNDLE above with `bundle`.
@@ -405,9 +438,11 @@ markers = [
     "granite4_vision: Granite Vision 4 encoder tests (tests/models/test_granite4_vision.py)",
     "blip2: Spyre BLIP-2 Q-Former attention tests (tests/models/test_blip2.py)",
     "siglip: SigLIP tower head-padding tests (tests/models/test_siglip.py)",
-    "multimodal: VLM tests. Local (tests/e2e/test_multimodal.py) is slow and needs a card; the upstream ones are host-side processor tests and need neither",
+    "multimodal: multimodal (vision and audio) tests. Local (tests/e2e/test_multimodal.py) is slow and needs a card; the upstream ones are host-side processor tests and need neither",
     "rmsnorm: RMSNorm and GemmaRMSNorm custom-op tests (tests/custom_ops/test_rms_norm.py)",
     "granite_vision_e2e: End-to-end Granite Vision 4.1 tests (tests/e2e/test_granite_vision.py); slow, needs a card",
+    "granite_speech: Granite Speech encoder, projector and feature-extractor tests (tests/models/test_granite_speech.py); CPU-only",
+    "granite_speech_e2e: End-to-end Granite Speech 5.0 tests (tests/e2e/test_granite_speech_e2e.py); slow, needs a card",
     "runtime: encoder inline-dispatch tests (tests/runtime/test_encoder_inline_dispatch.py); CPU-only",
     "triton_cpu: MRV2 host-kernel parity against triton-cpu (tests/mrv2); opt-in, collected only when -m names it; skipped off x86, an error on x86 without the triton-cpu group",
 ]

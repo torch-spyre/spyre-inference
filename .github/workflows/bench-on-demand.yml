@@ -552,6 +552,12 @@ jobs:
               echo "::notice::the pinned ingest takes no --measured-run-id; the step rows name no measured run"
               ;;
           esac
+          # The sidecars carry a real step time and every rank; the log has neither.
+          SIDECAR=""
+          case "${HELP}" in
+            *--source*) SIDECAR=1 ;;
+            *) echo "::notice::the pinned ingest takes no --source; folding the log, which off cuda carries no step time" ;;
+          esac
           folded=0
           for log in "${RESULTS}"/cases/*/raw/*/*_server.log; do
             [ -e "${log}" ] || continue
@@ -559,15 +565,26 @@ jobs:
             case "${log}" in *_cold_server.log) continue ;; esac
             raw="$(dirname "${log}")"
             out="${RESULTS}/step-trace/${raw#"${RESULTS}/cases/"}"
+            # The reader takes the directory to find every rank's sidecar.
+            input="${log}"
+            source_arg=""
+            if [ -n "${SIDECAR}" ] && [ -n "$(find "${raw}" -maxdepth 1 \
+                -name 'step_trace.rank*.jsonl' -print -quit 2>/dev/null)" ]; then
+              input="${raw}"
+              source_arg=sidecar
+            fi
             # --force: a re-run folds the same raw dir again.
-            set -- "${log}" --out "${out}" --case "${CASE}" \
+            set -- "${input}" --out "${out}" --case "${CASE}" \
               --world-size "${CARDS}" --force
+            if [ -n "${source_arg}" ]; then
+              set -- "$@" --source "${source_arg}"
+            fi
             if [ -n "${LINK}" ]; then
               set -- "$@" --measured-run-id "${LINK}"
             fi
             # One log's failure is one log's: the others still fold and ingest.
             if ! "${PY}" -m spyre_clickhouse_ingest.step_trace "$@"; then
-              echo "::warning::${log}: no step trace was folded from this log"
+              echo "::warning::${input}: no step trace was folded from this input"
               continue
             fi
             # trace_bundle refuses a non-empty results/; a re-run reseals it.

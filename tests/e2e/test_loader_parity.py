@@ -23,8 +23,14 @@ from vllm import LLM, SamplingParams
 from vllm.config import AttentionConfig
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
-_MODEL = "ibm-ai-platform/micro-g3.3-8b-instruct-1b"
-MODEL_REVISION = hf_revision(_MODEL)
+_MODELS = [
+    pytest.param("ibm-ai-platform/micro-g3.3-8b-instruct-1b", id="micro-g3.3"),
+    pytest.param(
+        "ibm-ai-platform/micro-g3.3-8b-instruct-1b-FP8",
+        id="micro-g3.3-fp8",
+        marks=pytest.mark.fp8,
+    ),
+]
 _PROMPTS = [
     "The capital of France is",
     "Write one sentence about the sea:",
@@ -86,12 +92,12 @@ def _assert_same_greedy_output(i: int, spyre, stock) -> None:
     )
 
 
-def _generate(load_format: str, tp_size: int):
+def _generate(model: str, load_format: str, tp_size: int):
     """Greedy outputs with logprobs, plus the load format the engine actually resolved."""
     llm = LLM(
-        model=_MODEL,
-        revision=MODEL_REVISION,
-        tokenizer_revision=MODEL_REVISION,
+        model=model,
+        revision=hf_revision(model),
+        tokenizer_revision=hf_revision(model),
         dtype="float16",
         max_model_len=256,
         max_num_seqs=4,
@@ -107,11 +113,11 @@ def _generate(load_format: str, tp_size: int):
     return resolved, outputs
 
 
-def _check_loader_parity(tp_size: int) -> None:
+def _check_loader_parity(model: str, tp_size: int) -> None:
     """``spyre`` (the default direct loader) and ``safetensors`` give the same greedy output."""
-    resolved, spyre = _generate("spyre", tp_size)
+    resolved, spyre = _generate(model, "spyre", tp_size)
     assert resolved == "spyre"
-    resolved, stock = _generate("safetensors", tp_size)
+    resolved, stock = _generate(model, "safetensors", tp_size)
     assert resolved == "safetensors"
 
     assert len(spyre) == len(stock) == len(_PROMPTS)
@@ -120,8 +126,9 @@ def _check_loader_parity(tp_size: int) -> None:
 
 
 @pytest.mark.uses_subprocess
-def test_spyre_loader_matches_stock_loader_tp1() -> None:
-    _check_loader_parity(tp_size=1)
+@pytest.mark.parametrize("model", _MODELS)
+def test_spyre_loader_matches_stock_loader_tp1(model: str) -> None:
+    _check_loader_parity(model, tp_size=1)
 
 
 @pytest.mark.uses_subprocess
@@ -130,10 +137,11 @@ def test_spyre_loader_matches_stock_loader_tp1() -> None:
     spyre_device_count() < 2,
     reason="needs >=2 Spyre cards; skipping TP=2 distributed test",
 )
-def test_spyre_loader_matches_stock_loader_tp2() -> None:
-    """At TP=2 the spyre loader shards linear weights on read (``_iter_tp_sharded_weights``);
-    the stock loader narrows on the host. Needs two cards."""
-    _check_loader_parity(tp_size=2)
+@pytest.mark.parametrize("model", _MODELS)
+def test_spyre_loader_matches_stock_loader_tp2(model: str) -> None:
+    """At TP=2 the spyre loader shards linear weights on read (``_iter_tp_sharded_weights``),
+    FP8 ones as they are written; the stock loader narrows on the host. Needs two cards."""
+    _check_loader_parity(model, tp_size=2)
 
 
 def _fake(ids, per_position):

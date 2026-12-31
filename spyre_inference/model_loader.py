@@ -21,7 +21,7 @@ import os
 from collections import deque
 from collections.abc import Callable, Generator, Iterable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor, wait
-from contextlib import closing, nullcontext
+from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING, Any, cast
@@ -36,6 +36,8 @@ from vllm.model_executor.model_loader.utils import (
     initialize_model,
     process_weights_after_loading,
 )
+from vllm.model_executor.models.utils import StageMissingLayer, WeightsMapper
+from vllm.model_executor.parameter import ModelWeightParameter
 from vllm.utils.torch_utils import set_default_torch_dtype
 
 if TYPE_CHECKING:
@@ -49,6 +51,14 @@ _DEFAULT_LOAD_THREADS = DefaultModelLoader.DEFAULT_NUM_THREADS
 # than that would put two injecting threads on one stream.
 _POOL_STREAMS = 32
 _KNOWN_EXTRA_CONFIG_KEYS = {"enable_multithread_load", "num_threads"}
+# Mistral's HF-format shards use these names; upstream's Pixtral and Mistral classes only rename
+# the consolidated ones.
+_HF_FP8_SCALE_NAMES = WeightsMapper(
+    orig_to_new_suffix={
+        ".activation_scale": ".input_scale",
+        ".weight_scale_inv": ".weight_scale",
+    }
+)
 
 
 @register_model_loader("spyre")
@@ -118,9 +128,13 @@ class SpyreModelLoader(BaseModelLoader):
         )
 
         target_dtype = getattr(model_config, "dtype", torch.float16)
+        quantized = getattr(model_config, "quantization", None) is not None
         tp_size = get_tensor_model_parallel_world_size()
         tp_rank = get_tensor_model_parallel_rank()
         cpu_fallback_names = _get_host_loaded_param_names(model)
+        dropped_towers = tuple(
+            f"{name}." for name, m in model.named_modules() if isinstance(m, StageMissingLayer)
+        )
         _, shard_files = _resolve_checkpoint_files(model_config, self.load_config)
         num_threads = min(self._load_threads, torch.get_num_threads(), _POOL_STREAMS)
         pool = None
@@ -145,11 +159,20 @@ class SpyreModelLoader(BaseModelLoader):
                         target_dtype=target_dtype,  # ty: ignore[unknown-argument]
                     ) as f_spyre,
                     safe_open(shard_path, framework="pt", device="cpu") as f_cpu,
+                    _fp8_card_writes(model, pool, num_threads),
                 ):
                     ordered_keys = f_spyre.offset_keys()
                     cpu_keys = {
                         k for k in ordered_keys if _param_name_for(model, k) in cpu_fallback_names
                     }
+                    if quantized:
+                        # load_weights renames KV scales itself and drops a disabled tower's keys.
+                        cpu_keys |= {
+                            k
+                            for k in ordered_keys
+                            if k.endswith(("_scale", "_scale_inv", "_zero_point"))
+                            or _param_name_for(model, k).startswith(dropped_towers)
+                        }
                     if tp_size > 1:
                         yield from _iter_tp_sharded_weights(
                             model,
@@ -186,7 +209,9 @@ class SpyreModelLoader(BaseModelLoader):
         # Delegate to model.load_weights() so fused parameters are scattered by each layer's
         # weight_loader; closing stops the pool and the files when one of them fails.
         with closing(self.get_all_weights(model_config, model)) as weights:
-            loaded_weights = model.load_weights(weights)  # ty: ignore[call-non-callable,union-attr]
+            fp8 = getattr(model_config, "quantization", None) == "fp8"
+            named = _HF_FP8_SCALE_NAMES.apply(weights) if fp8 else weights
+            loaded_weights = model.load_weights(named)  # ty: ignore[call-non-callable,union-attr]
         logger.info("SpyreModelLoader: delegated weight loading to model.load_weights()")
         _check_all_weights_loaded(model, loaded_weights)
 
@@ -220,6 +245,9 @@ class SpyreModelLoader(BaseModelLoader):
                 prefix=prefix,
             )
 
+            if model_config.quantization is not None:
+                _place_fp8_weights_on_card(model)
+
             # Swap non-host CPU parameters for uninitialized Spyre tensors before loading.
             host_names = _get_host_loaded_param_names(model)
             for module_name, module in model.named_modules():
@@ -238,6 +266,11 @@ class SpyreModelLoader(BaseModelLoader):
                     module._parameters[param_name] = spyre_param
 
             self.load_weights(model, model_config)
+            # The FP8 kernel rewraps the weight in a Parameter, which rejects the subclass.
+            for module in model.modules():
+                weight = module._parameters.get("weight")
+                if isinstance(weight, SpyreFp8CardWeight):
+                    module._parameters["weight"] = nn.Parameter(weight.data, requires_grad=False)
             process_weights_after_loading(model, model_config, torch.device("cpu"))
 
         return model.eval()
@@ -253,6 +286,8 @@ def _get_host_loaded_param_names(model: nn.Module) -> set[str]:
       projector). Their ``process_weights_after_loading`` hooks run eager ops on the
       weight (e.g. Pixtral pads the patch embedding) and expect a host tensor, as under
       the stock loader. They are small, so keeping them on the host costs little.
+    - Everything in an FP8 linear, and KV cache scales: vLLM post-processes the scales on
+      the host. ``SpyreFp8CardWeight`` writes the FP8 weight itself to the card.
 
     Pooling heads are not listed: pooling runners are excluded at the platform gate
     (torch-spyre#2971).
@@ -263,10 +298,21 @@ def _get_host_loaded_param_names(model: nn.Module) -> set[str]:
 
     names = non_text_parameter_names(model)
     for module_name, module in model.named_modules():
-        if isinstance(module, VocabParallelEmbedding):
+        weight = module._parameters.get("weight")
+        if (
+            isinstance(module, VocabParallelEmbedding)
+            or _has_kv_cache_scales(module)
+            or (weight is not None and weight.dtype == torch.float8_e4m3fn)
+        ):
             for param_name in module._parameters:
                 names.add(f"{module_name}.{param_name}" if module_name else param_name)
     return names
+
+
+def _has_kv_cache_scales(module: nn.Module) -> bool:
+    from vllm.model_executor.layers.quantization.kv_cache import BaseKVCacheMethod
+
+    return isinstance(getattr(module, "quant_method", None), BaseKVCacheMethod)
 
 
 def _hf_to_vllm_name(model: nn.Module, key: str) -> str:
@@ -295,13 +341,15 @@ def _param_name_for(model: nn.Module, key: str) -> str:
 
 
 def _check_all_weights_loaded(model: nn.Module, loaded_weights: set[str] | None) -> None:
-    """Fail if a parameter received no checkpoint tensor, as DefaultModelLoader does.
+    """Fail if a parameter received no checkpoint tensor, also for quantized models, which
+    DefaultModelLoader does not check by default.
 
     ``load_model`` swaps every non-host parameter for an uninitialized
     ``torch.empty(..., device="spyre")`` placeholder, so a parameter the checkpoint never
     fills (renamed key, WeightsMapper miss, skipped prefix) would otherwise serve garbage
     silently. ``loaded_weights`` is what ``model.load_weights()`` returned; a model that
-    does not track it (None) cannot be checked.
+    does not track it (None) cannot be checked. KV cache scales may be missing: vLLM falls
+    back to defaults.
     """
     if loaded_weights is None:
         logger.warning(
@@ -311,11 +359,134 @@ def _check_all_weights_loaded(model: nn.Module, loaded_weights: set[str] | None)
             type(model).__name__,
         )
         return
-    weights_not_loaded = {name for name, _ in model.named_parameters()} - loaded_weights
+    kv_scales = {
+        f"{module_name}.{param_name}"
+        for module_name, module in model.named_modules()
+        if _has_kv_cache_scales(module)
+        for param_name in module._parameters
+    }
+    weights_not_loaded = {n for n, _ in model.named_parameters()} - loaded_weights - kv_scales
     if weights_not_loaded:
         raise ValueError(
             f"Following weights were not initialized from checkpoint: {sorted(weights_not_loaded)}"
         )
+
+
+class SpyreFp8CardWeight(ModelWeightParameter):
+    """An FP8 linear weight on the card, written shard by shard from host tensors."""
+
+    # torch-spyre rejects a host write into part of a QFP8WT matrix, but every 64 columns of
+    # ``out`` are contiguous: this views the same memory as ``[out / 64, in, 64]``.
+    strips: torch.Tensor
+    weight_name: str
+    write: Callable[[torch.Tensor, torch.Tensor], None]
+
+    def _load(self, loaded_weight: torch.Tensor, dim: int, rank: int, size: int, offset: int = 0):
+        part = slice(rank * size, (rank + 1) * size)
+        shard = loaded_weight[part] if dim == 0 else loaded_weight[:, part]
+        expected = (size, self.shape[1]) if dim == 0 else (self.shape[0], size)
+        if shard.shape != expected or shard.dtype != self.dtype:
+            raise ValueError(
+                f"{self.weight_name}: expected a {self.dtype} shard of shape {expected}, but the "
+                f"checkpoint has {shard.dtype} {tuple(shard.shape)}"
+            )
+        src = shard.view(-1, 64, shard.shape[1]).transpose(1, 2)
+        dst = self.strips[offset // 64 : offset // 64 + src.shape[0]]
+        self.write(src, dst)
+
+    def load_column_parallel_weight(self, loaded_weight: torch.Tensor):
+        self._load(loaded_weight, 0, self.tp_rank, self.shape[0])
+
+    def load_row_parallel_weight(self, loaded_weight: torch.Tensor):
+        self._load(loaded_weight, 1, self.tp_rank, self.shape[1])
+
+    def load_merged_column_weight(self, loaded_weight: torch.Tensor, **kwargs):
+        self._load(loaded_weight, 0, self.tp_rank, kwargs["shard_size"], kwargs["shard_offset"])
+
+    def load_qkv_weight(self, loaded_weight: torch.Tensor, **kwargs):
+        # As upstream: num_heads is the number of ranks sharing one KV head.
+        rank = self.tp_rank if kwargs["shard_id"] == "q" else self.tp_rank // kwargs["num_heads"]
+        self._load(loaded_weight, 0, rank, kwargs["shard_size"], kwargs["shard_offset"])
+
+
+@contextmanager
+def _fp8_card_writes(
+    model: nn.Module, pool: ThreadPoolExecutor | None, num_threads: int
+) -> Iterator[None]:
+    """Write FP8 card weights on ``pool``, up to ``num_threads`` at a time; the writes read the
+    mapped file, so wait for them."""
+    pending: deque[Future] = deque()
+
+    def write(src: torch.Tensor, dst: torch.Tensor) -> None:
+        from torch_spyre._C import copy_tensor
+
+        if pool is None:
+            copy_tensor(src, dst, non_blocking=False)
+        else:
+            if len(pending) >= num_threads:
+                pending.popleft().result()
+            pending.append(pool.submit(copy_tensor, src, dst, non_blocking=False))
+
+    for param in model.parameters():
+        if isinstance(param, SpyreFp8CardWeight):
+            param.write = write
+    try:
+        yield
+    finally:
+        wait(pending)
+    for future in pending:
+        future.result()
+
+
+def _place_fp8_weights_on_card(model: nn.Module) -> None:
+    """Swap FP8 linear weights for empty card tensors; the FP8 kernel moves any left on the host."""
+    from vllm.model_executor.layers.linear import ColumnParallelLinear, RowParallelLinear
+
+    from spyre_inference.custom_ops.text_backbone import non_text_parameter_names
+
+    host_names = non_text_parameter_names(model)
+    for name, module in model.named_modules():
+        param = module._parameters.get("weight")
+        if (
+            not isinstance(module, (ColumnParallelLinear, RowParallelLinear))
+            or type(param) is not ModelWeightParameter
+            or param.dtype != torch.float8_e4m3fn
+            or f"{name}.weight" in host_names
+            or any(width % 64 for width in cast(list[int], module.logical_widths))
+            # QFP8WT packs the input dim in pairs of rows, so torch-spyre rejects an odd one.
+            or param.shape[1] % 2
+        ):
+            continue
+        weight, strips = _empty_qfp8wt(param.shape[1], param.shape[0])
+        card_param = torch.Tensor._make_subclass(SpyreFp8CardWeight, weight.t(), False)
+        card_param.__dict__.update(param.__dict__)
+        card_param.strips = strips
+        card_param.weight_name = f"{name}.weight"
+        module._parameters["weight"] = card_param
+
+
+def _empty_qfp8wt(k: int, n: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """An uninitialized ``[k, n]`` QFP8WT card tensor and its ``[n / 64, k, 64]`` view."""
+    from torch_spyre._C import (
+        ElementArrangement,
+        SpyreTensorLayout,
+        as_strided_with_layout,
+        spyre_empty_with_layout,
+    )
+
+    fp8, qfp8wt = torch.float8_e4m3fn, ElementArrangement.QFP8WT
+    layout = SpyreTensorLayout([k, n], [n, 1], fp8, [0, 1], qfp8wt)
+    weight = spyre_empty_with_layout(torch.Size((k, n)), (n, 1), fp8, layout)
+    # As torch_spyre.model_utils.zeros_qfp8wt lays out a rank-3 tensor (torch-spyre#7544).
+    strips_layout = SpyreTensorLayout(
+        [n // 64, k, 1, 64],
+        [k * 64, 64, 64, 1],
+        SpyreTensorLayout([n // 64, k, 64], fp8).device_dtype,
+        {(0,): n // 64, (1,): k, (2, 3): 64},
+        qfp8wt,
+    )
+    shape, stride = (n // 64, k, 64), (k * 64, 64, 1)
+    return weight, as_strided_with_layout(weight, shape, stride, 0, strips_layout)
 
 
 @dataclass

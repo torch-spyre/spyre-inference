@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import functools
 import math
 
 import torch
@@ -26,6 +27,24 @@ from .lazy_compile import CompileOutermost, maybe_compile
 from .parallel_lm_head import SpyreUnquantizedLMHeadMethod
 from .utils import convert
 from .vocab_parallel_embedding import promote_tied_lm_head
+
+
+@functools.cache
+def _flat_copy_fn():
+    return torch.compile(lambda t: t.reshape(-1).clone(), dynamic=False)
+
+
+def logits_to_host(logits: torch.Tensor) -> torch.Tensor:
+    """Copy logits to the host. With ``SPYRE_LOGITS_FLAT_COPY`` they cross as one dense row,
+    flattened on the card, so the D2H conversion skips de-sticking the 2-D layout."""
+    if (
+        not envs.SPYRE_LOGITS_FLAT_COPY
+        or torch.compiler.is_compiling()
+        or logits.device.type == "cpu"
+        or logits.dim() < 2
+    ):
+        return convert(logits, device="cpu")
+    return convert(_flat_copy_fn()(logits), device="cpu").view(logits.shape)
 
 
 @LogitsProcessor.register_oot(name="LogitsProcessor")
@@ -144,7 +163,7 @@ class SpyreLogitsProcessor(CompileOutermost, LogitsProcessor):
 
         logits = super()._apply_head(lm_head, hidden_states, embedding_bias)
         if lm_head.tp_size <= 1:
-            logits = convert(logits, device="cpu")
+            logits = logits_to_host(logits)
         return logits
 
     @maybe_compile
@@ -156,14 +175,14 @@ class SpyreLogitsProcessor(CompileOutermost, LogitsProcessor):
         # all-gather form; compiled it lowers to `spyre::all_gather_async`, then D2H for sampling.
         if envs.SPYRE_LOGITS_CPU_GATHER:
             return self._cpu_all_gather_logits(logits)
-        return convert(self._all_gather_logits(logits), device="cpu")
+        return logits_to_host(self._all_gather_logits(logits))
 
     @staticmethod
     def _cpu_all_gather_logits(logits: torch.Tensor) -> torch.Tensor:
         # The device-to-host copy converts every fp16 element on the host, so copying one
         # vocab shard per rank is cheaper than a full-vocab copy on every rank.
         tp = get_tp_group()
-        shard = convert(logits, device="cpu").contiguous()
+        shard = logits_to_host(logits).contiguous()
         shards = [torch.empty_like(shard) for _ in range(tp.world_size)]
         dist.all_gather(shards, shard, group=tp.cpu_group)  # ty: ignore[possibly-missing-attribute]
         return torch.cat(shards, dim=-1)

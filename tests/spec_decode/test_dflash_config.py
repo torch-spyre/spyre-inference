@@ -143,6 +143,20 @@ def test_gemma4_xpress_contract_is_accepted(config, model_type):
     assert draft.layer_types == ["sliding_attention"] * 4 + ["full_attention"]
 
 
+def test_llama_dflash_contract_is_accepted(config):
+    target = config.model_config.hf_text_config
+    target.model_type = "llama"
+    target.vocab_size, target.num_hidden_layers = 128256, 32
+    draft = config.speculative_config.draft_model_config.hf_config
+    draft.architectures = ["DFlashDraftModel"]
+    config.speculative_config.draft_model_config.architecture = "DFlashDraftModel"
+    del draft.xpress_rank, draft.xpress_block_size
+    draft.vocab_size, draft.block_size = target.vocab_size, 10
+    draft.dflash_config = {"target_layer_ids": [1, 8, 15, 22, 29], "mask_token_id": 128002}
+    config.speculative_config.num_speculative_tokens = 9
+    validate_dflash_config(config)
+
+
 @pytest.mark.parametrize(
     "requested,shares_positions,expected",
     [(None, True, 8192), (1024, True, 1024), (None, False, 2048)],
@@ -175,7 +189,7 @@ def test_invalid_draft_attention_types_are_rejected(config, layer_types):
         validate_dflash_config(config)
 
 
-@pytest.mark.parametrize("model_type,multimodal", [("llama", False), ("gemma4_text", True)])
+@pytest.mark.parametrize("model_type,multimodal", [("granite", False), ("gemma4_text", True)])
 def test_unsupported_targets_are_rejected(config, model_type, multimodal):
     config.model_config.hf_text_config.model_type = model_type
     config.model_config.is_multimodal_model = multimodal

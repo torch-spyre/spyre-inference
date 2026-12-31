@@ -16,41 +16,49 @@
 
 from __future__ import annotations
 
-import importlib.util
-import pathlib
+import gc
+import os
 
 import pytest
+from spyre_testing_plugin.greedy_checks import Trace, assert_greedy_runs_agree, logprob_trace
 from spyre_testing_plugin.pytest_plugin import spyre_device_count
+from spyre_testing_plugin.vfio_reaper import wait_until_card_free
 
-_helpers_path = pathlib.Path(__file__).parent / "_helpers.py"
-_spec = importlib.util.spec_from_file_location("_e2e_helpers", _helpers_path)
-_helpers = importlib.util.module_from_spec(_spec)  # type: ignore[arg-type]
-_spec.loader.exec_module(_helpers)  # type: ignore[union-attr]
-_generate = _helpers.generate
+NUM_LOGPROBS = 5
+# Max logprob gap (nats) of a picked token while the two runs share a prefix.
+LOGPROB_TOLERANCE = 0.1
 
 
-def _assert_matches_tp1(tp1: list[list[int]], tp4: list[list[int]]) -> None:
-    """Each TP=4 sequence must share a >=2-token prefix with its TP=1 twin.
+def _generate(model: str, tp: int) -> Trace:
+    """Greedy logprob trace at ``tp`` ranks; waits for Spyre device release before returning.
 
-    Later divergence is expected: fp16 reduction order differs across shards.
+    The post-shutdown assertion sits outside the ``finally`` block so a generate failure
+    does not mask the device-release failure's own traceback.
     """
-    assert len(tp1) == len(tp4) == 2, (
-        f"prompt count mismatch: expected 2 sequences each, "
-        f"tp1 returned {len(tp1)}, tp4 returned {len(tp4)}"
+    from vllm import LLM, SamplingParams
+
+    llm = LLM(
+        model=model,
+        tensor_parallel_size=tp,
+        dtype="float16",
+        enforce_eager=True,
+        max_model_len=128,
+        max_num_seqs=2,
     )
-
-    def prefix_len(a: list[int], b: list[int]) -> int:
-        for i, (x, y) in enumerate(zip(a, b)):
-            if x != y:
-                return i
-        return min(len(a), len(b))
-
-    for i, (a, b) in enumerate(zip(tp1, tp4)):
-        n = prefix_len(a, b)
-        assert n >= 2, (
-            f"prompt {i}: tp1 and tp4 diverged at token {n} "
-            f"(expected >=2 matching tokens). tp1={a} tp4={b}"
+    try:
+        outs = llm.generate(
+            ["1, 2, 3, 4, 5, 6,", "Count to ten: one, two, three"],
+            SamplingParams(max_tokens=8, temperature=0.0, logprobs=NUM_LOGPROBS, ignore_eos=True),
         )
+        trace = logprob_trace(outs)
+    finally:
+        llm.llm_engine.engine_core.shutdown(timeout=60)
+        del llm
+        gc.collect()
+        freed = wait_until_card_free(exclude_pids={os.getpid()}, timeout=60)
+    # Outside the finally, where a generate failure would mask this check's own.
+    assert freed, "Spyre devices were not released after LLM shutdown"
+    return trace
 
 
 @pytest.mark.uses_subprocess
@@ -60,14 +68,17 @@ def _assert_matches_tp1(tp1: list[list[int]], tp4: list[list[int]]) -> None:
     reason="needs >=4 Spyre cards; skipping TP=4 distributed test",
 )
 def test_tp4_llm_generate_matches_tp1() -> None:
-    """TP=1 vs TP=4 greedy-decode prefix-match test on ibm-ai-platform/micro-g3.3-8b-instruct-1b.
+    """TP=1 vs TP=4 greedy-decode logprob match on ibm-ai-platform/micro-g3.3-8b-instruct-1b.
 
-    Runs identical prompts at TP=1 and TP=4 with `temperature=0` and
-    asserts the first 2 output tokens match per prompt. Later divergence
-    is expected from float16 reduction-order differences across shards.
+    The picked tokens' logprobs must agree up to the first divergence, and that
+    divergence must be a near tie: fp16 reduction order differs across four
+    shards, so a token-exact prefix match (this test's former assertion) flips
+    on 1-ulp ties -- the flakiness #1655 moved the TP=2 sibling off of.
     """
     model = "ibm-ai-platform/micro-g3.3-8b-instruct-1b"
-    _assert_matches_tp1(
-        _generate(model, tp=1, enforce_eager=True),
-        _generate(model, tp=4, enforce_eager=True),
+    assert_greedy_runs_agree(
+        _generate(model, tp=1),
+        _generate(model, tp=4),
+        LOGPROB_TOLERANCE,
+        names=("tp1", "tp4"),
     )

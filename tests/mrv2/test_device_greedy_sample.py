@@ -51,8 +51,8 @@ def test_sample_returns_the_ids_in_the_shape_the_sampler_does(
     runner, input_batch, seen = _step()
     calls: list = []
 
-    def fake_counts(num_sampled, seq_lens, cu_num_logits, idx_mapping, prefill_len):
-        calls.append((num_sampled, seq_lens, cu_num_logits, idx_mapping, prefill_len))
+    def fake_counts(num_sampled, seq_lens, cu_num_logits, idx_mapping, prefill_len, single_token):
+        calls.append((num_sampled, seq_lens, cu_num_logits, idx_mapping, prefill_len, single_token))
         return num_sampled, torch.zeros_like(num_sampled)
 
     monkeypatch.setattr(vllm_input_batch, "get_num_sampled_and_rejected", fake_counts)
@@ -66,8 +66,9 @@ def test_sample_returns_the_ids_in_the_shape_the_sampler_does(
     assert output.sampled_token_ids.flatten().tolist() == [3, 11, 0]
     assert output.logprobs_tensors is None and output.num_nans is None
     assert output.num_sampled is num_sampled and output.num_rejected is num_rejected
-    ((num_ones, seq_lens, cu_num_logits, idx_mapping, prefill_len),) = calls
-    assert num_ones.tolist() == [1, 1, 1] and num_ones.dtype == seq_lens.dtype
+    ((num_sampled_out, seq_lens, cu_num_logits, idx_mapping, prefill_len, single_token),) = calls
+    assert single_token is True
+    assert num_sampled_out.shape == (3,) and num_sampled_out.dtype == seq_lens.dtype
     assert seq_lens is input_batch.seq_lens
     assert cu_num_logits is input_batch.cu_num_logits
     assert idx_mapping is input_batch.idx_mapping

@@ -255,6 +255,8 @@ tests:
           tags: [multimodal, upstream]
 
     - rel_path: tests/multimodal/test_parse.py
+      block_list:
+        - test: "test_parse_audio_normalizes_negative_strides" # needs torchaudio, never installed
       allow_list:
         - test: "*"
           mode: mandatory_pass
@@ -293,7 +295,7 @@ tests:
 
     # gRPC health servicer for `vllm serve --grpc`; host-side mocks, no card.
     # Entirely importorskip, so it skips rather than fails without vllm[grpc].
-    - rel_path: tests/entrypoints/launchers/test_grpc_health.py
+    - rel_path: tests/entrypoints/unit_tests/launchers/test_grpc_health.py
       allow_list:
         - test: "*"
           mode: mandatory_pass

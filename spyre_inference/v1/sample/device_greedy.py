@@ -137,11 +137,12 @@ def sample(
     token_ids = model.compute_greedy_ids(hidden_states[input_batch.logits_indices])
     # The same call Sampler.__call__ makes: a request still in chunked prefill samples nothing.
     num_sampled, num_rejected = get_num_sampled_and_rejected(
-        input_batch.seq_lens.new_ones(input_batch.num_reqs),
+        input_batch.seq_lens.new_empty(input_batch.num_reqs),
         input_batch.seq_lens,
         input_batch.cu_num_logits,
         input_batch.idx_mapping,
         runner.req_states.prefill_len.gpu,
+        single_token=True,
     )
     output = SamplerOutput(
         sampled_token_ids=token_ids.to(torch.int64).reshape(-1, 1),

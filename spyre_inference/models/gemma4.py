@@ -244,15 +244,14 @@ def _fused_ffn_forward(
     hidden_states = self.input_layernorm(residual)
     hidden_states = self.self_attn(positions=positions, hidden_states=hidden_states, **kwargs)
     hidden_states = self.post_attention_layernorm(hidden_states)
-    hidden_states = hidden_states + residual
-    residual = hidden_states
+    hidden_states, residual = self.pre_feedforward_layernorm(hidden_states, residual)
 
     assert self.post_feedforward_layernorm_1 is not None
     assert self.pre_feedforward_layernorm_2 is not None
     assert self.router is not None
     assert self.experts is not None
     assert self.post_feedforward_layernorm_2 is not None
-    mlp_out = self.mlp(self.pre_feedforward_layernorm(hidden_states))
+    mlp_out = self.mlp(hidden_states)
     router_logits = self.router(residual)
     moe_out = self.experts(self.pre_feedforward_layernorm_2(residual), router_logits)
     mlp_out, moe_out = tensor_model_parallel_all_reduce(torch.stack((mlp_out, moe_out))).unbind(0)

@@ -60,6 +60,7 @@ def make_config(
             mode=CompilationMode.STOCK_TORCH_COMPILE if compiled else CompilationMode.NONE,
             static_forward_context={},
         ),
+        kv_transfer_config=None,
     )
 
 

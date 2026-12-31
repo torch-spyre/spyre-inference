@@ -337,11 +337,11 @@ void mrv2_compute_local_logits_stats(
     int64_t draft_local_max_stride, const torch::Tensor& draft_local_sumexp_ptr,
     int64_t draft_local_sumexp_stride, const torch::Tensor& target_logits_ptr,
     int64_t target_logits_stride, const std::optional<torch::Tensor>& draft_logits_ptr,
-    int64_t draft_logits_stride_0, int64_t draft_logits_stride_1,
+    int64_t draft_logits_stride_0, int64_t draft_logits_stride_1, int64_t draft_vocab_size,
     const std::optional<torch::Tensor>& draft_logits_row_mapping_ptr,
     const torch::Tensor& expanded_idx_mapping_ptr, const torch::Tensor& expanded_local_pos_ptr,
     const torch::Tensor& temp_ptr, int64_t vocab_size, int64_t num_logits, int64_t BLOCK_SIZE,
-    bool HAS_DRAFT_LOGITS) {
+    bool HAS_DRAFT_LOGITS, const torch::Tensor& draft_temp_ptr) {
   const Ints idx(expanded_idx_mapping_ptr), local_pos(expanded_local_pos_ptr),
       t_argmax(target_local_argmax_ptr);
   const Floats target(target_logits_ptr);
@@ -352,6 +352,7 @@ void mrv2_compute_local_logits_stats(
   float* d_max = ptr<float>(draft_local_max_ptr);
   float* d_sum = ptr<float>(draft_local_sumexp_ptr);
   const float* temps = ptr<float>(temp_ptr);
+  const float* draft_temps = ptr<float>(draft_temp_ptr);
   const int64_t num_blocks = grid[1];
 #pragma omp parallel for collapse(2) schedule(static) if (num_logits * num_blocks > 1)
   for (int64_t i = 0; i < num_logits; ++i) {
@@ -359,8 +360,10 @@ void mrv2_compute_local_logits_stats(
       const bool bonus = (i + 1 < num_logits ? local_pos[i + 1] : 0) == 0;
       if (bonus) continue;
       const int64_t req = idx[i];
-      const float temp = temps[req];
+      const float temp = temps[req], draft_temp = draft_temps[req];
       const int64_t begin = blk * BLOCK_SIZE, end = std::min(begin + BLOCK_SIZE, vocab_size);
+      // Draft tokens past a narrower draft vocabulary are -inf.
+      const int64_t draft_end = std::max(begin, std::min(end, draft_vocab_size));
       const int64_t row = i * target_logits_stride;
 #if defined(__s390x__)
       // fp32 rows on z15; any other dtype takes the scalar loops below.
@@ -386,7 +389,7 @@ void mrv2_compute_local_logits_stats(
         if (HAS_DRAFT_LOGITS) {
           const int64_t drow = draft_row(draft_logits_row_mapping_ptr, req) * draft_logits_stride_0 +
                                local_pos[i] * draft_logits_stride_1;
-          mrv2_vx::max_sumexp<true>(d32 + drow, begin, end, temp,
+          mrv2_vx::max_sumexp<true>(d32 + drow, begin, draft_end, draft_temp,
                                     &d_max[i * draft_local_max_stride + blk],
                                     &d_sum[i * draft_local_sumexp_stride + blk]);
         }
@@ -409,22 +412,22 @@ void mrv2_compute_local_logits_stats(
         t_max[i * target_local_max_stride + blk] = best;
         continue;
       }
-      auto max_sumexp = [&](auto load, float* out_max, float* out_sum) {
+      auto max_sumexp = [&](auto load, int64_t stop, float* out_max, float* out_sum) {
         float m = kNegInf;
-        for (int64_t v = begin; v < end; ++v) m = std::max(m, load(v));
+        for (int64_t v = begin; v < stop; ++v) m = std::max(m, load(v));
         float s = 0.0f;
         if (m > kNegInf)
-          for (int64_t v = begin; v < end; ++v) s += std::exp(load(v) - m);
+          for (int64_t v = begin; v < stop; ++v) s += std::exp(load(v) - m);
         *out_max = m;
         *out_sum = s;
       };
-      max_sumexp([&](int64_t v) { return target[row + v]; },
+      max_sumexp([&](int64_t v) { return target[row + v]; }, end,
                  &t_max[i * target_local_max_stride + blk],
                  &t_sum[i * target_local_sumexp_stride + blk]);
       if (HAS_DRAFT_LOGITS) {
         const int64_t drow = draft_row(draft_logits_row_mapping_ptr, req) * draft_logits_stride_0 +
                              local_pos[i] * draft_logits_stride_1;
-        max_sumexp([&](int64_t v) { return (*draft)[drow + v] / temp; },
+        max_sumexp([&](int64_t v) { return (*draft)[drow + v] / draft_temp; }, draft_end,
                    &d_max[i * draft_local_max_stride + blk],
                    &d_sum[i * draft_local_sumexp_stride + blk]);
       }
@@ -441,7 +444,8 @@ void mrv2_rejection(
     int64_t target_local_max_stride, const torch::Tensor& target_local_sumexp_ptr,
     int64_t target_local_sumexp_stride, const torch::Tensor& draft_sampled_ptr,
     const std::optional<torch::Tensor>& draft_logits_ptr, int64_t draft_logits_stride_0,
-    int64_t draft_logits_stride_1, const std::optional<torch::Tensor>& draft_logits_row_mapping_ptr,
+    int64_t draft_logits_stride_1, int64_t draft_vocab_size,
+    const std::optional<torch::Tensor>& draft_logits_row_mapping_ptr,
     const torch::Tensor& draft_local_max_ptr,
     int64_t draft_local_max_stride, const torch::Tensor& draft_local_sumexp_ptr,
     int64_t draft_local_sumexp_stride, const torch::Tensor& cu_num_logits_ptr,
@@ -453,7 +457,7 @@ void mrv2_rejection(
     int64_t local_residual_mass_stride, const std::optional<torch::Tensor>& fly_entropy_ptr,
     double fly_entropy_threshold, int64_t vocab_num_blocks, int64_t PADDED_VOCAB_NUM_BLOCKS,
     bool HAS_DRAFT_LOGITS, bool SYNTHETIC_MODE, bool USE_BLOCK_VERIFICATION,
-    int64_t FLY_WINDOW_SIZE) {
+    int64_t FLY_WINDOW_SIZE, const torch::Tensor& draft_temp_ptr) {
   TORCH_CHECK(!USE_BLOCK_VERIFICATION,
               "MRV2 host rejection sampler: rejection_sample_method='block' is not supported "
               "on Spyre");
@@ -471,6 +475,7 @@ void mrv2_rejection(
   const float* d_max = ptr<float>(draft_local_max_ptr);
   const float* d_sum = ptr<float>(draft_local_sumexp_ptr);
   const float* temps = ptr<float>(temp_ptr);
+  const float* draft_temps = ptr<float>(draft_temp_ptr);
   const float* rates = SYNTHETIC_MODE ? ptr<float>(*synthetic_conditional_rates_ptr) : nullptr;
   float* target_lse_out = ptr<float>(target_rejected_logsumexp_ptr);
   float* draft_lse_out = ptr<float>(draft_rejected_logsumexp_ptr);
@@ -480,7 +485,7 @@ void mrv2_rejection(
     const int64_t start = cu[r];
     const int64_t num_drafts = cu[r + 1] - start - 1;
     const int64_t seed = seeds[req];
-    const float temp = temps[req];
+    const float temp = temps[req], draft_temp = draft_temps[req];
     const bool greedy = temp == 0.0f;
     int64_t accepted_length = 0;
     float target_lse = 0.0f, draft_lse = 0.0f;
@@ -507,10 +512,11 @@ void mrv2_rejection(
         float draft_logprob = 0.0f, d_lse = 0.0f;
         if (HAS_DRAFT_LOGITS) {
           const float d_logit =
-              valid ? (*draft)[draft_row(draft_logits_row_mapping_ptr, req) * draft_logits_stride_0 +
-                               i * draft_logits_stride_1 + token] /
-                          temp
-                    : kNegInf;
+              valid && token < draft_vocab_size
+                  ? (*draft)[draft_row(draft_logits_row_mapping_ptr, req) * draft_logits_stride_0 +
+                             i * draft_logits_stride_1 + token] /
+                        draft_temp
+                  : kNegInf;
           d_lse = global_lse(d_max + logit * draft_local_max_stride,
                              d_sum + logit * draft_local_sumexp_stride, nb);
           draft_logprob = d_logit - d_lse;
@@ -536,7 +542,8 @@ void mrv2_resample(
     int64_t resampled_local_max_stride, const torch::Tensor& target_logits_ptr,
     int64_t target_logits_stride, const torch::Tensor& target_rejected_logsumexp_ptr,
     const std::optional<torch::Tensor>& draft_logits_ptr, int64_t draft_logits_stride_0,
-    int64_t draft_logits_stride_1, const std::optional<torch::Tensor>& draft_logits_row_mapping_ptr,
+    int64_t draft_logits_stride_1, int64_t draft_vocab_size,
+    const std::optional<torch::Tensor>& draft_logits_row_mapping_ptr,
     const torch::Tensor& draft_rejected_logsumexp_ptr,
     const torch::Tensor& rejected_step_ptr, const torch::Tensor& cu_num_logits_ptr,
     const torch::Tensor& expanded_idx_mapping_ptr, const torch::Tensor& draft_sampled_ptr,
@@ -547,7 +554,7 @@ void mrv2_resample(
     const std::optional<torch::Tensor>& watermarking_skip_mask_ptr, int64_t watermark_key_0,
     int64_t watermark_key_1, int64_t vocab_size, int64_t BLOCK_SIZE, bool HAS_DRAFT_LOGITS,
     bool USE_FP64, bool USE_BLOCK_VERIFICATION, int64_t CONTEXT_WIDTH, bool WATERMARK,
-    bool DEDUPLICATE_CONTEXTS, bool SKIP_MASKED_BLOCKS) {
+    bool DEDUPLICATE_CONTEXTS, bool SKIP_MASKED_BLOCKS, const torch::Tensor& draft_temp_ptr) {
   TORCH_CHECK(!USE_BLOCK_VERIFICATION && !WATERMARK,
               "MRV2 host resample: block verification and watermarking are not supported "
               "with speculative decoding on Spyre");
@@ -558,6 +565,7 @@ void mrv2_resample(
   std::optional<Floats> draft;
   if (HAS_DRAFT_LOGITS) draft.emplace(*draft_logits_ptr);
   const float* temps = ptr<float>(temp_ptr);
+  const float* draft_temps = ptr<float>(draft_temp_ptr);
   const float* t_lse = ptr<float>(target_rejected_logsumexp_ptr);
   const float* d_lse = ptr<float>(draft_rejected_logsumexp_ptr);
   const int64_t num_blocks = grid[1];
@@ -566,7 +574,7 @@ void mrv2_resample(
     const int64_t step = rejected[r];
     const int64_t token_idx = cu[r] + step;
     const int64_t req = idx[token_idx];
-    const float temp = temps[req];
+    const float temp = temps[req], draft_temp = draft_temps[req];
     const bool bonus = token_idx == cu[r + 1] - 1;
     if (temp == 0.0f && !bonus) continue;
     const int64_t rejected_token = bonus ? 0 : draft_sampled[token_idx + 1];
@@ -578,9 +586,9 @@ void mrv2_resample(
     if (!bonus && rejected_token >= 0 && HAS_DRAFT_LOGITS && target.f32() && draft->f32()) {
       const float* t = target.f32() + token_idx * target_logits_stride;
       const float* d = draft->f32() + drow * draft_logits_stride_0 + step * draft_logits_stride_1;
-      const vf32 vt = vec_splats(temp), vtl = vec_splats(t_lse[r]), vdl = vec_splats(d_lse[r]);
+      const vf32 vt = vec_splats(draft_temp), vtl = vec_splats(t_lse[r]), vdl = vec_splats(d_lse[r]);
       const vf32 one = vec_splats(1.0f), ninf = vec_splats(kNegInf);
-      for (; v0 + 4 <= vocab_size; v0 += 4) {
+      for (; v0 + 4 <= draft_vocab_size; v0 += 4) {
         const vf32 tl = vec_xl(0, t + v0) - vtl;
         const vf32 ratio = exp4((vec_xl(0, d + v0) / vt - vdl) - tl);
         vec_xst(vec_sel(ninf, tl + log1p4(-ratio), vec_cmplt(ratio, one)), 0, residual.data() + v0);
@@ -593,7 +601,10 @@ void mrv2_resample(
         residual[v] = t;
       } else if (HAS_DRAFT_LOGITS) {
         const float d =
-            (*draft)[drow * draft_logits_stride_0 + step * draft_logits_stride_1 + v] / temp;
+            v < draft_vocab_size
+                ? (*draft)[drow * draft_logits_stride_0 + step * draft_logits_stride_1 + v] /
+                      draft_temp
+                : kNegInf;
         const float tl = t - t_lse[r];
         const float ratio = std::exp((d - d_lse[r]) - tl);
         residual[v] = ratio < 1.0f ? tl + std::log1p(-ratio) : kNegInf;
@@ -740,7 +751,8 @@ void mrv2_prepare_dflash_inputs(
       input_ids.set(q, off == 0 ? bonus : parallel_drafting_token_id);
       is_padding.set(q, 0);
       q_pos.set(q, std::min(p, max_model_len - 1));
-      q_slots.set(q, slot(r, p, true));
+      // Past the context limit, the clamped block lookup would land on an earlier slot.
+      q_slots.set(q, slot(r, p, p < max_model_len));
       const int64_t sample_off = SAMPLE_FROM_ANCHOR ? 0 : 1;
       if (off >= sample_off) {
         const int64_t s = r * num_speculative_steps + (off - sample_off);
@@ -1062,11 +1074,11 @@ TORCH_LIBRARY_FRAGMENT(_spyre_C, ops) {
   ops.impl("mrv2_flatten_sampled", torch::kCPU, &mrv2_flatten_sampled);
   ops.def("mrv2_gather_draft_sampled(int[] grid, Tensor draft_sampled_ptr, Tensor pos_ptr, Tensor input_ids_ptr, Tensor positions_ptr, Tensor logits_indices_ptr, Tensor expanded_idx_mapping_ptr, Tensor expanded_local_pos_ptr, Tensor prefill_len_ptr, int num_logits, int BLOCK_SIZE) -> ()");
   ops.impl("mrv2_gather_draft_sampled", torch::kCPU, &mrv2_gather_draft_sampled);
-  ops.def("mrv2_compute_local_logits_stats(int[] grid, Tensor target_local_argmax_ptr, int target_local_argmax_stride, Tensor target_local_max_ptr, int target_local_max_stride, Tensor target_local_sumexp_ptr, int target_local_sumexp_stride, Tensor draft_local_max_ptr, int draft_local_max_stride, Tensor draft_local_sumexp_ptr, int draft_local_sumexp_stride, Tensor target_logits_ptr, int target_logits_stride, Tensor? draft_logits_ptr, int draft_logits_stride_0, int draft_logits_stride_1, Tensor? draft_logits_row_mapping_ptr, Tensor expanded_idx_mapping_ptr, Tensor expanded_local_pos_ptr, Tensor temp_ptr, int vocab_size, int num_logits, int BLOCK_SIZE, bool HAS_DRAFT_LOGITS) -> ()");
+  ops.def("mrv2_compute_local_logits_stats(int[] grid, Tensor target_local_argmax_ptr, int target_local_argmax_stride, Tensor target_local_max_ptr, int target_local_max_stride, Tensor target_local_sumexp_ptr, int target_local_sumexp_stride, Tensor draft_local_max_ptr, int draft_local_max_stride, Tensor draft_local_sumexp_ptr, int draft_local_sumexp_stride, Tensor target_logits_ptr, int target_logits_stride, Tensor? draft_logits_ptr, int draft_logits_stride_0, int draft_logits_stride_1, int draft_vocab_size, Tensor? draft_logits_row_mapping_ptr, Tensor expanded_idx_mapping_ptr, Tensor expanded_local_pos_ptr, Tensor temp_ptr, int vocab_size, int num_logits, int BLOCK_SIZE, bool HAS_DRAFT_LOGITS, Tensor draft_temp_ptr) -> ()");
   ops.impl("mrv2_compute_local_logits_stats", torch::kCPU, &mrv2_compute_local_logits_stats);
-  ops.def("mrv2_rejection(int[] grid, Tensor sampled_ptr, int sampled_stride, Tensor rejected_steps_ptr, Tensor target_rejected_logsumexp_ptr, Tensor draft_rejected_logsumexp_ptr, Tensor target_logits_ptr, int target_logits_stride, Tensor target_local_argmax_ptr, int target_local_argmax_stride, Tensor target_local_max_ptr, int target_local_max_stride, Tensor target_local_sumexp_ptr, int target_local_sumexp_stride, Tensor draft_sampled_ptr, Tensor? draft_logits_ptr, int draft_logits_stride_0, int draft_logits_stride_1, Tensor? draft_logits_row_mapping_ptr, Tensor draft_local_max_ptr, int draft_local_max_stride, Tensor draft_local_sumexp_ptr, int draft_local_sumexp_stride, Tensor cu_num_logits_ptr, Tensor idx_mapping_ptr, Tensor temp_ptr, Tensor seed_ptr, Tensor pos_ptr, Tensor? synthetic_conditional_rates_ptr, Tensor? cumulative_log_p_ptr, Tensor? local_residual_mass_ptr, int local_residual_mass_stride, Tensor? fly_entropy_ptr, float fly_entropy_threshold, int vocab_num_blocks, int PADDED_VOCAB_NUM_BLOCKS, bool HAS_DRAFT_LOGITS, bool SYNTHETIC_MODE, bool USE_BLOCK_VERIFICATION, int FLY_WINDOW_SIZE) -> ()");
+  ops.def("mrv2_rejection(int[] grid, Tensor sampled_ptr, int sampled_stride, Tensor rejected_steps_ptr, Tensor target_rejected_logsumexp_ptr, Tensor draft_rejected_logsumexp_ptr, Tensor target_logits_ptr, int target_logits_stride, Tensor target_local_argmax_ptr, int target_local_argmax_stride, Tensor target_local_max_ptr, int target_local_max_stride, Tensor target_local_sumexp_ptr, int target_local_sumexp_stride, Tensor draft_sampled_ptr, Tensor? draft_logits_ptr, int draft_logits_stride_0, int draft_logits_stride_1, int draft_vocab_size, Tensor? draft_logits_row_mapping_ptr, Tensor draft_local_max_ptr, int draft_local_max_stride, Tensor draft_local_sumexp_ptr, int draft_local_sumexp_stride, Tensor cu_num_logits_ptr, Tensor idx_mapping_ptr, Tensor temp_ptr, Tensor seed_ptr, Tensor pos_ptr, Tensor? synthetic_conditional_rates_ptr, Tensor? cumulative_log_p_ptr, Tensor? local_residual_mass_ptr, int local_residual_mass_stride, Tensor? fly_entropy_ptr, float fly_entropy_threshold, int vocab_num_blocks, int PADDED_VOCAB_NUM_BLOCKS, bool HAS_DRAFT_LOGITS, bool SYNTHETIC_MODE, bool USE_BLOCK_VERIFICATION, int FLY_WINDOW_SIZE, Tensor draft_temp_ptr) -> ()");
   ops.impl("mrv2_rejection", torch::kCPU, &mrv2_rejection);
-  ops.def("mrv2_resample(int[] grid, Tensor resampled_local_argmax_ptr, int resampled_local_argmax_stride, Tensor resampled_local_max_ptr, int resampled_local_max_stride, Tensor target_logits_ptr, int target_logits_stride, Tensor target_rejected_logsumexp_ptr, Tensor? draft_logits_ptr, int draft_logits_stride_0, int draft_logits_stride_1, Tensor? draft_logits_row_mapping_ptr, Tensor draft_rejected_logsumexp_ptr, Tensor rejected_step_ptr, Tensor cu_num_logits_ptr, Tensor expanded_idx_mapping_ptr, Tensor draft_sampled_ptr, Tensor temp_ptr, Tensor seed_ptr, Tensor pos_ptr, Tensor? cumulative_log_p_ptr, Tensor? contexts_ptr, int contexts_stride, Tensor? watermarking_ptr, Tensor? watermarking_skip_mask_ptr, int watermark_key_0, int watermark_key_1, int vocab_size, int BLOCK_SIZE, bool HAS_DRAFT_LOGITS, bool USE_FP64, bool USE_BLOCK_VERIFICATION, int CONTEXT_WIDTH, bool WATERMARK, bool DEDUPLICATE_CONTEXTS, bool SKIP_MASKED_BLOCKS) -> ()");
+  ops.def("mrv2_resample(int[] grid, Tensor resampled_local_argmax_ptr, int resampled_local_argmax_stride, Tensor resampled_local_max_ptr, int resampled_local_max_stride, Tensor target_logits_ptr, int target_logits_stride, Tensor target_rejected_logsumexp_ptr, Tensor? draft_logits_ptr, int draft_logits_stride_0, int draft_logits_stride_1, int draft_vocab_size, Tensor? draft_logits_row_mapping_ptr, Tensor draft_rejected_logsumexp_ptr, Tensor rejected_step_ptr, Tensor cu_num_logits_ptr, Tensor expanded_idx_mapping_ptr, Tensor draft_sampled_ptr, Tensor temp_ptr, Tensor seed_ptr, Tensor pos_ptr, Tensor? cumulative_log_p_ptr, Tensor? contexts_ptr, int contexts_stride, Tensor? watermarking_ptr, Tensor? watermarking_skip_mask_ptr, int watermark_key_0, int watermark_key_1, int vocab_size, int BLOCK_SIZE, bool HAS_DRAFT_LOGITS, bool USE_FP64, bool USE_BLOCK_VERIFICATION, int CONTEXT_WIDTH, bool WATERMARK, bool DEDUPLICATE_CONTEXTS, bool SKIP_MASKED_BLOCKS, Tensor draft_temp_ptr) -> ()");
   ops.impl("mrv2_resample", torch::kCPU, &mrv2_resample);
   ops.def("mrv2_insert_resampled(int[] grid, Tensor sampled_ptr, int sampled_stride, Tensor num_sampled_ptr, Tensor resampled_local_argmax_ptr, int resampled_local_argmax_stride, Tensor resampled_local_max_ptr, int resampled_local_max_stride, int resample_num_blocks, Tensor cu_num_logits_ptr, Tensor expanded_idx_mapping_ptr, Tensor temp_ptr, int PADDED_RESAMPLE_NUM_BLOCKS) -> ()");
   ops.impl("mrv2_insert_resampled", torch::kCPU, &mrv2_insert_resampled);

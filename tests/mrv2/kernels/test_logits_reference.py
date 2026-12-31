@@ -408,22 +408,30 @@ def _nan_first_max(values: torch.Tensor) -> int:
     return int(nan[0]) if nan.numel() else int(values.argmax())
 
 
+def _draft_vocab(vocab: int, narrow: bool) -> int:
+    return vocab * 2 // 3 if narrow else vocab
+
+
+@pytest.mark.parametrize("own_draft_temp", [False, True])
+@pytest.mark.parametrize("narrow", [False, True])
 @pytest.mark.parametrize("vocab", VOCABS)
-def test_local_logits_stats(vocab: int) -> None:
+def test_local_logits_stats(vocab: int, narrow: bool, own_draft_temp: bool) -> None:
     # Requests of 2 drafts + bonus; request 0 is greedy. Bonus rows are left alone.
     g = torch.Generator().manual_seed(12)
     target = _logits(6, vocab, 12)
-    draft = torch.randn(2, 3, vocab, generator=g) * 4
+    dv = _draft_vocab(vocab, narrow)
+    draft = torch.randn(2, 3, dv, generator=g) * 4
     req = torch.tensor([0, 0, 0, 1, 1, 1], dtype=torch.int32)
     local_pos = torch.tensor([0, 1, 2, 0, 1, 2], dtype=torch.int32)
     temps = torch.tensor([0.0, 0.7])
+    draft_temps = torch.tensor([0.0, 1.3]) if own_draft_temp else temps
     block = 1024
     nb = math.ceil(vocab / block)
     t_arg = torch.full((6, nb), -1, dtype=torch.int64)
     t_max, t_sum, d_max, d_sum = (torch.full((6, nb), 7.0) for _ in range(4))
     torch.ops._spyre_C.mrv2_compute_local_logits_stats(
         [6, nb], t_arg, nb, t_max, nb, t_sum, nb, d_max, nb, d_sum, nb, target, vocab,
-        draft, 3 * vocab, vocab, None, req, local_pos, temps, vocab, 6, block, True,
+        draft, 3 * dv, dv, dv, None, req, local_pos, temps, vocab, 6, block, True, draft_temps,
     )  # fmt: skip
     for i in (0, 1, 3, 4):
         for b in range(nb):
@@ -434,9 +442,9 @@ def test_local_logits_stats(vocab: int) -> None:
                 assert int(t_arg[i, b]) == lo + at
                 _same(t_max[i, b], t[at])
                 continue
-            d = draft[1, int(local_pos[i]), lo : lo + block] / temps[1]
+            d = draft[1, int(local_pos[i]), lo : lo + block] / draft_temps[1]
             for x, m_out, s_out in ((t, t_max, t_sum), (d, d_max, d_sum)):
-                m = _nan_as_neg_inf(x).max()
+                m = _nan_as_neg_inf(x).max() if x.numel() else torch.tensor(NEG_INF)
                 _same(m_out[i, b], m)
                 s = (x - m).exp().nansum() if m > NEG_INF else torch.tensor(0.0)
                 torch.testing.assert_close(s_out[i, b], s, rtol=1e-5, atol=0)
@@ -463,7 +471,8 @@ def test_local_logits_stats_greedy_fp16(vocab: int) -> None:
     t_max, t_sum, d_max, d_sum = (torch.full((7, nb), 7.0) for _ in range(4))
     torch.ops._spyre_C.mrv2_compute_local_logits_stats(
         [7, nb], t_arg, nb, t_max, nb, t_sum, nb, d_max, nb, d_sum, nb, target, vocab,
-        None, 0, 0, None, req, local_pos, torch.zeros(1), vocab, 7, block, False,
+        None, 0, 0, vocab, None, req, local_pos, torch.zeros(1), vocab, 7, block, False,
+        torch.zeros(1),
     )  # fmt: skip
     for i in range(6):
         for b in range(nb):
@@ -476,31 +485,37 @@ def test_local_logits_stats_greedy_fp16(vocab: int) -> None:
             _same(t_max[i, b], t[at])
 
 
+@pytest.mark.parametrize("own_draft_temp", [False, True])
+@pytest.mark.parametrize("narrow", [False, True])
 @pytest.mark.parametrize("vocab", VOCABS)
-def test_resample(vocab: int) -> None:
+def test_resample(vocab: int, narrow: bool, own_draft_temp: bool) -> None:
     # Request 0 rejected draft 1 (residual of target over draft); request 1 took
     # every draft and samples its bonus token from the target.
     g = torch.Generator().manual_seed(13)
     target = torch.randn(6, vocab, generator=g) * 4
-    draft = torch.randn(2, 3, vocab, generator=g) * 4
+    dv = _draft_vocab(vocab, narrow)
+    draft = torch.randn(2, 3, dv, generator=g) * 4
     req = torch.tensor([0, 0, 0, 1, 1, 1], dtype=torch.int32)
     cu = torch.tensor([0, 3, 6], dtype=torch.int32)
     rejected = torch.tensor([1, 2], dtype=torch.int32)
-    draft_sampled = torch.randint(0, vocab, (6,), generator=g, dtype=torch.int32)
+    draft_sampled = torch.randint(0, dv, (6,), generator=g, dtype=torch.int32)
     temps, seeds, pos = torch.tensor([0.8, 1.2]), torch.tensor([21, 22]), torch.arange(6)
+    draft_temps = torch.tensor([0.5, 1.2]) if own_draft_temp else temps
+    draft_row = torch.full((vocab,), NEG_INF)
+    draft_row[:dv] = draft[0, 1] / draft_temps[0]
     t_lse = torch.stack([target[1].logsumexp(-1), target[5].logsumexp(-1)])
-    d_lse = torch.stack([(draft[0, 1] / temps[0]).logsumexp(-1), torch.tensor(0.0)])
+    d_lse = torch.stack([draft_row.logsumexp(-1), torch.tensor(0.0)])
     block = 1024
     nb = math.ceil(vocab / block)
     out_arg = torch.full((2, nb), -1, dtype=torch.int64)
     out_max = torch.zeros(2, nb)
     torch.ops._spyre_C.mrv2_resample(
-        [2, nb], out_arg, nb, out_max, nb, target, vocab, t_lse, draft, 3 * vocab, vocab,
+        [2, nb], out_arg, nb, out_max, nb, target, vocab, t_lse, draft, 3 * dv, dv, dv,
         None, d_lse, rejected, cu, req, draft_sampled, temps, seeds, pos, None, None, 0, None,
-        None, 0, 0, vocab, block, True, False, False, 0, False, False, False,
+        None, 0, 0, vocab, block, True, False, False, 0, False, False, False, draft_temps,
     )  # fmt: skip
     tl = target[1] - t_lse[0]
-    ratio = ((draft[0, 1] / temps[0] - d_lse[0]) - tl).exp()
+    ratio = ((draft_row - d_lse[0]) - tl).exp()
     residual = [torch.where(ratio < 1, tl + torch.log1p(-ratio), NEG_INF), target[5]]
     for r, token_idx in ((0, 1), (1, 5)):
         x = residual[r] + torch.from_numpy(_gumbel_noise(int(seeds[r]), token_idx, vocab))

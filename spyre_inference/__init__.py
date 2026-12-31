@@ -42,6 +42,10 @@ def register():
             triton_gate.close()
     except Exception:
         init_logger(__name__).exception("Spyre Triton gate could not be applied")
+    # vLLM 0.36's "auto" reloads in place ("direct") wherever it can. Its post-load contract
+    # (keep every parameter object and address) is unported to Spyre's device-resident weights
+    # and split BERT QKV, so Spyre keeps the layerwise reload; an explicit value still wins.
+    os.environ.setdefault("VLLM_RELOAD_MODE", "layerwise")
     # flex and torch-spyre read these once, when the device runtime starts on the first
     # device op in each worker, which is after this runs; an explicit value still wins.
     # Preferred on a PF device only, not on a VF.

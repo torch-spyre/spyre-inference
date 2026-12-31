@@ -277,13 +277,13 @@ void mrv2_get_num_sampled_and_rejected(
     std::vector<int64_t> grid, const torch::Tensor& num_sampled_ptr,
     const torch::Tensor& num_rejected_ptr, const torch::Tensor& seq_lens_ptr,
     const torch::Tensor& cu_num_logits_ptr, const torch::Tensor& idx_mapping_ptr,
-    const torch::Tensor& prefill_len_ptr) {
+    const torch::Tensor& prefill_len_ptr, bool IS_SINGLE_TOKEN) {
   const Ints num_sampled(num_sampled_ptr), num_rejected(num_rejected_ptr),
       seq_lens(seq_lens_ptr), cu(cu_num_logits_ptr), idx(idx_mapping_ptr),
       prefill_lens(prefill_len_ptr);
   for (int64_t b = 0; b < grid[0]; ++b) {
     const bool chunked = seq_lens[b] < prefill_lens[idx[b]];
-    const int64_t sampled = chunked ? 0 : num_sampled[b];
+    const int64_t sampled = chunked ? 0 : IS_SINGLE_TOKEN ? 1 : num_sampled[b];
     num_sampled.set(b, sampled);
     num_rejected.set(b, chunked ? 0 : cu[b + 1] - cu[b] - sampled);
   }
@@ -2053,7 +2053,7 @@ TORCH_LIBRARY_FRAGMENT(_spyre_C, ops) {
   ops.impl("mrv2_prepare_pos_seq_lens", torch::kCPU, &mrv2_prepare_pos_seq_lens);
   ops.def("mrv2_combine_sampled_and_draft_tokens(int[] grid, Tensor input_ids_ptr, Tensor idx_mapping_ptr, Tensor last_sampled_tokens_ptr, Tensor query_start_loc_ptr, Tensor seq_lens_ptr, Tensor prefill_len_ptr, Tensor draft_tokens_ptr, int draft_tokens_stride, Tensor cu_num_logits_ptr, Tensor logits_indices_ptr, int BLOCK_SIZE, int NUM_NEW_SAMPLED_TOKENS) -> ()");
   ops.impl("mrv2_combine_sampled_and_draft_tokens", torch::kCPU, &mrv2_combine_sampled_and_draft_tokens);
-  ops.def("mrv2_get_num_sampled_and_rejected(int[] grid, Tensor num_sampled_ptr, Tensor num_rejected_ptr, Tensor seq_lens_ptr, Tensor cu_num_logits_ptr, Tensor idx_mapping_ptr, Tensor prefill_len_ptr) -> ()");
+  ops.def("mrv2_get_num_sampled_and_rejected(int[] grid, Tensor num_sampled_ptr, Tensor num_rejected_ptr, Tensor seq_lens_ptr, Tensor cu_num_logits_ptr, Tensor idx_mapping_ptr, Tensor prefill_len_ptr, bool IS_SINGLE_TOKEN) -> ()");
   ops.impl("mrv2_get_num_sampled_and_rejected", torch::kCPU, &mrv2_get_num_sampled_and_rejected);
   ops.def("mrv2_post_update(int[] grid, Tensor idx_mapping_ptr, Tensor num_computed_tokens_ptr, Tensor last_sampled_tokens_ptr, Tensor? output_bin_counts_ptr, int output_bin_counts_stride, Tensor sampled_tokens_ptr, int sampled_tokens_stride, Tensor num_sampled_ptr, Tensor num_rejected_ptr, Tensor? query_start_loc_ptr, Tensor all_token_ids_ptr, int all_token_ids_stride, Tensor total_len_ptr, Tensor? draft_tokens_ptr, Tensor? draft_tokens_out_ptr, int num_draft_tokens) -> ()");
   ops.impl("mrv2_post_update", torch::kCPU, &mrv2_post_update);

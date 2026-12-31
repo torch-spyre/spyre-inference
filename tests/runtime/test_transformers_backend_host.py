@@ -598,9 +598,18 @@ def _positions_reaching_hf(cls, model_type, pad_token_id, positions, architectur
 
     seen = {}
 
-    def hf_model(**kwargs):
-        seen.update(kwargs)
-        return (torch.zeros(1, kwargs["position_ids"].shape[-1], 4),)
+    class HFModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            # LegacyMixin reads the offset from the position embedding's padding_idx.
+            padding_idx = pad_token_id if "roberta" in model_type else None
+            self.position_embeddings = nn.Embedding(40, 4, padding_idx=padding_idx)
+
+        def forward(self, **kwargs):
+            seen.update(kwargs)
+            return (torch.zeros(1, kwargs["position_ids"].shape[-1], 4),)
+
+    hf_model = HFModel()
 
     # Only Base's heavy setup is replaced; LegacyMixin.__init__ and both forwards run for real.
     def base_init(self, *, vllm_config, prefix=""):

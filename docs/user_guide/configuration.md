@@ -389,6 +389,13 @@ checkpoint's per-layer KV scales, or 1.0 when it has none. The speedup grows wit
 reads, so it is small at short contexts; check accuracy against an fp16 cache before
 relying on it.
 
+Measured on gemma-4-26B-A4B (unquantized, one card, TP 1, `--max-model-len 2048`, 1005-token
+prompts, 256 output tokens, greedy; mean of three alternating runs), `--kv-cache-dtype fp8`
+raises output throughput by 6.3% at 1 running sequence, 5.2% at 8 and 6.0% at 32, with time to
+first token unchanged, and doubles the number of tokens the cache holds in the same memory. Its
+sliding-window layers cap what each decode step reads, so 4000-token prompts gain about as much
+(+4%). GSM8K-100 scores 95 with the fp8 cache and 96 with the fp16 one, within run-to-run noise.
+
 The scales are compiled into the graphs as constants. A checkpoint whose layers carry
 different KV scales therefore compiles the transformer block and each recorded attention
 kernel once per distinct pair of scales, which lengthens warmup; one without scales

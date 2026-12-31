@@ -26,6 +26,8 @@ of a device fp32 sum is ``test_spyre_fp32_reduce_d2h_with_destagger``
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 import torch.nn as nn
@@ -40,6 +42,7 @@ from vllm.model_executor.layers.pooler.seqwise.poolers import SequencePooler
 from vllm.model_executor.layers.pooler.special import DispatchPooler
 from vllm.model_executor.layers.pooler.tokwise.methods import AllPool, StepPool
 from vllm.model_executor.layers.pooler.tokwise.poolers import TokenPooler
+from vllm.model_executor.models.roberta import RobertaClassificationHead
 
 from spyre_inference.custom_ops.utils import register as register_spyre_convert
 from spyre_inference.v1.pool.spyre_pooler import (
@@ -52,6 +55,7 @@ from spyre_inference.v1.pool.spyre_pooler import (
     SpyreLastPool,
     SpyreMeanPool,
     SpyreNormalize,
+    SpyreRobertaClassificationHead,
     SpyreTokenPooler,
     configure_pooling_for_spyre,
     patch_pooler_for_spyre,
@@ -76,6 +80,15 @@ def _model_with_pooler(pooler: nn.Module) -> nn.Module:
     model = nn.Module()
     model.pooler = pooler
     return model
+
+
+def _roberta_head(hidden: int, num_labels: int, dtype: torch.dtype) -> RobertaClassificationHead:
+    model_config = SimpleNamespace(
+        hf_config=SimpleNamespace(hidden_size=hidden, num_labels=num_labels),
+        head_dtype=dtype,
+    )
+    torch.manual_seed(0)
+    return RobertaClassificationHead(model_config)
 
 
 def test_configure_pooling_patches_cls_to_spyre_cls_pool():
@@ -195,14 +208,18 @@ def test_configure_pooling_dispatch_classify_leaves_embed_head_fp32():
     assert projector.weight.dtype == torch.float32
 
 
-def test_configure_pooling_roberta_head_dense_and_out_proj_downcast():
-    class _RobertaHead(nn.Module):
+def test_configure_pooling_head_module_downcasts_its_linears_in_place():
+    """A classifier head module that is neither an ``nn.Linear`` nor a
+    ``RobertaClassificationHead`` (e.g. a transformers-loaded head) takes the
+    generic per-Linear path and keeps its own class."""
+
+    class _ClassifierHeadModule(nn.Module):
         def __init__(self) -> None:
             super().__init__()
             self.dense = nn.Linear(8, 8)
             self.out_proj = nn.Linear(8, 1)
 
-    head = _RobertaHead()
+    head = _ClassifierHeadModule()
     pooler = SequencePooler(
         pooling=CLSPool(),
         head=ClassifierPoolerHead(classifier=head, head_dtype=torch.float32),
@@ -210,6 +227,7 @@ def test_configure_pooling_roberta_head_dense_and_out_proj_downcast():
     model = _model_with_pooler(pooler)
     model.classifier = head
     assert configure_pooling_for_spyre(model, _SPYRE) is True
+    assert type(head) is _ClassifierHeadModule
     assert isinstance(head.dense, SpyreClassifierLinear)
     assert isinstance(head.out_proj, SpyreClassifierLinear)
     assert head.dense is model.pooler.head.classifier.dense
@@ -219,6 +237,66 @@ def test_configure_pooling_roberta_head_dense_and_out_proj_downcast():
     assert tuple(head.dense.bias.shape) == (8,)
     assert isinstance(model.pooler.head, ClassifierPoolerHead)
     assert model.pooler.head.head_dtype == torch.float16
+
+
+def test_configure_pooling_fuses_a_roberta_classification_head():
+    """The ``RobertaClassificationHead`` root is class-swapped into the fused
+    form, not converted Linear by Linear."""
+    head = _roberta_head(8, 2, torch.float32)
+    pooler = SequencePooler(
+        pooling=CLSPool(),
+        head=ClassifierPoolerHead(classifier=head, head_dtype=torch.float32),
+    )
+    model = _model_with_pooler(pooler)
+    model.classifier = head
+    assert configure_pooling_for_spyre(model, _SPYRE) is True
+    assert isinstance(head, SpyreRobertaClassificationHead)
+    assert head.dense is model.pooler.head.classifier.dense
+    assert head.out_proj is model.pooler.head.classifier.out_proj
+    assert isinstance(head.dense, SpyreClassifierLinear)
+    assert isinstance(head.out_proj, SpyreClassifierLinear)
+    assert head.dense.weight.dtype == torch.float16
+    assert head.out_proj.weight.dtype == torch.float16
+    assert head.dense.bias is not None
+    assert tuple(head.dense.bias.shape) == (8,)
+    assert isinstance(model.pooler.head, ClassifierPoolerHead)
+    assert model.pooler.head.head_dtype == torch.float16
+
+
+@pytest.mark.parametrize("rows", [1, 3, 8])
+def test_fused_roberta_head_matches_dense_tanh_out_proj(rows):
+    """The fused kernel matches the unfused head, including the short-row pad/slice
+    below ``_PAD_ROWS`` (1 and 3 rows) and the exact-width case at 8."""
+    head = _roberta_head(64, 2, torch.float32)
+    x = torch.randn(rows, 64)
+    ref = head(x)
+
+    SpyreRobertaClassificationHead.convert(head)
+    got = head(x)
+
+    assert got.shape == (rows, 2)
+    torch.testing.assert_close(got, ref, atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.parametrize("rows", [1, 3, 8])
+def test_fused_roberta_head_matches_reference_on_spyre(rows):
+    """The reranker's head shape (CLS rows, one score) in fp16 on the card, against
+    an fp32 CPU reference through the unfused head."""
+    if not spyre_available():
+        pytest.skip("needs Spyre")
+
+    head = _roberta_head(1024, 1, torch.float32)
+    x = torch.randn(rows, 1024)
+    ref = head(x)
+
+    head.to(torch.float16)
+    SpyreRobertaClassificationHead.convert(head)
+    head.to("spyre")
+    got = head(x.to(torch.float16).to("spyre"))
+
+    assert got.shape == (rows, 1)
+    assert got.device.type == "spyre"
+    torch.testing.assert_close(got.cpu().float(), ref, atol=5e-2, rtol=5e-2)
 
 
 def test_spyre_classifier_linear_matches_nn_linear_on_cpu():

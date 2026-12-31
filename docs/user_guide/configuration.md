@@ -453,6 +453,74 @@ exits. Build an engine with `tensor_parallel_size > 1` in a new process. Set
 `OMP_WAIT_POLICY=PASSIVE` before Python starts: OpenMP reads it when it loads, so the
 default the plugin sets only reaches spawned processes.
 
+## Reusing compiled programs on another machine
+
+A first start compiles every graph and card program the model needs. They all go to
+one folder, `TORCHINDUCTOR_CACHE_DIR`, and a later start loads them instead of
+compiling. The folder can be copied to another machine, so the first start there is a
+warm start too. On a fresh machine (empty page cache, weights read from shared storage,
+one card, n=3) this made the first `vllm serve` start about 3x shorter for Gemma-4
+26B-A4B and about 2.4x shorter for Granite 3.3 8B.
+
+The folder holds three caches. Each entry is keyed by its content, so the folder's path
+and the machine's CPU count do not matter:
+
+| Cache | Subfolder | On when |
+|---|---|---|
+| Inductor FX graphs | `fxgraph/` | always |
+| AOTAutograd | `aotautograd/` | always |
+| Spyre kernels (card programs) | `inductor-spyre-cache/` | `SPYRE_KERNEL_CACHE=1` |
+
+vLLM's own compile cache under `VLLM_CACHE_ROOT` is not used: the plugin runs
+`STOCK_TORCH_COMPILE`.
+
+1. Fill the folder on a machine with the same software (container image) as the target.
+   Use the serving settings you will use there. The kernel cache key needs
+   `LIB_VERSION_FILE`, which the Spyre images set.
+
+    ```bash
+    export SPYRE_KERNEL_CACHE=1
+    export TORCHINDUCTOR_CACHE_DIR=/data/spyre-cache/granite-3.3-8b
+    vllm serve ibm-granite/granite-3.3-8b-instruct \
+        --max-model-len 8192 --max-num-seqs 32
+    ```
+
+    Warm-up compiles every shape before the server is ready. Once it is ready, stop it
+    and pack the folder:
+
+    ```bash
+    tar -C /data/spyre-cache -czf granite-3.3-8b-cache.tgz granite-3.3-8b
+    ```
+
+2. On the new machine, unpack it anywhere and start with the same settings:
+
+    ```bash
+    mkdir -p /tmp/spyre-cache
+    tar -C /tmp/spyre-cache -xzf granite-3.3-8b-cache.tgz
+    export SPYRE_KERNEL_CACHE=1
+    export TORCHINDUCTOR_CACHE_DIR=/tmp/spyre-cache/granite-3.3-8b
+    vllm serve ibm-granite/granite-3.3-8b-instruct \
+        --max-model-len 8192 --max-num-seqs 32
+    ```
+
+3. Check the worker's `Compile cache:` log line. Full reuse shows `0 miss` for all
+   three caches.
+
+A cache that does not match compiles again, as a first start does, and still gives
+correct results. A miss comes from:
+
+- another torch, torch-spyre or card compiler version (another image),
+- serving settings that change the compiled shapes (`--max-model-len`,
+  `--max-num-seqs`, `--max-num-batched-tokens`, compile buckets, dtype),
+- torch-spyre settings that change the generated code,
+- tensor parallel size above 1: each rank's graphs name their own card. This page was
+  tested at tensor parallel size 1.
+
+Load only caches you built yourself or got from a source you trust: a start runs the
+cached graphs and card programs without compiling them again. Developers: the kernel
+cache key holds torch-spyre's version, not its source. After a local change to
+torch-spyre's code generation, start with an empty `inductor-spyre-cache/`.
+
 ## pyproject.toml Reference
 
 The `pyproject.toml` includes several key build configurations:

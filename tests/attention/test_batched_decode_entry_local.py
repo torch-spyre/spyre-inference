@@ -293,6 +293,7 @@ def test_uploaded_metadata_matches_kernel(monkeypatch, c):
         mask_by_chunk_cpu=mask,
         chunk_range=None,
         shared_slot_seqs=None,
+        mirror_cache={},
     )
     layouts = []
     original_to = torch.Tensor.to

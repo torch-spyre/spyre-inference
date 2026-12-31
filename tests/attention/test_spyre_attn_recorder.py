@@ -229,6 +229,7 @@ def test_mask_mirror_normalizes_singleton_strides_and_keeps_its_cached_copy(shap
         num_seqs=1,
         page_range=None,
         seq_page_range=lambda seq_idx: None,
+        mirror_cache={},
     )
     mirrored = _mirror_mask_stack(metadata, 0, torch.device("cpu"))
     torch.testing.assert_close(mirrored, stack, rtol=0, atol=0)

@@ -28,6 +28,7 @@ from vllm.model_executor.model_loader.utils import (
 from vllm.model_executor.models.bert import BertAttention, BertModel, BertSelfAttention
 from vllm.utils.torch_utils import set_default_torch_dtype
 
+from spyre_inference import envs
 from spyre_inference.models import _ADAPTED_MODULES, bert, spyre_models
 from spyre_inference.models.bert import SpyreSplitQKVMixin, grouped_rectangles, split_bert_qkv
 from spyre_inference.v1.attention.backends.spyre_encoder_attn import (
@@ -52,11 +53,12 @@ class _RectAttention(nn.Module):
 
     def forward(self, q, k, v):
         h, d = self.heads, self.head_dim
+        mask = encoder_grid().mask
         a = _encoder_rect_kernel(
             q.view(-1, h, d),
             k.view(-1, h, d),
             v.view(-1, h, d),
-            encoder_grid().mask,
+            torch.zeros(WIDTH, 1, 1, EXTENT, dtype=q.dtype) if mask is None else mask,
             d**-0.5,
             WIDTH,
             EXTENT,
@@ -310,3 +312,49 @@ def test_planner_groups_only_kv_tiled_rectangles():
     assert grouped_rectangles(rects, 16, 16, 64) == {(4, 512)}  # e5-large, bge-reranker-large
     assert grouped_rectangles(rects, 12, 12, 64) == set()  # granite-embedding
     assert grouped_rectangles([(64, 8), (128, 4)], 16, 16, 64) == set()  # all-roberta, L 128
+
+
+def test_own_rule_groups_what_does_not_fit(monkeypatch):
+    monkeypatch.setattr(envs, "SPYRE_ENCODER_OWN_ATTN", True)
+    # One lane whose single head fits splits heads in the kernel instead.
+    body_2048 = [(64, 32), (128, 16), (256, 8), (512, 4), (1024, 2), (2048, 1)]
+    assert grouped_rectangles(body_2048, 16, 16, 64) == {(4, 512), (2, 1024)}
+    assert grouped_rectangles(body_2048, 12, 12, 64) == {(2, 1024)}
+    body_4096 = [(128, 32), (256, 16), (512, 8), (1024, 4), (2048, 2), (4096, 1)]
+    assert grouped_rectangles(body_4096, 16, 16, 64) == {
+        (16, 256),
+        (8, 512),
+        (4, 1024),
+        (2, 2048),
+        (1, 4096),
+    }
+    assert grouped_rectangles(body_4096, 12, 12, 64) == {(8, 512), (4, 1024), (2, 2048), (1, 4096)}
+    # A half whose key loop would chunk its lanes stays whole: the whole step's loop is faster.
+    assert grouped_rectangles([(512, 8), (512, 16)], 12, 12, 64) == {(8, 512)}
+
+
+# torch-spyre's SDPA plan, (kv_blocks, q_tiles, head_tiles, batch_tiles), per body-2048
+# rectangle (extent, width) and head count: a torch-spyre bump that moves one fails here.
+_UNTILED = (1, 1, 1, 1)
+_EXPECTED_SDPA_PLANS = {
+    **{(e, w, h): _UNTILED for e, w in [(64, 32), (128, 16), (256, 8)] for h in (6, 8, 12, 16)},
+    **{(512, 4, h): _UNTILED for h in (6, 8, 12)},
+    (512, 4, 16): (2, 1, 1, 1),
+    (1024, 2, 6): _UNTILED,
+    (1024, 2, 8): (2, 1, 1, 1),
+    (1024, 2, 12): (4, 1, 1, 1),
+    (1024, 2, 16): (4, 1, 1, 1),
+    (2048, 1, 6): (4, 1, 1, 1),
+    (2048, 1, 8): (4, 1, 1, 1),
+    (2048, 1, 12): (8, 1, 1, 1),
+    (2048, 1, 16): (8, 1, 1, 1),
+}
+
+
+@pytest.mark.parametrize("block_mask", [False, True], ids=["key_pad", "block_diag"])
+def test_sdpa_plans_are_pinned(block_mask):
+    got = {
+        (e, w, h): bert.sdpa_plan(w, e, h, h, 64, (w, 1, e, e) if block_mask else None)
+        for e, w, h in _EXPECTED_SDPA_PLANS
+    }
+    assert got == _EXPECTED_SDPA_PLANS

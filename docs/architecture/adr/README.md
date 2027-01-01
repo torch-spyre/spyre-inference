@@ -33,4 +33,5 @@ Start a new record from [template.md](template.md).
 | [0007](0007-runner-on-host-model-on-spyre.md) | The runner lives on the host; the model and its KV cache live on Spyre | Accepted |
 | [0008](0008-host-side-sampling-in-native-kernels.md) | Host-side sampling in plugin-built native kernels that match upstream's draws | Accepted |
 | [0009](0009-one-pytorch-native-paged-attention-backend.md) | One PyTorch-native paged-attention backend, with head-major pages | Accepted |
-| [0010](0010-tensor-parallelism-only-lowered-collectives.md) | Tensor parallelism only, through functional collectives lowered in the graph | Accepted |
+| [0010](0010-tensor-parallelism-only-lowered-collectives.md) | Tensor parallelism only, through functional collectives lowered in the graph | Superseded by 0011 |
+| [0011](0011-tensor-parallelism-with-expert-parallel-moe.md) | Tensor parallelism, with expert parallelism for MoE layers inside the same world | Accepted |

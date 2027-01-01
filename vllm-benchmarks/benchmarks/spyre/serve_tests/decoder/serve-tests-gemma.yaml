@@ -29,6 +29,7 @@ tests:
   # Gemma 4 26B A4B — text
   # ---------------------------------------------------------------------------
   - test_name: serve_gemma4-26b-a4b_tp4_aiops
+    tier: ondemand
     server_parameters:
       model: google/gemma-4-26B-A4B
       tensor-parallel-size: 4
@@ -40,10 +41,12 @@ tests:
   # Gemma 4 26B A4B — vision
   # ---------------------------------------------------------------------------
   - test_name: serve_gemma4-26b-a4b_tp4_vision
+    tier: ondemand
     server_parameters:
       model: google/gemma-4-26B-A4B
       tensor-parallel-size: 4
       max-model-len: 32768
+      allowed-local-media-path: ${SPYRE_VISION_IMAGES_DATASET}
     parameters:
       dataset-path: ${SPYRE_VISION_DATASET}
       dataset-name: custom_image
@@ -57,6 +60,7 @@ tests:
   # Gemma 4 26B A4B-it (instruction-tuned) — text
   # ---------------------------------------------------------------------------
   - test_name: serve_gemma4-26b-a4b-it_tp4_aiops
+    tier: ondemand
     server_parameters:
       model: google/gemma-4-26B-A4B-it
       tensor-parallel-size: 4
@@ -68,10 +72,12 @@ tests:
   # Gemma 4 26B A4B-it (instruction-tuned) — vision
   # ---------------------------------------------------------------------------
   - test_name: serve_gemma4-26b-a4b-it_tp4_vision
+    tier: ondemand
     server_parameters:
       model: google/gemma-4-26B-A4B-it
       tensor-parallel-size: 4
       max-model-len: 32768
+      allowed-local-media-path: ${SPYRE_VISION_IMAGES_DATASET}
     parameters:
       dataset-path: ${SPYRE_VISION_DATASET}
       dataset-name: custom_image

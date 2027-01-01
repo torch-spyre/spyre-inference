@@ -157,9 +157,7 @@ def test_all_reduce_device_input_uses_functional_collectives(monkeypatch):
         return "all_reduce_out"
 
     monkeypatch.setattr(torch.ops._c10d_functional, "all_reduce", fake_all_reduce)
-    monkeypatch.setattr(
-        torch.ops._c10d_functional, "wait_tensor", lambda out: ("waited", out)
-    )
+    monkeypatch.setattr(torch.ops._c10d_functional, "wait_tensor", lambda out: ("waited", out))
 
     comm = _comm(2)
     x = torch.randn(4, 4, dtype=torch.float16, device=device)

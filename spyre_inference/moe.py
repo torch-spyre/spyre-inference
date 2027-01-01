@@ -67,6 +67,7 @@ if TYPE_CHECKING:
         spyre_moe_chunk_scale: torch.Tensor
         spyre_moe_chunk_offsets: torch.Tensor
         spyre_moe_route_identity: torch.Tensor
+        spyre_moe_route_select: torch.Tensor | None
 
 
 logger = init_logger(__name__)
@@ -132,13 +133,22 @@ class SpyreMoERecipe:
     activation: Literal["gelu_tanh", "silu", "swigluoai"]
     routing: Literal["full_softmax", "topk_softmax"]
     # Called per chunk of experts while the down stack streams to the card: ``stack`` is
-    # ``w2[experts]``, so the whole transformed stack is never built on the host.
+    # ``w2[experts]``, so the whole transformed stack is never built on the host. ``experts``
+    # are global ids, also under expert parallelism, where w2 holds only the rank's block.
     prepare_down_weight: Callable[[torch.Tensor, slice], torch.Tensor] | None = None
     # G experts per trip of the traced all-expert loop for stick-aligned batches of
     # ``expert_group_tokens`` = (fewest, most) tokens; other batches run one. Where grouping
     # pays depends on the model's expert shapes, so a recipe that sets G > 1 sets the range.
     expert_group: int = 1
     expert_group_tokens: tuple[int, int] | None = None
+    # Set by configure_spyre_moe_layer under expert parallelism: this rank holds the global
+    # experts [first, last). None: every expert is local.
+    local_experts: tuple[int, int] | None = None
+
+    @property
+    def expert_block(self) -> slice | None:
+        """This rank's experts as a slice of the global experts, or None for all of them."""
+        return None if self.local_experts is None else slice(*self.local_experts)
 
     def experts_per_trip(self, tokens: int) -> int:
         """Experts per trip of the traced all-expert loop for a batch of ``tokens``."""
@@ -217,10 +227,11 @@ def configure_spyre_moe_layer(layer: _RoutedExperts, recipe: SpyreMoERecipe) -> 
     if moe.is_lora_enabled:
         raise NotImplementedError("Spyre MoE backend does not support LoRA experts.")
     parallel = moe.moe_parallel_config
-    # TP only narrows each expert's ``M``, and MoERunner all-reduces the partial sums.
-    # The other axes would split the expert stacks the regions hold whole.
+    # TP narrows each expert's ``M``. EP within one engine (--enable-expert-parallel, the
+    # only EP that the platform's single TP world allows) gives each rank a block of whole
+    # experts instead. MoERunner all-reduces the partial sums either way. The other axes
+    # would need an all-to-all dispatch, which the Spyre forms do not do.
     unsupported = {
-        "ep_size": moe.ep_size,
         "dp_size": moe.dp_size,
         "pcp_size": moe.pcp_size,
         "sp_size": moe.sp_size,
@@ -231,11 +242,20 @@ def configure_spyre_moe_layer(layer: _RoutedExperts, recipe: SpyreMoERecipe) -> 
         if parallel.enable_eplb:
             detail = f"{detail}, enable_eplb=True" if detail else "enable_eplb=True"
         raise NotImplementedError(f"Spyre MoE backend requires local experts ({detail}).")
-    if (
-        layer.global_num_experts != layer.local_num_experts
-        or moe.num_logical_experts != moe.num_experts
+    if moe.num_logical_experts != moe.num_experts or (
+        moe.ep_size == 1 and layer.global_num_experts != layer.local_num_experts
     ):
         raise NotImplementedError("Spyre MoE backend does not support remapped experts.")
+    local_experts = None
+    if moe.ep_size > 1:
+        # The loaders give every rank the full down bias (gpt-oss zeroes it off rank 0),
+        # which only holds when every rank has every expert.
+        if moe.has_bias:
+            raise NotImplementedError(
+                "Spyre MoE expert parallelism does not support expert biases."
+            )
+        local_experts = _local_expert_block(layer)
+        recipe = replace(recipe, local_experts=local_experts)
     if not layer.renormalize:
         raise NotImplementedError("Spyre MoE backend requires normalized top-k routing weights.")
     if layer.apply_router_weight_on_input:
@@ -291,6 +311,32 @@ def configure_spyre_moe_layer(layer: _RoutedExperts, recipe: SpyreMoERecipe) -> 
     layer = cast("RoutedExperts", layer)
     layer.spyre_moe_recipe = recipe
     layer.spyre_moe_regions = {}
+    if local_experts is not None:
+        logger.info_once(
+            "Spyre MoE: expert parallelism, %d of %d experts per rank.",
+            layer.local_num_experts,
+            layer.global_num_experts,
+        )
+
+
+def _local_expert_block(layer: _RoutedExperts) -> tuple[int, int]:
+    """This rank's experts under expert parallelism: global experts [first, last).
+
+    The routing slices the rank's columns and the gathered form offsets its indices, so the
+    rank's experts must be one contiguous block in order: vLLM's linear placement.
+    """
+    expert_map = layer.expert_map
+    local = layer.local_num_experts
+    if expert_map is not None and local > 0:
+        held = (expert_map >= 0).nonzero().flatten()
+        start = int(held[0]) if held.numel() else 0
+        block = expert_map[start : start + local].cpu()
+        if held.numel() == local and torch.equal(block, torch.arange(local, dtype=block.dtype)):
+            return start, start + local
+    raise NotImplementedError(
+        "Spyre MoE expert parallelism requires each rank's experts as one contiguous block "
+        "(expert_placement_strategy='linear')."
+    )
 
 
 def _topk(values: torch.Tensor, top_k: int) -> tuple[torch.Tensor, torch.Tensor]:
@@ -365,6 +411,7 @@ def _moe_gathered(
     chunk_scale: torch.Tensor,
     chunk_offsets: torch.Tensor,
     biases: _ExpertBiases | None = None,
+    expert_offset: int | None = None,
 ) -> torch.Tensor:
     tokens, hidden = x.shape
     if hidden % chunks:
@@ -398,6 +445,14 @@ def _moe_gathered(
     expert_fp32 = (
         raw_indices.reshape(-1)[:, None].expand(rows, stick).contiguous().to(torch.float32)
     )
+    if expert_offset is not None:
+        # Expert parallelism: the pools hold experts [offset, offset + experts). Another
+        # rank's expert reads local expert 0 at weight 0. The indices are whole numbers, so
+        # the clamps give an exact 0/1 mask.
+        local = expert_fp32 - expert_offset
+        held = torch.clamp(local + 1, 0, 1) * torch.clamp(experts - local, 0, 1)
+        expert_fp32 = torch.clamp(local, 0, experts - 1)
+        weights = weights * held.amax(-1).reshape(tokens, top_k).to(weights.dtype)
     entries = (expert_fp32[:, None, :] * chunk_scale + chunk_offsets).reshape(rows * chunks, stick)
     # Every lane of the one-stick-wide entries holds the entry, so take it as the max over the
     # stick: the float32 holds each pair of sticks in an interleaved order, and a reduction
@@ -435,6 +490,7 @@ def _moe_persistent_routing(
     route_identity: torch.Tensor,
     top_k: int,
     stick: int,
+    select: torch.Tensor | None = None,
 ) -> torch.Tensor:
     _, selected = _topk(values, top_k)
     weights = torch.ops.spyre.keep_by_index(
@@ -444,16 +500,41 @@ def _moe_persistent_routing(
         0.0,  # ty: ignore[invalid-argument-type]
     )
     weights = weights / weights.sum(-1, keepdim=True)
-    packed = torch.relu(weights.unsqueeze(-1).expand(-1, -1, stick))
-    return (packed @ route_identity)[..., :1]
+    return _pack_route(weights, route_identity, stick, select)
 
 
 def _moe_persistent_selected_routing(
-    dense_topk_probs: torch.Tensor, route_identity: torch.Tensor, stick: int
+    dense_topk_probs: torch.Tensor,
+    route_identity: torch.Tensor,
+    stick: int,
+    select: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Convert dense weights already selected by vLLM-style top-k routing."""
-    packed = torch.relu(dense_topk_probs.unsqueeze(-1).expand(-1, -1, stick))
-    return (packed @ route_identity)[..., :1]
+    return _pack_route(dense_topk_probs, route_identity, stick, select)
+
+
+def _pack_route(
+    weights: torch.Tensor,
+    route_identity: torch.Tensor,
+    stick: int,
+    select: torch.Tensor | None,
+) -> torch.Tensor:
+    """``[T, E, 1]`` routing weights; under expert parallelism, ``select`` takes the rank's."""
+    packed = torch.relu(weights.unsqueeze(-1).expand(-1, -1, stick))
+    route = packed @ route_identity if select is None else select @ packed
+    return route[..., :1]
+
+
+def _route_select(block: slice, experts: int, dtype: torch.dtype) -> torch.Tensor:
+    """The one-hot ``[local, experts]`` matrix that takes a rank's block of routing columns.
+
+    A slice of the routing's expert axis reads wrong values on the card for some blocks (from
+    expert 64 on in a traced graph, 12-31), so the block is taken by a matmul instead.
+    """
+    local = block.stop - block.start
+    select = torch.zeros(local, experts, dtype=dtype)
+    select[torch.arange(local), torch.arange(block.start, block.stop)] = 1
+    return select
 
 
 def _name_persistent_dims(
@@ -596,6 +677,7 @@ def _moe_persistent_in_graph(
 def _gathered(layer: RoutedExperts, x: torch.Tensor, router_logits: torch.Tensor) -> torch.Tensor:
     recipe = layer.spyre_moe_recipe
     chunks = layer.spyre_moe_chunks
+    block = recipe.expert_block
     gate, up, down = (
         layer.spyre_moe_gate_alias,
         layer.spyre_moe_up_alias,
@@ -616,6 +698,7 @@ def _gathered(layer: RoutedExperts, x: torch.Tensor, router_logits: torch.Tensor
         chunk_scale=layer.spyre_moe_chunk_scale,
         chunk_offsets=layer.spyre_moe_chunk_offsets,
         biases=layer.spyre_moe_biases,
+        expert_offset=None if block is None else block.start,
     )
 
 
@@ -655,18 +738,26 @@ def _topk_probs(router_logits: torch.Tensor, top_k: int) -> torch.Tensor:
     return torch.softmax(masked, dim=-1)
 
 
+def _rank_route_select(layer: RoutedExperts) -> torch.Tensor | None:
+    return None if layer.spyre_moe_recipe.local_experts is None else layer.spyre_moe_route_select
+
+
 def _route(layer: RoutedExperts, probs: torch.Tensor) -> torch.Tensor:
     return _moe_persistent_routing(
         probs,
         layer.spyre_moe_route_identity,
         layer.top_k,
         layer.spyre_moe_stick,
+        _rank_route_select(layer),
     )
 
 
 def _route_selected(layer: RoutedExperts, topk_probs: torch.Tensor) -> torch.Tensor:
     return _moe_persistent_selected_routing(
-        topk_probs, layer.spyre_moe_route_identity, layer.spyre_moe_stick
+        topk_probs,
+        layer.spyre_moe_route_identity,
+        layer.spyre_moe_stick,
+        _rank_route_select(layer),
     )
 
 
@@ -787,9 +878,11 @@ def _to_spyre_expert_weight(
 
 
 def _chunked_down_transform(
-    transform: Callable[[torch.Tensor, slice], torch.Tensor],
+    transform: Callable[[torch.Tensor, slice], torch.Tensor], first_expert: int = 0
 ) -> Callable[[torch.Tensor, slice], torch.Tensor]:
+    # ``experts`` counts this rank's stack; the recipe's transform takes global expert ids.
     def prepare(part: torch.Tensor, experts: slice) -> torch.Tensor:
+        experts = slice(experts.start + first_expert, experts.stop + first_expert)
         return transform(part.transpose(1, 2), experts).transpose(1, 2)
 
     return prepare
@@ -1060,7 +1153,15 @@ def _prepare_layer(layer: RoutedExperts) -> None:
     del layer.w13_weight, w13, gate, up  # gate and up are views of w13
     w2 = layer.get_parameter("w2_weight").data
     transform_down = layer.spyre_moe_recipe.prepare_down_weight
-    prepare = _chunked_down_transform(transform_down) if transform_down is not None else None
+    block = layer.spyre_moe_recipe.expert_block
+    first_expert = 0 if block is None else block.start
+    # The routing softmax runs over the router's experts, all of them under EP too.
+    routed_experts = experts if block is None else layer.global_num_experts
+    prepare = (
+        _chunked_down_transform(transform_down, first_expert)
+        if transform_down is not None
+        else None
+    )
     # Keep the complete stack for persistent compute and expose a view for gathered decode.
     layer.spyre_moe_down = _to_spyre_expert_weight(
         w2.transpose(1, 2), (0, 0, 0, pad), kernel_order=True, prepare=prepare
@@ -1079,11 +1180,14 @@ def _prepare_layer(layer: RoutedExperts) -> None:
     dtype = layer.spyre_moe_gate.dtype
     layer.spyre_moe_stick = stick
     layer.spyre_moe_route_dtype = (
-        _route_reduce_dtype(experts, dtype)
+        _route_reduce_dtype(routed_experts, dtype)
         if layer.spyre_moe_recipe.routing == "full_softmax"
         else dtype
     )
     layer.spyre_moe_route_identity = torch.eye(stick, dtype=dtype).to("spyre")
+    layer.spyre_moe_route_select = (
+        None if block is None else _route_select(block, routed_experts, dtype).to("spyre")
+    )
     logger.info_once(
         "Spyre: relaid out routed-expert stacks (%d experts, hidden=%d, intermediate=%d%s).",
         experts,

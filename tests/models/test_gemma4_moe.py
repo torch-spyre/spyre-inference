@@ -444,8 +444,8 @@ def _identity_down(weight, experts):
 @pytest.mark.parametrize(
     ("overrides", "recipe_args", "match"),
     [
-        # Every parallel axis but TP must be local: the regions hold whole expert stacks.
-        ({"moe_config": {"ep_size": 2}}, _STANDARD, "local experts"),
+        # Every parallel axis but TP and one engine's EP must be local.
+        ({"moe_config": {"ep_size": 2}, "expert_map": None}, _STANDARD, "contiguous block"),
         ({"moe_config": {"dp_size": 2}}, _STANDARD, "local experts"),
         ({"moe_config": {"pcp_size": 2}}, _STANDARD, "local experts"),
         ({"moe_config": {"sp_size": 2}}, _STANDARD, "local experts"),
@@ -788,7 +788,7 @@ def test_the_expert_group_leaves_unsupported_layers_rejected():
     recipe = SpyreMoERecipe(*_STANDARD, expert_group=4, expert_group_tokens=(256, 512))
     for overrides, match in (
         ({"quant_method": object()}, "quantized experts"),
-        ({"moe_config": {"ep_size": 2}}, "local experts"),
+        ({"moe_config": {"ep_size": 2}, "expert_map": None}, "contiguous block"),
         ({"moe_config": {"is_lora_enabled": True}}, "LoRA experts"),
     ):
         with pytest.raises(NotImplementedError, match=match):
@@ -1678,3 +1678,401 @@ def test_expert_kernel_layout_keeps_experts_whole_and_stick_columns_contiguous(c
         assert host_at[first] == e * block + c * free_elems + s * stick
         if c + 1 < contract:
             assert host_at[first + stick] == host_at[first] + free_elems
+
+
+# Expert parallelism within one engine: each rank holds a block of whole experts, and the
+# ranks' partial outputs sum (MoERunner's all-reduce) to the one-rank layer.
+
+
+def _linear_expert_map(experts, ranks, rank):
+    """vLLM's linear placement: rank r holds experts [r * local, (r + 1) * local)."""
+    local = experts // ranks
+    expert_map = torch.full((experts,), -1, dtype=torch.int32)
+    expert_map[rank * local : (rank + 1) * local] = torch.arange(local, dtype=torch.int32)
+    return expert_map
+
+
+def _expert_parallel_layer(ranks, rank, expert_map=None, **moe_config):
+    return _generic_layer(
+        moe_config={"ep_size": ranks, **moe_config},
+        local_num_experts=EXPERTS // ranks,
+        expert_map=_linear_expert_map(EXPERTS, ranks, rank) if expert_map is None else expert_map,
+    )
+
+
+@pytest.mark.parametrize(("ranks", "rank"), [(2, 0), (2, 1), (4, 0), (4, 3)])
+def test_configure_takes_the_ranks_expert_block_under_expert_parallelism(ranks, rank):
+    from spyre_inference.moe import SpyreMoERecipe, configure_spyre_moe_layer
+
+    layer = _expert_parallel_layer(ranks, rank)
+    configure_spyre_moe_layer(layer, SpyreMoERecipe(*_STANDARD))
+    local = EXPERTS // ranks
+    assert layer.spyre_moe_recipe.local_experts == (rank * local, (rank + 1) * local)
+    assert layer.spyre_moe_recipe.expert_block == slice(rank * local, (rank + 1) * local)
+
+
+def test_without_expert_parallelism_every_expert_is_local():
+    from spyre_inference.moe import SpyreMoERecipe, configure_spyre_moe_layer
+
+    layer = _generic_layer(moe_config={"tp_size": 2})
+    configure_spyre_moe_layer(layer, SpyreMoERecipe(*_STANDARD))
+    assert layer.spyre_moe_recipe.expert_block is None
+
+
+def test_expert_parallelism_keeps_the_block_when_the_group_yields_to_the_cores():
+    from spyre_inference.moe import SpyreMoERecipe, configure_spyre_moe_layer
+
+    layer = _expert_parallel_layer(4, 1)
+    # 3 does not divide the rank's 4 experts, so the recipe falls back to one per trip.
+    configure_spyre_moe_layer(
+        layer, SpyreMoERecipe(*_STANDARD, expert_group=3, expert_group_tokens=(64, 512))
+    )
+    assert layer.spyre_moe_recipe.expert_group == 1
+    assert layer.spyre_moe_recipe.local_experts == (4, 8)
+
+
+def test_expert_parallelism_needs_a_contiguous_expert_block():
+    """The routing slices a block of columns, so vLLM's round-robin placement is refused."""
+    from spyre_inference.moe import SpyreMoERecipe, configure_spyre_moe_layer
+
+    round_robin = torch.full((EXPERTS,), -1, dtype=torch.int32)
+    round_robin[0::2] = torch.arange(EXPERTS // 2, dtype=torch.int32)
+    layer = _expert_parallel_layer(2, 0, expert_map=round_robin)
+    with pytest.raises(NotImplementedError, match="contiguous block"):
+        configure_spyre_moe_layer(layer, SpyreMoERecipe(*_STANDARD))
+
+
+def test_expert_parallelism_refuses_expert_biases():
+    """Loaders hand every rank the full down bias, which only holds with every expert local."""
+    from spyre_inference.moe import SpyreMoERecipe, configure_spyre_moe_layer
+
+    layer = _expert_parallel_layer(2, 1, has_bias=True)
+    with pytest.raises(NotImplementedError, match="expert biases"):
+        configure_spyre_moe_layer(layer, SpyreMoERecipe(*_STANDARD))
+
+
+def test_the_down_transform_takes_global_expert_ids_under_expert_parallelism():
+    """Gemma folds per_expert_scale[experts] into the down stack, indexed by global id."""
+    from spyre_inference.moe import _chunked_down_transform
+
+    seen = []
+
+    def transform(stack, experts):
+        seen.append(experts)
+        return stack
+
+    prepare = _chunked_down_transform(transform, first_expert=8)
+    part = torch.zeros(2, 3, 5)
+    prepare(part, slice(0, 2))
+    prepare(part, slice(2, 4))
+    assert seen == [slice(8, 10), slice(10, 12)]
+
+
+def _gathered_pools(gate, up, down, chunks):
+    """Host stacks in the gathered form's chunked shapes: entry e * chunks + c is chunk c."""
+    experts, hidden, inter = gate.shape
+    rows = hidden // chunks
+    return (
+        gate.reshape(experts * chunks, rows, inter),
+        up.reshape(experts * chunks, rows, inter),
+        down.reshape(experts, inter, chunks, rows)
+        .permute(0, 2, 1, 3)
+        .reshape(experts * chunks, inter, rows),
+    )
+
+
+@pytest.mark.parametrize("tokens", [1, 3])
+@pytest.mark.parametrize("chunks", [1, 2])
+@pytest.mark.parametrize("ranks", [2, 4])
+def test_gathered_expert_parallel_partials_sum_to_the_one_rank_layer(tokens, chunks, ranks):
+    """Another rank's selected expert reads local expert 0 at weight 0, so it adds nothing."""
+    from spyre_inference.moe import _moe_gathered
+
+    torch.manual_seed(tokens)
+    hidden, inter = 8, 6
+    x = torch.randn(tokens, hidden)
+    logits = torch.randn(tokens, EXPERTS)
+    gate, up = torch.randn(EXPERTS, hidden, inter), torch.randn(EXPERTS, hidden, inter)
+    down = torch.randn(EXPERTS, inter, hidden)
+    chunk_scale = torch.full((1, 1, 1), float(chunks))
+    chunk_offsets = torch.arange(chunks, dtype=torch.float32).reshape(1, chunks, 1)
+
+    def run(block, expert_offset):
+        pools = _gathered_pools(gate[block], up[block], down[block], chunks)
+        return _moe_gathered(
+            x,
+            logits,
+            *pools,
+            TOP_K,
+            chunks,
+            4,
+            torch.float32,
+            "full_softmax",
+            "gelu_tanh",
+            chunk_scale=chunk_scale,
+            chunk_offsets=chunk_offsets,
+            expert_offset=expert_offset,
+        )
+
+    whole = run(slice(None), None)
+    expected = _dense_reference(
+        x, torch.softmax(logits, dim=-1), gate, up, down, torch.ones(EXPERTS), TOP_K
+    )
+    torch.testing.assert_close(whole, expected, atol=1e-5, rtol=1e-5)
+    local = EXPERTS // ranks
+    partials = [run(slice(r * local, (r + 1) * local), r * local) for r in range(ranks)]
+    # Only the order of the float32 sums differs.
+    torch.testing.assert_close(sum(partials), whole, atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.parametrize("ranks", [2, 4])
+def test_persistent_expert_parallel_partials_sum_to_the_one_rank_layer(ranks):
+    """Each rank's route is its block of columns; its loop runs only its experts."""
+    from spyre_inference.moe import (
+        _moe_persistent,
+        _moe_persistent_selected_routing,
+        _route_select,
+    )
+
+    torch.manual_seed(ranks)
+    tokens, hidden, inter, stick = 8, 16, 24, 4
+    x = torch.randn(tokens, hidden)
+    gate, up = torch.randn(EXPERTS, hidden, inter), torch.randn(EXPERTS, hidden, inter)
+    down = torch.randn(EXPERTS, inter, hidden)
+    weights = torch.softmax(torch.randn(tokens, EXPERTS), dim=-1)
+    identity = torch.eye(stick)
+
+    route = _moe_persistent_selected_routing(weights, identity, stick)
+    whole = _moe_persistent(x, route, gate, up, down, "gelu_tanh")
+    local = EXPERTS // ranks
+    partials = []
+    for r in range(ranks):
+        block = slice(r * local, (r + 1) * local)
+        select = _route_select(block, EXPERTS, weights.dtype)
+        rank_route = _moe_persistent_selected_routing(weights, identity, stick, select)
+        torch.testing.assert_close(rank_route, route[:, block])
+        partials.append(
+            _moe_persistent(x, rank_route, gate[block], up[block], down[block], "gelu_tanh")
+        )
+    # Only the order of the float32 sums differs.
+    torch.testing.assert_close(sum(partials), whole, atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.parametrize("num_tokens", [16, 24])
+def test_region_expert_parallel_partials_sum_to_the_dense_reference(moe_weights, num_tokens):
+    """The compiled regions ``apply_monolithic`` runs off whole sticks of tokens, two ranks."""
+    from torch_spyre._C import get_elem_in_stick
+    from torch_spyre._inductor import config as spyre_config
+    from torch_spyre._inductor.wsr.propagate_named_dims import reset as reset_named_dims
+
+    from spyre_inference.moe import (
+        _moe_persistent,
+        _moe_persistent_routing,
+        _name_persistent_dims,
+        _probs,
+        _route_select,
+        _to_spyre_expert_weight,
+    )
+
+    host, _ = moe_weights
+    x, logits = _inputs(num_tokens)
+    x_dev = x.to("spyre")
+    stick = get_elem_in_stick(torch.float16)
+    identity = torch.eye(stick, dtype=torch.float16).to("spyre")
+    pad = -host["gate"].shape[-1] % stick
+    stacks = {
+        "gate": F.pad(host["gate"], (0, pad)),
+        "up": F.pad(host["up"], (0, pad)),
+        "down": F.pad(host["down"] * host["scale"].view(EXPERTS, 1, 1), (0, 0, 0, pad)),
+    }
+    routing = torch.compile(
+        _moe_persistent_routing, backend="inductor", fullgraph=True, dynamic=False
+    )
+    probs = torch.compile(_probs, backend="inductor", fullgraph=True, dynamic=False)
+    experts = torch.compile(_moe_persistent, backend="inductor", fullgraph=True, dynamic=False)
+
+    local, partials = EXPERTS // 2, []
+    with spyre_config.patch({"frontend_pool_allocation": True}):
+        for first in (0, local):
+            block = slice(first, first + local)
+            gate = _to_spyre_expert_weight(stacks["gate"][block], ())
+            up = _to_spyre_expert_weight(stacks["up"][block], ())
+            down = _to_spyre_expert_weight(stacks["down"][block], (), kernel_order=True)
+            select = _route_select(block, EXPERTS, torch.float16).to("spyre")
+            route = routing(probs(logits.to("spyre"), logits.dtype), identity, TOP_K, stick, select)
+            _name_persistent_dims(x_dev, gate, up, down)
+            try:
+                with spyre_config.patch({"allow_all_ops_in_lx_planning": True}):
+                    partials.append(
+                        experts(x_dev, route, gate, up, down, "gelu_tanh").cpu().float()
+                    )
+            finally:
+                reset_named_dims()
+
+    expected = _dense_reference(
+        x,
+        torch.softmax(logits, dim=-1),
+        host["gate"],
+        host["up"],
+        host["down"],
+        host["scale"],
+        TOP_K,
+    )
+    torch.testing.assert_close(sum(partials), expected, atol=2e-2, rtol=2e-2)
+
+
+def _rank_reference(x, probs, gate, up, down, top_k, block):
+    """``_dense_reference``'s share from the experts in ``block``: one rank's partial sum."""
+    keep = torch.zeros(gate.shape[0], dtype=torch.float32)
+    keep[block] = 1
+    return _dense_reference(x, probs, gate, up, down, keep, top_k)
+
+
+@pytest.mark.parametrize("ranks", [2, 4])
+def test_traced_expert_parallel_dispatch_sums_to_the_dense_reference(ranks):
+    """The traced in-graph path at gemma-4's expert count, one compiled graph per rank.
+
+    Each rank is its own process in an engine, so each compiles afresh here too.
+    """
+    from spyre_testing_plugin.pytest_plugin import spyre_available
+    from torch_spyre._C import get_elem_in_stick
+    from torch_spyre.ops.fallbacks import FallbackWarning
+
+    from spyre_inference.moe import (
+        SpyreMoERecipe,
+        SpyreUnquantizedFusedMoEMethod,
+        _route_select,
+        _to_spyre_expert_weight,
+    )
+
+    if not spyre_available():
+        pytest.skip("Spyre device not available")
+
+    top_k, local = 8, GEMMA4_EXPERTS // ranks
+    torch.manual_seed(0)
+    host = {
+        "gate": torch.randn(GEMMA4_EXPERTS, HIDDEN, INTER, dtype=torch.float16) * 0.05,
+        "up": torch.randn(GEMMA4_EXPERTS, HIDDEN, INTER, dtype=torch.float16) * 0.05,
+        "down": torch.randn(GEMMA4_EXPERTS, INTER, HIDDEN, dtype=torch.float16) * 0.05,
+    }
+    stick = get_elem_in_stick(torch.float16)
+    gen = torch.Generator().manual_seed(stick)
+    x = torch.randn(stick, HIDDEN, dtype=torch.float16, generator=gen) * 0.5
+    logits = torch.randn(stick, GEMMA4_EXPERTS, dtype=torch.float16, generator=gen)
+
+    partials = []
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", FallbackWarning)
+        for r in range(ranks):
+            first = r * local
+            device = {
+                k: _to_spyre_expert_weight(v[first : first + local], (), kernel_order=k == "down")
+                for k, v in host.items()
+            }
+            layer = SimpleNamespace(
+                spyre_moe_recipe=SpyreMoERecipe(
+                    "gelu_tanh", "full_softmax", local_experts=(first, first + local)
+                ),
+                spyre_moe_gate=device["gate"],
+                spyre_moe_up=device["up"],
+                spyre_moe_down=device["down"],
+                spyre_moe_stick=stick,
+                spyre_moe_route_identity=torch.eye(stick, dtype=torch.float16).to("spyre"),
+                spyre_moe_route_select=_route_select(
+                    slice(first, first + local), GEMMA4_EXPERTS, torch.float16
+                ).to("spyre"),
+                spyre_moe_biases=None,
+                top_k=top_k,
+            )
+
+            def block(x, logits, layer=layer):
+                return SpyreUnquantizedFusedMoEMethod.apply_monolithic(
+                    None, layer, x * 1.0, logits * 1.0
+                )
+
+            torch._dynamo.reset()
+            compiled = torch.compile(block, backend="inductor", fullgraph=True, dynamic=False)
+            partials.append(compiled(x.to("spyre"), logits.to("spyre")).cpu().float())
+
+    fallbacks = [str(w.message) for w in caught if issubclass(w.category, FallbackWarning)]
+    assert not fallbacks, f"the traced dispatch fell back to CPU: {fallbacks}"
+    probs = torch.softmax(logits, dim=-1)
+    for r, partial in enumerate(partials):
+        expected = _rank_reference(
+            x,
+            probs,
+            host["gate"],
+            host["up"],
+            host["down"],
+            top_k,
+            slice(r * local, (r + 1) * local),
+        )
+        torch.testing.assert_close(partial, expected, atol=2e-2, rtol=2e-2, msg=f"rank {r}")
+    expected = _dense_reference(
+        x, probs, host["gate"], host["up"], host["down"], torch.ones(GEMMA4_EXPERTS), top_k
+    )
+    torch.testing.assert_close(sum(partials), expected, atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.parametrize("num_tokens", [1, 3])
+def test_gathered_expert_parallel_partials_sum_to_the_dense_reference(
+    stick_aligned_moe_weights, num_tokens
+):
+    """The gathered form's index offset and 0/1 mask, compiled on the card, two ranks."""
+    from torch_spyre._C import get_elem_in_stick
+    from torch_spyre.ops.fallbacks import FallbackWarning
+
+    from spyre_inference.moe import (
+        SpyreMoERecipe,
+        _chunk_pool_alias,
+        _down_chunk_pool_alias,
+        _gathered,
+        _gathered_tokens,
+        _to_spyre_expert_weight,
+    )
+
+    host, device = stick_aligned_moe_weights
+    chunks, local = device["chunks"], STICK_EXPERTS // 2
+    gen = torch.Generator().manual_seed(num_tokens)
+    x = torch.randn(num_tokens, HIDDEN, dtype=torch.float16, generator=gen) * 0.5
+    logits = torch.randn(num_tokens, STICK_EXPERTS, dtype=torch.float16, generator=gen)
+    driver = _gathered if num_tokens == 1 else _gathered_tokens
+
+    partials = []
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", FallbackWarning)
+        for first in (0, local):
+            block = slice(first, first + local)
+            gate = _to_spyre_expert_weight(host["gate"][block], ())
+            up = _to_spyre_expert_weight(host["up"][block], ())
+            down = _to_spyre_expert_weight(host["down"][block], (), kernel_order=True)
+            layer = SimpleNamespace(
+                spyre_moe_recipe=SpyreMoERecipe(
+                    "gelu_tanh", "full_softmax", local_experts=(first, first + local)
+                ),
+                spyre_moe_gate_alias=_chunk_pool_alias(gate, chunks),
+                spyre_moe_up_alias=_chunk_pool_alias(up, chunks),
+                spyre_moe_down_alias=_down_chunk_pool_alias(down, chunks),
+                spyre_moe_stick=get_elem_in_stick(torch.float16),
+                spyre_moe_route_dtype=torch.float16,
+                top_k=TOP_K,
+                spyre_moe_chunks=chunks,
+                spyre_moe_chunk_scale=device["chunk_scale"],
+                spyre_moe_chunk_offsets=device["chunk_offsets"],
+                spyre_moe_biases=None,
+            )
+            region = torch.compile(driver, backend="inductor", fullgraph=True, dynamic=False)
+            partials.append(region(layer, x.to("spyre"), logits.to("spyre")).cpu().float())
+
+    fallbacks = [str(w.message) for w in caught if issubclass(w.category, FallbackWarning)]
+    assert not fallbacks, f"the gathered form fell back to CPU: {fallbacks}"
+    expected = _dense_reference(
+        x,
+        torch.softmax(logits, dim=-1),
+        host["gate"],
+        host["up"],
+        host["down"],
+        host["scale"],
+        TOP_K,
+    )
+    torch.testing.assert_close(sum(partials), expected, atol=2e-2, rtol=2e-2)

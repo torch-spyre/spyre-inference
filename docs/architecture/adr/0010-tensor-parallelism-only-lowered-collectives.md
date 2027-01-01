@@ -1,6 +1,6 @@
 # 10. Tensor parallelism only, through functional collectives lowered in the graph
 
-Status: Accepted
+Status: Superseded by [0011](0011-tensor-parallelism-with-expert-parallel-moe.md)
 
 ## Context
 

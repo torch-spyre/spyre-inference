@@ -169,7 +169,13 @@ Three adaptations worth knowing:
   since the device cannot hold both layouts at once. Tensor parallelism needs nothing
   further: upstream shards each expert's intermediate dim, so the forms just see a
   narrower `M` — zero-widened to whole sticks where a shard lands mid-stick — and
-  `MoERunner` all-reduces the per-rank partial sums. Each model's own adaptation module
+  `MoERunner` all-reduces the per-rank partial sums. With `--enable-expert-parallel` in one
+  engine, where the expert-parallel group is the TP world, each rank holds a block of whole
+  experts instead and `MoERunner` all-reduces the same way. The routing takes the rank's
+  block of columns with a one-hot matmul, since a slice of the expert axis read wrong values
+  on the card. The gathered form offsets its expert indices and gives another rank's experts
+  weight 0. It needs vLLM's linear expert placement and refuses expert biases, whose loaders
+  assume every expert on every rank. Each model's own adaptation module
   supplies its recipe and any model-owned scaling (`configure_gemma4_moe_layers` in
   `models/gemma4.py`). `Gemma4DecoderLayer.forward` is untouched. `SpyreMoERunner`, an OOT
   `MoERunner`, takes vLLM's direct `_moe_forward` entry — as upstream does on CPU and TPU —
@@ -819,7 +825,8 @@ launches one Spyre program per op. Because the fusers key on class names, the OO
 
 ## Distributed (TP)
 
-Why: [ADR 0010](adr/0010-tensor-parallelism-only-lowered-collectives.md).
+Why: [ADR 0011](adr/0011-tensor-parallelism-with-expert-parallel-moe.md), which supersedes
+[0010](adr/0010-tensor-parallelism-only-lowered-collectives.md).
 
 `TorchSpyrePlatform.get_device_communicator_cls` returns `SpyreCommunicator`, a
 `DeviceCommunicatorBase` override in

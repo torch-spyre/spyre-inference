@@ -14,7 +14,7 @@
 
 ## Checklist
 
-- [ ] I have read the [contributing guidelines](https://torch-spyre.github.io/spyre-inference/contributing/)
+- [ ] I have read the [contributing guidelines](https://torch-spyre.github.io/spyre-inference/latest/contributing/index.html)
 - [ ] My code follows the project's code style (run `bash format.sh`)
 - [ ] I have added tests for my changes (if applicable)
 - [ ] I have updated the documentation (if applicable)

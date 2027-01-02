@@ -40,6 +40,7 @@ from vllm.logger import init_logger
 from vllm.platforms import current_platform
 
 from spyre_inference import envs
+from spyre_inference.v1.sample import device_common
 
 logger = init_logger(__name__)
 
@@ -251,16 +252,20 @@ def pack_reductions(
     ``local`` ran. Once the message is allocated it never raises, so every rank reaches
     the gather even when its device op fails; float64 holds fp16 values, int64 ids and
     the LSE exactly."""
-    packed = torch.zeros(rows + 1, 2 * k + 1, dtype=torch.float64)
-    try:
+
+    def fill(packed: torch.Tensor) -> None:
         values, ids, lse = local()
         packed[:rows, :k] = values.to(torch.float64)
         packed[:rows, k : 2 * k] = ids.to(torch.float64) + start
         packed[:rows, 2 * k] = lse.to(torch.float64)
-        packed[rows, 0] = 1.0
-    except Exception:
-        logger.warning("The device reductions failed on this tensor-parallel rank.", exc_info=True)
-    return packed
+
+    return device_common.pack_status(
+        fill,
+        rows,
+        2 * k + 1,
+        "The device reductions failed on this tensor-parallel rank.",
+        log=logger,
+    )
 
 
 def combine_reductions(
@@ -281,8 +286,9 @@ def combine_reductions(
     host path, failing closed. An all-pad shard's -inf candidates and LSE partial are
     legitimate: -inf never wins the merge and exp(-inf) drops the partial."""
     stacked = torch.stack(gathered)
-    if not bool((stacked[:, rows, 0] == 1.0).all()):
-        raise RuntimeError("The device reductions failed on a tensor-parallel rank.")
+    device_common.check_status(
+        stacked, rows, "The device reductions failed on a tensor-parallel rank."
+    )
     values = stacked[:, :rows, :k]
     ids = stacked[:, :rows, k : 2 * k].to(torch.int64)
     lse = torch.logsumexp(stacked[:, :rows, 2 * k], dim=0)

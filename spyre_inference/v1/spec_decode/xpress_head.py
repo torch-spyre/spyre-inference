@@ -39,6 +39,63 @@ def select_feedback(scores, embeddings, order, previous):
     return first.squeeze(-1), torch.cat((previous[:, :2], winners[:, :-1]), dim=1)
 
 
+def project_hidden_cache_weights(
+    hidden_states, down_h_weight, down_g_weight, hidden_proj_t, in_proj_weight
+):
+    batch, block, _ = hidden_states.shape
+    rank = down_h_weight.shape[0]
+    local = F.linear(hidden_states.flatten(0, 1), down_h_weight).view(batch, block, rank)
+    summary = F.linear(hidden_states.mean(dim=1), down_g_weight)[:, None, :].expand_as(local)
+    cache = torch.cat((local, summary), dim=-1)
+    if hidden_proj_t is not None:
+        return cache @ hidden_proj_t
+    return F.linear(cache, in_proj_weight[:, : 2 * rank])
+
+
+def prepare_feedback_weights(candidates, previous_ids, w1_weight, w2_weight):
+    return (
+        F.embedding(candidates, w1_weight),
+        F.embedding(previous_ids, w1_weight),
+        F.embedding(candidates, w2_weight),
+    )
+
+
+def refine_feedback_weights(
+    base,
+    previous_embeddings,
+    projected_cache,
+    readout,
+    token_proj_t,
+    in_proj_weight,
+    mix_kjc,
+    mlp_gate_weight,
+    mlp_up_weight,
+    mlp_down_weight,
+):
+    rank = mlp_gate_weight.shape[1]
+    token_projection = (
+        previous_embeddings @ token_proj_t
+        if token_proj_t is not None
+        else F.linear(previous_embeddings, in_proj_weight[:, 2 * rank :])
+    )
+    x = projected_cache + token_projection
+    # Keep rank as the contiguous dimension for Spyre's stick layout.
+    x = (x[:, None, :, :] * mix_kjc[None, :, :, :]).sum(dim=2)
+    latent = (
+        x
+        + F.linear(
+            F.silu(F.linear(x, mlp_gate_weight)) * F.linear(x, mlp_up_weight),
+            mlp_down_weight,
+        )
+    )[:, 1:]
+    batch, slots, candidates = base.shape
+    bias = torch.bmm(
+        readout.reshape(batch * slots, candidates, rank),
+        latent.reshape(batch * slots, rank, 1),
+    ).view_as(base)
+    return base + bias
+
+
 class XPressRefinerHead(_UpstreamHead):
     """Upstream's head, construction and loading included, with Spyre step helpers."""
 
@@ -71,36 +128,34 @@ class XPressRefinerHead(_UpstreamHead):
             requires_grad=False,
         )
 
-    def _mix_and_mlp(self, x):
-        # Keep rank as the contiguous dimension for Spyre's stick layout.
-        mixer = self.mix_L.permute(1, 2, 0) if self._mix_kjc is None else self._mix_kjc
-        x = (x[:, None, :, :] * mixer[None, :, :, :]).sum(dim=2)
-        return x + self.mlp_down(F.silu(self.mlp_gate(x)) * self.mlp_up(x))
-
     def project_hidden_cache(self, hidden_states):
         batch, block, _ = hidden_states.shape
         if block != self.block_size:
             raise ValueError("XPress input block size must match the checkpoint's learned mixer")
-        local = self.down_h(hidden_states.flatten(0, 1)).view(batch, block, self.rank)
-        summary = self.down_g(hidden_states.mean(dim=1))[:, None, :].expand_as(local)
-        cache = torch.cat((local, summary), dim=-1)
-        if self._hidden_proj_t is not None:
-            return cache @ self._hidden_proj_t
-        return F.linear(cache, self.in_proj.weight[:, : 2 * self.rank])
+        return project_hidden_cache_weights(
+            hidden_states,
+            self.down_h.weight,
+            self.down_g.weight,
+            self._hidden_proj_t,
+            self.in_proj.weight,
+        )
 
     def prepare_feedback(self, candidates, previous_ids):
-        return self.w1(candidates), self.w1(previous_ids), F.embedding(candidates, self.w2.weight)
+        return prepare_feedback_weights(candidates, previous_ids, self.w1.weight, self.w2.weight)
+
+    def _mixer(self):
+        return self.mix_L.permute(1, 2, 0) if self._mix_kjc is None else self._mix_kjc
 
     def refine_feedback(self, base, previous_embeddings, projected_cache, readout):
-        token_projection = (
-            previous_embeddings @ self._token_proj_t
-            if self._token_proj_t is not None
-            else F.linear(previous_embeddings, self.in_proj.weight[:, 2 * self.rank :])
+        return refine_feedback_weights(
+            base,
+            previous_embeddings,
+            projected_cache,
+            readout,
+            self._token_proj_t,
+            self.in_proj.weight,
+            self._mixer(),
+            self.mlp_gate.weight,
+            self.mlp_up.weight,
+            self.mlp_down.weight,
         )
-        latent = self._mix_and_mlp(projected_cache + token_projection)[:, 1:]
-        batch, slots, candidates = base.shape
-        bias = torch.bmm(
-            readout.reshape(batch * slots, candidates, self.rank),
-            latent.reshape(batch * slots, self.rank, 1),
-        ).view_as(base)
-        return base + bias

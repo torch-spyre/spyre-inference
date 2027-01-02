@@ -20,7 +20,12 @@ from vllm.distributed import get_tp_group, tensor_model_parallel_all_gather
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 
 from spyre_inference import envs
-from spyre_inference.v1.sample import device_greedy, device_random, device_reductions
+from spyre_inference.v1.sample import (
+    device_common,
+    device_greedy,
+    device_random,
+    device_reductions,
+)
 
 from .lazy_compile import CompileOutermost, maybe_compile
 from .utils import convert
@@ -129,9 +134,7 @@ class SpyreLogitsProcessor(CompileOutermost, LogitsProcessor):
                 convert(lse, device="cpu").to(torch.float32),
                 logits,
             )
-        shard = lm_head.shard_indices
-        start = shard.org_vocab_start_index
-        num_real = min(shard.org_vocab_end_index, self.org_vocab_size) - start
+        start, num_real = device_common.shard_span(lm_head, self.org_vocab_size)
         stashed: list[torch.Tensor] = []
 
         def local():
@@ -152,8 +155,7 @@ class SpyreLogitsProcessor(CompileOutermost, LogitsProcessor):
 
         packed = device_reductions.pack_reductions(local, start, rows)
         tp = get_tp_group()
-        gathered = [torch.empty_like(packed) for _ in range(tp.world_size)]
-        dist.all_gather(gathered, packed, group=tp.cpu_group)  # ty: ignore[possibly-missing-attribute]
+        gathered = device_common.all_gather_host(packed, tp.world_size, tp.cpu_group, dist)
         values, ids, lse = device_reductions.combine_reductions(gathered, rows)
         return values.to(torch.float32), ids, lse.to(torch.float32), stashed[0]
 
@@ -179,10 +181,8 @@ class SpyreLogitsProcessor(CompileOutermost, LogitsProcessor):
     def _tp_greedy_ids(self, lm_head, hidden_states, embedding_bias) -> torch.Tensor:
         """Each rank takes the argmax over its own vocab shard on the card; only ``[B]``
         values and ids cross ranks, gathered on the host, instead of the full logits."""
-        shard = lm_head.shard_indices
-        start = shard.org_vocab_start_index
+        start, num_real = device_common.shard_span(lm_head, self.org_vocab_size)
         # The same real-column bound as the single-card path and upstream's gathered logits.
-        num_real = min(shard.org_vocab_end_index, self.org_vocab_size) - start
         rows = hidden_states.shape[0]
 
         def local() -> tuple[torch.Tensor, torch.Tensor]:
@@ -196,8 +196,7 @@ class SpyreLogitsProcessor(CompileOutermost, LogitsProcessor):
 
         packed = device_greedy.pack_shard(local, start, rows)
         tp = get_tp_group()
-        gathered = [torch.empty_like(packed) for _ in range(tp.world_size)]
-        dist.all_gather(gathered, packed, group=tp.cpu_group)  # ty: ignore[possibly-missing-attribute]
+        gathered = device_common.all_gather_host(packed, tp.world_size, tp.cpu_group, dist)
         return device_greedy.combine_shards(gathered, rows)
 
     def _real_columns(self, logits: torch.Tensor, num_real: int) -> torch.Tensor:
@@ -264,6 +263,5 @@ class SpyreLogitsProcessor(CompileOutermost, LogitsProcessor):
         # vocab shard per rank is cheaper than a full-vocab copy on every rank.
         tp = get_tp_group()
         shard = convert(logits, device="cpu").contiguous()
-        shards = [torch.empty_like(shard) for _ in range(tp.world_size)]
-        dist.all_gather(shards, shard, group=tp.cpu_group)  # ty: ignore[possibly-missing-attribute]
+        shards = device_common.all_gather_host(shard, tp.world_size, tp.cpu_group, dist)
         return torch.cat(shards, dim=-1)

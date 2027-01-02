@@ -377,10 +377,8 @@ def test_run_warms_device_reductions_only_for_a_supported_spec_decode_model(
     monkeypatch, env: bool, draft: bool, supported: bool, armed: bool
 ) -> None:
     class _Speculator:
-        def warm_draft_batches(self) -> None:
-            pass
+        pass
 
-    monkeypatch.setattr(warmup, "SpyreDFlashSpeculator", _Speculator)
     monkeypatch.setattr(warmup.envs, "SPYRE_DEVICE_REDUCTIONS", env, raising=False)
     monkeypatch.setattr(warmup.envs, "SPYRE_DEVICE_GREEDY", False, raising=False)
     monkeypatch.setattr(
@@ -520,7 +518,6 @@ def test_run_does_not_arm_reductions_without_warmed_logits_widths(monkeypatch) -
         def warm_draft_batches(self) -> None:
             pass
 
-    monkeypatch.setattr(warmup, "SpyreDFlashSpeculator", _Speculator)
     monkeypatch.setattr(warmup.envs, "SPYRE_DEVICE_REDUCTIONS", True, raising=False)
     monkeypatch.setattr(warmup.envs, "SPYRE_DEVICE_GREEDY", True, raising=False)
     monkeypatch.setattr(warmup.device_verify, "unsupported_reason", lambda model: None)
@@ -605,7 +602,6 @@ def test_run_does_not_arm_device_reductions_after_a_warmup_failure(monkeypatch) 
         def warm_draft_batches(self) -> None:
             pass
 
-    monkeypatch.setattr(warmup, "SpyreDFlashSpeculator", _Speculator)
     monkeypatch.setattr(warmup.envs, "SPYRE_DEVICE_REDUCTIONS", True, raising=False)
     monkeypatch.setattr(warmup.device_verify, "unsupported_reason", lambda model: None)
     monkeypatch.setattr(warmup, "allocate_staging_buffers", lambda *args: None)
@@ -793,7 +789,7 @@ def test_run_names_why_a_device_sampling_path_stayed_off(monkeypatch) -> None:
 
     # The runner carries no speculator, so the verify path names that refusal.
     assert (
-        "Device sampling paths: greedy armed, verify reductions off -- no DFlash speculator, "
+        "Device sampling paths: greedy armed, verify reductions off -- no speculator, "
         "random off -- SPYRE_DEVICE_RANDOM=0." in lines
     )
 
@@ -1159,7 +1155,6 @@ def test_run_arms_device_residual_only_for_greedy_drafting(
         def warm_draft_batches(self) -> None:
             pass
 
-    monkeypatch.setattr(warmup, "SpyreDFlashSpeculator", _Speculator)
     monkeypatch.setattr(warmup.envs, "SPYRE_DEVICE_REDUCTIONS", True, raising=False)
     monkeypatch.setattr(warmup.envs, "SPYRE_DEVICE_GREEDY", False, raising=False)
     monkeypatch.setattr(warmup.device_verify, "unsupported_reason", lambda model: None)

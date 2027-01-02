@@ -43,7 +43,7 @@ import numpy as np
 import torch
 from vllm.logger import init_logger
 
-from spyre_inference.v1.sample import device_greedy
+from spyre_inference.v1.sample import device_common, device_greedy
 
 if TYPE_CHECKING:
     from spyre_inference.custom_ops.logits_processor import SpyreLogitsProcessor
@@ -129,32 +129,21 @@ def eligible(runner: "SpyreModelRunnerV2", input_batch: Any, grammar_output: Any
     """
     if not getattr(runner, "device_random_ready", False) or input_batch.num_reqs == 0:
         return False
-    parallel = runner.vllm_config.parallel_config
     if (
-        parallel.pipeline_parallel_size > 1
-        or (parallel.tensor_parallel_size > 1 and input_batch.num_reqs < device_greedy.TP_MIN_ROWS)
-        or runner.speculator is not None
-        or runner.batch_sharder is not None
-        or grammar_output is not None
-        or input_batch.has_structured_output_reqs
+        device_common.common_step_refusal(
+            runner,
+            input_batch,
+            grammar_output,
+            tp_min_rows=device_greedy.TP_MIN_ROWS,
+            forbid_speculator=True,
+            check_pp=True,
+            check_masked=True,
+        )
+        is not None
     ):
-        return False
-    # The host path masks the configured token ids out of the logits before sampling.
-    if getattr(runner, "masked_token_ids", None) is not None:
         return False
     sampler = runner.sampler
-    if sampler is None:
-        return False
-    # Trace replay overwrites the sampled ids, and a sampling mask and the NaN count are
-    # computed from the full logits: none of them exist on this path.
-    if (
-        getattr(sampler, "trace_replay_state", None) is not None
-        or getattr(sampler, "return_sampling_mask", True)
-        or getattr(sampler, "compute_nans", True)
-    ):
-        return False
-    if sampler.get_logprobs_dims(input_batch.idx_mapping_np) is not None:
-        return False
+    assert sampler is not None
     return (
         temperature_only_refusal(sampler, input_batch.idx_mapping_np, require_sampled=True) is None
     )
@@ -180,10 +169,7 @@ def _lm_head(runner: "SpyreModelRunnerV2") -> Any:
 
 def _shard_span(lm_head: Any, processor: "SpyreLogitsProcessor") -> tuple[int, int]:
     """This rank's ``(global start, real column count)`` in the vocab shard."""
-    shard = lm_head.shard_indices
-    start = shard.org_vocab_start_index
-    end = min(shard.org_vocab_end_index, processor.org_vocab_size)
-    return start, max(0, end - start)
+    return device_common.shard_span(lm_head, processor.org_vocab_size)
 
 
 def _pad_mask(runner: "SpyreModelRunnerV2", logits: torch.Tensor) -> torch.Tensor:
@@ -204,15 +190,7 @@ def _tp_size(runner: "SpyreModelRunnerV2") -> int:
 def _tp_all_ok(ok: bool, tp_size: int) -> bool:
     """Agree a rank-local precondition over the TP group so no rank enters a
     collective alone (MIN all-reduce, the pattern device_verify/warmup use)."""
-    if tp_size <= 1:
-        return ok
-    import torch.distributed as dist
-    from vllm.distributed import get_tp_group
-
-    tp = get_tp_group()
-    flag = torch.tensor([1.0 if ok else 0.0])
-    dist.all_reduce(flag, op=dist.ReduceOp.MIN, group=tp.cpu_group)  # ty: ignore[possibly-missing-attribute]
-    return float(flag) >= 1.0
+    return device_common.tp_all_ok(ok, tp_size)
 
 
 def _tp_full_cols(runner: "SpyreModelRunnerV2", logits: torch.Tensor) -> int:
@@ -234,11 +212,7 @@ def sample_batch(
     runner: "SpyreModelRunnerV2", hidden_states: torch.Tensor, input_batch: Any
 ) -> tuple[Any, torch.Tensor, torch.Tensor]:
     """The ``(sampler_output, num_sampled, num_rejected)`` that ``GPUModelRunner.sample``
-    returns, with the ids drawn on the card. Imported here: the MRV2 modules need the
-    Triton gate."""
-    from vllm.v1.worker.gpu.input_batch import get_num_sampled_and_rejected
-    from vllm.v1.worker.gpu.sample.output import SamplerOutput
-
+    returns, with the ids drawn on the card."""
     from spyre_inference.custom_ops.utils import convert
 
     global _first_step_logged
@@ -284,19 +258,10 @@ def sample_batch(
             compile_kernel=processor.spyre_compile_enabled,
         )
     # The same call Sampler.__call__ makes: a request still in chunked prefill samples nothing.
-    num_sampled, num_rejected = get_num_sampled_and_rejected(
-        input_batch.seq_lens.new_ones(input_batch.num_reqs),
-        input_batch.seq_lens,
-        input_batch.cu_num_logits,
-        input_batch.idx_mapping,
-        runner.req_states.prefill_len.gpu,
-    )
-    output = SamplerOutput(
-        sampled_token_ids=convert(token_ids, device="cpu").to(torch.int64)[:rows].reshape(-1, 1),
-        logprobs_tensors=None,
-        num_nans=None,
-        num_sampled=num_sampled,
-        num_rejected=num_rejected,
+    output, num_sampled, num_rejected = device_common.make_sampler_output(
+        runner,
+        input_batch,
+        convert(token_ids, device="cpu").to(torch.int64)[:rows].reshape(-1, 1),
     )
     if not _first_step_logged:
         _first_step_logged = True
@@ -499,8 +464,7 @@ def sample_tp(
 
     packed = device_greedy.pack_shard(local, start, rows)
     tp = get_tp_group()
-    gathered = [torch.empty_like(packed) for _ in range(tp.world_size)]
-    dist.all_gather(gathered, packed, group=tp.cpu_group)  # ty: ignore[possibly-missing-attribute]
+    gathered = device_common.all_gather_host(packed, tp.world_size, tp.cpu_group, dist)
     return device_greedy.combine_shards(gathered, rows)
 
 

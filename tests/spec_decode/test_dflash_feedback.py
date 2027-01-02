@@ -21,7 +21,13 @@ from torch.nn import functional as F
 from xpress_reference import merged_refine
 
 from spyre_inference.models.qwen3_dflash import SpyreDFlashQwen3ForCausalLM
-from spyre_inference.v1.spec_decode.xpress_head import XPressRefinerHead, select_feedback
+from spyre_inference.v1.spec_decode.xpress_head import (
+    XPressRefinerHead,
+    prepare_feedback_weights,
+    project_hidden_cache_weights,
+    refine_feedback_weights,
+    select_feedback,
+)
 from spyre_inference.v1.worker import compile_guard
 
 
@@ -49,9 +55,48 @@ def test_feedback_warmup_compiles_and_watches_every_helper(monkeypatch, block, t
     SpyreDFlashQwen3ForCausalLM.prepare_for_spyre(model)
     expected_order = F.pad(torch.arange(topc).half(), (0, -topc % 64), value=-1)
     assert torch.equal(model._feedback_order, expected_order)
-    for function in (head.prepare_feedback, head.refine_feedback, select_feedback):
+    for function in (
+        project_hidden_cache_weights,
+        prepare_feedback_weights,
+        refine_feedback_weights,
+        select_feedback,
+    ):
         assert function in compiled
+    for function in (prepare_feedback_weights, refine_feedback_weights, select_feedback):
         assert function in watched
+
+
+def test_prepare_for_spyre_wrappers_match_the_head(monkeypatch):
+    torch.manual_seed(81)
+    block, topc, vocab = 16, 7, 73
+    head = XPressRefinerHead(vocab, 128, block, rank=64, mlp_hidden=128, topc=topc).eval()
+    model = SimpleNamespace(
+        model=SimpleNamespace(prepare_for_spyre=lambda: None, fc=torch.nn.Identity(), layers=[]),
+        xpress_head=head,
+        xpress_topc=topc,
+        config=SimpleNamespace(vocab_size=vocab),
+    )
+    monkeypatch.setattr(head, "prepare_for_spyre", lambda: None)
+    monkeypatch.setattr(torch, "compile", lambda function, **kwargs: function)
+    SpyreDFlashQwen3ForCausalLM.prepare_for_spyre(model)
+
+    hidden = torch.randn(2, block, 128)
+    cache = model._hidden_cache(hidden)
+    assert torch.equal(cache, head.project_hidden_cache(hidden))
+    with pytest.raises(ValueError, match="block size"):
+        model._hidden_cache(torch.zeros(1, block - 1, 128))
+
+    candidates = torch.randint(vocab, (2 * (block - 1) * topc,))
+    previous = torch.randint(vocab, (2, block))
+    embeddings, feedback, readout = model._prepare_feedback(candidates, previous)
+    expected = head.prepare_feedback(candidates, previous)
+    for got, want in zip((embeddings, feedback, readout), expected):
+        assert torch.equal(got, want)
+
+    base = torch.randn(2, block - 1, topc)
+    refined = model._refine_feedback(base, feedback, cache, readout)
+    expected = head.refine_feedback(base, feedback, cache, readout)
+    torch.testing.assert_close(refined, expected, atol=0, rtol=0)
 
 
 @pytest.mark.parametrize(

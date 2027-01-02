@@ -32,7 +32,13 @@ from spyre_inference.custom_ops.parallel_lm_head import SpyreUnquantizedLMHeadMe
 from spyre_inference.custom_ops.utils import convert
 from spyre_inference.v1.attention.backends.spyre_attn import SpyreAttentionImpl, SpyrePagedKVCache
 from spyre_inference.v1.spec_decode.checkpoint import validate_dflash_weights
-from spyre_inference.v1.spec_decode.xpress_head import XPressRefinerHead, select_feedback
+from spyre_inference.v1.spec_decode.xpress_head import (
+    XPressRefinerHead,
+    prepare_feedback_weights,
+    project_hidden_cache_weights,
+    refine_feedback_weights,
+    select_feedback,
+)
 from spyre_inference.v1.worker import compile_guard
 
 
@@ -135,23 +141,66 @@ class SpyreDFlashQwen3ForCausalLM(DFlashQwen3ForCausalLM):
         head = self.xpress_head
         if head is not None:
             head.prepare_for_spyre()
-            self._hidden_cache = torch.compile(
-                head.project_hidden_cache, fullgraph=True, dynamic=False
+            hidden_cache = torch.compile(
+                project_hidden_cache_weights, fullgraph=True, dynamic=False
             )
+            prepare_feedback = torch.compile(
+                prepare_feedback_weights, fullgraph=True, dynamic=False
+            )
+            refine_feedback = torch.compile(refine_feedback_weights, fullgraph=True, dynamic=False)
             # DL16 represents shortlist positions and the sentinel exactly through 1024.
             order = torch.arange(self.xpress_topc, dtype=torch.float16)
             self._feedback_order = F.pad(order, (0, -self.xpress_topc % 64), value=-1).to(
                 head.w1.weight.device
             )
-            self._prepare_feedback = torch.compile(
-                head.prepare_feedback, fullgraph=True, dynamic=False
-            )
-            self._refine_feedback = torch.compile(
-                head.refine_feedback, fullgraph=True, dynamic=False
-            )
             self._select_feedback = torch.compile(select_feedback, fullgraph=True, dynamic=False)
-            for function in (head.prepare_feedback, head.refine_feedback, select_feedback):
-                compile_guard.watch(function, f"XPress {function.__name__}")
+
+            # Pass the head's weights as explicit graph arguments: compiling a bound
+            # method captures its nn.Parameters and produces rank-dependent results.
+            def hidden_cache_for(hidden_states):
+                if hidden_states.shape[1] != head.block_size:
+                    raise ValueError(
+                        "XPress input block size must match the checkpoint's learned mixer"
+                    )
+                return hidden_cache(
+                    hidden_states,
+                    head.down_h.weight,
+                    head.down_g.weight,
+                    head._hidden_proj_t,
+                    head.in_proj.weight,
+                )
+
+            def prepare_feedback_for(candidates, previous_ids):
+                return prepare_feedback(
+                    candidates,
+                    previous_ids,
+                    head.w1.weight,
+                    head.w2.weight,
+                )
+
+            def refine_feedback_for(base, feedback, cache, readout):
+                return refine_feedback(
+                    base,
+                    feedback,
+                    cache,
+                    readout,
+                    head._token_proj_t,
+                    head.in_proj.weight,
+                    head._mixer(),
+                    head.mlp_gate.weight,
+                    head.mlp_up.weight,
+                    head.mlp_down.weight,
+                )
+
+            self._hidden_cache = hidden_cache_for
+            self._prepare_feedback = prepare_feedback_for
+            self._refine_feedback = refine_feedback_for
+            for function, label in (
+                (prepare_feedback_weights, "XPress prepare_feedback"),
+                (refine_feedback_weights, "XPress refine_feedback"),
+                (select_feedback, "XPress select_feedback"),
+            ):
+                compile_guard.watch(function, label)
 
     def combine_hidden_states(self, hidden_states):
         return self._combine(hidden_states)

@@ -464,6 +464,18 @@ def test_refusal_reason_is_none_exactly_when_eligible() -> None:
     assert "adaptive" in dv.refusal_reason(runner, _gate_batch(), None)
 
 
+def test_unsupported_draft_logits_cache_is_refused() -> None:
+    runner = _gate_runner(speculator=SimpleNamespace(draft_logits=object()))
+    reason = dv.refusal_reason(runner, _gate_batch(), None)
+    assert reason is not None and "draft logits" in reason
+    sharded = SimpleNamespace(draft_logits=SimpleNamespace(values=object(), row_mapping=object()))
+    assert "draft logits" in dv.refusal_reason(
+        _gate_runner(speculator=sharded), _gate_batch(), None
+    )
+    replicated = SimpleNamespace(draft_logits=SimpleNamespace(values=object(), row_mapping=None))
+    assert dv.refusal_reason(_gate_runner(speculator=replicated), _gate_batch(), None) is None
+
+
 def test_note_refusal_logs_on_change_only(monkeypatch) -> None:
     monkeypatch.setattr(dv, "_last_refusal", None)
     monkeypatch.setattr(dv, "_refusals", 0)

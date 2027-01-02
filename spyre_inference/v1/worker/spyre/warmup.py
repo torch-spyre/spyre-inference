@@ -25,9 +25,10 @@ already-bucketed token counts itself.
 """
 
 import time
+from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
 import torch.distributed as dist
@@ -52,7 +53,13 @@ from spyre_inference.v1.attention.warmup import record_attention_graphs
 from spyre_inference.v1.core.vision_slices import SpyreVisionSliceConnector
 from spyre_inference.v1.pool import select_rows
 from spyre_inference.v1.pool.warmup import warm_pooler_row_widths
-from spyre_inference.v1.sample import device_greedy, device_random, device_reductions, device_verify
+from spyre_inference.v1.sample import (
+    device_common,
+    device_greedy,
+    device_random,
+    device_reductions,
+    device_verify,
+)
 from spyre_inference.v1.worker.compile_granularity import compile_granularity
 from spyre_inference.v1.worker.parallel_precompile import precompile_in_workers
 from spyre_inference.v1.worker.spyre.model_wrapper import (
@@ -61,7 +68,6 @@ from spyre_inference.v1.worker.spyre.model_wrapper import (
     warm_greedy_ids,
     warm_sample_row_gathers,
 )
-from spyre_inference.v1.worker.spyre.spec_decode import SpyreDFlashSpeculator
 from spyre_inference.v1.worker.spyre_encoder_graph import SpyreEncoderGraphManager
 from spyre_inference.v1.worker.spyre_shape_bucketer import (
     SpyreShapeBucketer,
@@ -310,10 +316,7 @@ def _warm_shard_reductions(wrapper: _SpyreModelWrapper, hidden_states: torch.Ten
         # The cross-check: per rank -- the card's reduction re-runs on the
         # logits it capped (this rank's shard at TP > 1, the full width at
         # TP1), against the host's cap-then-reduce of the raw projection.
-        shard = wrapper.lm_head.shard_indices
-        num_real = min(shard.org_vocab_end_index, processor.org_vocab_size) - (
-            shard.org_vocab_start_index
-        )
+        _, num_real = device_common.shard_span(wrapper.lm_head, processor.org_vocab_size)
         # The device-resident mask the serving path uses (a host-built mask
         # against device logits fails inside the compiled kernel).
         real_columns = processor._real_columns(logits, num_real)
@@ -341,15 +344,18 @@ def _warm_shard_reductions(wrapper: _SpyreModelWrapper, hidden_states: torch.Ten
         )
         ok = False
     if wrapper.lm_head.tp_size > 1:
-        tp = get_tp_group()
-        agreed = torch.tensor([1.0 if ok else 0.0])
-        dist.all_reduce(agreed, op=dist.ReduceOp.MIN, group=tp.cpu_group)  # ty: ignore[possibly-missing-attribute]
-        if ok and float(agreed) < 1.0:
+        agreed = device_common.tp_all_ok(
+            ok,
+            wrapper.lm_head.tp_size,
+            dist_module=dist,
+            get_tp_group_fn=get_tp_group,
+        )
+        if ok and not agreed:
             logger.warning(
                 "Device verify reductions failed on another tensor-parallel rank; "
                 "the host path serves on every rank."
             )
-        ok = bool(float(agreed) >= 1.0)
+        ok = agreed
     return ok
 
 
@@ -489,6 +495,26 @@ def _set_spyre_compilation_settings(config: VllmConfig):
         torch_inductor_config.freezing = freezing_value
 
 
+def _arming_refusal(
+    env_enabled: bool,
+    env_name: str,
+    runner: "SpyreModelRunnerV2",
+    model: Any,
+    unsupported_reason: Callable[[Any], str | None],
+    *,
+    speculator_mode: str = "any",
+) -> str | None:
+    if not env_enabled:
+        return f"{env_name}=0"
+    if runner.pooling_runner is not None:
+        return "a pooling model"
+    if speculator_mode == "none" and runner.speculator is None:
+        return "no speculator"
+    if speculator_mode == "forbid" and runner.speculator is not None:
+        return "a speculator"
+    return unsupported_reason(model)
+
+
 def run(runner: "SpyreModelRunnerV2") -> None:
     """Execute plan(runner), then record attention and the sampler dummy."""
     allocate_staging_buffers(runner.compilation_config.static_forward_context, runner.spyre_device)
@@ -500,31 +526,29 @@ def run(runner: "SpyreModelRunnerV2") -> None:
     # otherwise, and this is the only place the serving log says why a device
     # sampling path stayed off.
     model = unwrap_model(runner.model)
-    greedy_refusal: str | None
-    if not envs.SPYRE_DEVICE_GREEDY:
-        greedy_refusal = "SPYRE_DEVICE_GREEDY=0"
-    elif runner.pooling_runner is not None:
-        greedy_refusal = "a pooling model"
-    else:
-        greedy_refusal = device_greedy.unsupported_reason(model)
-    reductions_refusal: str | None
-    if not device_reductions.enabled():
-        reductions_refusal = "SPYRE_DEVICE_REDUCTIONS=0"
-    elif runner.pooling_runner is not None:
-        reductions_refusal = "a pooling model"
-    elif not isinstance(runner.speculator, SpyreDFlashSpeculator):
-        reductions_refusal = "no DFlash speculator"
-    else:
-        reductions_refusal = device_verify.unsupported_reason(model)
-    random_refusal: str | None
-    if not envs.SPYRE_DEVICE_RANDOM:
-        random_refusal = "SPYRE_DEVICE_RANDOM=0"
-    elif runner.pooling_runner is not None:
-        random_refusal = "a pooling model"
-    elif runner.speculator is not None:
-        random_refusal = "a speculator"
-    else:
-        random_refusal = device_greedy.unsupported_reason(model)
+    greedy_refusal = _arming_refusal(
+        envs.SPYRE_DEVICE_GREEDY,
+        "SPYRE_DEVICE_GREEDY",
+        runner,
+        model,
+        device_greedy.unsupported_reason,
+    )
+    reductions_refusal = _arming_refusal(
+        device_reductions.enabled(),
+        "SPYRE_DEVICE_REDUCTIONS",
+        runner,
+        model,
+        device_verify.unsupported_reason,
+        speculator_mode="none",
+    )
+    random_refusal = _arming_refusal(
+        envs.SPYRE_DEVICE_RANDOM,
+        "SPYRE_DEVICE_RANDOM",
+        runner,
+        model,
+        device_greedy.unsupported_reason,
+        speculator_mode="forbid",
+    )
     greedy = greedy_refusal is None
     reductions = reductions_refusal is None
     random_ok = random_refusal is None
@@ -580,8 +604,9 @@ def run(runner: "SpyreModelRunnerV2") -> None:
                 and getattr(runner.speculator, "draft_logits", None) is None
             ):
                 residual_ok = _warm_device_residual(runner, widest)
-        if isinstance(runner.speculator, SpyreDFlashSpeculator):
-            runner.speculator.warm_draft_batches()
+        warm_draft_batches = getattr(runner.speculator, "warm_draft_batches", None)
+        if callable(warm_draft_batches):
+            warm_draft_batches()
         if runner.pooling_runner is not None and not runner.model_config.enforce_eager:
             _warm_encoder_inline_paths(runner, {c.num_tokens for c in calls})
             _warm_encoder_embed_gather(runner, {c.num_tokens for c in calls})

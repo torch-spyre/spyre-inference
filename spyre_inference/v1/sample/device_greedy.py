@@ -35,6 +35,8 @@ import numpy as np
 import torch
 from vllm.logger import init_logger
 
+from spyre_inference.v1.sample import device_common
+
 if TYPE_CHECKING:
     from spyre_inference.v1.worker.spyre.model_runner import SpyreModelRunnerV2
     from spyre_inference.v1.worker.spyre.model_wrapper import _SpyreModelWrapper
@@ -91,15 +93,7 @@ def unsupported_reason(model: Any) -> str | None:
 def model_supported(model: Any) -> bool:
     """Whether ``model``'s greedy ids can come from the card: a listed architecture whose
     logits processor keeps the argmax exact (``SpyreLogitsProcessor.greedy_supported``)."""
-    from spyre_inference.custom_ops.logits_processor import SpyreLogitsProcessor
-
-    processor = getattr(model, "logits_processor", None)
-    return (
-        type(model).__name__ in PLAIN_COMPUTE_LOGITS
-        and getattr(model, "lm_head", None) is not None
-        and isinstance(processor, SpyreLogitsProcessor)
-        and processor.greedy_supported()
-    )
+    return unsupported_reason(model) is None
 
 
 def eligible(runner: "SpyreModelRunnerV2", input_batch: Any, grammar_output: Any) -> bool:
@@ -109,27 +103,20 @@ def eligible(runner: "SpyreModelRunnerV2", input_batch: Any, grammar_output: Any
     """
     if not runner.device_greedy_ready or input_batch.num_reqs == 0:
         return False
-    parallel = runner.vllm_config.parallel_config
     if (
-        runner.speculator is not None
-        or runner.batch_sharder is not None
-        or grammar_output is not None
-        or input_batch.has_structured_output_reqs
-        # Same count on every rank, so the ranks agree on the path.
-        or (parallel.tensor_parallel_size > 1 and input_batch.num_reqs < TP_MIN_ROWS)
+        device_common.common_step_refusal(
+            runner,
+            input_batch,
+            grammar_output,
+            tp_min_rows=TP_MIN_ROWS,
+            forbid_speculator=True,
+            include_logprobs=False,
+        )
+        is not None
     ):
         return False
     sampler = runner.sampler
-    if sampler is None:
-        return False
-    # Trace replay overwrites the sampled ids, a sampling mask and the NaN count are
-    # computed from the full logits: none of them exist on this path.
-    if (
-        getattr(sampler, "trace_replay_state", None) is not None
-        or getattr(sampler, "return_sampling_mask", True)
-        or getattr(sampler, "compute_nans", True)
-    ):
-        return False
+    assert sampler is not None
     idx = input_batch.idx_mapping_np
     needs_processing = getattr(sampler, "needs_logits_processing", None)
     if (
@@ -145,29 +132,12 @@ def sample(
     runner: "SpyreModelRunnerV2", hidden_states: torch.Tensor, input_batch: Any
 ) -> tuple[Any, torch.Tensor, torch.Tensor]:
     """The ``(sampler_output, num_sampled, num_rejected)`` that ``GPUModelRunner.sample``
-    returns, with the ids chosen on the card. Imported here: the MRV2 modules need the
-    Triton gate, and this module is also imported by ``SpyreLogitsProcessor``."""
-    from vllm.v1.worker.gpu.input_batch import get_num_sampled_and_rejected
-    from vllm.v1.worker.gpu.sample.output import SamplerOutput
-
+    returns, with the ids chosen on the card."""
     model = cast("_SpyreModelWrapper", runner.model)
     token_ids = model.compute_greedy_ids(hidden_states[input_batch.logits_indices])
-    # The same call Sampler.__call__ makes: a request still in chunked prefill samples nothing.
-    num_sampled, num_rejected = get_num_sampled_and_rejected(
-        input_batch.seq_lens.new_ones(input_batch.num_reqs),
-        input_batch.seq_lens,
-        input_batch.cu_num_logits,
-        input_batch.idx_mapping,
-        runner.req_states.prefill_len.gpu,
+    return device_common.make_sampler_output(
+        runner, input_batch, token_ids.to(torch.int64).reshape(-1, 1)
     )
-    output = SamplerOutput(
-        sampled_token_ids=token_ids.to(torch.int64).reshape(-1, 1),
-        logprobs_tensors=None,
-        num_nans=None,
-        num_sampled=num_sampled,
-        num_rejected=num_rejected,
-    )
-    return output, num_sampled, num_rejected
 
 
 def pack_shard(
@@ -176,15 +146,19 @@ def pack_shard(
     """This rank's ``[rows + 1, 2]`` float64 message: each row's max value and global id,
     then a status row, 1 when ``local`` ran. Never raises, so every rank reaches the
     gather even when its device op fails. float64 holds fp16 values and ids exactly."""
-    packed = torch.zeros(rows + 1, 2, dtype=torch.float64)
-    try:
+
+    def fill(packed: torch.Tensor) -> None:
         values, ids = local()
         packed[:rows, 0] = values.to(torch.float64)
         packed[:rows, 1] = ids.to(torch.float64) + start
-        packed[rows, 0] = 1.0
-    except Exception:
-        logger.warning("The device argmax failed on this tensor-parallel rank.", exc_info=True)
-    return packed
+
+    return device_common.pack_status(
+        fill,
+        rows,
+        2,
+        "The device argmax failed on this tensor-parallel rank.",
+        log=logger,
+    )
 
 
 def combine_shards(gathered: list[torch.Tensor], rows: int) -> torch.Tensor:
@@ -192,8 +166,7 @@ def combine_shards(gathered: list[torch.Tensor], rows: int) -> torch.Tensor:
     the concatenated shards: the first NaN when a row has one, else the first maximum.
     Shards cover increasing id ranges, so "first" is the lowest global id."""
     stacked = torch.stack(gathered)
-    if not bool((stacked[:, rows, 0] == 1.0).all()):
-        raise RuntimeError("The device argmax failed on a tensor-parallel rank.")
+    device_common.check_status(stacked, rows, "The device argmax failed on a tensor-parallel rank.")
     values, ids = stacked[:, :rows, 0], stacked[:, :rows, 1].to(torch.int64)
     nan = values.isnan()
     finite = values.masked_fill(nan, float("-inf"))

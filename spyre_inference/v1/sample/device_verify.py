@@ -47,7 +47,12 @@ from vllm.distributed import get_tp_group
 from vllm.logger import init_logger
 
 from spyre_inference.custom_ops.utils import convert
-from spyre_inference.v1.sample import device_greedy, device_random, device_reductions
+from spyre_inference.v1.sample import (
+    device_common,
+    device_greedy,
+    device_random,
+    device_reductions,
+)
 
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu.input_batch import InputBatch
@@ -56,6 +61,10 @@ if TYPE_CHECKING:
     from spyre_inference.v1.worker.spyre.model_wrapper import _SpyreModelWrapper
 
 logger = init_logger(__name__)
+
+
+def _draft_logits(speculator: Any) -> Any:
+    return getattr(speculator, "draft_logits", None)
 
 
 def unsupported_reason(model: Any) -> str | None:
@@ -75,15 +84,7 @@ def model_supported(model: Any) -> bool:
     architecture (its ``compute_logits`` is exactly the logits processor over the
     lm_head, the head this path calls directly) whose processor keeps the
     reductions exact (``SpyreLogitsProcessor.reductions_supported``)."""
-    from spyre_inference.custom_ops.logits_processor import SpyreLogitsProcessor
-
-    processor = getattr(model, "logits_processor", None)
-    return (
-        type(model).__name__ in device_greedy.PLAIN_COMPUTE_LOGITS
-        and getattr(model, "lm_head", None) is not None
-        and isinstance(processor, SpyreLogitsProcessor)
-        and processor.reductions_supported()
-    )
+    return unsupported_reason(model) is None
 
 
 def refusal_reason(
@@ -105,36 +106,31 @@ def refusal_reason(
     # serve unwatermarked tokens, so a watermarked engine keeps the loud failure.
     if getattr(runner.rejection_sampler, "watermark_key", None) is not None:
         return "a watermarked engine"
-    # The host path masks the configured token ids out of the logits before sampling.
-    if getattr(runner, "masked_token_ids", None) is not None:
-        return "masked token ids"
-    parallel = runner.vllm_config.parallel_config
-    if runner.batch_sharder is not None:
-        return "a batch sharder"
-    if grammar_output is not None:
-        return "grammar output"
-    if input_batch.has_structured_output_reqs:
-        return "structured-output requests"
-    # Same count on every rank, so the ranks agree on the path.
-    if parallel.tensor_parallel_size > 1 and input_batch.num_reqs < device_greedy.TP_MIN_ROWS:
-        return f"fewer rows than TP needs ({input_batch.num_reqs} < {device_greedy.TP_MIN_ROWS})"
+    reason = device_common.common_step_refusal(
+        runner,
+        input_batch,
+        grammar_output,
+        tp_min_rows=device_greedy.TP_MIN_ROWS,
+        check_masked=True,
+        include_logprobs=False,
+    )
+    if reason is not None:
+        return reason
     sampler = runner.sampler
-    if sampler is None:
-        return "no sampler"
-    # Trace replay overwrites the sampled ids; a sampling mask and the NaN count
-    # are computed from the full logits: none of them exist on this path.
-    if getattr(sampler, "trace_replay_state", None) is not None:
-        return "trace replay"
-    if getattr(sampler, "return_sampling_mask", True):
-        return "a requested sampling mask"
-    if getattr(sampler, "compute_nans", True):
-        return "a requested NaN count"
+    assert sampler is not None
     idx = input_batch.idx_mapping_np
     reason = device_random.temperature_only_refusal(sampler, idx)
     if reason is not None:
         return reason
     if sampler.get_logprobs_dims(idx) is not None:
         return "requested logprobs"
+    draft_logits = _draft_logits(runner.speculator)
+    if draft_logits is not None and not (
+        hasattr(draft_logits, "values")
+        and hasattr(draft_logits, "row_mapping")
+        and draft_logits.row_mapping is None
+    ):
+        return "unsupported draft logits cache"
     spec = runner.vllm_config.speculative_config
     # The reduced kernel has no synthetic-rates arm, and adaptive verification
     # re-compacts the logits rows behind cu_num_logits' back.
@@ -205,17 +201,12 @@ def sample(runner: "SpyreModelRunnerV2", hidden_states: torch.Tensor, input_batc
 def _agree_failed(failed: bool, tp_size: int) -> bool:
     """Whether this step failed on any TP rank: the local failure bit is MIN-reduced
     over the TP host group so every rank takes the fail-closed path together."""
-    if tp_size <= 1:
-        return failed
-    tp = get_tp_group()
-    ok = torch.tensor([0.0 if failed else 1.0])
-    dist.all_reduce(ok, op=dist.ReduceOp.MIN, group=tp.cpu_group)  # ty: ignore[possibly-missing-attribute]
-    return float(ok) < 1.0
+    return not device_common.tp_all_ok(
+        not failed, tp_size, dist_module=dist, get_tp_group_fn=get_tp_group
+    )
 
 
 def _sample(runner: "SpyreModelRunnerV2", hidden_states: torch.Tensor, input_batch: Any):
-    from vllm.v1.worker.gpu.input_batch import get_num_sampled_and_rejected
-    from vllm.v1.worker.gpu.sample.output import SamplerOutput
     from vllm.v1.worker.gpu.spec_decode.rejection_sampler import gather_draft_sampled
 
     sampler = runner.sampler
@@ -243,7 +234,7 @@ def _sample(runner: "SpyreModelRunnerV2", hidden_states: torch.Tensor, input_bat
         values, ids, lse, logits = model.compute_verify_reductions(
             hidden_states[input_batch.logits_indices], row_temps
         )
-        draft_cache = speculator.draft_logits
+        draft_cache = _draft_logits(speculator)
         # The wrapper forwards to the bare model's processor; its org_vocab_size is
         # the width _get_logits slices the full path's copy to.
         vocab = model.logits_processor.org_vocab_size
@@ -314,19 +305,8 @@ def _sample(runner: "SpyreModelRunnerV2", hidden_states: torch.Tensor, input_bat
         vocab,
     )
 
-    num_sampled, num_rejected = get_num_sampled_and_rejected(
-        num_sampled,
-        input_batch.seq_lens,
-        cu,
-        input_batch.idx_mapping,
-        runner.req_states.prefill_len.gpu,
-    )
-    output = SamplerOutput(
-        sampled_token_ids=sampled,
-        logprobs_tensors=None,
-        num_nans=None,
-        num_sampled=num_sampled,
-        num_rejected=num_rejected,
+    output, num_sampled, num_rejected = device_common.make_sampler_output(
+        runner, input_batch, sampled, num_sampled
     )
     return output, num_sampled, num_rejected
 
@@ -395,7 +375,7 @@ def _residual_bucket(model: Any, n: int) -> int | None:
 def _card_shard(lm_head: Any, processor: Any) -> tuple[int, int]:
     """This rank's ``(global start, real column count)`` for the card's head."""
     if lm_head.tp_size > 1:
-        return device_random._shard_span(lm_head, processor)
+        return device_common.shard_span(lm_head, processor.org_vocab_size)
     return 0, processor.org_vocab_size
 
 
@@ -458,15 +438,19 @@ def _residual_kernel(compile_kernel: bool):
 
 def _pack_residual_top2(local: Any, rows: int) -> torch.Tensor:
     """This rank's ``[rows + 1, 4]`` float64 top-2 message plus status row."""
-    packed = torch.zeros(rows + 1, 4, dtype=torch.float64)
-    try:
+
+    def fill(packed: torch.Tensor) -> None:
         values, ids = local()
         packed[:rows, :2] = values.to(torch.float64)
         packed[:rows, 2:4] = ids.to(torch.float64)
-        packed[rows, 0] = 1.0
-    except Exception:
-        logger.warning("The residual draw failed on this tensor-parallel rank.", exc_info=True)
-    return packed
+
+    return device_common.pack_status(
+        fill,
+        rows,
+        4,
+        "The residual draw failed on this tensor-parallel rank.",
+        log=logger,
+    )
 
 
 def _combine_residual_top2(
@@ -474,8 +458,7 @@ def _combine_residual_top2(
 ) -> torch.Tensor:
     """Per-row winner from every rank's top-2 pairs, skipping excluded tokens."""
     stacked = torch.stack(gathered)
-    if not bool((stacked[:, rows, 0] == 1.0).all()):
-        raise RuntimeError("The residual draw failed on a tensor-parallel rank.")
+    device_common.check_status(stacked, rows, "The residual draw failed on a tensor-parallel rank.")
     values = stacked[:, :rows, :2]
     ids = stacked[:, :rows, 2:4].to(torch.int64)
     flat_values = values.permute(1, 0, 2).reshape(rows, -1)
@@ -489,6 +472,21 @@ def _combine_residual_top2(
         raise RuntimeError("The residual draw produced no finite candidate.")
     wins = (flat_values == best) & ~invalid
     return torch.where(wins, flat_ids, torch.iinfo(torch.int64).max).amin(dim=1)
+
+
+def _residual_logits(
+    runner: "SpyreModelRunnerV2",
+    model: "_SpyreModelWrapper",
+    processor: Any,
+    lm_head: Any,
+    hidden: torch.Tensor,
+):
+    padded = model._padded_logits_rows(hidden)
+    logits = processor._device_logits(lm_head, padded)
+    start, num_real = _card_shard(lm_head, processor)
+    real_columns = processor._real_columns(logits, num_real)
+    full_cols = device_random._tp_full_cols(runner, logits)
+    return logits, real_columns, full_cols, start, num_real
 
 
 def _resample_on_card(
@@ -517,7 +515,7 @@ def _resample_on_card(
     sampler = runner.sampler
     speculator = runner.speculator
     assert sampler is not None and speculator is not None  # eligible() checked
-    assert speculator.draft_logits is None  # greedy drafting: one-token exclusion
+    assert _draft_logits(speculator) is None  # greedy drafting: one-token exclusion
     model = cast("_SpyreModelWrapper", runner.model)
     processor = model.logits_processor
     lm_head = model.lm_head
@@ -530,11 +528,9 @@ def _resample_on_card(
     # combine raises on all of them together.
     def local():
         hidden_rows = input_batch.logits_indices[stop[sel]]
-        padded = model._padded_logits_rows(hidden_states[hidden_rows])
-        logits_sel = processor._device_logits(lm_head, padded)
-        start, num_real = _card_shard(lm_head, processor)
-        real_columns = processor._real_columns(logits_sel, num_real)
-        full_cols = device_random._tp_full_cols(runner, logits_sel)
+        logits_sel, real_columns, full_cols, start, _ = _residual_logits(
+            runner, model, processor, lm_head, hidden_states[hidden_rows]
+        )
         temp_host = torch.ones(rows_bucket, dtype=torch.float32)
         temp_host[:n] = temps[sel].to(torch.float32)
         temperature = device_random._device_temperature(temp_host, logits_sel.device)
@@ -551,8 +547,7 @@ def _resample_on_card(
     packed = _pack_residual_top2(local, rows_bucket)
     if runner.vllm_config.parallel_config.tensor_parallel_size > 1:
         tp = get_tp_group()
-        gathered = [torch.empty_like(packed) for _ in range(tp.world_size)]
-        dist.all_gather(gathered, packed, group=tp.cpu_group)  # ty: ignore[possibly-missing-attribute]
+        gathered = device_common.all_gather_host(packed, tp.world_size, tp.cpu_group, dist)
     else:
         gathered = [packed]
     tokens = _combine_residual_top2(gathered, rows_bucket, excluded, vocab)
@@ -582,11 +577,9 @@ def warm_residual(runner: "SpyreModelRunnerV2", widest: torch.Tensor) -> bool:
     warmed = False
     for rows in needed:
         hidden = widest.new_zeros(rows, widest.shape[1])
-        padded = model._padded_logits_rows(hidden)
-        logits = processor._device_logits(lm_head, padded)
-        start, num_real = _card_shard(lm_head, processor)
-        real_columns = processor._real_columns(logits, num_real)
-        full_cols = device_random._tp_full_cols(runner, logits)
+        logits, real_columns, full_cols, start, num_real = _residual_logits(
+            runner, model, processor, lm_head, hidden
+        )
         temperature = device_random._device_temperature(
             torch.ones(rows, dtype=torch.float32), logits.device
         )
@@ -639,7 +632,8 @@ def _fallback(
     cu = input_batch.cu_num_logits.to(torch.int64)
     starts, spans = cu[:-1], cu[1:] - cu[:-1]
     temps = sampler.sampling_states.temperature.gpu[input_batch.idx_mapping]
-    has_draft = speculator.draft_logits is not None
+    draft_logits = _draft_logits(speculator)
+    has_draft = draft_logits is not None
 
     stop = starts + first.to(torch.int64)
     bonus = first.to(torch.int64) == spans - 1
@@ -659,7 +653,7 @@ def _fallback(
         row_temps = torch.cat([torch.full((int(spans[r]),), float(temps[r])) for r in sel])
         sampled[sel], num_sampled[sel] = rejection_sample(
             _scaled_host_logits(_transfer(runner, logits, ranges, vocab), row_temps),
-            speculator.draft_logits,
+            draft_logits,
             _rows_slice(draft_sampled, cu, sel),
             _compacted_cu(spans, sel),
             _rows_slice(pos, cu, sel),
@@ -679,7 +673,7 @@ def _fallback(
         residual_bucket = (
             _residual_bucket(runner.model, len(sel))
             if getattr(runner, "device_residual_ready", False)
-            and speculator.draft_logits is None
+            and draft_logits is None
             and logits.device.type == "spyre"
             else None
         )
@@ -769,8 +763,9 @@ def _resample_only(
     sampled_sel = sampled[sel]
     num_sampled_sel = first[sel]
     expanded = _rows_slice(input_batch.expanded_idx_mapping, cu, sel)
-    values = None if speculator.draft_logits is None else speculator.draft_logits.values
-    row_mapping = None if speculator.draft_logits is None else speculator.draft_logits.row_mapping
+    draft_logits = _draft_logits(speculator)
+    values = None if draft_logits is None else draft_logits.values
+    row_mapping = None if draft_logits is None else draft_logits.row_mapping
     vocab_size = vocab if values is None else min(vocab, values.size(-1))
     # Upstream's grid: cdiv over the narrowed width, not the target vocab.
     blocks = (vocab_size + 1023) // 1024
@@ -869,17 +864,20 @@ def _transfer(
         local = torch.zeros(total_rows, width, dtype=logits.dtype)
     if tp is None:
         return local[:, :vocab]
-    gathered = [torch.empty_like(local) for _ in range(tp.world_size)]
     host = None
     try:
-        dist.all_gather(gathered, local, group=tp.cpu_group)  # ty: ignore[possibly-missing-attribute]
+        gathered = device_common.all_gather_host(local, tp.world_size, tp.cpu_group, dist)
         host = torch.cat(gathered, dim=-1)
     except Exception:
         logger.warning("The logits row transfer failed on this rank.", exc_info=True)
         failed = True
-    ok = torch.tensor([1.0 if not failed else 0.0])
-    dist.all_reduce(ok, op=dist.ReduceOp.MIN, group=tp.cpu_group)  # ty: ignore[possibly-missing-attribute]
-    if float(ok) < 1.0 or host is None:
+    ok = device_common.tp_all_ok(
+        not failed,
+        tp.world_size,
+        dist_module=dist,
+        get_tp_group_fn=get_tp_group,
+    )
+    if not ok or host is None:
         raise RuntimeError("The logits row transfer failed on a tensor-parallel rank.")
     return host[:, :vocab]
 

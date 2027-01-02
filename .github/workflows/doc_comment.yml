@@ -31,10 +31,10 @@ jobs:
             const artifacts = await github.rest.actions.listWorkflowRunArtifacts({
               owner: context.repo.owner,
               repo: context.repo.repo,
-              run_id: ${{ github.event.workflow_run.id }},
+              run_id: context.payload.workflow_run.id,
             });
             const artifact = artifacts.data.artifacts.find(a => a.name === 'preview-docs');
-            return `https://github.com/${context.repo.owner}/${context.repo.repo}/actions/runs/${{ github.event.workflow_run.id }}/artifacts/${artifact.id}`;
+            return `https://github.com/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.payload.workflow_run.id}/artifacts/${artifact.id}`;
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       - name: Post or update comment
@@ -42,9 +42,23 @@ jobs:
         with:
           script: |
             const fs = require('fs');
-            const prNumber = parseInt(fs.readFileSync('pr-number.txt', 'utf8').trim());
-            const sha = '${{ github.event.workflow_run.head_sha }}'.slice(0, 7);
-            const artifactUrl = '${{ steps.artifact-url.outputs.result }}';
+            const run = context.payload.workflow_run;
+            const prNumber = Number.parseInt(fs.readFileSync('pr-number.txt', 'utf8').trim(), 10);
+            if (!Number.isSafeInteger(prNumber) || prNumber <= 0) {
+              core.setFailed('pr-number artifact is not a valid PR number');
+              return;
+            }
+            const { data: pr } = await github.rest.pulls.get({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: prNumber,
+            });
+            if (pr.head.sha !== run.head_sha) {
+              core.setFailed(`PR #${prNumber} head ${pr.head.sha} does not match preview run head ${run.head_sha}`);
+              return;
+            }
+            const sha = run.head_sha.slice(0, 7);
+            const artifactUrl = process.env.ARTIFACT_URL;
             const body = [
               `📖 This PR includes doc changes. [Download the preview](${artifactUrl}) (built from \`${sha}\`), or build locally:`,
               `\`\`\`bash`,
@@ -57,7 +71,7 @@ jobs:
               repo: context.repo.repo,
               issue_number: prNumber,
             });
-            const existing = comments.find(c => c.body.startsWith('📖'));
+            const existing = comments.find(c => c.user?.type === 'Bot' && c.body.startsWith('📖'));
             if (existing) {
               await github.rest.issues.updateComment({
                 owner: context.repo.owner,
@@ -75,3 +89,4 @@ jobs:
             }
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ARTIFACT_URL: ${{ steps.artifact-url.outputs.result }}

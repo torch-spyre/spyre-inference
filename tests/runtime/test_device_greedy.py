@@ -26,7 +26,11 @@ import numpy as np
 import pytest
 import torch
 
-from spyre_inference.custom_ops.logits_processor import SpyreLogitsProcessor
+from spyre_inference.custom_ops.logits_processor import (
+    SpyreLogitsProcessor,
+    fp32_soft_cap,
+    soft_cap_order_window,
+)
 from spyre_inference.v1.sample import device_greedy as dg
 
 VOCAB = 128
@@ -273,7 +277,7 @@ def test_tp_failure_on_one_rank_fails_every_rank() -> None:
         (1.0 / 6, None, False, False),  # the fp16 multiply rounds
         (2.0, None, False, False),  # can overflow
         (0.0, None, False, False),
-        (1.0, 30.0, False, False),  # tanh saturates and ties
+        (1.0, 30.0, False, False),  # an fp16 tanh saturates and ties (switch off)
         (1.0, None, True, False),
     ],
 )
@@ -282,6 +286,62 @@ def test_greedy_supported_only_when_forward_keeps_every_order(
 ) -> None:
     processor = SimpleNamespace(scale=scale, soft_cap=soft_cap, logits_as_input=logits_as_input)
     assert SpyreLogitsProcessor.greedy_supported(processor) is supported
+
+
+@pytest.mark.parametrize(
+    ("scale", "soft_cap", "supported"),
+    [(1.0, 30.0, True), (0.5, 30.0, True), (1.0 / 6, 30.0, False), (1.0, None, True)],
+)
+def test_soft_cap_is_supported_under_the_switch(
+    monkeypatch, scale: float, soft_cap: float | None, supported: bool
+) -> None:
+    monkeypatch.setenv("SPYRE_SOFTCAP_DEVICE_GREEDY", "1")
+    processor = SimpleNamespace(scale=scale, soft_cap=soft_cap, logits_as_input=False)
+    assert SpyreLogitsProcessor.greedy_supported(processor) is supported
+
+
+def _finite_fp16() -> torch.Tensor:
+    x = torch.arange(1 << 16, dtype=torch.int32).to(torch.int16).view(torch.float16)
+    return torch.unique(x[torch.isfinite(x)].float())
+
+
+@pytest.mark.parametrize("soft_cap", [30.0, 50.0])
+def test_soft_cap_order_window_is_strict_and_widest(soft_cap: float) -> None:
+    """Every pair of fp16 values in the window maps to two fp32 values in order, and the
+    window can't grow: just past each end two values tie."""
+    lo, hi = soft_cap_order_window(soft_cap)
+    x = _finite_fp16()
+    y = fp32_soft_cap(x.half(), soft_cap)
+    inside = (x >= lo) & (x <= hi)
+    assert bool((y[inside][1:] > y[inside][:-1]).all())
+    i_hi = int((x == hi).nonzero())
+    i_lo = int((x == lo).nonzero())
+    assert i_hi == len(x) - 1 or y[i_hi + 1] <= y[i_hi]
+    assert i_lo == 0 or y[i_lo - 1] >= y[i_lo]
+    assert lo <= -3 * soft_cap and hi >= 3 * soft_cap  # far past any real logit
+
+
+def test_keeps_order_checks_each_row_top_logit() -> None:
+    processor = SimpleNamespace(soft_cap=30.0)
+    lo, hi = soft_cap_order_window(30.0)
+    inside = torch.tensor([[12.0, -3.0], [hi, 1.0]])
+    assert SpyreLogitsProcessor._keeps_order(processor, inside)
+    assert not SpyreLogitsProcessor._keeps_order(processor, torch.tensor([[hi * 2, 1.0]]))
+    assert not SpyreLogitsProcessor._keeps_order(processor, torch.tensor([[lo, lo - 1]]))
+    # A NaN row takes the NaN's id on both paths.
+    assert SpyreLogitsProcessor._keeps_order(processor, torch.tensor([[float("nan"), hi * 2]]))
+
+
+def test_suppressed_ids_never_win() -> None:
+    logits = torch.zeros(2, PADDED, dtype=torch.float16)
+    logits[:, 5] = 9
+    logits[:, 8] = 7
+    processor = SimpleNamespace()
+    real = SpyreLogitsProcessor._real_columns(processor, logits, VOCAB, 0, (5,))
+    assert torch.where(real, logits, float("-inf")).argmax(dim=-1).tolist() == [8, 8]
+    # A shard starting at 4: global id 5 is its local column 1.
+    shard = SpyreLogitsProcessor._real_columns(processor, logits, VOCAB - 4, 4, (5, 2))
+    assert not bool(shard[0, 1]) and bool(shard[0, 0])
 
 
 class _Processor(SpyreLogitsProcessor):
@@ -330,6 +390,22 @@ def test_model_supported_rejects_a_subclass_that_overrides_compute_logits() -> N
 
     subclass = type("SpyreGptOssForCausalLM", (_listed_base(),), {"compute_logits": compute_logits})
     assert not dg.model_supported(_instance(subclass))
+
+
+def test_model_supported_through_gemma4s_multimodal_wrapper() -> None:
+    text = _model("SpyreGemma4ForCausalLM")
+    wrapper = type("SpyreGemma4ForConditionalGeneration", (), {})()
+    wrapper.language_model = text
+    wrapper._suppress_token_ids = [3, 7]
+    assert dg.logits_owner(wrapper) == (text, (3, 7))
+    assert dg.model_supported(wrapper)
+
+    wrapper._suppress_token_ids = None
+    assert dg.logits_owner(wrapper) == (text, ())
+    wrapper.language_model = _model("SomeOtherForCausalLM")
+    assert not dg.model_supported(wrapper)
+    del wrapper.language_model
+    assert not dg.model_supported(wrapper)
 
 
 @pytest.mark.parametrize(
